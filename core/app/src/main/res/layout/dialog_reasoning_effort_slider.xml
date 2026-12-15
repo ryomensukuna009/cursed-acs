@@ -1,0 +1,240 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout
+    xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto"
+    android:layout_width="match_parent"
+    android:layout_height="wrap_content"
+    android:background="@drawable/bg_ai_composer_box"
+    android:orientation="vertical"
+    android:padding="16dp">
+
+    <!-- Header -->
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:gravity="center_vertical"
+        android:orientation="horizontal">
+
+        <LinearLayout
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:orientation="vertical">
+
+            <com.google.android.material.textview.MaterialTextView
+                android:id="@+id/tvEffortTitle"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="Reasoning Effort"
+                android:textColor="@color/ai_text_primary"
+                android:textSize="15sp"
+                android:textStyle="bold" />
+
+            <com.google.android.material.textview.MaterialTextView
+                android:id="@+id/tvEffortSelectedBadge"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="2dp"
+                android:text="AUTO · Dynamic Budget"
+                android:textColor="@color/ai_accent_indigo"
+                android:textSize="12sp"
+                android:textStyle="bold" />
+        </LinearLayout>
+
+        <TextView
+            android:id="@+id/btnCloseEffortDialog"
+            android:layout_width="28dp"
+            android:layout_height="28dp"
+            android:background="@drawable/bg_ai_chip_6dp"
+            android:clickable="true"
+            android:contentDescription="Close"
+            android:focusable="true"
+            android:gravity="center"
+            android:text="✕"
+            android:textColor="@color/ai_text_secondary"
+            android:textSize="13sp" />
+    </LinearLayout>
+
+    <!-- 6dp Segmented Quick Chips Row -->
+    <LinearLayout
+        android:id="@+id/effortChipsRow"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="12dp"
+        android:orientation="horizontal">
+
+        <TextView
+            android:id="@+id/chipEffortAuto"
+            android:layout_width="0dp"
+            android:layout_height="32dp"
+            android:layout_marginEnd="4dp"
+            android:layout_weight="1"
+            android:background="@drawable/bg_ai_chip_6dp"
+            android:clickable="true"
+            android:focusable="true"
+            android:gravity="center"
+            android:text="Auto"
+            android:textColor="@color/ai_text_secondary"
+            android:textSize="11.5sp"
+            android:textStyle="bold" />
+
+        <TextView
+            android:id="@+id/chipEffortOff"
+            android:layout_width="0dp"
+            android:layout_height="32dp"
+            android:layout_marginEnd="4dp"
+            android:layout_weight="1"
+            android:background="@drawable/bg_ai_chip_6dp"
+            android:clickable="true"
+            android:focusable="true"
+            android:gravity="center"
+            android:text="Off"
+            android:textColor="@color/ai_text_secondary"
+            android:textSize="11.5sp"
+            android:textStyle="bold" />
+
+        <TextView
+            android:id="@+id/chipEffortLow"
+            android:layout_width="0dp"
+            android:layout_height="32dp"
+            android:layout_marginEnd="4dp"
+            android:layout_weight="1"
+            android:background="@drawable/bg_ai_chip_6dp"
+            android:clickable="true"
+            android:focusable="true"
+            android:gravity="center"
+            android:text="Low"
+            android:textColor="@color/ai_text_secondary"
+            android:textSize="11.5sp"
+            android:textStyle="bold" />
+
+        <TextView
+            android:id="@+id/chipEffortMed"
+            android:layout_width="0dp"
+            android:layout_height="32dp"
+            android:layout_marginEnd="4dp"
+            android:layout_weight="1"
+            android:background="@drawable/bg_ai_chip_6dp"
+            android:clickable="true"
+            android:focusable="true"
+            android:gravity="center"
+            android:text="Med"
+            android:textColor="@color/ai_text_secondary"
+            android:textSize="11.5sp"
+            android:textStyle="bold" />
+
+        <TextView
+            android:id="@+id/chipEffortHigh"
+            android:layout_width="0dp"
+            android:layout_height="32dp"
+            android:layout_marginEnd="4dp"
+            android:layout_weight="1"
+            android:background="@drawable/bg_ai_chip_6dp"
+            android:clickable="true"
+            android:focusable="true"
+            android:gravity="center"
+            android:text="High"
+            android:textColor="@color/ai_text_secondary"
+            android:textSize="11.5sp"
+            android:textStyle="bold" />
+
+        <TextView
+            android:id="@+id/chipEffortMax"
+            android:layout_width="0dp"
+            android:layout_height="32dp"
+            android:layout_weight="1"
+            android:background="@drawable/bg_ai_chip_6dp"
+            android:clickable="true"
+            android:focusable="true"
+            android:gravity="center"
+            android:text="Max"
+            android:textColor="@color/ai_text_secondary"
+            android:textSize="11.5sp"
+            android:textStyle="bold" />
+    </LinearLayout>
+
+    <!-- Discrete Slider inside Obsidian 8dp Card -->
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="10dp"
+        android:background="@drawable/bg_ai_surface_8dp"
+        android:orientation="vertical"
+        android:paddingHorizontal="10dp"
+        android:paddingVertical="8dp">
+
+        <com.google.android.material.slider.Slider
+            android:id="@+id/effortSlider"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:stepSize="1.0"
+            android:value="0.0"
+            android:valueFrom="0.0"
+            android:valueTo="5.0"
+            app:labelBehavior="gone"
+            app:thumbColor="@color/ai_accent_indigo"
+            app:tickColorActive="@color/ai_text_primary"
+            app:tickColorInactive="@color/ai_text_muted"
+            app:tickVisible="true"
+            app:trackColorActive="@color/ai_accent_indigo"
+            app:trackColorInactive="#252B37" />
+
+        <com.google.android.material.textview.MaterialTextView
+            android:id="@+id/tvEffortDescription"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="4dp"
+            android:lineSpacingMultiplier="1.25"
+            android:minLines="2"
+            android:paddingHorizontal="4dp"
+            android:text="Model dynamically adjusts internal reasoning tokens based on query complexity."
+            android:textColor="@color/ai_text_secondary"
+            android:textSize="12sp" />
+    </LinearLayout>
+
+    <!-- Crisp 6dp Action Buttons -->
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="14dp"
+        android:gravity="end"
+        android:orientation="horizontal">
+
+        <com.google.android.material.button.MaterialButton
+            android:id="@+id/btnEffortCancel"
+            style="@style/Widget.Material3.Button.OutlinedButton"
+            android:layout_width="wrap_content"
+            android:layout_height="38dp"
+            android:layout_marginEnd="8dp"
+            android:insetTop="0dp"
+            android:insetBottom="0dp"
+            android:minWidth="0dp"
+            android:paddingHorizontal="16dp"
+            android:text="Cancel"
+            android:textAllCaps="false"
+            android:textColor="@color/ai_text_secondary"
+            android:textSize="12.5sp"
+            app:backgroundTint="@color/ai_surface_chip"
+            app:cornerRadius="6dp"
+            app:strokeColor="@color/ai_stroke_hairline"
+            app:strokeWidth="1dp" />
+
+        <com.google.android.material.button.MaterialButton
+            android:id="@+id/btnEffortApply"
+            style="@style/Widget.Material3.Button"
+            android:layout_width="wrap_content"
+            android:layout_height="38dp"
+            android:insetTop="0dp"
+            android:insetBottom="0dp"
+            android:minWidth="0dp"
+            android:paddingHorizontal="18dp"
+            android:text="Apply"
+            android:textAllCaps="false"
+            android:textColor="@color/ai_send_btn_icon"
+            android:textSize="12.5sp"
+            android:textStyle="bold"
+            app:backgroundTint="@color/ai_send_btn_bg"
+            app:cornerRadius="6dp" />
+    </LinearLayout>
+
+</LinearLayout>

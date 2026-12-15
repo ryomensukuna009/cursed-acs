@@ -1,0 +1,62 @@
+<?xml version="1.0" encoding="utf-8"?><!--
+  ~  This file is part of AndroidIDE.
+  ~
+  ~  AndroidIDE is free software: you can redistribute it and/or modify
+  ~  it under the terms of the GNU General Public License as published by
+  ~  the Free Software Foundation, either version 3 of the License, or
+  ~  (at your option) any later version.
+  ~
+  ~  AndroidIDE is distributed in the hope that it will be useful,
+  ~  but WITHOUT ANY WARRANTY; without even the implied warranty of
+  ~  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+  ~  GNU General Public License for more details.
+  ~
+  ~  You should have received a copy of the GNU General Public License
+  ~   along with AndroidIDE.  If not, see <https://www.gnu.org/licenses/>.
+  -->
+
+<resources>
+  <declare-styleable name="SwipeRevealLayout">
+    <attr name="dragHandle" format="reference"/>
+  </declare-styleable>
+
+  <style name="Widget.AndroidIDE.ToolSheetRow" parent="">
+    <item name="android:layout_width">match_parent</item>
+    <item name="android:layout_height">56dp</item>
+    <item name="android:gravity">center_vertical</item>
+    <item name="android:paddingHorizontal">12dp</item>
+    <item name="android:background">?attr/selectableItemBackground</item>
+    <item name="android:clickable">true</item>
+    <item name="android:focusable">true</item>
+    <item name="android:orientation">horizontal</item>
+  </style>
+
+  <style name="Widget.AndroidIDE.ToolSheetText" parent="TextAppearance.Material3.BodyMedium">
+    <item name="android:layout_width">0dp</item>
+    <item name="android:layout_height">wrap_content</item>
+    <item name="android:layout_weight">1</item>
+    <item name="android:layout_marginStart">16dp</item>
+    <item name="android:textColor">?attr/colorOnSurface</item>
+  </style>
+
+  <style name="ThemedPopupMenu" parent="Widget.Material3.PopupMenu">
+    <item name="android:popupBackground">@drawable/bg_themed_popup_menu</item>
+    <item name="android:textColor">@color/ai_text_primary</item>
+    <item name="android:itemTextAppearance">@style/TextAppearance.ObsidianPopupItem</item>
+  </style>
+
+  <style name="TextAppearance.ObsidianPopupItem" parent="TextAppearance.Material3.BodyMedium">
+    <item name="android:textColor">@color/ai_text_primary</item>
+    <item name="android:textSize">13sp</item>
+  </style>
+
+  <style name="ShapeAppearance.Obsidian.Corner6" parent="">
+    <item name="cornerFamily">rounded</item>
+    <item name="cornerSize">6dp</item>
+  </style>
+
+  <style name="ShapeAppearance.Obsidian.Corner8" parent="">
+    <item name="cornerFamily">rounded</item>
+    <item name="cornerSize">8dp</item>
+  </style>
+</resources>

@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+
+    <!-- Solid Git Branch Fork with Thick Rounded Nodes -->
+    <path
+        android:fillColor="@android:color/white"
+        android:pathData="M6,3 C4.34,3 3,4.34 3,6 C3,7.31 3.84,8.42 5,8.83 V15.17 C3.84,15.58 3,16.69 3,18 C3,19.66 4.34,21 6,21 C7.66,21 9,19.66 9,18 C9,16.69 8.16,15.58 7,15.17 V9.5 C8.1,9.88 9.38,10.28 10.74,10.82 C12.35,11.46 13.84,12.38 14.88,13.62 C15.42,14.26 15.77,15.06 16,15.9 C15.38,16.35 15,17.13 15,18 C15,19.66 16.34,21 18,21 C19.66,21 21,19.66 21,18 C21,16.34 19.66,15 18,15 C17.84,15 17.68,15.02 17.53,15.05 C17.3,13.82 16.71,12.7 15.82,11.8 C14.39,10.35 12.54,9.26 10.78,8.56 C9.46,8.03 8.19,7.66 7,7.34 V6.83 C8.16,6.42 9,5.31 9,4 C9,2.34 7.66,1 6,1 C5.44,1 4.92,1.15 4.47,1.42 C4.8,2.02 5,2.71 5,3.46 Z" />
+
+</vector>

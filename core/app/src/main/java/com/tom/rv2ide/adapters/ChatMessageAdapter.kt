@@ -1,0 +1,5524 @@
+package com.tom.rv2ide.adapters
+
+
+
+
+
+
+
+import android.content.ClipData
+
+
+
+import android.content.ClipboardManager
+
+
+
+import android.content.Context
+
+
+
+import android.content.Intent
+
+
+
+import android.graphics.Color
+
+
+
+import android.graphics.Typeface
+
+
+
+import android.graphics.drawable.GradientDrawable
+import android.graphics.Rect
+
+
+
+import android.net.Uri
+
+
+
+import android.text.Selection
+import android.text.Spannable
+import android.text.SpannableString
+import android.text.SpannedString
+import android.text.method.ArrowKeyMovementMethod
+import android.text.style.ClickableSpan
+import android.view.ViewConfiguration
+
+
+
+import android.util.TypedValue
+
+
+
+import android.view.Gravity
+
+
+
+import android.view.MotionEvent
+import android.view.View
+
+
+
+import android.view.ViewGroup
+
+
+
+import android.widget.FrameLayout
+
+
+
+import android.widget.HorizontalScrollView
+
+
+
+import android.widget.LinearLayout
+
+
+
+import android.widget.TextView
+import android.widget.TableLayout
+import android.widget.TableRow
+
+
+
+import android.widget.Toast
+
+
+
+import androidx.recyclerview.widget.DiffUtil
+
+
+
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.util.Base64
+import android.util.LruCache
+import android.widget.ImageView
+import androidx.recyclerview.widget.RecyclerView
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+
+
+import com.google.android.material.card.MaterialCardView
+
+
+
+import com.tom.rv2ide.R
+
+
+
+import com.tom.rv2ide.artificial.chat.ActivityEventStatus
+import com.tom.rv2ide.artificial.chat.ActivityEventType
+import com.tom.rv2ide.artificial.chat.AgentActivityEvent
+import com.tom.rv2ide.artificial.chat.AgentCompletionReport
+import com.tom.rv2ide.artificial.chat.ChatFileModification
+
+
+
+import com.tom.rv2ide.artificial.chat.ChatMarkdownRenderer
+
+
+
+import com.tom.rv2ide.artificial.chat.ChatMessageItem
+
+
+
+import com.tom.rv2ide.artificial.chat.FileTypeIconHelper
+
+
+
+import com.tom.rv2ide.artificial.chat.MarkdownBlock
+
+
+
+import com.tom.rv2ide.artificial.chat.VerificationLevel
+
+
+
+import com.tom.rv2ide.artificial.transport.ChatRole
+
+
+
+import com.tom.rv2ide.artificial.transport.CitationItem
+
+
+
+import java.io.File
+
+import java.text.SimpleDateFormat
+
+
+
+import java.util.Date
+
+
+
+import java.util.Locale
+
+
+
+
+
+
+
+/**
+
+
+
+ * Chronological RecyclerView adapter for multi-turn AI chat messages.
+
+
+
+ * Supports streaming updates in-place, Markdown + fenced code blocks with Copy Code,
+
+
+
+ * separate tool-status pills, clickable file modification chips, citations, and completion reports.
+
+
+
+ */
+
+
+
+class ChatMessageAdapter(
+
+
+
+    private val onRetryMessage: (ChatMessageItem) -> Unit,
+
+
+
+    private val onOpenFile: (String) -> Unit,
+
+
+
+    private val onRollbackSession: ((messageId: String, sessionId: String, files: List<String>) -> Unit)? = null,
+
+
+
+    private val onReviewSessionChanges: ((messageId: String, sessionId: String, files: List<String>) -> Unit)? = null,
+    private val onEditMessage: ((ChatMessageItem) -> Unit)? = null,
+    private val isKnownProjectFile: ((String) -> Boolean)? = null,
+    private val onRevertToBeforeMessage: ((ChatMessageItem) -> Unit)? = null
+) : RecyclerView.Adapter<ChatMessageAdapter.MessageViewHolder>() {
+
+
+
+
+
+
+
+    private val items = mutableListOf<ChatMessageItem>()
+
+
+
+    private val timeFormatter = SimpleDateFormat("HH:mm", Locale.getDefault())
+
+
+
+    private val expandedThoughtMessageIds = mutableSetOf<String>()
+
+
+
+    private val userCollapsedThoughtMessageIds = mutableSetOf<String>()
+
+
+
+    private val expandedActivityEventIds = mutableSetOf<String>()
+    private val userCollapsedActivityEventIds = mutableSetOf<String>()
+    private val userExpandedTimelineMessageIds = mutableSetOf<String>()
+    private val userCollapsedTimelineMessageIds = mutableSetOf<String>()
+    private val expandedEditedFilesMessageIds = mutableSetOf<String>()
+    private val expandedEditedFileDiffKeys = mutableSetOf<String>()
+    private val userExpandedBatchIds = mutableSetOf<String>()
+    private val userCollapsedBatchIds = mutableSetOf<String>()
+    private val userExpandedAllStepsMessageIds = mutableSetOf<String>()
+    private val renderedFileSpannableCache = LruCache<String, SpannedString>(256)
+    private val revertibleUserMessageIds = HashSet<String>()
+
+    private fun recomputeRevertibleUserMessages() {
+        revertibleUserMessageIds.clear()
+        var hasLaterCheckpoint = false
+        for (i in items.indices.reversed()) {
+            val m = items[i]
+            if (m.role == ChatRole.ASSISTANT) {
+                val rep = m.completionReport
+                if (rep != null && !rep.isRolledBack && !rep.rollbackSessionId.isNullOrBlank() && rep.filesModified.isNotEmpty()) {
+                    hasLaterCheckpoint = true
+                }
+            } else if (m.role == ChatRole.USER) {
+                if (!m.isCheckpointReverted && !m.checkpointSessionId.isNullOrBlank() && m.checkpointFiles.isNotEmpty()) {
+                    hasLaterCheckpoint = true
+                }
+                if (hasLaterCheckpoint) {
+                    revertibleUserMessageIds.add(m.id)
+                }
+            }
+        }
+    }
+
+    private fun getCachedRenderedSpannable(
+        ctx: Context,
+        textContent: String,
+        messageId: String? = null
+    ): CharSequence {
+        val key = "${messageId.orEmpty()}_${textContent.length}_${textContent.hashCode()}"
+        renderedFileSpannableCache.get(key)?.let { return SpannableString.valueOf(it) }
+        val rendered = ChatMarkdownRenderer.renderTextSpannable(
+            rawText = textContent,
+            context = ctx,
+            onFileClick = onOpenFile,
+            isKnownProjectFile = isKnownProjectFile
+        )
+        renderedFileSpannableCache.put(key, SpannedString(rendered))
+        return rendered
+    }
+
+
+
+
+
+
+
+    private data class ChecklistStep(
+        val label: String,
+        val isDone: Boolean,
+        val isActive: Boolean
+    )
+
+    data class ExtractedThoughts(
+
+
+
+        val thought: String?,
+
+
+
+        val mainContent: String
+
+
+
+    )
+
+
+
+
+
+
+
+    private fun extractThoughtContent(content: String): ExtractedThoughts {
+        val hasBracketThought = content.contains("[thought", ignoreCase = true) ||
+            content.contains("[think", ignoreCase = true) ||
+            content.contains("[reasoning", ignoreCase = true) ||
+            content.contains("[analysis", ignoreCase = true) ||
+            content.contains("[reflection", ignoreCase = true)
+        val hasTagThought = content.contains("<thought", ignoreCase = true) ||
+            content.contains("<think", ignoreCase = true) ||
+            content.contains("<reasoning", ignoreCase = true) ||
+            content.contains("<analysis", ignoreCase = true) ||
+            content.contains("<reflection", ignoreCase = true) ||
+            content.contains("<antThinking", ignoreCase = true)
+        val hasDetailsTag = content.contains("<details", ignoreCase = true)
+
+        if (!hasBracketThought && !hasTagThought && !hasDetailsTag) {
+            return ExtractedThoughts(null, content)
+        }
+
+        val thoughtParts = mutableListOf<String>()
+        var clean = content
+
+        if (hasBracketThought) {
+            val bracketMatches = THOUGHT_BRACKET_REGEX.findAll(clean).toList()
+            for (m in bracketMatches) {
+                val t = m.groupValues[2].trim()
+                if (t.isNotEmpty()) thoughtParts.add(t)
+            }
+            if (bracketMatches.isNotEmpty()) {
+                clean = THOUGHT_BRACKET_REGEX.replace(clean, "")
+            }
+        }
+
+        if (hasTagThought) {
+            val tagMatches = THOUGHT_TAG_REGEX.findAll(clean).toList()
+            for (m in tagMatches) {
+                val t = m.groupValues[2].trim()
+                if (t.isNotEmpty()) thoughtParts.add(t)
+            }
+            if (tagMatches.isNotEmpty()) {
+                clean = THOUGHT_TAG_REGEX.replace(clean, "")
+            }
+        }
+
+        if (hasDetailsTag) {
+            val detailMatches = DETAILS_TAG_REGEX.findAll(clean).toList()
+            for (m in detailMatches) {
+                val t = "${m.groupValues[1]}:\n${m.groupValues[2].trim()}"
+                thoughtParts.add(t)
+            }
+            if (detailMatches.isNotEmpty()) {
+                clean = DETAILS_TAG_REGEX.replace(clean, "")
+            }
+        }
+
+        val thoughtText = thoughtParts.joinToString("\n\n").trim().ifEmpty { null }
+        return ExtractedThoughts(thoughtText, clean.trim())
+    }
+
+
+
+
+
+
+
+    companion object {
+        private const val PAYLOAD_STREAM_UPDATE = "stream_update"
+        private const val PAYLOAD_STREAM_DELTA = "stream_delta"
+        private const val PAYLOAD_TELEMETRY_TICK = "telemetry_tick"
+
+        private val THOUGHT_TAG_REGEX = Regex("""(?s)<(thought|think|reasoning|analysis|reflection|antThinking)>(.*?)(?:</\1>|$)""")
+        private val THOUGHT_BRACKET_REGEX = Regex("""(?s)\[(thought|think|reasoning|analysis|reflection)\](.*?)\[/\1\]""")
+        private val DETAILS_TAG_REGEX = Regex("""(?s)<details>\s*<summary>(.*?)</summary>(.*?)</details>""")
+
+        private val parsedBlocksCache = LruCache<String, List<MarkdownBlock>>(128)
+
+        private fun getCachedMarkdownBlocks(cleanBody: String): List<MarkdownBlock> {
+            val key = "${cleanBody.length}_${cleanBody.hashCode()}"
+            parsedBlocksCache.get(key)?.let { return it }
+            return ChatMarkdownRenderer.parseBlocks(cleanBody).also {
+                parsedBlocksCache.put(key, it)
+            }
+        }
+
+        private val imageBitmapCache: LruCache<String, Bitmap> by lazy {
+            val maxKb = ((Runtime.getRuntime().maxMemory() / 1024L) / 16L)
+                .toInt()
+                .coerceIn(4 * 1024, 24 * 1024)
+            object : LruCache<String, Bitmap>(maxKb) {
+                override fun sizeOf(key: String, value: Bitmap): Int {
+                    return (value.allocationByteCount / 1024).coerceAtLeast(1)
+                }
+            }
+        }
+
+        private fun calculateInSampleSize(
+            options: BitmapFactory.Options,
+            reqWidth: Int,
+            reqHeight: Int
+        ): Int {
+            val height = options.outHeight
+            val width = options.outWidth
+            var inSampleSize = 1
+            if (height > reqHeight || width > reqWidth) {
+                val halfHeight = height / 2
+                val halfWidth = width / 2
+                while ((halfHeight / inSampleSize) >= reqHeight &&
+                    (halfWidth / inSampleSize) >= reqWidth
+                ) {
+                    inSampleSize *= 2
+                }
+            }
+            return inSampleSize
+        }
+
+        private fun decodeDownsampledBitmap(base64: String, reqWidth: Int, reqHeight: Int): Bitmap? {
+            val bytes = Base64.decode(base64, Base64.DEFAULT)
+            val boundsOpts = BitmapFactory.Options().apply {
+                inJustDecodeBounds = true
+            }
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, boundsOpts)
+            val decodeOpts = BitmapFactory.Options().apply {
+                inSampleSize = calculateInSampleSize(boundsOpts, reqWidth, reqHeight)
+            }
+            return BitmapFactory.decodeByteArray(bytes, 0, bytes.size, decodeOpts)
+        }
+
+        internal fun categorizeTimelineEvent(event: AgentActivityEvent): TimelineEventCategory {
+            return when (event.eventType) {
+                ActivityEventType.FILE_READ, ActivityEventType.SEARCH -> TimelineEventCategory.READ_SEARCH
+                ActivityEventType.TOOL_CALL -> {
+                    val titleLower = event.title.lowercase(java.util.Locale.US)
+                    val cmdLower = (event.command ?: "").lowercase(java.util.Locale.US)
+                    if (titleLower.contains("read") || titleLower.contains("search") || titleLower.contains("grep") ||
+                        titleLower.contains("find") || titleLower.contains("list") || titleLower.contains("inspect") ||
+                        cmdLower.contains("cat ") || cmdLower.contains("grep ") || cmdLower.contains("find ") || cmdLower.contains("ls ")) {
+                        TimelineEventCategory.READ_SEARCH
+                    } else if (titleLower.contains("write") || titleLower.contains("edit") || titleLower.contains("patch")) {
+                        TimelineEventCategory.FILE_WRITE
+                    } else if (titleLower.contains("command") || titleLower.contains("exec") || cmdLower.isNotBlank()) {
+                        TimelineEventCategory.COMMAND
+                    } else {
+                        TimelineEventCategory.OTHER
+                    }
+                }
+                ActivityEventType.THINKING, ActivityEventType.TASK_PROGRESS -> TimelineEventCategory.THINKING_PROGRESS
+                ActivityEventType.FILE_WRITE -> TimelineEventCategory.FILE_WRITE
+                ActivityEventType.TERMINAL_COMMAND -> TimelineEventCategory.COMMAND
+                else -> TimelineEventCategory.OTHER
+            }
+        }
+
+        internal fun groupTimelineEvents(events: List<AgentActivityEvent>): List<TimelineItem> {
+            if (events.isEmpty()) return emptyList()
+            val result = mutableListOf<TimelineItem>()
+            var currentBatch = mutableListOf<AgentActivityEvent>()
+            var currentCategory: TimelineEventCategory? = null
+
+            fun flushBatch() {
+                if (currentBatch.isEmpty()) return
+                if (currentBatch.size == 1) {
+                    result.add(TimelineItem.Single(currentBatch[0]))
+                } else {
+                    val cat = currentCategory ?: TimelineEventCategory.OTHER
+                    val representativeType = when (cat) {
+                        TimelineEventCategory.READ_SEARCH -> {
+                            if (currentBatch.any { it.eventType == ActivityEventType.FILE_READ }) {
+                                ActivityEventType.FILE_READ
+                            } else {
+                                ActivityEventType.SEARCH
+                            }
+                        }
+                        TimelineEventCategory.THINKING_PROGRESS -> ActivityEventType.THINKING
+                        TimelineEventCategory.FILE_WRITE -> ActivityEventType.FILE_WRITE
+                        TimelineEventCategory.COMMAND -> ActivityEventType.TERMINAL_COMMAND
+                        TimelineEventCategory.OTHER -> currentBatch.first().eventType
+                    }
+                    result.add(
+                        TimelineItem.Batched(
+                            id = "batch_${currentBatch.first().id}",
+                            eventType = representativeType,
+                            events = currentBatch.toList()
+                        )
+                    )
+                }
+                currentBatch = mutableListOf()
+                currentCategory = null
+            }
+
+            // For multi-step tasks (>5 steps), filter out minor completed intermediate thinking events
+            // with no substantial content between tool calls, preventing tool batch fracturing and step spamming.
+            val filteredEvents = if (events.size > 5) {
+                events.filterIndexed { index, ev ->
+                    val isMinorCompletedThinking = ev.eventType == ActivityEventType.THINKING &&
+                        ev.status == ActivityEventStatus.COMPLETED &&
+                        (ev.content.isNullOrBlank() || ev.content.length < 120) &&
+                        index < events.size - 1
+                    !isMinorCompletedThinking
+                }.ifEmpty { events }
+            } else {
+                events
+            }
+
+            for (event in filteredEvents) {
+                // RUNNING, FAILED or WAITING_APPROVAL events always get their own standalone card for instant live feedback
+                if (event.status == ActivityEventStatus.RUNNING ||
+                    event.status == ActivityEventStatus.FAILED ||
+                    event.status == ActivityEventStatus.WAITING_APPROVAL) {
+                    flushBatch()
+                    result.add(TimelineItem.Single(event))
+                    continue
+                }
+
+                val cat = categorizeTimelineEvent(event)
+                val canBatch = cat == TimelineEventCategory.READ_SEARCH ||
+                               cat == TimelineEventCategory.THINKING_PROGRESS ||
+                               cat == TimelineEventCategory.FILE_WRITE ||
+                               cat == TimelineEventCategory.COMMAND
+
+                if (currentBatch.isNotEmpty() && canBatch && currentCategory == cat) {
+                    currentBatch.add(event)
+                } else {
+                    flushBatch()
+                    currentBatch.add(event)
+                    currentCategory = cat
+                }
+            }
+            flushBatch()
+            return result
+        }
+    }
+
+
+
+
+
+
+
+    fun submitMessages(newItems: List<ChatMessageItem>) {
+        if (items.isEmpty()) {
+            if (newItems.isNotEmpty()) {
+                items.addAll(newItems)
+                recomputeRevertibleUserMessages()
+                notifyItemRangeInserted(0, newItems.size)
+            }
+            return
+        }
+
+        if (items.size == newItems.size) {
+            val lastIdx = items.size - 1
+            var onlyLastChanged = true
+            for (i in 0 until lastIdx) {
+                if (items[i].id != newItems[i].id) {
+                    onlyLastChanged = false
+                    break
+                }
+            }
+            if (onlyLastChanged) {
+                if (items[lastIdx] != newItems[lastIdx]) {
+                    val prevItem = items[lastIdx]
+                    val nextItem = newItems[lastIdx]
+                    items[lastIdx] = nextItem
+                    if (nextItem.isStreaming) {
+                        val activityChanged =
+                            prevItem.activityTimeline != nextItem.activityTimeline ||
+                            prevItem.activeToolStatus != nextItem.activeToolStatus ||
+                            prevItem.citations != nextItem.citations ||
+                            prevItem.fileModifications != nextItem.fileModifications
+                        val telemetryOnlyChanged = !activityChanged &&
+                            prevItem.content == nextItem.content &&
+                            (prevItem.outputTokens != nextItem.outputTokens ||
+                             prevItem.tokensPerSecond != nextItem.tokensPerSecond)
+                        notifyItemChanged(
+                            lastIdx,
+                            when {
+                                activityChanged -> PAYLOAD_STREAM_UPDATE
+                                telemetryOnlyChanged -> PAYLOAD_TELEMETRY_TICK
+                                else -> PAYLOAD_STREAM_DELTA
+                            }
+                        )
+                    } else {
+                        val prevRevertible = revertibleUserMessageIds.toSet()
+                        recomputeRevertibleUserMessages()
+                        notifyItemChanged(lastIdx)
+                        if (prevRevertible != revertibleUserMessageIds) {
+                            for (i in 0 until lastIdx) {
+                                val m = items[i]
+                                if (m.role == ChatRole.USER &&
+                                    (prevRevertible.contains(m.id) != revertibleUserMessageIds.contains(m.id))
+                                ) {
+                                    notifyItemChanged(i)
+                                }
+                            }
+                        }
+                    }
+                }
+                return
+            }
+        }
+
+        if (items.size + 1 == newItems.size) {
+            var prefixIdentical = true
+            for (i in items.indices) {
+                if (items[i].id != newItems[i].id) {
+                    prefixIdentical = false
+                    break
+                }
+            }
+            if (prefixIdentical) {
+                items.add(newItems.last())
+                recomputeRevertibleUserMessages()
+                notifyItemInserted(items.size - 1)
+                return
+            }
+        }
+
+        val prevRevertible = revertibleUserMessageIds.toSet()
+        val oldCopy = items.toList()
+        items.clear()
+        items.addAll(newItems)
+        recomputeRevertibleUserMessages()
+        val newRevertible = revertibleUserMessageIds.toSet()
+
+        val diff = DiffUtil.calculateDiff(object : DiffUtil.Callback() {
+            override fun getOldListSize(): Int = oldCopy.size
+            override fun getNewListSize(): Int = newItems.size
+            override fun areItemsTheSame(oldItemPosition: Int, newItemPosition: Int): Boolean {
+                return oldCopy[oldItemPosition].id == newItems[newItemPosition].id
+            }
+            override fun areContentsTheSame(oldItemPosition: Int, newItemPosition: Int): Boolean {
+                val oldM = oldCopy[oldItemPosition]
+                val newM = newItems[newItemPosition]
+                if (oldM != newM) return false
+                if (oldM.role == ChatRole.USER &&
+                    prevRevertible.contains(oldM.id) != newRevertible.contains(newM.id)
+                ) {
+                    return false
+                }
+                return true
+            }
+            override fun getChangePayload(oldItemPosition: Int, newItemPosition: Int): Any? {
+                val oldItem = oldCopy[oldItemPosition]
+                val newItem = newItems[newItemPosition]
+                if (oldItem.role == newItem.role && oldItem.isStreaming && newItem.isStreaming) {
+                    val activityChanged =
+                        oldItem.activityTimeline != newItem.activityTimeline ||
+                        oldItem.activeToolStatus != newItem.activeToolStatus ||
+                        oldItem.citations != newItem.citations ||
+                        oldItem.fileModifications != newItem.fileModifications
+                    val telemetryOnlyChanged = !activityChanged &&
+                        oldItem.content == newItem.content &&
+                        (oldItem.outputTokens != newItem.outputTokens ||
+                         oldItem.tokensPerSecond != newItem.tokensPerSecond)
+                    return when {
+                        activityChanged -> PAYLOAD_STREAM_UPDATE
+                        telemetryOnlyChanged -> PAYLOAD_TELEMETRY_TICK
+                        else -> PAYLOAD_STREAM_DELTA
+                    }
+                }
+                return null
+            }
+        })
+
+        diff.dispatchUpdatesTo(this)
+    }
+
+
+
+
+
+
+
+    private var lastStreamNotifyMs = 0L
+
+    fun updateSingleMessage(updated: ChatMessageItem) {
+        val idx = items.indexOfFirst { it.id == updated.id }
+        if (idx >= 0) {
+            val prev = items[idx]
+            items[idx] = updated
+            val now = System.currentTimeMillis()
+            if (updated.isStreaming) {
+                val prevLast = prev.activityTimeline.lastOrNull()
+                val nextLast = updated.activityTimeline.lastOrNull()
+                val activityOrStatusChanged =
+                    prev.activityTimeline.size != updated.activityTimeline.size ||
+                    prev.activeToolStatus != updated.activeToolStatus ||
+                    prevLast?.status != nextLast?.status ||
+                    prevLast?.title != nextLast?.title ||
+                    prevLast?.content != nextLast?.content ||
+                    prev.activityTimeline != updated.activityTimeline
+                if (activityOrStatusChanged) {
+                    lastStreamNotifyMs = now
+                    notifyItemChanged(idx, PAYLOAD_STREAM_UPDATE)
+                } else if (prev.content != updated.content) {
+                    lastStreamNotifyMs = now
+                    notifyItemChanged(idx, PAYLOAD_STREAM_DELTA)
+                } else if (prev.outputTokens != updated.outputTokens || prev.tokensPerSecond != updated.tokensPerSecond) {
+                    notifyItemChanged(idx, PAYLOAD_TELEMETRY_TICK)
+                }
+            } else {
+                lastStreamNotifyMs = 0L
+                val prevRevertible = revertibleUserMessageIds.toSet()
+                recomputeRevertibleUserMessages()
+                notifyItemChanged(idx)
+                if (prevRevertible != revertibleUserMessageIds) {
+                    for (i in 0 until idx) {
+                        val m = items[i]
+                        if (m.role == ChatRole.USER &&
+                            (prevRevertible.contains(m.id) != revertibleUserMessageIds.contains(m.id))
+                        ) {
+                            notifyItemChanged(i)
+                        }
+                    }
+                }
+            }
+        } else {
+            items.add(updated)
+            notifyItemInserted(items.size - 1)
+        }
+    }
+
+
+
+
+
+
+
+    override fun getItemCount(): Int = items.size
+
+
+
+
+
+
+
+    class MessageItemRootLayout(context: Context) : LinearLayout(context) {
+        init {
+            orientation = VERTICAL
+        }
+        override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+            val specSize = MeasureSpec.getSize(widthMeasureSpec)
+            val p = parent as? View
+            val pWidth = p?.measuredWidth?.takeIf { it > 0 }
+                ?: p?.width?.takeIf { it > 0 }
+                ?: (p?.parent as? View)?.measuredWidth?.takeIf { it > 0 }
+                ?: resources.displayMetrics.widthPixels
+            val rvPadding = if (p is RecyclerView) (p.paddingLeft + p.paddingRight) else 0
+            val displayW = resources.displayMetrics.widthPixels
+            val targetWidth = if (specSize > 0) {
+                specSize
+            } else {
+                val available = pWidth - rvPadding
+                if (available > 0) available else displayW
+            }
+            val exactWidthSpec = MeasureSpec.makeMeasureSpec(targetWidth.coerceAtLeast(1), MeasureSpec.EXACTLY)
+            super.onMeasure(exactWidthSpec, heightMeasureSpec)
+        }
+    }
+
+    override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): MessageViewHolder {
+        val context = parent.context
+        val rootLayout = MessageItemRootLayout(context).apply {
+            layoutParams = RecyclerView.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = dp(context, 8)
+                bottomMargin = dp(context, 8)
+            }
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(context, 12), 0, dp(context, 12), 0)
+        }
+        return MessageViewHolder(rootLayout)
+    }
+
+    override fun onBindViewHolder(holder: MessageViewHolder, position: Int) {
+        holder.bind(items[position])
+    }
+
+    override fun onBindViewHolder(
+        holder: MessageViewHolder,
+        position: Int,
+        payloads: MutableList<Any>
+    ) {
+        when {
+            payloads.contains(PAYLOAD_STREAM_DELTA) -> holder.updateStreamingDelta(items[position])
+            payloads.contains(PAYLOAD_STREAM_UPDATE) -> holder.updateStreamingContent(items[position])
+            payloads.contains(PAYLOAD_TELEMETRY_TICK) -> holder.updateStreamingTelemetry(items[position])
+            else -> super.onBindViewHolder(holder, position, payloads)
+        }
+    }
+
+    override fun onViewAttachedToWindow(holder: MessageViewHolder) {
+        super.onViewAttachedToWindow(holder)
+        if (holder.wasDetached) {
+            refreshSelectableTextViews(holder.itemView)
+            holder.wasDetached = false
+        }
+    }
+
+    override fun onViewDetachedFromWindow(holder: MessageViewHolder) {
+        clearSelectableTextSelection(holder.itemView)
+        holder.wasDetached = true
+        super.onViewDetachedFromWindow(holder)
+    }
+
+    private var imageDecodeScope: CoroutineScope? = null
+    private val activeImageJobs = java.util.WeakHashMap<ImageView, Job>()
+
+    private fun getImageDecodeScope(): CoroutineScope {
+        val current = imageDecodeScope
+        if (current != null) return current
+        return CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate).also {
+            imageDecodeScope = it
+        }
+    }
+
+    override fun onDetachedFromRecyclerView(recyclerView: RecyclerView) {
+        super.onDetachedFromRecyclerView(recyclerView)
+        activeImageJobs.values.forEach { it.cancel() }
+        activeImageJobs.clear()
+        imageDecodeScope?.cancel()
+        imageDecodeScope = null
+    }
+
+    override fun onViewRecycled(holder: MessageViewHolder) {
+        clearSelectableTextSelection(holder.itemView)
+        clearPendingImageLoads(holder.itemView)
+        holder.wasDetached = false
+        super.onViewRecycled(holder)
+    }
+
+    private fun clearPendingImageLoads(view: View) {
+        if (view is ImageView) {
+            activeImageJobs.remove(view)?.cancel()
+            view.tag = null
+        } else if (view is ViewGroup) {
+            for (i in 0 until view.childCount) {
+                clearPendingImageLoads(view.getChildAt(i))
+            }
+        }
+    }
+
+    private fun clearSelectableTextSelection(view: View) {
+        if (view is TextView && view.isTextSelectable) {
+            (view.text as? Spannable)?.let { Selection.removeSelection(it) }
+            if (view.hasFocus()) {
+                view.clearFocus()
+            }
+        } else if (view is ViewGroup) {
+            for (i in 0 until view.childCount) {
+                clearSelectableTextSelection(view.getChildAt(i))
+            }
+        }
+    }
+
+    private fun refreshSelectableTextViews(view: View) {
+        if (view is TextView && view.isTextSelectable) {
+            val prevMovement = view.movementMethod
+            val prevLinksClickable = view.linksClickable
+            view.setTextIsSelectable(false)
+            view.setTextIsSelectable(true)
+            if (prevMovement != null) {
+                view.movementMethod = prevMovement
+            }
+            view.linksClickable = prevLinksClickable
+        } else if (view is ViewGroup) {
+            for (i in 0 until view.childCount) {
+                refreshSelectableTextViews(view.getChildAt(i))
+            }
+        }
+    }
+
+    private fun applySelectableText(tv: TextView, handleLinks: Boolean = false) {
+        tv.setTextIsSelectable(true)
+        if (handleLinks) {
+            tv.movementMethod = SelectableLinkMovementMethod.getInstance()
+            tv.linksClickable = true
+        }
+    }
+
+    /**
+     * Preserves native TextView selection handles and Copy ActionMode (ArrowKeyMovementMethod)
+     * while still dispatching short taps on ClickableSpans/URLSpans.
+     */
+    private class SelectableLinkMovementMethod : ArrowKeyMovementMethod() {
+        private var downX = 0f
+        private var downY = 0f
+
+        override fun onTouchEvent(widget: TextView, buffer: Spannable, event: MotionEvent): Boolean {
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    downX = event.x
+                    downY = event.y
+                }
+                MotionEvent.ACTION_UP -> {
+                    val touchSlop = ViewConfiguration.get(widget.context).scaledTouchSlop
+                    val dx = event.x - downX
+                    val dy = event.y - downY
+                    val isTap = (dx * dx + dy * dy) <= (touchSlop * touchSlop) &&
+                        (event.eventTime - event.downTime) < ViewConfiguration.getLongPressTimeout()
+                    if (isTap && !widget.hasSelection()) {
+                        val layout = widget.layout
+                        if (layout != null) {
+                            val x = (event.x - widget.totalPaddingLeft + widget.scrollX).toInt()
+                            val y = (event.y - widget.totalPaddingTop + widget.scrollY).toInt()
+                            if (y >= 0 && y < layout.height && x >= 0) {
+                                val line = layout.getLineForVertical(y)
+                                if (x.toFloat() in layout.getLineLeft(line)..layout.getLineRight(line)) {
+                                    val offset = layout.getOffsetForHorizontal(line, x.toFloat())
+                                    val links = buffer.getSpans(offset, offset, ClickableSpan::class.java)
+                                    if (links.isNotEmpty()) {
+                                        links[0].onClick(widget)
+                                        Selection.removeSelection(buffer)
+                                        return true
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            return super.onTouchEvent(widget, buffer, event)
+        }
+
+        companion object {
+            private val sharedInstance by lazy { SelectableLinkMovementMethod() }
+            fun getInstance(): SelectableLinkMovementMethod = sharedInstance
+        }
+    }
+
+
+
+
+
+
+
+    open class BoundedNestedScrollView @JvmOverloads constructor(
+        context: Context,
+        var maxHeightPx: Int = Int.MAX_VALUE
+    ) : androidx.core.widget.NestedScrollView(context) {
+
+        private var downX = 0f
+        private var downY = 0f
+
+        init {
+            isFillViewport = true
+            isVerticalScrollBarEnabled = true
+            isNestedScrollingEnabled = false
+            overScrollMode = OVER_SCROLL_NEVER
+        }
+
+        override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+            val mode = MeasureSpec.getMode(heightMeasureSpec)
+            val size = MeasureSpec.getSize(heightMeasureSpec)
+            val newH = when (mode) {
+                MeasureSpec.EXACTLY -> MeasureSpec.makeMeasureSpec(size.coerceAtMost(maxHeightPx), MeasureSpec.EXACTLY)
+                MeasureSpec.AT_MOST -> MeasureSpec.makeMeasureSpec(size.coerceAtMost(maxHeightPx), MeasureSpec.AT_MOST)
+                else -> MeasureSpec.makeMeasureSpec(maxHeightPx, MeasureSpec.AT_MOST)
+            }
+            super.onMeasure(widthMeasureSpec, newH)
+        }
+
+        override fun requestChildRectangleOnScreen(child: View, rectangle: Rect?, immediate: Boolean): Boolean {
+            // Prevent nested content scrolling/selection from causing parent RecyclerView to jump/scroll up
+            return false
+        }
+
+        override fun requestChildFocus(child: View, focused: View) {
+            // Prevent nested focus changes from yanking parent RecyclerView position
+        }
+
+        override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+            when (ev.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    downX = ev.x
+                    downY = ev.y
+                    if (canScrollVertically(-1) || canScrollVertically(1)) {
+                        parent?.requestDisallowInterceptTouchEvent(true)
+                    }
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    val dy = Math.abs(ev.y - downY)
+                    val dx = Math.abs(ev.x - downX)
+                    if (dy > dx && (canScrollVertically(-1) || canScrollVertically(1))) {
+                        parent?.requestDisallowInterceptTouchEvent(true)
+                    }
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    parent?.requestDisallowInterceptTouchEvent(false)
+                }
+            }
+            return super.dispatchTouchEvent(ev)
+        }
+    }
+
+    sealed class TimelineItem {
+        data class Single(val event: AgentActivityEvent) : TimelineItem()
+        data class Batched(
+            val id: String,
+            val eventType: ActivityEventType,
+            val events: List<AgentActivityEvent>
+        ) : TimelineItem()
+    }
+
+    enum class TimelineEventCategory {
+        READ_SEARCH,
+        THINKING_PROGRESS,
+        FILE_WRITE,
+        COMMAND,
+        OTHER
+    }
+
+    data class TimelineTheme(
+        val isDark: Boolean,
+        val cardBg: Int,
+        val cardStroke: Int,
+        val subCardBg: Int,
+        val subCardStroke: Int,
+        val primaryText: Int,
+        val secondaryText: Int,
+        val dividerColor: Int,
+        val accentColor: Int,
+        val runningColor: Int,
+        val successColor: Int,
+        val errorColor: Int,
+        val codeBg: Int
+    )
+
+    private fun resolveTimelineTheme(ctx: Context): TimelineTheme {
+        return TimelineTheme(
+            isDark = true,
+            cardBg = Color.parseColor("#141820"),
+            cardStroke = Color.parseColor("#242A36"),
+            subCardBg = Color.parseColor("#1D212A"),
+            subCardStroke = Color.parseColor("#282E3A"),
+            primaryText = Color.parseColor("#EEF1F6"),
+            secondaryText = Color.parseColor("#9AA3B2"),
+            dividerColor = Color.parseColor("#282E3A"),
+            accentColor = Color.parseColor("#6E8BFF"),
+            runningColor = Color.parseColor("#6E8BFF"),
+            successColor = Color.parseColor("#3FB950"),
+            errorColor = Color.parseColor("#F85149"),
+            codeBg = Color.parseColor("#13161C")
+        )
+    }
+
+    private fun getBadgeThemeColors(eventType: ActivityEventType, isDark: Boolean): Pair<Int, Int> {
+        return when (eventType) {
+            ActivityEventType.THINKING -> if (isDark) Pair(Color.parseColor("#251F38"), Color.parseColor("#A78BFA")) else Pair(Color.parseColor("#EDE9FE"), Color.parseColor("#6D28D9"))
+            ActivityEventType.SEARCH -> if (isDark) Pair(Color.parseColor("#152E3C"), Color.parseColor("#38BDF8")) else Pair(Color.parseColor("#E0F2FE"), Color.parseColor("#0284C7"))
+            ActivityEventType.FILE_READ -> if (isDark) Pair(Color.parseColor("#1E293B"), Color.parseColor("#94A3B8")) else Pair(Color.parseColor("#F1F5F9"), Color.parseColor("#475569"))
+            ActivityEventType.FILE_WRITE -> if (isDark) Pair(Color.parseColor("#143328"), Color.parseColor("#34D399")) else Pair(Color.parseColor("#ECFDF5"), Color.parseColor("#059669"))
+            ActivityEventType.TERMINAL_COMMAND -> if (isDark) Pair(Color.parseColor("#332714"), Color.parseColor("#FBBF24")) else Pair(Color.parseColor("#FEF3C7"), Color.parseColor("#D97706"))
+            ActivityEventType.VERIFICATION -> if (isDark) Pair(Color.parseColor("#143328"), Color.parseColor("#34D399")) else Pair(Color.parseColor("#ECFDF5"), Color.parseColor("#059669"))
+            ActivityEventType.TASK_PROGRESS -> if (isDark) Pair(Color.parseColor("#1E293B"), Color.parseColor("#818CF8")) else Pair(Color.parseColor("#EEF2FF"), Color.parseColor("#4F46E5"))
+            ActivityEventType.APPROVAL -> if (isDark) Pair(Color.parseColor("#332714"), Color.parseColor("#FBBF24")) else Pair(Color.parseColor("#FEF3C7"), Color.parseColor("#D97706"))
+            ActivityEventType.ARTIFACT -> if (isDark) Pair(Color.parseColor("#162D34"), Color.parseColor("#2DD4BF")) else Pair(Color.parseColor("#CCFBF1"), Color.parseColor("#0D9488"))
+            else -> if (isDark) Pair(Color.parseColor("#1E293B"), Color.parseColor("#94A3B8")) else Pair(Color.parseColor("#F1F5F9"), Color.parseColor("#475569"))
+        }
+    }
+
+    private fun createMinimalistBadge(
+        ctx: Context,
+        label: String,
+        badgeBgColor: Int,
+        badgeTextColor: Int
+    ): TextView {
+        return TextView(ctx).apply {
+            text = label
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
+            setTypeface(Typeface.MONOSPACE, Typeface.BOLD)
+            setTextColor(badgeTextColor)
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dp(ctx, 4).toFloat()
+                setColor(badgeBgColor)
+            }
+            setPadding(dp(ctx, 6), dp(ctx, 2), dp(ctx, 6), dp(ctx, 2))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                marginEnd = dp(ctx, 8)
+            }
+        }
+    }
+
+    interface ActivityCardViewHolder {
+        val cardView: View
+        fun update(event: AgentActivityEvent)
+        fun updateBatch(batch: TimelineItem.Batched) {}
+    }
+
+    inner class MessageViewHolder(private val root: LinearLayout) : RecyclerView.ViewHolder(root) {
+
+        internal var wasDetached = false
+        private var boundMessageId: String? = null
+        private var boundIsInlineStyle: Boolean = true
+        private var streamingTextView: TextView? = null
+        private var streamingTelemetryView: TextView? = null
+        private var lastTelemetryUiUpdateMs: Long = 0L
+        private var thinkingPlaceholderView: TextView? = null
+        private var lastRenderedStreamText: String? = null
+        private var activityBarContainer: LinearLayout? = null
+        private var activityBarIndicator: View? = null
+        private var activityBarStatusView: TextView? = null
+        private var activityBarChevronView: TextView? = null
+        private var activityStepCounterView: TextView? = null
+        private var activityBarDivider: View? = null
+        private var checklistCardView: LinearLayout? = null
+        private var activityStepsContainer: LinearLayout? = null
+        private var inlineBodyContainer: LinearLayout? = null
+        private var inlineGuideLineView: View? = null
+        private var inlineThinkingTextView: TextView? = null
+        private var lastRenderedInlineThinking: String? = null
+        private var currentBoundEvents: List<AgentActivityEvent> = emptyList()
+        private var currentBoundThoughtText: String? = null
+        private var currentBoundTheme: TimelineTheme? = null
+        private var stepsPopulatedFingerprint = 0
+        private var lastRenderedEventCount = -1
+        private var lastRenderedEventFingerprint = 0
+        private var lastRenderedStatusText: String? = null
+        private val thinkingContentViewsById = mutableMapOf<String, Pair<TextView, BoundedNestedScrollView>>()
+
+        private fun computeEventsFingerprint(events: List<AgentActivityEvent>): Int {
+            var hash = events.size
+            for (ev in events) {
+                hash = ((hash * 31 + ev.id.hashCode()) * 31 + ev.status.hashCode()) * 31 + (ev.content?.length ?: 0)
+                hash = hash * 31 + ev.title.hashCode() + ev.durationMs.toInt()
+            }
+            return hash
+        }
+
+        private fun singleEventFingerprint(ev: AgentActivityEvent): Int {
+            var hash = ev.id.hashCode()
+            hash = hash * 31 + ev.status.hashCode()
+            hash = hash * 31 + ev.title.hashCode()
+            hash = hash * 31 + (ev.subtitle?.hashCode() ?: 0)
+            hash = hash * 31 + (ev.content?.length ?: 0)
+            hash = hash * 31 + ev.linesAdded
+            hash = hash * 31 + ev.linesRemoved
+            hash = hash * 31 + (if (ev.durationMs >= 200L) (ev.durationMs / 100L).toInt() else 0)
+            return hash
+        }
+
+        private fun formatAntigravityDuration(durationMs: Long): String {
+            if (durationMs <= 0L) return ""
+            if (durationMs < 1000L) return "<1s"
+            val totalSecs = durationMs / 1000L
+            return if (totalSecs < 60L) {
+                "${totalSecs}s"
+            } else {
+                val mins = totalSecs / 60L
+                val secs = totalSecs % 60L
+                if (secs > 0L) "${mins}m ${secs}s" else "${mins}m"
+            }
+        }
+
+        private fun sanitizeChecklistLabel(raw: String): String {
+            var s = raw.trim()
+                .replace(Regex("""\s*\[verif_[^\]]+\]"""), "")
+                .replace("OFFLINE_NDK", "Offline NDK")
+                .replace("GRADLE", "Gradle")
+                .trim()
+            val modMatch = Regex("""^Applied file modifications \((\d+)\s+files?\)$""", RegexOption.IGNORE_CASE).find(s)
+            if (modMatch != null) {
+                val n = modMatch.groupValues[1].toIntOrNull() ?: 1
+                s = "Edited $n ${if (n == 1) "file" else "files"}"
+            }
+            if (s.startsWith("Project Build: PASSED", ignoreCase = true)) s = "Build succeeded"
+            if (s.startsWith("Project Build: FAILED", ignoreCase = true)) s = "Build failed"
+            if (s.startsWith("Test Execution: PASSED", ignoreCase = true)) s = "Tests passed"
+            if (s.startsWith("Test Execution: FAILED", ignoreCase = true)) s = "Tests failed"
+            return s
+        }
+
+        private fun extractChecklistSteps(
+            item: ChatMessageItem,
+            events: List<AgentActivityEvent>
+        ): List<ChecklistStep> {
+            val hasRealToolsOrPlan = events.any { it.eventType != ActivityEventType.THINKING } ||
+                events.any { !it.metadata["planStepsJson"].isNullOrBlank() }
+            if (!hasRealToolsOrPlan) {
+                return emptyList()
+            }
+
+            val planChecklistEv = events.lastOrNull {
+                !it.metadata["planStepsJson"].isNullOrBlank()
+            }
+            if (planChecklistEv != null) {
+                try {
+                    val arr = org.json.JSONArray(planChecklistEv.metadata["planStepsJson"])
+                    val parsed = mutableListOf<ChecklistStep>()
+                    for (i in 0 until arr.length()) {
+                        val obj = arr.optJSONObject(i) ?: continue
+                        val title = sanitizeChecklistLabel(obj.optString("title", ""))
+                        if (title.isBlank()) continue
+                        val st = obj.optString("status", "pending").lowercase(Locale.ROOT)
+                        val isDone = st == "completed" || st == "done" || (!item.isStreaming && !item.isError && !item.isCancelled && st == "in_progress")
+                        val isActive = item.isStreaming && st == "in_progress"
+                        parsed.add(ChecklistStep(label = title, isDone = isDone, isActive = isActive))
+                    }
+                    if (parsed.isNotEmpty()) {
+                        val existingLabels = parsed.map { it.label.lowercase(Locale.ROOT) }.toSet()
+                        val extraChecks = item.completionReport?.validationChecksRun.orEmpty()
+                            .map { sanitizeChecklistLabel(it) }
+                            .filter { it.isNotBlank() }
+                            .distinctBy { it.lowercase(Locale.ROOT).removeSuffix("(stale)").trim() }
+                            .filter { chk ->
+                                val low = chk.lowercase(Locale.ROOT)
+                                existingLabels.none { it.contains(low) || low.contains(it) }
+                            }
+                        for (chk in extraChecks) {
+                            if (parsed.size >= 10) break
+                            parsed.add(
+                                ChecklistStep(
+                                    label = chk,
+                                    isDone = !item.isStreaming && item.completionReport?.validationPassed != false,
+                                    isActive = false
+                                )
+                            )
+                        }
+                        return parsed.take(10)
+                    }
+                } catch (_: Throwable) {}
+            }
+
+            val taskEvents = events.filter {
+                it.eventType == ActivityEventType.TASK_PROGRESS &&
+                    it.title.isNotBlank() &&
+                    !it.title.equals("Operation Cancelled", ignoreCase = true) &&
+                    it.metadata["planStepsJson"].isNullOrBlank()
+            }
+            if (taskEvents.size >= 2) {
+                return taskEvents.take(8).map { ev ->
+                    ChecklistStep(
+                        label = sanitizeChecklistLabel(ev.title),
+                        isDone = ev.status == ActivityEventStatus.COMPLETED || !item.isStreaming,
+                        isActive = item.isStreaming && ev.status == ActivityEventStatus.RUNNING
+                    )
+                }
+            }
+
+            val planEvent = events.firstOrNull {
+                it.eventType == ActivityEventType.THINKING &&
+                    it.title.contains("plan", ignoreCase = true) &&
+                    !it.content.isNullOrBlank()
+            }
+            if (planEvent != null) {
+                val numbered = Regex("""^\s*\d+\.\s+(.+)$""", RegexOption.MULTILINE)
+                    .findAll(planEvent.content.orEmpty())
+                    .map { sanitizeChecklistLabel(it.groupValues[1]) }
+                    .filter { it.isNotBlank() }
+                    .toList()
+                if (numbered.size >= 2) {
+                    val allDone = !item.isStreaming && !item.isError && !item.isCancelled
+                    return numbered.take(8).mapIndexed { idx, step ->
+                        ChecklistStep(
+                            label = step,
+                            isDone = allDone || (!item.isStreaming && idx < numbered.lastIndex),
+                            isActive = item.isStreaming && idx == 0
+                        )
+                    }
+                }
+            }
+
+            val checks = item.completionReport?.validationChecksRun.orEmpty()
+                .map { sanitizeChecklistLabel(it) }
+                .filter { it.isNotBlank() }
+                .distinctBy { it.lowercase(Locale.ROOT).removeSuffix("(stale)").trim() }
+            if (checks.size >= 2) {
+                return checks.take(8).map { step ->
+                    ChecklistStep(
+                        label = step,
+                        isDone = !item.isStreaming && item.completionReport?.validationPassed != false,
+                        isActive = false
+                    )
+                }
+            }
+            return emptyList()
+        }
+
+        private fun populateChecklistCard(
+            ctx: Context,
+            card: LinearLayout,
+            steps: List<ChecklistStep>
+        ) {
+            if (steps.size < 2) {
+                card.visibility = View.GONE
+                return
+            }
+            card.visibility = View.VISIBLE
+            card.removeAllViews()
+            for ((idx, step) in steps.withIndex()) {
+                val row = LinearLayout(ctx).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    layoutParams = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT
+                    ).apply {
+                        if (idx > 0) topMargin = dp(ctx, 4)
+                    }
+                }
+                val glyphTv = TextView(ctx).apply {
+                    text = when {
+                        step.isDone -> "✓"
+                        step.isActive -> "●"
+                        else -> "○"
+                    }
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+                    setTextColor(
+                        Color.parseColor(
+                            when {
+                                step.isDone -> "#3FB950"
+                                step.isActive -> "#6E8BFF"
+                                else -> "#6B7280"
+                            }
+                        )
+                    )
+                    layoutParams = LinearLayout.LayoutParams(dp(ctx, 16), ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                        marginEnd = dp(ctx, 6)
+                    }
+                }
+                val labelTv = TextView(ctx).apply {
+                    text = step.label
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                    setTextColor(
+                        Color.parseColor(
+                            when {
+                                step.isDone -> "#CBD5E1"
+                                step.isActive -> "#F1F3F5"
+                                else -> "#8B949E"
+                            }
+                        )
+                    )
+                    maxLines = 2
+                    ellipsize = android.text.TextUtils.TruncateAt.END
+                    layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                }
+                row.addView(glyphTv)
+                row.addView(labelTv)
+                card.addView(row)
+            }
+        }
+
+        private fun formatStepCounterText(steps: List<ChecklistStep>): Pair<String, Int>? {
+            if (steps.size < 2) return null
+            val doneCount = steps.count { it.isDone }
+            val allDone = doneCount == steps.size
+            val prefix = if (allDone) "✓" else "○"
+            val color = Color.parseColor(if (allDone) "#3FB950" else "#8B949E")
+            return "$prefix $doneCount/${steps.size} steps" to color
+        }
+
+        private fun formatDurationIfSignificant(durationMs: Long): String? {
+            if (durationMs < 200L) return null
+            return String.format(Locale.US, "%.1fs", durationMs / 1000.0)
+        }
+
+        private fun conciseStepTitle(event: AgentActivityEvent): String {
+            val (verb, target, _) = splitStepVerbAndTarget(event)
+            return if (target.isNotBlank()) "$verb $target" else verb
+        }
+
+        private fun resolveCombinedThoughtText(
+            thoughtText: String?,
+            events: List<AgentActivityEvent>
+        ): String? {
+            val fromEvents = events
+                .filter { it.eventType == ActivityEventType.THINKING }
+                .mapNotNull { ev ->
+                    ev.content?.takeIf { it.isNotBlank() }
+                        ?: ev.subtitle?.takeIf { it.isNotBlank() }
+                }
+                .joinToString("\n\n")
+                .trim()
+            if (fromEvents.isNotBlank()) return fromEvents
+            return thoughtText?.trim()?.takeIf { it.isNotBlank() }
+        }
+
+        private fun mergeEffectiveEventsWithInlineThought(
+            item: ChatMessageItem,
+            events: List<AgentActivityEvent>,
+            thoughtText: String?
+        ): List<AgentActivityEvent> {
+            val hasThinkingEv = events.any { it.eventType == ActivityEventType.THINKING }
+            if (hasThinkingEv || thoughtText.isNullOrBlank()) return events
+            val synthetic = AgentActivityEvent(
+                id = "thought_${item.id}",
+                eventType = ActivityEventType.THINKING,
+                title = if (item.isStreaming) "Thinking..." else "Thought",
+                content = thoughtText,
+                status = if (item.isStreaming) ActivityEventStatus.RUNNING else ActivityEventStatus.COMPLETED,
+                timestamp = item.timestamp
+            )
+            return listOf(synthetic) + events
+        }
+
+        private fun formatMasterTurnSummary(
+            item: ChatMessageItem,
+            events: List<AgentActivityEvent>,
+            combinedThought: String?
+        ): String {
+            val thinkingEvents = events.filter { it.eventType == ActivityEventType.THINKING }
+            val toolEvents = events.filter { it.eventType != ActivityEventType.THINKING }
+
+            if (item.isStreaming) {
+                val activeTool = toolEvents.lastOrNull { it.status == ActivityEventStatus.RUNNING }
+                val activeThink = thinkingEvents.lastOrNull { it.status == ActivityEventStatus.RUNNING }
+                val elapsedMs = (System.currentTimeMillis() - item.timestamp).coerceAtLeast(0L)
+                val durStr = if (elapsedMs >= 1000L) formatAntigravityDuration(elapsedMs) else ""
+                if (activeTool != null) {
+                    val stepTitle = conciseStepTitle(activeTool)
+                    return if (durStr.isNotEmpty()) "Working · $stepTitle · $durStr" else "Working · $stepTitle"
+                }
+                if (activeThink != null || (!combinedThought.isNullOrBlank() && toolEvents.isEmpty())) {
+                    return if (durStr.isNotEmpty()) "Thinking · $durStr" else "Thinking..."
+                }
+                return if (durStr.isNotEmpty()) "Working · $durStr" else "Working..."
+            }
+
+            val hasFailed = hasTurnFailed(item, events)
+            val isCancelled = item.isCancelled || events.any { it.status == ActivityEventStatus.CANCELLED }
+            val totalDurationMs = events.sumOf { it.durationMs }.takeIf { it > 0L } ?: 0L
+            val durStr = formatAntigravityDuration(totalDurationMs)
+
+            return when {
+                hasFailed -> if (durStr.isNotEmpty()) "Failed · $durStr" else "Failed"
+                isCancelled -> if (durStr.isNotEmpty()) "Stopped · $durStr" else "Stopped"
+                toolEvents.isEmpty() -> if (durStr.isNotEmpty()) "Thought for $durStr" else "Thought"
+                durStr.isNotEmpty() -> "Worked for $durStr"
+                else -> "Worked"
+            }
+        }
+
+        private fun hasTurnFailed(item: ChatMessageItem, events: List<AgentActivityEvent>): Boolean {
+            if (item.isError) return true
+            val report = item.completionReport
+            if (report != null) {
+                return report.verificationLevel == VerificationLevel.FAILED_WITH_ERRORS ||
+                    report.remainingErrors.isNotEmpty() ||
+                    (!report.validationPassed && !report.isRolledBack)
+            }
+            val lastToolEvent = events.lastOrNull { it.eventType != ActivityEventType.THINKING }
+            return lastToolEvent?.status == ActivityEventStatus.FAILED && item.content.isBlank()
+        }
+
+        private fun resolveActivityIndicatorColor(item: ChatMessageItem, events: List<AgentActivityEvent>, tlTheme: TimelineTheme): Int {
+            return when {
+                item.isStreaming -> tlTheme.runningColor
+                hasTurnFailed(item, events) -> tlTheme.errorColor
+                else -> tlTheme.successColor
+            }
+        }
+
+        private fun stripStreamingThoughts(raw: String): String {
+            return if (raw.indexOf('<') >= 0 || raw.indexOf('[') >= 0) {
+                val (_, cleanBody) = extractThoughtContent(raw)
+                cleanBody
+            } else {
+                raw
+            }
+        }
+
+        private fun applyStreamTextDelta(tv: TextView, clean: String) {
+            if (thinkingPlaceholderView?.visibility != View.GONE) {
+                thinkingPlaceholderView?.visibility = View.GONE
+            }
+            val prev = lastRenderedStreamText
+            if (prev != clean) {
+                if (prev != null && prev.isNotEmpty() && clean.startsWith(prev) && tv.text.length == prev.length) {
+                    tv.append(clean, prev.length, clean.length)
+                } else {
+                    tv.setText(clean, TextView.BufferType.EDITABLE)
+                }
+                lastRenderedStreamText = clean
+            }
+            if (tv.visibility != View.VISIBLE) {
+                tv.visibility = View.VISIBLE
+            }
+        }
+
+        private fun updateInlineThinkingTextInPlace(
+            thought: String?,
+            isStreaming: Boolean
+        ) {
+            // Handled per-phase inside updateActivityTreeRows via thinkingContentViewsById
+            val tv = inlineThinkingTextView ?: return
+            tv.visibility = View.GONE
+        }
+
+        private fun splitStepVerbAndTarget(event: AgentActivityEvent): Triple<String, String, String> {
+            val canonical = event.metadata["canonicalTool"].orEmpty()
+            val fileName = event.filePath?.let { File(it).name }?.takeIf { it.isNotBlank() }
+            val verb: String
+            val target: String
+            when {
+                event.metadata.containsKey("mcpServer") || event.title.startsWith("MCP · ") -> {
+                    verb = "MCP ·"
+                    val srv = event.metadata["mcpServer"].orEmpty()
+                    val tool = event.metadata["mcpTool"].orEmpty()
+                    target = if (srv.isNotBlank() && tool.isNotBlank()) "$srv/$tool"
+                    else event.title.removePrefix("MCP · ").ifBlank { "tool" }
+                }
+                canonical == "get_file_outline" || canonical == "file_outline" -> {
+                    verb = "Outlined"
+                    target = fileName ?: event.title.removePrefix("Outline ").ifBlank { "file" }
+                }
+                canonical == "inspect_project" || canonical == "project_info" -> {
+                    verb = "Inspected"
+                    target = event.subtitle?.takeIf { it.isNotBlank() }
+                        ?: event.title.removePrefix("Inspect ").ifBlank { "project" }
+                }
+                canonical == "inspect_file_info" || canonical == "file_info" -> {
+                    verb = "Inspected"
+                    target = fileName ?: event.title.removePrefix("Info ").ifBlank { "file" }
+                }
+                canonical == "list_directory" || canonical == "list_dir" ||
+                canonical == "list_project_files" || canonical == "list_files" -> {
+                    verb = "Listed"
+                    target = event.subtitle?.takeIf { it.isNotBlank() && !it.endsWith("items") && !it.endsWith("item") }
+                        ?: event.input?.takeIf { it.isNotBlank() }
+                        ?: event.title.removePrefix("List ").ifBlank { "." }
+                }
+                canonical == "get_build_diagnostics" || canonical == "get_diagnostics" -> {
+                    verb = "Checked diagnostics"
+                    target = event.metadata["countText"]
+                        ?: event.subtitle?.takeIf { it.isNotBlank() && it != "workspace" }
+                        ?: "workspace"
+                }
+                canonical == "web_search" || canonical == "open_url" -> {
+                    verb = "Searched web"
+                    target = event.input?.takeIf { it.isNotBlank() }
+                        ?: event.title.removePrefix("Web ").ifBlank { "web" }
+                }
+                event.eventType == ActivityEventType.FILE_READ -> {
+                    verb = if (event.title.startsWith("Outline ")) "Outlined" else "Read"
+                    val baseName = fileName ?: event.title.removePrefix("Reading ").removePrefix("Read ").removePrefix("Outline ").ifBlank { "file" }
+                    target = baseName.substringBefore(':')
+                }
+                event.eventType == ActivityEventType.FILE_WRITE -> {
+                    verb = when {
+                        canonical == "delete_file" || canonical == "remove_file" || event.title.startsWith("Delete", ignoreCase = true) -> "Deleted"
+                        event.isNewFile -> "Created"
+                        else -> "Edited"
+                    }
+                    target = fileName ?: event.title
+                        .removePrefix("Modifying ").removePrefix("Modified ")
+                        .removePrefix("Editing ").removePrefix("Edit ")
+                        .removePrefix("Creating ").removePrefix("Create ")
+                        .removePrefix("Deleting ").removePrefix("Delete ")
+                        .ifBlank { "file" }
+                }
+                event.eventType == ActivityEventType.TERMINAL_COMMAND -> {
+                    verb = "Ran command"
+                    target = (event.command ?: event.subtitle ?: event.title)
+                        .removePrefix("Run ").trim().take(48).ifBlank { "command" }
+                }
+                event.eventType == ActivityEventType.SEARCH -> {
+                    verb = "Searched"
+                    val q = event.input?.takeIf { it.isNotBlank() }
+                        ?: event.subtitle?.takeIf { it.isNotBlank() && !it.endsWith("matches") && !it.endsWith("match") }
+                        ?: event.title.removePrefix("Searching ").removePrefix("Search ").removePrefix("Search completed").ifBlank { "workspace" }
+                    target = if (q.startsWith("\"") || q == "workspace") q else "\"$q\""
+                }
+                event.eventType == ActivityEventType.VERIFICATION -> {
+                    val rawMode = event.metadata["buildMode"]?.takeIf { it.isNotBlank() }
+                        ?: event.title.removePrefix("Build ").ifBlank { "project" }
+                    val modeUi = when (rawMode.trim().uppercase(Locale.ROOT)) {
+                        "OFFLINE_NDK", "OFFLINE NDK" -> "Offline NDK"
+                        "GRADLE" -> "Gradle"
+                        else -> rawMode
+                    }
+                    val isSkipped = event.metadata["buildSkipped"] == "true" ||
+                        event.title.contains("skipped", ignoreCase = true)
+                    when {
+                        event.status == ActivityEventStatus.RUNNING -> {
+                            verb = "Building project"
+                            target = "($modeUi)…"
+                        }
+                        isSkipped -> {
+                            verb = "Build skipped by user"
+                            target = ""
+                        }
+                        event.status == ActivityEventStatus.FAILED -> {
+                            verb = "Build failed"
+                            target = "· $modeUi"
+                        }
+                        else -> {
+                            verb = "Build succeeded"
+                            target = "· $modeUi"
+                        }
+                    }
+                }
+                else -> {
+                    val t = event.title.ifBlank { "Step" }
+                    val parts = t.split(' ', limit = 2)
+                    if (parts.size == 2) {
+                        verb = parts[0]
+                        target = parts[1]
+                    } else {
+                        verb = "Step"
+                        target = t
+                    }
+                }
+            }
+            val durStr = formatDurationIfSignificant(event.durationMs)
+            val rightStatus = when {
+                event.status == ActivityEventStatus.RUNNING -> "…"
+                event.status == ActivityEventStatus.FAILED && event.eventType == ActivityEventType.VERIFICATION ->
+                    event.metadata["buildOutcome"] ?: "failed"
+                event.status == ActivityEventStatus.FAILED -> "failed"
+                event.eventType == ActivityEventType.VERIFICATION ->
+                    event.metadata["buildOutcome"] ?: "Passed"
+                !event.metadata["countText"].isNullOrBlank() ->
+                    if (durStr != null) "${event.metadata["countText"]} · $durStr" else event.metadata["countText"]!!
+                durStr != null -> durStr
+                else -> ""
+            }
+            return Triple(verb, target, rightStatus)
+        }
+
+        private fun updateInlineStepRowsInPlace(
+            ctx: Context,
+            container: LinearLayout,
+            rawEvents: List<AgentActivityEvent>,
+            tlTheme: TimelineTheme,
+            isMessageStreaming: Boolean
+        ) {
+            val events = rawEvents.filter { it.metadata["planStepsJson"].isNullOrBlank() }
+            if (events.isEmpty()) {
+                if (container.visibility != View.GONE) container.visibility = View.GONE
+                return
+            }
+            if (container.visibility != View.VISIBLE) container.visibility = View.VISIBLE
+
+            // Rebuild cleanly only if event IDs/order changed, otherwise update existing wrapper views in-place
+            // so expanded drawers & O(1) thinking TextViews stay completely intact!
+            val existingIds = (0 until container.childCount).mapNotNull { idx ->
+                container.getChildAt(idx).getTag(R.id.tag_activity_event_id) as? String
+            }
+            val targetIds = events.map { it.id }
+
+            if (existingIds == targetIds) {
+                events.forEachIndexed { idx, ev ->
+                    val wrapper = container.getChildAt(idx) as? LinearLayout ?: return@forEachIndexed
+                    val prevFp = wrapper.getTag(R.id.tag_activity_event_fp) as? Int
+                    val newFp = singleEventFingerprint(ev)
+                    if (prevFp != newFp) {
+                        wrapper.setTag(R.id.tag_activity_event_fp, newFp)
+                        if (ev.eventType == ActivityEventType.THINKING) {
+                            updateThinkingWrapper(ctx, wrapper, ev, isMessageStreaming)
+                        } else {
+                            updateToolWrapper(ctx, wrapper, ev, tlTheme)
+                        }
+                    }
+                }
+                return
+            }
+
+            // Incremental append optimization: if new list extends existing prefix identically, only update last & append new
+            val isPrefixMatch = existingIds.isNotEmpty() &&
+                targetIds.size > existingIds.size &&
+                targetIds.subList(0, existingIds.size) == existingIds
+
+            if (isPrefixMatch) {
+                for (idx in existingIds.indices) {
+                    val ev = events[idx]
+                    val wrapper = container.getChildAt(idx) as? LinearLayout ?: continue
+                    val prevFp = wrapper.getTag(R.id.tag_activity_event_fp) as? Int
+                    val newFp = singleEventFingerprint(ev)
+                    if (prevFp != newFp) {
+                        wrapper.setTag(R.id.tag_activity_event_fp, newFp)
+                        if (ev.eventType == ActivityEventType.THINKING) {
+                            updateThinkingWrapper(ctx, wrapper, ev, isMessageStreaming)
+                        } else {
+                            updateToolWrapper(ctx, wrapper, ev, tlTheme)
+                        }
+                    }
+                }
+                for (idx in existingIds.size until events.size) {
+                    val ev = events[idx]
+                    val wrapper = createActivityEventWrapper(ctx, ev, tlTheme, isMessageStreaming)
+                    wrapper.setTag(R.id.tag_activity_event_id, ev.id)
+                    wrapper.setTag(R.id.tag_activity_event_fp, singleEventFingerprint(ev))
+                    container.addView(wrapper)
+                }
+                return
+            }
+
+            container.removeAllViews()
+            thinkingContentViewsById.clear()
+            for (ev in events) {
+                val wrapper = createActivityEventWrapper(ctx, ev, tlTheme, isMessageStreaming)
+                wrapper.setTag(R.id.tag_activity_event_id, ev.id)
+                wrapper.setTag(R.id.tag_activity_event_fp, singleEventFingerprint(ev))
+                container.addView(wrapper)
+            }
+        }
+
+        private fun createActivityEventWrapper(
+            ctx: Context,
+            ev: AgentActivityEvent,
+            tlTheme: TimelineTheme,
+            isMessageStreaming: Boolean
+        ): LinearLayout {
+            return if (ev.eventType == ActivityEventType.THINKING) {
+                createThinkingPhaseWrapper(ctx, ev, isMessageStreaming)
+            } else {
+                createToolRowWrapper(ctx, ev, tlTheme)
+            }
+        }
+
+        private fun createThinkingPhaseWrapper(
+            ctx: Context,
+            ev: AgentActivityEvent,
+            isMessageStreaming: Boolean
+        ): LinearLayout {
+            val wrapper = LinearLayout(ctx).apply {
+                orientation = LinearLayout.VERTICAL
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply {
+                    bottomMargin = dp(ctx, 2)
+                }
+            }
+
+            val headerRow = LinearLayout(ctx).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                minimumHeight = dp(ctx, 28)
+                isClickable = true
+                isFocusable = true
+                setBackgroundResource(R.drawable.bg_ai_icon_flat_6dp)
+                setPadding(0, dp(ctx, 2), dp(ctx, 4), dp(ctx, 2))
+            }
+
+            val iconTv = TextView(ctx).apply {
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+                gravity = Gravity.CENTER_HORIZONTAL
+                text = "✦"
+                layoutParams = LinearLayout.LayoutParams(dp(ctx, 14), ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    marginEnd = dp(ctx, 5)
+                }
+            }
+            val titleTv = TextView(ctx).apply {
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                setTextColor(Color.parseColor("#9AA3B2"))
+                maxLines = 1
+                ellipsize = android.text.TextUtils.TruncateAt.END
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    marginEnd = dp(ctx, 5)
+                }
+            }
+            val chevronTv = TextView(ctx).apply {
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+                setTextColor(Color.parseColor("#6B7280"))
+            }
+            headerRow.addView(iconTv)
+            headerRow.addView(titleTv)
+            headerRow.addView(chevronTv)
+            wrapper.addView(headerRow)
+
+            // Body container with #12151B tint + 2dp #3A4660 left accent border inside BoundedNestedScrollView
+            val bodyBox = LinearLayout(ctx).apply {
+                orientation = LinearLayout.HORIZONTAL
+                background = GradientDrawable().apply {
+                    shape = GradientDrawable.RECTANGLE
+                    cornerRadius = dp(ctx, 6).toFloat()
+                    setColor(Color.parseColor("#12151B"))
+                }
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply {
+                    topMargin = dp(ctx, 2)
+                    bottomMargin = dp(ctx, 4)
+                }
+            }
+            val leftAccent = View(ctx).apply {
+                layoutParams = LinearLayout.LayoutParams(dp(ctx, 2), ViewGroup.LayoutParams.MATCH_PARENT).apply {
+                    marginEnd = dp(ctx, 8)
+                }
+                setBackgroundColor(Color.parseColor("#3A4660"))
+            }
+            val scrollView = BoundedNestedScrollView(ctx, dp(ctx, 130)).apply {
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            }
+            val contentTv = TextView(ctx).apply {
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+                setTextColor(Color.parseColor("#8B949E"))
+                setLineSpacing(0f, 1.26f)
+                setText("", TextView.BufferType.EDITABLE)
+                setPadding(0, dp(ctx, 6), dp(ctx, 8), dp(ctx, 6))
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                )
+            }
+            scrollView.addView(contentTv)
+            bodyBox.addView(leftAccent)
+            bodyBox.addView(scrollView)
+            wrapper.addView(bodyBox)
+
+            thinkingContentViewsById[ev.id] = contentTv to scrollView
+
+            headerRow.setOnClickListener {
+                val curEv = wrapper.getTag(R.id.tag_activity_event_obj) as? AgentActivityEvent ?: ev
+                val currentlyVisible = bodyBox.visibility == View.VISIBLE
+                if (currentlyVisible) {
+                    expandedActivityEventIds.remove(curEv.id)
+                    userCollapsedActivityEventIds.add(curEv.id)
+                    bodyBox.visibility = View.GONE
+                    chevronTv.text = "▸"
+                } else {
+                    userCollapsedActivityEventIds.remove(curEv.id)
+                    expandedActivityEventIds.add(curEv.id)
+                    scrollView.maxHeightPx = dp(ctx, 240)
+                    bodyBox.visibility = View.VISIBLE
+                    chevronTv.text = "▾"
+                }
+            }
+
+            updateThinkingWrapper(ctx, wrapper, ev, isMessageStreaming)
+            return wrapper
+        }
+
+        private fun updateThinkingWrapper(
+            ctx: Context,
+            wrapper: LinearLayout,
+            ev: AgentActivityEvent,
+            isMessageStreaming: Boolean
+        ) {
+            wrapper.setTag(R.id.tag_activity_event_obj, ev)
+            val headerRow = wrapper.getChildAt(0) as LinearLayout
+            val iconTv = headerRow.getChildAt(0) as TextView
+            val titleTv = headerRow.getChildAt(1) as TextView
+            val chevronTv = headerRow.getChildAt(2) as TextView
+            val bodyBox = wrapper.getChildAt(1) as LinearLayout
+            val scrollView = bodyBox.getChildAt(1) as BoundedNestedScrollView
+            val contentTv = scrollView.getChildAt(0) as TextView
+
+            val isRunning = ev.status == ActivityEventStatus.RUNNING && isMessageStreaming
+            iconTv.setTextColor(Color.parseColor(if (isRunning) "#6E8BFF" else "#8B949E"))
+
+            val durStr = formatDurationIfSignificant(ev.durationMs)
+            val displayTitle = when {
+                isRunning -> "Thinking..."
+                durStr != null -> "Thought for $durStr"
+                else -> "Thought"
+            }
+            if (titleTv.text?.toString() != displayTitle) titleTv.text = displayTitle
+
+            val thoughtText = ev.content?.trim().orEmpty()
+            val shouldShowBody = if (isRunning) {
+                !userCollapsedActivityEventIds.contains(ev.id)
+            } else {
+                expandedActivityEventIds.contains(ev.id)
+            }
+            scrollView.maxHeightPx = dp(ctx, if (isRunning) 130 else 240)
+
+            val prevText = contentTv.text?.toString().orEmpty()
+            if (prevText != thoughtText) {
+                if (prevText.isNotEmpty() && thoughtText.startsWith(prevText) && contentTv.text.length == prevText.length) {
+                    contentTv.append(thoughtText, prevText.length, thoughtText.length)
+                } else {
+                    contentTv.setText(thoughtText, TextView.BufferType.EDITABLE)
+                }
+                if (isRunning && shouldShowBody) {
+                    scrollView.post {
+                        scrollView.fullScroll(View.FOCUS_DOWN)
+                    }
+                }
+            }
+            contentTv.setTextIsSelectable(!isRunning)
+
+            bodyBox.visibility = if (shouldShowBody && thoughtText.isNotBlank()) View.VISIBLE else View.GONE
+            chevronTv.text = if (bodyBox.visibility == View.VISIBLE) "▾" else "▸"
+        }
+
+        private fun createToolRowWrapper(
+            ctx: Context,
+            ev: AgentActivityEvent,
+            tlTheme: TimelineTheme
+        ): LinearLayout {
+            val wrapper = LinearLayout(ctx).apply {
+                orientation = LinearLayout.VERTICAL
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                )
+            }
+
+            val row = LinearLayout(ctx).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                minimumHeight = dp(ctx, 28)
+                isClickable = true
+                isFocusable = true
+                setBackgroundResource(R.drawable.bg_ai_icon_flat_6dp)
+                setPadding(0, dp(ctx, 2), dp(ctx, 2), dp(ctx, 2))
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                )
+            }
+            val iconTv = TextView(ctx).apply {
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+                typeface = Typeface.MONOSPACE
+                gravity = Gravity.CENTER_HORIZONTAL
+                layoutParams = LinearLayout.LayoutParams(dp(ctx, 14), ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    marginEnd = dp(ctx, 4)
+                }
+            }
+            val verbTv = TextView(ctx).apply {
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                setTextColor(tlTheme.secondaryText)
+                maxLines = 1
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply {
+                    marginEnd = dp(ctx, 5)
+                }
+            }
+            val langIconIv = ImageView(ctx).apply {
+                val sz = dp(ctx, 14)
+                layoutParams = LinearLayout.LayoutParams(sz, sz).apply {
+                    marginEnd = dp(ctx, 5)
+                }
+                scaleType = ImageView.ScaleType.FIT_CENTER
+                visibility = View.GONE
+            }
+            val targetTv = TextView(ctx).apply {
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                typeface = Typeface.MONOSPACE
+                setTextColor(Color.parseColor("#CBD5E1"))
+                maxLines = 1
+                ellipsize = android.text.TextUtils.TruncateAt.MIDDLE
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    marginEnd = dp(ctx, 6)
+                }
+            }
+            val addedTv = TextView(ctx).apply {
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+                typeface = Typeface.MONOSPACE
+                setTextColor(Color.parseColor("#3FB950"))
+                maxLines = 1
+                visibility = View.GONE
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    marginEnd = dp(ctx, 4)
+                }
+            }
+            val removedTv = TextView(ctx).apply {
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+                typeface = Typeface.MONOSPACE
+                setTextColor(Color.parseColor("#F85149"))
+                maxLines = 1
+                visibility = View.GONE
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    marginEnd = dp(ctx, 5)
+                }
+            }
+            val statusTv = TextView(ctx).apply {
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+                typeface = Typeface.MONOSPACE
+                maxLines = 1
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    marginEnd = dp(ctx, 4)
+                }
+            }
+            val chevronTv = TextView(ctx).apply {
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+                setTextColor(Color.parseColor("#6B7280"))
+            }
+            row.addView(iconTv)
+            row.addView(verbTv)
+            row.addView(langIconIv)
+            row.addView(targetTv)
+            row.addView(addedTv)
+            row.addView(removedTv)
+            row.addView(statusTv)
+            row.addView(chevronTv)
+            wrapper.addView(row)
+
+            // Expandable inline Tool Inspector Drawer (populated lazily when expanded)
+            val drawerContainer = LinearLayout(ctx).apply {
+                orientation = LinearLayout.VERTICAL
+                visibility = View.GONE
+                background = GradientDrawable().apply {
+                    shape = GradientDrawable.RECTANGLE
+                    cornerRadius = dp(ctx, 6).toFloat()
+                    setColor(Color.parseColor("#12151B"))
+                    setStroke(dp(ctx, 1), Color.parseColor("#232936"))
+                }
+                setPadding(dp(ctx, 10), dp(ctx, 8), dp(ctx, 10), dp(ctx, 8))
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply {
+                    topMargin = dp(ctx, 2)
+                    bottomMargin = dp(ctx, 5)
+                }
+            }
+            wrapper.addView(drawerContainer)
+
+            row.setOnClickListener {
+                val curEv = wrapper.getTag(R.id.tag_activity_event_obj) as? AgentActivityEvent ?: ev
+                val willExpand = drawerContainer.visibility != View.VISIBLE
+                if (willExpand) {
+                    expandedActivityEventIds.add(curEv.id)
+                    populateToolInspectorDrawer(ctx, drawerContainer, curEv, tlTheme)
+                    drawerContainer.visibility = View.VISIBLE
+                    chevronTv.text = "▾"
+                } else {
+                    expandedActivityEventIds.remove(curEv.id)
+                    drawerContainer.visibility = View.GONE
+                    chevronTv.text = "›"
+                }
+            }
+
+            updateToolWrapper(ctx, wrapper, ev, tlTheme)
+            return wrapper
+        }
+
+        private fun updateToolWrapper(
+            ctx: Context,
+            wrapper: LinearLayout,
+            ev: AgentActivityEvent,
+            tlTheme: TimelineTheme
+        ) {
+            wrapper.setTag(R.id.tag_activity_event_obj, ev)
+            val row = wrapper.getChildAt(0) as LinearLayout
+            val iconTv = row.getChildAt(0) as TextView
+            val verbTv = row.getChildAt(1) as TextView
+            val langIconIv = row.getChildAt(2) as ImageView
+            val targetTv = row.getChildAt(3) as TextView
+            val addedTv = row.getChildAt(4) as TextView
+            val removedTv = row.getChildAt(5) as TextView
+            val statusTv = row.getChildAt(6) as TextView
+            val chevronTv = row.getChildAt(7) as TextView
+            val drawerContainer = wrapper.getChildAt(1) as LinearLayout
+
+            val canonical = ev.metadata["canonicalTool"].orEmpty()
+            val fp = ev.filePath?.takeIf { it.isNotBlank() }
+            val isFileRow = fp != null &&
+                (ev.eventType == ActivityEventType.FILE_READ ||
+                    ev.eventType == ActivityEventType.FILE_WRITE ||
+                    canonical == "get_file_outline" ||
+                    canonical == "inspect_file_info")
+
+            if (isFileRow && fp != null) {
+                if (ev.status == ActivityEventStatus.RUNNING || ev.status == ActivityEventStatus.FAILED) {
+                    iconTv.visibility = View.VISIBLE
+                    iconTv.text = if (ev.status == ActivityEventStatus.RUNNING) "◦" else "✕"
+                    iconTv.setTextColor(if (ev.status == ActivityEventStatus.RUNNING) tlTheme.runningColor else tlTheme.errorColor)
+                } else {
+                    iconTv.visibility = View.GONE
+                }
+            } else {
+                iconTv.visibility = View.VISIBLE
+                val isBuildSkipped = ev.metadata["buildSkipped"] == "true" ||
+                    ev.title.contains("skipped", ignoreCase = true)
+                val glyph = when {
+                    ev.status == ActivityEventStatus.RUNNING -> "◦"
+                    ev.status == ActivityEventStatus.FAILED -> "✕"
+                    isBuildSkipped -> "○"
+                    canonical == "list_directory" || canonical == "list_project_files" || canonical == "get_file_outline" -> "≡"
+                    ev.eventType == ActivityEventType.TERMINAL_COMMAND -> ">"
+                    ev.eventType == ActivityEventType.SEARCH -> "?"
+                    ev.eventType == ActivityEventType.VERIFICATION -> "✓"
+                    else -> "•"
+                }
+                val glyphColor = when {
+                    ev.status == ActivityEventStatus.RUNNING -> tlTheme.runningColor
+                    ev.status == ActivityEventStatus.FAILED -> tlTheme.errorColor
+                    isBuildSkipped -> Color.parseColor("#6B7280")
+                    ev.eventType == ActivityEventType.VERIFICATION -> tlTheme.successColor
+                    else -> tlTheme.secondaryText
+                }
+                if (iconTv.text?.toString() != glyph) iconTv.text = glyph
+                if (iconTv.currentTextColor != glyphColor) iconTv.setTextColor(glyphColor)
+            }
+
+            val (verb, target, rightStatus) = splitStepVerbAndTarget(ev)
+            if (verbTv.text?.toString() != verb) verbTv.text = verb
+
+            if (isFileRow && fp != null) {
+                langIconIv.visibility = View.VISIBLE
+                FileTypeIconHelper.bindIconView(langIconIv, fp)
+                val parsed = FileTypeIconHelper.parseFileReference(fp)
+                val rangeMeta = ev.metadata["range"]?.takeIf { it.isNotBlank() }
+                val rangeDisplay = when {
+                    rangeMeta != null -> if (rangeMeta.startsWith("#")) rangeMeta else "#L$rangeMeta"
+                    parsed.lineSuffix != null -> parsed.lineSuffix
+                    else -> null
+                }
+                val openRef = if (rangeDisplay != null && parsed.startLine == null) {
+                    "${parsed.cleanPath}$rangeDisplay"
+                } else {
+                    parsed.openTarget
+                }
+
+                val ssb = android.text.SpannableStringBuilder()
+                ssb.append(parsed.fileName)
+                ssb.setSpan(
+                    android.text.style.ForegroundColorSpan(Color.parseColor("#79C0FF")),
+                    0,
+                    parsed.fileName.length,
+                    android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
+                )
+                if (!rangeDisplay.isNullOrBlank()) {
+                    ssb.append(' ')
+                    val rStart = ssb.length
+                    ssb.append(rangeDisplay)
+                    ssb.setSpan(
+                        android.text.style.ForegroundColorSpan(Color.parseColor("#8B949E")),
+                        rStart,
+                        ssb.length,
+                        android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
+                    )
+                }
+                targetTv.text = ssb
+                targetTv.isClickable = true
+                targetTv.isFocusable = true
+                targetTv.setOnClickListener { onOpenFile(openRef) }
+                langIconIv.setOnClickListener { onOpenFile(openRef) }
+            } else {
+                langIconIv.visibility = View.GONE
+                langIconIv.setOnClickListener(null)
+                targetTv.setTextColor(Color.parseColor("#CBD5E1"))
+                if (targetTv.text?.toString() != target) targetTv.text = target
+                targetTv.setOnClickListener(null)
+                targetTv.isClickable = false
+                targetTv.isFocusable = false
+            }
+
+            if (ev.eventType == ActivityEventType.FILE_WRITE && ev.status == ActivityEventStatus.COMPLETED && (ev.linesAdded > 0 || ev.linesRemoved > 0)) {
+                addedTv.text = "+${ev.linesAdded}"
+                addedTv.visibility = View.VISIBLE
+                if (ev.linesRemoved > 0) {
+                    removedTv.text = "-${ev.linesRemoved}"
+                    removedTv.visibility = View.VISIBLE
+                } else {
+                    removedTv.visibility = View.GONE
+                }
+            } else {
+                addedTv.visibility = View.GONE
+                removedTv.visibility = View.GONE
+            }
+
+            if (rightStatus.isNotEmpty()) {
+                statusTv.visibility = View.VISIBLE
+                if (statusTv.text?.toString() != rightStatus) statusTv.text = rightStatus
+                val rightColor = when {
+                    ev.status == ActivityEventStatus.RUNNING -> tlTheme.runningColor
+                    ev.status == ActivityEventStatus.FAILED -> tlTheme.errorColor
+                    ev.eventType == ActivityEventType.VERIFICATION && rightStatus == "Passed" -> tlTheme.successColor
+                    else -> Color.parseColor("#6B7280")
+                }
+                if (statusTv.currentTextColor != rightColor) statusTv.setTextColor(rightColor)
+            } else {
+                statusTv.visibility = View.GONE
+            }
+
+            val isExpanded = expandedActivityEventIds.contains(ev.id)
+            chevronTv.text = if (isExpanded) "▾" else "›"
+            if (isExpanded) {
+                populateToolInspectorDrawer(ctx, drawerContainer, ev, tlTheme)
+                drawerContainer.visibility = View.VISIBLE
+            } else {
+                drawerContainer.visibility = View.GONE
+            }
+        }
+
+        private fun populateToolInspectorDrawer(
+            ctx: Context,
+            drawer: LinearLayout,
+            ev: AgentActivityEvent,
+            tlTheme: TimelineTheme
+        ) {
+            drawer.removeAllViews()
+
+            val headerBar = LinearLayout(ctx).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply {
+                    bottomMargin = dp(ctx, 4)
+                }
+            }
+            val metaLabel = TextView(ctx).apply {
+                val inputVal = ev.input?.takeIf { it.isNotBlank() }
+                    ?: ev.command?.takeIf { it.isNotBlank() }
+                    ?: ev.filePath?.takeIf { it.isNotBlank() }
+                    ?: ev.subtitle?.takeIf { it.isNotBlank() }
+                    ?: ev.toolName
+                    ?: ev.title
+                text = inputVal
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+                typeface = Typeface.MONOSPACE
+                setTextColor(Color.parseColor("#9AA3B2"))
+                maxLines = 2
+                ellipsize = android.text.TextUtils.TruncateAt.END
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    marginEnd = dp(ctx, 6)
+                }
+            }
+            headerBar.addView(metaLabel)
+
+            val rawCopyPayload = ev.output?.takeIf { it.isNotBlank() }
+                ?: ev.content?.takeIf { it.isNotBlank() }
+                ?: ev.input.orEmpty()
+            if (rawCopyPayload.isNotBlank()) {
+                val copyBtn = TextView(ctx).apply {
+                    text = "Copy"
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+                    setTextColor(Color.parseColor("#CBD5E1"))
+                    setPadding(dp(ctx, 7), dp(ctx, 2), dp(ctx, 7), dp(ctx, 2))
+                    background = GradientDrawable().apply {
+                        shape = GradientDrawable.RECTANGLE
+                        cornerRadius = dp(ctx, 6).toFloat()
+                        setColor(Color.parseColor("#1D212A"))
+                        setStroke(dp(ctx, 1), Color.parseColor("#282E3A"))
+                    }
+                    isClickable = true
+                    isFocusable = true
+                    layoutParams = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT
+                    ).apply {
+                        if (!ev.filePath.isNullOrBlank()) marginEnd = dp(ctx, 5)
+                    }
+                    setOnClickListener {
+                        copyToClipboard(ctx, ev.title.ifBlank { "Tool output" }, rawCopyPayload)
+                    }
+                }
+                headerBar.addView(copyBtn)
+            }
+
+            val fp = ev.filePath?.takeIf { it.isNotBlank() }
+            if (fp != null) {
+                val openBtn = TextView(ctx).apply {
+                    text = "Open"
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+                    setTextColor(Color.parseColor("#6E8BFF"))
+                    setTypeface(typeface, Typeface.BOLD)
+                    setPadding(dp(ctx, 7), dp(ctx, 2), dp(ctx, 7), dp(ctx, 2))
+                    background = GradientDrawable().apply {
+                        shape = GradientDrawable.RECTANGLE
+                        cornerRadius = dp(ctx, 6).toFloat()
+                        setColor(Color.parseColor("#1A2238"))
+                        setStroke(dp(ctx, 1), Color.parseColor("#3A4D8F"))
+                    }
+                    isClickable = true
+                    isFocusable = true
+                    setOnClickListener { onOpenFile(fp) }
+                }
+                headerBar.addView(openBtn)
+            }
+            drawer.addView(headerBar)
+
+            val unifiedDiff = ev.metadata["unifiedDiff"]?.takeIf { it.isNotBlank() }
+                ?: ev.content?.takeIf {
+                    ev.eventType == ActivityEventType.FILE_WRITE &&
+                        (it.contains("\n@@ ") || it.startsWith("--- "))
+                }
+            if (!unifiedDiff.isNullOrBlank()) {
+                drawer.addView(createColorCodedDiffView(ctx, unifiedDiff))
+                return
+            }
+
+            val rawOutputStr = (ev.output?.takeIf { it.isNotBlank() } ?: ev.content?.takeIf { it.isNotBlank() } ?: "").trim()
+            val isMcp = ev.metadata.containsKey("mcpServer") || ev.title.startsWith("MCP · ")
+            val bodyStr = if (isMcp && !ev.input.isNullOrBlank()) {
+                buildString {
+                    append("Arguments:\n").append(ev.input.trim().take(1200))
+                    if (rawOutputStr.isNotEmpty()) {
+                        append("\n\nOutput:\n").append(rawOutputStr)
+                    }
+                }
+            } else {
+                rawOutputStr
+            }
+            if (bodyStr.isEmpty()) {
+                val emptyTv = TextView(ctx).apply {
+                    text = if (ev.status == ActivityEventStatus.RUNNING) "Running..." else "No output"
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+                    setTextColor(Color.parseColor("#6B7280"))
+                }
+                drawer.addView(emptyTv)
+                return
+            }
+
+            val canonical = ev.metadata["canonicalTool"].orEmpty()
+            val isDiagOrBuild = ev.eventType == ActivityEventType.VERIFICATION ||
+                canonical == "get_build_diagnostics" ||
+                canonical == "get_diagnostics"
+
+            val capped = if (bodyStr.length > 4000) bodyStr.take(4000) + "\n… [truncated]" else bodyStr
+            val scroll = BoundedNestedScrollView(ctx, dp(ctx, 180)).apply {
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                )
+            }
+
+            if (isDiagOrBuild) {
+                val diagList = LinearLayout(ctx).apply {
+                    orientation = LinearLayout.VERTICAL
+                    layoutParams = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT
+                    )
+                }
+                val fileLineRegex = Regex("""([A-Za-z0-9_./\\-]+\.[A-Za-z0-9]+):(\d+)""")
+                for (line in capped.lines()) {
+                    val tv = TextView(ctx).apply {
+                        text = line
+                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+                        typeface = Typeface.MONOSPACE
+                        setPadding(0, dp(ctx, 1), 0, dp(ctx, 1))
+                        val lineColor = when {
+                            line.contains("error", ignoreCase = true) || line.contains("FAILED") -> Color.parseColor("#F85149")
+                            line.contains("warn", ignoreCase = true) -> Color.parseColor("#D29922")
+                            line.contains("PASSED") || line.contains("succeeded", ignoreCase = true) -> Color.parseColor("#3FB950")
+                            else -> Color.parseColor("#CBD5E1")
+                        }
+                        setTextColor(lineColor)
+                        val m = fileLineRegex.find(line)
+                        if (m != null) {
+                            val matchPath = m.groupValues[1]
+                            isClickable = true
+                            isFocusable = true
+                            setOnClickListener { onOpenFile(matchPath) }
+                        } else {
+                            setTextIsSelectable(true)
+                        }
+                    }
+                    diagList.addView(tv)
+                }
+                scroll.addView(diagList)
+            } else {
+                val outTv = TextView(ctx).apply {
+                    text = capped
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+                    typeface = Typeface.MONOSPACE
+                    setTextColor(Color.parseColor("#CBD5E1"))
+                    setLineSpacing(0f, 1.24f)
+                    setTextIsSelectable(true)
+                }
+                scroll.addView(outTv)
+            }
+            drawer.addView(scroll)
+        }
+
+        private fun createColorCodedDiffView(ctx: Context, unifiedDiff: String): View {
+            val scroll = BoundedNestedScrollView(ctx, dp(ctx, 220)).apply {
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                )
+            }
+            val hScroll = HorizontalScrollView(ctx).apply {
+                isHorizontalScrollBarEnabled = true
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                )
+            }
+            val linesCol = LinearLayout(ctx).apply {
+                orientation = LinearLayout.VERTICAL
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                )
+            }
+
+            val hunkRegex = Regex("""^@@\s*-(\d+)(?:,\d+)?\s*\+(\d+)(?:,\d+)?\s*@@""")
+            var oldLine = 0
+            var newLine = 0
+            val lines = unifiedDiff.lines().take(240)
+            for (line in lines) {
+                val isAdd = line.startsWith("+") && !line.startsWith("+++")
+                val isDel = line.startsWith("-") && !line.startsWith("---")
+                val isHunk = line.startsWith("@@")
+                val isHeader = line.startsWith("---") || line.startsWith("+++")
+
+                if (isHunk) {
+                    val m = hunkRegex.find(line)
+                    if (m != null) {
+                        oldLine = m.groupValues[1].toIntOrNull() ?: 1
+                        newLine = m.groupValues[2].toIntOrNull() ?: 1
+                    }
+                }
+
+                val lineNumPrefix = when {
+                    isHunk || isHeader -> ""
+                    isAdd -> String.format(Locale.US, "%4d ", newLine++)
+                    isDel -> String.format(Locale.US, "%4d ", oldLine++)
+                    else -> {
+                        val cur = if (newLine > 0) newLine++ else oldLine
+                        if (oldLine > 0) oldLine++
+                        if (cur > 0) String.format(Locale.US, "%4d ", cur) else "     "
+                    }
+                }
+
+                val ssb = android.text.SpannableStringBuilder()
+                if (lineNumPrefix.isNotEmpty()) {
+                    ssb.append(lineNumPrefix)
+                    ssb.setSpan(
+                        android.text.style.ForegroundColorSpan(Color.parseColor("#6B7280")),
+                        0,
+                        lineNumPrefix.length,
+                        android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
+                    )
+                }
+                val contentStart = ssb.length
+                ssb.append(line.ifEmpty { " " })
+                val contentColor = when {
+                    isAdd -> Color.parseColor("#3FB950")
+                    isDel -> Color.parseColor("#F85149")
+                    isHunk -> Color.parseColor("#6E8BFF")
+                    isHeader -> Color.parseColor("#9AA3B2")
+                    else -> Color.parseColor("#8B949E")
+                }
+                ssb.setSpan(
+                    android.text.style.ForegroundColorSpan(contentColor),
+                    contentStart,
+                    ssb.length,
+                    android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
+                )
+
+                val tv = TextView(ctx).apply {
+                    text = ssb
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+                    typeface = Typeface.MONOSPACE
+                    setPadding(dp(ctx, 6), dp(ctx, 1.5f.toInt().coerceAtLeast(1)), dp(ctx, 8), dp(ctx, 1))
+                    when {
+                        isAdd -> setBackgroundColor(Color.parseColor("#112419"))
+                        isDel -> setBackgroundColor(Color.parseColor("#261316"))
+                        isHunk -> setBackgroundColor(Color.parseColor("#1A2238"))
+                    }
+                    setTextIsSelectable(true)
+                }
+                linesCol.addView(tv)
+            }
+            hScroll.addView(linesCol)
+            scroll.addView(hScroll)
+            return scroll
+        }
+
+        fun updateStreamingDelta(item: ChatMessageItem) {
+            if (boundMessageId != item.id || !item.isStreaming) {
+                bind(item)
+                return
+            }
+            val tv = streamingTextView
+            if (tv == null) {
+                bind(item)
+                return
+            }
+            val (thoughtText, clean) = if (item.content.indexOf('<') >= 0 || item.content.indexOf('[') >= 0) {
+                extractThoughtContent(item.content)
+            } else {
+                ExtractedThoughts(null, item.content)
+            }
+            if (!thoughtText.isNullOrBlank()) {
+                currentBoundThoughtText = thoughtText
+                val bar = activityBarContainer
+                if (bar != null && bar.visibility != View.VISIBLE) {
+                    bar.visibility = View.VISIBLE
+                }
+                if (thinkingPlaceholderView?.visibility != View.GONE) {
+                    thinkingPlaceholderView?.visibility = View.GONE
+                }
+                val activeThinkId = item.activityTimeline
+                    .lastOrNull { it.eventType == ActivityEventType.THINKING && it.status == ActivityEventStatus.RUNNING }
+                    ?.id ?: "thought_${item.id}"
+                thinkingContentViewsById[activeThinkId]?.let { (thinkTv, thinkScroll) ->
+                    val prev = thinkTv.text?.toString().orEmpty()
+                    if (prev != thoughtText) {
+                        if (prev.isNotEmpty() && thoughtText.startsWith(prev) && thinkTv.text.length == prev.length) {
+                            thinkTv.append(thoughtText, prev.length, thoughtText.length)
+                        } else {
+                            thinkTv.setText(thoughtText, TextView.BufferType.EDITABLE)
+                        }
+                        if (thinkScroll.visibility == View.VISIBLE) {
+                            thinkScroll.post { thinkScroll.fullScroll(View.FOCUS_DOWN) }
+                        }
+                    }
+                }
+            }
+            if (clean.isNotEmpty()) {
+                applyStreamTextDelta(tv, clean)
+            }
+            updateStreamingTelemetry(item)
+        }
+
+        fun updateStreamingTelemetry(item: ChatMessageItem) {
+            if (boundMessageId != item.id || !item.isStreaming) return
+            val telemTv = streamingTelemetryView ?: return
+            if (item.outputTokens <= 0 || item.tokensPerSecond <= 0.0) return
+            val now = System.currentTimeMillis()
+            if (telemTv.visibility == View.VISIBLE && (now - lastTelemetryUiUpdateMs) < 400L) return
+            lastTelemetryUiUpdateMs = now
+            val formatted = String.format(Locale.US, "⚡ %.1f tok/s · %d tok", item.tokensPerSecond, item.outputTokens)
+            if (telemTv.text?.toString() != formatted) {
+                telemTv.text = formatted
+            }
+            if (telemTv.visibility != View.VISIBLE) {
+                telemTv.visibility = View.VISIBLE
+            }
+        }
+
+        fun updateStreamingContent(item: ChatMessageItem) {
+            if (boundMessageId != item.id || !item.isStreaming) {
+                bind(item)
+                return
+            }
+
+            val (thoughtText, clean) = if (item.content.indexOf('<') >= 0 || item.content.indexOf('[') >= 0) {
+                extractThoughtContent(item.content)
+            } else {
+                ExtractedThoughts(null, item.content)
+            }
+            val rawEvents = getEffectiveEvents(item)
+            val events = mergeEffectiveEventsWithInlineThought(item, rawEvents, thoughtText)
+            val ctx = root.context
+            val isTimelineHidden = com.tom.rv2ide.artificial.preferences.AIAgentPreferences.isTimelineHidden(ctx)
+            val isInlineStyle = boundIsInlineStyle
+
+            val barContainer = activityBarContainer
+            if (isTimelineHidden) {
+                if (barContainer != null && barContainer.visibility != View.GONE) {
+                    barContainer.visibility = View.GONE
+                }
+            } else if (barContainer != null) {
+                val combinedThought = resolveCombinedThoughtText(thoughtText, events)
+                currentBoundThoughtText = combinedThought
+                if (events.isNotEmpty() || !combinedThought.isNullOrBlank()) {
+                    if (barContainer.visibility != View.VISIBLE) {
+                        barContainer.visibility = View.VISIBLE
+                    }
+                    currentBoundEvents = events
+                    val tlTheme = currentBoundTheme ?: resolveTimelineTheme(ctx).also { currentBoundTheme = it }
+                    val summaryText = formatMasterTurnSummary(item, events, combinedThought)
+                    if (lastRenderedStatusText != summaryText) {
+                        lastRenderedStatusText = summaryText
+                        activityBarStatusView?.text = summaryText
+                    }
+                    val steps = extractChecklistSteps(item, events)
+                    val stepCounter = formatStepCounterText(steps)
+                    activityStepCounterView?.let { counterTv ->
+                        if (stepCounter != null) {
+                            counterTv.text = stepCounter.first
+                            counterTv.setTextColor(stepCounter.second)
+                            counterTv.visibility = View.VISIBLE
+                        } else {
+                            counterTv.visibility = View.GONE
+                        }
+                    }
+                    checklistCardView?.let { card ->
+                        populateChecklistCard(ctx, card, steps)
+                    }
+                    (activityBarIndicator?.background as? GradientDrawable)?.setColor(
+                        resolveActivityIndicatorColor(item, events, tlTheme)
+                    )
+
+                    val fingerprint = computeEventsFingerprint(events)
+                    lastRenderedEventCount = events.size
+                    lastRenderedEventFingerprint = fingerprint
+
+                    if (isInlineStyle) {
+                        val isExpanded = !userCollapsedTimelineMessageIds.contains(item.id)
+                        inlineBodyContainer?.let { body ->
+                            body.visibility = if (isExpanded) View.VISIBLE else View.GONE
+                        }
+                        activityBarChevronView?.text = if (isExpanded) "⌄" else "›"
+                        if (isExpanded) {
+                            activityStepsContainer?.let { stepsContainer ->
+                                if (stepsPopulatedFingerprint != fingerprint || stepsContainer.childCount == 0) {
+                                    updateInlineStepRowsInPlace(ctx, stepsContainer, events, tlTheme, isMessageStreaming = true)
+                                    stepsPopulatedFingerprint = fingerprint
+                                }
+                            }
+                        }
+                    } else {
+                        val stepsContainer = activityStepsContainer
+                        if (stepsContainer != null &&
+                            stepsContainer.visibility == View.VISIBLE &&
+                            stepsPopulatedFingerprint != fingerprint
+                        ) {
+                            updateInlineStepRowsInPlace(ctx, stepsContainer, events, tlTheme, isMessageStreaming = true)
+                            stepsPopulatedFingerprint = fingerprint
+                        }
+                    }
+                } else if (barContainer.visibility != View.GONE) {
+                    barContainer.visibility = View.GONE
+                }
+            }
+
+            val tv = streamingTextView
+            if (tv != null) {
+                if (clean.isNotEmpty()) {
+                    applyStreamTextDelta(tv, clean)
+                } else if ((events.isNotEmpty() || !thoughtText.isNullOrBlank()) && thinkingPlaceholderView?.visibility != View.GONE) {
+                    thinkingPlaceholderView?.visibility = View.GONE
+                }
+            } else if (clean.isNotEmpty()) {
+                bind(item)
+                return
+            }
+            updateStreamingTelemetry(item)
+        }
+
+        private fun isLightBackground(ctx: Context): Boolean {
+
+
+
+            val surface = resolveAttrColor(ctx, com.google.android.material.R.attr.colorSurface, Color.BLACK)
+
+
+
+            return androidx.core.graphics.ColorUtils.calculateLuminance(surface) > 0.45
+
+
+
+        }
+
+
+
+
+
+
+
+        fun bind(item: ChatMessageItem) {
+            wasDetached = false
+            clearPendingImageLoads(root)
+            root.removeAllViews()
+            (root.layoutParams as? RecyclerView.LayoutParams)?.let {
+                it.width = ViewGroup.LayoutParams.MATCH_PARENT
+            } ?: run {
+                root.layoutParams = RecyclerView.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                )
+            }
+
+
+
+            val ctx = root.context
+
+
+
+            if (item.role == ChatRole.USER) {
+                bindUserMessage(ctx, item)
+            } else if (item.role == ChatRole.SYSTEM) {
+                bindSystemNoticePill(ctx, item)
+            } else {
+                bindAssistantMessage(ctx, item)
+            }
+
+
+
+        }
+
+
+
+
+
+
+
+        private fun bindSystemNoticePill(ctx: Context, item: ChatMessageItem) {
+            root.gravity = Gravity.CENTER
+            (root.layoutParams as? RecyclerView.LayoutParams)?.let {
+                it.width = ViewGroup.LayoutParams.MATCH_PARENT
+            } ?: run {
+                root.layoutParams = RecyclerView.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                )
+            }
+
+            val pill = LinearLayout(ctx).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(ctx, 10), dp(ctx, 5), dp(ctx, 10), dp(ctx, 5))
+                background = GradientDrawable().apply {
+                    shape = GradientDrawable.RECTANGLE
+                    cornerRadius = dp(ctx, 6).toFloat()
+                    setColor(Color.parseColor("#141822"))
+                    setStroke(dp(ctx, 1), Color.parseColor("#262D3B"))
+                }
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply {
+                    topMargin = dp(ctx, 4)
+                    bottomMargin = dp(ctx, 4)
+                }
+            }
+
+            val dot = View(ctx).apply {
+                val sz = dp(ctx, 6)
+                layoutParams = LinearLayout.LayoutParams(sz, sz).apply {
+                    marginEnd = dp(ctx, 7)
+                }
+                background = GradientDrawable().apply {
+                    shape = GradientDrawable.OVAL
+                    setColor(Color.parseColor("#6E8BFF"))
+                }
+            }
+
+            val tv = TextView(ctx).apply {
+                text = item.content.ifBlank { "Context compacted" }
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+                typeface = Typeface.MONOSPACE
+                setTextColor(Color.parseColor("#9AA3B2"))
+                maxLines = 2
+            }
+
+            pill.addView(dot)
+            pill.addView(tv)
+            root.addView(pill)
+        }
+
+        private fun bindUserMessage(ctx: Context, item: ChatMessageItem) {
+            root.gravity = Gravity.END or Gravity.RIGHT
+            root.layoutDirection = View.LAYOUT_DIRECTION_LOCALE
+            (root.layoutParams as? RecyclerView.LayoutParams)?.let {
+                it.width = ViewGroup.LayoutParams.MATCH_PARENT
+            } ?: run {
+                root.layoutParams = RecyclerView.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                )
+            }
+
+            val bubbleColor = Color.parseColor("#1B202A")
+            val bubbleStroke = Color.parseColor("#2A3140")
+            val primaryTextColor = Color.parseColor("#F1F3F5")
+            val mutedTextColor = Color.parseColor("#6B7280")
+            val maxBubbleWidth = (ctx.resources.displayMetrics.widthPixels * 0.86f).toInt()
+
+            val card = MaterialCardView(ctx).apply {
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply {
+                    gravity = Gravity.END or Gravity.RIGHT
+                }
+                radius = dp(ctx, 8).toFloat()
+                cardElevation = 0f
+                setCardBackgroundColor(bubbleColor)
+                strokeColor = bubbleStroke
+                strokeWidth = dp(ctx, 1)
+            }
+
+            val inner = LinearLayout(ctx).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(dp(ctx, 12), dp(ctx, 10), dp(ctx, 12), dp(ctx, 10))
+            }
+
+            val imgBase64 = item.imageBase64
+            if (!imgBase64.isNullOrBlank()) {
+                val targetSizePx = dp(ctx, 180)
+                val decodeBoundPx = targetSizePx.coerceAtLeast(512)
+                val requestTag = "${item.id}_${imgBase64.length}_${imgBase64.hashCode()}"
+                val cacheKey = "${requestTag}_$decodeBoundPx"
+
+                val imgView = com.google.android.material.imageview.ShapeableImageView(ctx).apply {
+                    layoutParams = LinearLayout.LayoutParams(targetSizePx, targetSizePx).apply {
+                        bottomMargin = dp(ctx, 8)
+                    }
+                    scaleType = ImageView.ScaleType.CENTER_CROP
+                    shapeAppearanceModel = shapeAppearanceModel.toBuilder()
+                        .setAllCornerSizes(dp(ctx, 6).toFloat())
+                        .build()
+                    setBackgroundColor(Color.parseColor("#16191F"))
+                    tag = requestTag
+                }
+                inner.addView(imgView)
+
+                val cachedBmp = imageBitmapCache.get(cacheKey)
+                if (cachedBmp != null && !cachedBmp.isRecycled) {
+                    imgView.setImageBitmap(cachedBmp)
+                    imgView.isClickable = true
+                    imgView.isFocusable = true
+                    imgView.setOnClickListener {
+                        showImagePreviewDialog(ctx, cachedBmp)
+                    }
+                } else {
+                    val job = getImageDecodeScope().launch {
+                        val decoded = withContext(Dispatchers.Default) {
+                            try {
+                                decodeDownsampledBitmap(imgBase64, decodeBoundPx, decodeBoundPx)
+                            } catch (_: Throwable) {
+                                null
+                            }
+                        }
+                        if (decoded != null) {
+                            imageBitmapCache.put(cacheKey, decoded)
+                            if (imgView.tag == requestTag && imgView.parent != null) {
+                                imgView.setImageBitmap(decoded)
+                                imgView.isClickable = true
+                                imgView.isFocusable = true
+                                imgView.setOnClickListener {
+                                    showImagePreviewDialog(imgView.context, decoded)
+                                }
+                            }
+                        }
+                        activeImageJobs.remove(imgView)
+                    }
+                    activeImageJobs[imgView] = job
+                }
+            }
+
+            if (item.attachedMentions.isNotEmpty()) {
+                val wrapContainer = com.google.android.material.chip.ChipGroup(ctx).apply {
+                    chipSpacingHorizontal = dp(ctx, 6)
+                    chipSpacingVertical = dp(ctx, 5)
+                    layoutParams = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT
+                    ).apply {
+                        if (item.content.isNotBlank()) bottomMargin = dp(ctx, 8)
+                    }
+                }
+                for (m in item.attachedMentions) {
+                    val chipBox = LinearLayout(ctx).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        gravity = Gravity.CENTER_VERTICAL
+                        setPadding(dp(ctx, 8), dp(ctx, 4), dp(ctx, 8), dp(ctx, 4))
+                        background = GradientDrawable().apply {
+                            shape = GradientDrawable.RECTANGLE
+                            cornerRadius = dp(ctx, 6).toFloat()
+                            setColor(Color.parseColor("#1D212A"))
+                            setStroke(dp(ctx, 1), Color.parseColor("#2E3545"))
+                        }
+                        val targetToOpen = m.relativePath ?: m.label.removePrefix("@")
+                        val canOpen = (m.type == "FILE" || m.type == "ACTIVE") && targetToOpen.isNotBlank()
+                        if (canOpen) {
+                            isClickable = true
+                            isFocusable = true
+                            setOnClickListener { onOpenFile(targetToOpen) }
+                        }
+                    }
+
+                    val iconIv = ImageView(ctx).apply {
+                        layoutParams = LinearLayout.LayoutParams(dp(ctx, 14), dp(ctx, 14)).apply {
+                            marginEnd = dp(ctx, 5)
+                        }
+                        when (m.type.uppercase(Locale.ROOT)) {
+                            "ERRORS" -> {
+                                setImageResource(R.drawable.ic_error)
+                                imageTintList = android.content.res.ColorStateList.valueOf(Color.parseColor("#F85149"))
+                            }
+                            "LOGCAT" -> {
+                                setImageResource(R.drawable.ic_terminal)
+                                imageTintList = android.content.res.ColorStateList.valueOf(Color.parseColor("#D29922"))
+                            }
+                            else -> {
+                                val pathForIcon = m.relativePath ?: m.label.removePrefix("@")
+                                if (pathForIcon.contains('.')) {
+                                    FileTypeIconHelper.bindIconView(this, pathForIcon)
+                                } else {
+                                    setImageResource(R.drawable.ic_code)
+                                    imageTintList = android.content.res.ColorStateList.valueOf(Color.parseColor("#6E8BFF"))
+                                }
+                            }
+                        }
+                    }
+                    chipBox.addView(iconIv)
+
+                    val chipLabelTv = TextView(ctx).apply {
+                        text = m.label.ifBlank { m.relativePath?.let { File(it).name } ?: "file" }
+                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+                        typeface = Typeface.MONOSPACE
+                        setTextColor(Color.parseColor("#E2E8F0"))
+                        maxLines = 1
+                        ellipsize = android.text.TextUtils.TruncateAt.MIDDLE
+                    }
+                    chipBox.addView(chipLabelTv)
+                    wrapContainer.addView(chipBox)
+                }
+                inner.addView(wrapContainer)
+            }
+
+            if (item.content.isNotBlank()) {
+                val contentView = TextView(ctx).apply {
+                    text = item.content
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f)
+                    setTextColor(primaryTextColor)
+                    maxWidth = maxBubbleWidth - dp(ctx, 24)
+                    applySelectableText(this, handleLinks = true)
+                    setLineSpacing(0f, 1.28f)
+                    layoutParams = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT
+                    )
+                }
+                inner.addView(contentView)
+            }
+
+            card.addView(inner)
+
+            val actionRow = LinearLayout(ctx).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.END or Gravity.CENTER_VERTICAL
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply {
+                    topMargin = dp(ctx, 3)
+                    gravity = Gravity.END or Gravity.RIGHT
+                }
+            }
+            val timeTv = TextView(ctx).apply {
+                text = timeFormatter.format(Date(item.timestamp))
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+                setTextColor(mutedTextColor)
+                setPadding(0, 0, dp(ctx, 4), 0)
+            }
+            actionRow.addView(timeTv)
+            if (onRevertToBeforeMessage != null && revertibleUserMessageIds.contains(item.id)) {
+                actionRow.addView(
+                    createQuietIconButton(ctx, R.drawable.ic_undo_checkpoint, "Revert to before this message") {
+                        onRevertToBeforeMessage.invoke(item)
+                    }
+                )
+            }
+            actionRow.addView(
+                createQuietIconButton(ctx, R.drawable.ic_edit, "Edit & resend prompt") {
+                    onEditMessage?.invoke(item)
+                }
+            )
+            actionRow.addView(
+                createQuietIconButton(ctx, R.drawable.ic_copy, "Copy prompt") {
+                    copyToClipboard(ctx, "User prompt", item.content)
+                }
+            )
+
+            val userCol = LinearLayout(ctx).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = Gravity.END or Gravity.RIGHT
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply {
+                    gravity = Gravity.END or Gravity.RIGHT
+                    marginStart = dp(ctx, 40)
+                    leftMargin = dp(ctx, 40)
+                }
+            }
+            userCol.addView(card)
+            userCol.addView(actionRow)
+
+            val row = LinearLayout(ctx).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.END or Gravity.RIGHT
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                )
+            }
+            val leftSpacer = View(ctx).apply {
+                layoutParams = LinearLayout.LayoutParams(0, 0, 1f)
+            }
+            row.addView(leftSpacer)
+            row.addView(userCol)
+            root.addView(row)
+        }
+
+
+
+
+
+
+
+        private fun bindAssistantMessage(ctx: Context, item: ChatMessageItem) {
+            root.gravity = Gravity.START or Gravity.LEFT
+            root.layoutDirection = View.LAYOUT_DIRECTION_LOCALE
+
+            val tlTheme = resolveTimelineTheme(ctx)
+            val onSurfaceColor = Color.parseColor("#EEF1F6")
+            val mutedColor = Color.parseColor("#6B7280")
+
+            // Cardless editorial full-width flat layout directly on #0D0F12
+            val inner = LinearLayout(ctx).apply {
+                orientation = LinearLayout.VERTICAL
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                )
+                setPadding(0, dp(ctx, 2), 0, dp(ctx, 2))
+            }
+
+            // 1. Quiet 11.5sp Header Row: Colorful Cached Logo + Model Name + Optional Streaming/Error Dot + Timestamp
+            val headerRow = LinearLayout(ctx).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                )
+            }
+
+            val modelDisplay = formatModelDisplayName(item.providerId, item.modelId)
+
+            val logoView = ImageView(ctx).apply {
+                val logoSize = dp(ctx, 15)
+                layoutParams = LinearLayout.LayoutParams(logoSize, logoSize).apply {
+                    marginEnd = dp(ctx, 6)
+                }
+                scaleType = ImageView.ScaleType.FIT_CENTER
+                com.tom.rv2ide.artificial.chat.ProviderIconHelper.bindLogo(this, item.providerId, item.modelId)
+            }
+            headerRow.addView(logoView)
+
+            if (item.isStreaming || item.isError) {
+                val statusDot = View(ctx).apply {
+                    val dotSize = dp(ctx, 5)
+                    layoutParams = LinearLayout.LayoutParams(dotSize, dotSize).apply {
+                        marginEnd = dp(ctx, 6)
+                    }
+                    background = GradientDrawable().apply {
+                        shape = GradientDrawable.OVAL
+                        setColor(if (item.isStreaming) tlTheme.runningColor else tlTheme.errorColor)
+                    }
+                }
+                headerRow.addView(statusDot)
+            }
+
+            val headerTitle = TextView(ctx).apply {
+                text = modelDisplay
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+                setTextColor(tlTheme.secondaryText)
+                setTypeface(typeface, Typeface.BOLD)
+                maxLines = 1
+                ellipsize = android.text.TextUtils.TruncateAt.END
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            }
+            headerRow.addView(headerTitle)
+
+            val headerTime = TextView(ctx).apply {
+                text = timeFormatter.format(Date(item.timestamp))
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+                setTextColor(mutedColor)
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply {
+                    marginStart = dp(ctx, 8)
+                }
+            }
+            headerRow.addView(headerTime)
+            inner.addView(headerRow)
+
+            // 2. Collapsible Thinking & Activity Stream (Inline Stream default vs Compact Bar)
+            val isInlineStyle = com.tom.rv2ide.artificial.preferences.AIAgentPreferences.isInlineActivityStyle(ctx)
+            boundMessageId = item.id
+            boundIsInlineStyle = isInlineStyle
+            streamingTextView = null
+            streamingTelemetryView = null
+            lastTelemetryUiUpdateMs = 0L
+            thinkingPlaceholderView = null
+            lastRenderedStreamText = null
+            activityBarContainer = null
+            activityBarIndicator = null
+            activityBarStatusView = null
+            activityBarChevronView = null
+            activityBarDivider = null
+            activityStepsContainer = null
+            inlineBodyContainer = null
+            inlineGuideLineView = null
+            inlineThinkingTextView = null
+            lastRenderedInlineThinking = null
+            currentBoundEvents = emptyList()
+            currentBoundThoughtText = null
+            currentBoundTheme = tlTheme
+            stepsPopulatedFingerprint = 0
+            lastRenderedEventCount = -1
+            lastRenderedEventFingerprint = 0
+            lastRenderedStatusText = null
+            thinkingContentViewsById.clear()
+
+            val contentBody = item.content.trim()
+            val (thoughtText, cleanBody) = extractThoughtContent(contentBody)
+
+            val rawEvents = getEffectiveEvents(item)
+            val events = mergeEffectiveEventsWithInlineThought(item, rawEvents, thoughtText)
+            val combinedThought = resolveCombinedThoughtText(thoughtText, events)
+            var chronologicalActivityView: View? = null
+            val isTimelineHidden = com.tom.rv2ide.artificial.preferences.AIAgentPreferences.isTimelineHidden(ctx)
+            val hasActivityContent = events.isNotEmpty() || !combinedThought.isNullOrBlank()
+
+            if (!isTimelineHidden && (hasActivityContent || item.isStreaming)) {
+                currentBoundEvents = events
+                currentBoundThoughtText = combinedThought
+                val fingerprint = computeEventsFingerprint(events)
+                lastRenderedEventCount = events.size
+                lastRenderedEventFingerprint = fingerprint
+
+                if (isInlineStyle) {
+                    // Inline Stream mode (3-level cardless tree with 2dp #2A3242 left guide rail)
+                    val inlineRoot = LinearLayout(ctx).apply {
+                        orientation = LinearLayout.VERTICAL
+                        visibility = if (hasActivityContent) View.VISIBLE else View.GONE
+                        layoutParams = LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.WRAP_CONTENT
+                        ).apply {
+                            topMargin = dp(ctx, 6)
+                            bottomMargin = if (cleanBody.isNotBlank()) dp(ctx, 4) else dp(ctx, 2)
+                        }
+                    }
+
+                    val headerClickRow = LinearLayout(ctx).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        gravity = Gravity.CENTER_VERTICAL
+                        minimumHeight = dp(ctx, 34)
+                        isClickable = true
+                        isFocusable = true
+                        setBackgroundResource(R.drawable.bg_ai_icon_flat_6dp)
+                        setPadding(0, dp(ctx, 4), dp(ctx, 4), dp(ctx, 4))
+                    }
+
+                    val indicatorView = View(ctx).apply {
+                        val dotSize = dp(ctx, 6)
+                        layoutParams = LinearLayout.LayoutParams(dotSize, dotSize).apply {
+                            marginEnd = dp(ctx, 7)
+                        }
+                        background = GradientDrawable().apply {
+                            shape = GradientDrawable.OVAL
+                            setColor(resolveActivityIndicatorColor(item, events, tlTheme))
+                        }
+                    }
+                    activityBarIndicator = indicatorView
+                    headerClickRow.addView(indicatorView)
+
+                    val summaryStr = if (hasActivityContent) formatMasterTurnSummary(item, events, combinedThought) else ""
+                    lastRenderedStatusText = summaryStr
+                    val barStatusTv = TextView(ctx).apply {
+                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+                        setTextColor(tlTheme.secondaryText)
+                        maxLines = 1
+                        ellipsize = android.text.TextUtils.TruncateAt.END
+                        text = summaryStr
+                        layoutParams = LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.WRAP_CONTENT,
+                            ViewGroup.LayoutParams.WRAP_CONTENT
+                        ).apply {
+                            marginEnd = dp(ctx, 5)
+                        }
+                    }
+                    activityBarStatusView = barStatusTv
+                    headerClickRow.addView(barStatusTv)
+
+                    val barChevron = TextView(ctx).apply {
+                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+                        setTextColor(Color.parseColor("#8B949E"))
+                        setPadding(dp(ctx, 2), 0, dp(ctx, 6), 0)
+                    }
+                    activityBarChevronView = barChevron
+                    headerClickRow.addView(barChevron)
+
+                    headerClickRow.addView(View(ctx).apply {
+                        layoutParams = LinearLayout.LayoutParams(0, 0, 1f)
+                    })
+
+                    val checklistSteps = extractChecklistSteps(item, events)
+                    val stepCounterInfo = formatStepCounterText(checklistSteps)
+                    val stepCounterTv = TextView(ctx).apply {
+                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+                        maxLines = 1
+                        if (stepCounterInfo != null) {
+                            text = stepCounterInfo.first
+                            setTextColor(stepCounterInfo.second)
+                            visibility = View.VISIBLE
+                        } else {
+                            visibility = View.GONE
+                        }
+                    }
+                    activityStepCounterView = stepCounterTv
+                    headerClickRow.addView(stepCounterTv)
+                    inlineRoot.addView(headerClickRow)
+
+                    // Subtle 2dp vertical left guide rail (#2A3242) indented 6dp, with 12dp left padding
+                    val bodyRow = LinearLayout(ctx).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        layoutParams = LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.WRAP_CONTENT
+                        ).apply {
+                            topMargin = dp(ctx, 2)
+                            bottomMargin = dp(ctx, 4)
+                        }
+                    }
+
+                    val guideLine = View(ctx).apply {
+                        layoutParams = LinearLayout.LayoutParams(
+                            dp(ctx, 2),
+                            ViewGroup.LayoutParams.MATCH_PARENT
+                        ).apply {
+                            marginStart = dp(ctx, 6)
+                            marginEnd = dp(ctx, 12)
+                            topMargin = dp(ctx, 2)
+                            bottomMargin = dp(ctx, 2)
+                        }
+                        setBackgroundColor(if (item.isStreaming) tlTheme.accentColor else Color.parseColor("#2A3242"))
+                    }
+                    inlineGuideLineView = guideLine
+                    bodyRow.addView(guideLine)
+
+                    val bodyCol = LinearLayout(ctx).apply {
+                        orientation = LinearLayout.VERTICAL
+                        layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                    }
+
+                    val thoughtTv = TextView(ctx).apply {
+                        visibility = View.GONE
+                    }
+                    inlineThinkingTextView = thoughtTv
+                    bodyCol.addView(thoughtTv)
+
+                    val checklistCard = LinearLayout(ctx).apply {
+                        orientation = LinearLayout.VERTICAL
+                        background = GradientDrawable().apply {
+                            shape = GradientDrawable.RECTANGLE
+                            cornerRadius = dp(ctx, 8).toFloat()
+                            setColor(Color.parseColor("#16191F"))
+                            setStroke(dp(ctx, 1), Color.parseColor("#282E3A"))
+                        }
+                        setPadding(dp(ctx, 10), dp(ctx, 8), dp(ctx, 10), dp(ctx, 8))
+                        layoutParams = LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.WRAP_CONTENT
+                        ).apply {
+                            bottomMargin = dp(ctx, 6)
+                        }
+                        visibility = View.GONE
+                    }
+                    checklistCardView = checklistCard
+                    populateChecklistCard(ctx, checklistCard, checklistSteps)
+                    bodyCol.addView(checklistCard)
+
+                    val stepsContainer = LinearLayout(ctx).apply {
+                        orientation = LinearLayout.VERTICAL
+                        visibility = View.GONE
+                        layoutParams = LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.WRAP_CONTENT
+                        )
+                    }
+                    activityStepsContainer = stepsContainer
+                    bodyCol.addView(stepsContainer)
+
+                    bodyRow.addView(bodyCol)
+                    inlineBodyContainer = bodyRow
+                    inlineRoot.addView(bodyRow)
+
+                    val isExpanded = if (item.isStreaming) {
+                        !userCollapsedTimelineMessageIds.contains(item.id)
+                    } else {
+                        userExpandedTimelineMessageIds.contains(item.id)
+                    }
+                    bodyRow.visibility = if (isExpanded) View.VISIBLE else View.GONE
+                    barChevron.text = if (isExpanded) "⌄" else "›"
+
+                    if (isExpanded && hasActivityContent) {
+                        updateInlineStepRowsInPlace(ctx, stepsContainer, events, tlTheme, isMessageStreaming = item.isStreaming)
+                        stepsPopulatedFingerprint = fingerprint
+                    }
+
+                    headerClickRow.setOnClickListener {
+                        val willExpand = bodyRow.visibility != View.VISIBLE
+                        if (willExpand) {
+                            if (item.isStreaming) {
+                                userCollapsedTimelineMessageIds.remove(item.id)
+                            } else {
+                                userExpandedTimelineMessageIds.add(item.id)
+                            }
+                            val latestEvents = currentBoundEvents
+                            val latestFingerprint = computeEventsFingerprint(latestEvents)
+                            if (stepsPopulatedFingerprint != latestFingerprint || stepsContainer.childCount == 0) {
+                                updateInlineStepRowsInPlace(ctx, stepsContainer, latestEvents, tlTheme, isMessageStreaming = item.isStreaming)
+                                stepsPopulatedFingerprint = latestFingerprint
+                            }
+                            bodyRow.visibility = View.VISIBLE
+                            barChevron.text = "⌄"
+                        } else {
+                            if (item.isStreaming) {
+                                userCollapsedTimelineMessageIds.add(item.id)
+                            } else {
+                                userExpandedTimelineMessageIds.remove(item.id)
+                            }
+                            bodyRow.visibility = View.GONE
+                            barChevron.text = "›"
+                        }
+                    }
+
+                    activityBarContainer = inlineRoot
+                    if (hasActivityContent) {
+                        chronologicalActivityView = inlineRoot
+                    }
+                    inner.addView(inlineRoot)
+                } else {
+                    // Compact Bar mode (6dp rounded-square summary strip, expands to full Level 2 + Level 3 tree)
+                    val barShell = LinearLayout(ctx).apply {
+                        orientation = LinearLayout.VERTICAL
+                        visibility = if (hasActivityContent) View.VISIBLE else View.GONE
+                        background = GradientDrawable().apply {
+                            shape = GradientDrawable.RECTANGLE
+                            cornerRadius = dp(ctx, 6).toFloat()
+                            setColor(tlTheme.cardBg)
+                            setStroke(dp(ctx, 1), tlTheme.cardStroke)
+                        }
+                        layoutParams = LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.WRAP_CONTENT
+                        ).apply {
+                            topMargin = dp(ctx, 6)
+                            bottomMargin = if (cleanBody.isNotBlank()) dp(ctx, 4) else dp(ctx, 2)
+                        }
+                    }
+
+                    val headerClickRow = LinearLayout(ctx).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        gravity = Gravity.CENTER_VERTICAL
+                        minimumHeight = dp(ctx, 36)
+                        isClickable = true
+                        isFocusable = true
+                        setBackgroundResource(R.drawable.bg_ai_icon_flat_6dp)
+                        setPadding(dp(ctx, 10), dp(ctx, 6), dp(ctx, 10), dp(ctx, 6))
+                    }
+
+                    val indicatorView = View(ctx).apply {
+                        val dotSize = dp(ctx, 6)
+                        layoutParams = LinearLayout.LayoutParams(dotSize, dotSize).apply {
+                            marginEnd = dp(ctx, 8)
+                        }
+                        background = GradientDrawable().apply {
+                            shape = GradientDrawable.OVAL
+                            setColor(resolveActivityIndicatorColor(item, events, tlTheme))
+                        }
+                    }
+                    activityBarIndicator = indicatorView
+                    headerClickRow.addView(indicatorView)
+
+                    val summaryStr = if (hasActivityContent) formatMasterTurnSummary(item, events, combinedThought) else ""
+                    lastRenderedStatusText = summaryStr
+                    val barStatusTv = TextView(ctx).apply {
+                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+                        setTextColor(tlTheme.secondaryText)
+                        maxLines = 1
+                        ellipsize = android.text.TextUtils.TruncateAt.END
+                        text = summaryStr
+                        layoutParams = LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.WRAP_CONTENT,
+                            ViewGroup.LayoutParams.WRAP_CONTENT
+                        ).apply {
+                            marginEnd = dp(ctx, 5)
+                        }
+                    }
+                    activityBarStatusView = barStatusTv
+                    headerClickRow.addView(barStatusTv)
+
+                    val barChevron = TextView(ctx).apply {
+                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+                        setTextColor(Color.parseColor("#9AA3B2"))
+                        setPadding(dp(ctx, 2), 0, dp(ctx, 6), 0)
+                    }
+                    activityBarChevronView = barChevron
+                    headerClickRow.addView(barChevron)
+
+                    headerClickRow.addView(View(ctx).apply {
+                        layoutParams = LinearLayout.LayoutParams(0, 0, 1f)
+                    })
+
+                    val checklistSteps = extractChecklistSteps(item, events)
+                    val stepCounterInfo = formatStepCounterText(checklistSteps)
+                    val stepCounterTv = TextView(ctx).apply {
+                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+                        maxLines = 1
+                        if (stepCounterInfo != null) {
+                            text = stepCounterInfo.first
+                            setTextColor(stepCounterInfo.second)
+                            visibility = View.VISIBLE
+                        } else {
+                            visibility = View.GONE
+                        }
+                    }
+                    activityStepCounterView = stepCounterTv
+                    headerClickRow.addView(stepCounterTv)
+                    barShell.addView(headerClickRow)
+
+                    val barDivider = View(ctx).apply {
+                        layoutParams = LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            dp(ctx, 1)
+                        )
+                        setBackgroundColor(tlTheme.dividerColor)
+                    }
+                    activityBarDivider = barDivider
+                    barShell.addView(barDivider)
+
+                    val stepsContainer = LinearLayout(ctx).apply {
+                        orientation = LinearLayout.VERTICAL
+                        setPadding(dp(ctx, 10), dp(ctx, 6), dp(ctx, 10), dp(ctx, 6))
+                        layoutParams = LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.WRAP_CONTENT
+                        )
+                    }
+                    val checklistCard = LinearLayout(ctx).apply {
+                        orientation = LinearLayout.VERTICAL
+                        background = GradientDrawable().apply {
+                            shape = GradientDrawable.RECTANGLE
+                            cornerRadius = dp(ctx, 8).toFloat()
+                            setColor(Color.parseColor("#16191F"))
+                            setStroke(dp(ctx, 1), Color.parseColor("#282E3A"))
+                        }
+                        setPadding(dp(ctx, 10), dp(ctx, 8), dp(ctx, 10), dp(ctx, 8))
+                        layoutParams = LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.WRAP_CONTENT
+                        ).apply {
+                            setMargins(dp(ctx, 10), dp(ctx, 6), dp(ctx, 10), 0)
+                        }
+                        visibility = View.GONE
+                    }
+                    checklistCardView = checklistCard
+                    populateChecklistCard(ctx, checklistCard, checklistSteps)
+                    barShell.addView(checklistCard)
+                    activityStepsContainer = stepsContainer
+                    barShell.addView(stepsContainer)
+
+                    // Collapsed by default during and after execution; only inflate rows when user expands
+                    val isExpanded = userExpandedTimelineMessageIds.contains(item.id)
+                    checklistCard.visibility = if (isExpanded && checklistSteps.size >= 2) View.VISIBLE else View.GONE
+                    stepsContainer.visibility = if (isExpanded) View.VISIBLE else View.GONE
+                    barDivider.visibility = if (isExpanded) View.VISIBLE else View.GONE
+                    barChevron.text = if (isExpanded) "⌄" else "›"
+
+                    if (isExpanded && hasActivityContent) {
+                        updateInlineStepRowsInPlace(ctx, stepsContainer, events, tlTheme, isMessageStreaming = item.isStreaming)
+                        stepsPopulatedFingerprint = fingerprint
+                    }
+
+                    headerClickRow.setOnClickListener {
+                        val willExpand = stepsContainer.visibility != View.VISIBLE
+                        if (willExpand) {
+                            userExpandedTimelineMessageIds.add(item.id)
+                            val latestEvents = currentBoundEvents
+                            val latestFingerprint = computeEventsFingerprint(latestEvents)
+                            if (stepsPopulatedFingerprint != latestFingerprint || stepsContainer.childCount == 0) {
+                                updateInlineStepRowsInPlace(ctx, stepsContainer, latestEvents, tlTheme, isMessageStreaming = item.isStreaming)
+                                stepsPopulatedFingerprint = latestFingerprint
+                            }
+                            if (checklistCard.childCount > 0) checklistCard.visibility = View.VISIBLE
+                            stepsContainer.visibility = View.VISIBLE
+                            barDivider.visibility = View.VISIBLE
+                            barChevron.text = "⌄"
+                        } else {
+                            userExpandedTimelineMessageIds.remove(item.id)
+                            checklistCard.visibility = View.GONE
+                            stepsContainer.visibility = View.GONE
+                            barDivider.visibility = View.GONE
+                            barChevron.text = "›"
+                        }
+                    }
+
+                    activityBarContainer = barShell
+                    if (hasActivityContent) {
+                        chronologicalActivityView = barShell
+                    }
+                    inner.addView(barShell)
+                }
+            }
+
+            var streamTvRef: TextView? = null
+            if (item.isStreaming) {
+                val streamTv = TextView(ctx).apply {
+                    setText(cleanBody, TextView.BufferType.EDITABLE)
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f)
+                    setTextColor(onSurfaceColor)
+                    setLineSpacing(0f, 1.32f)
+                    setTextIsSelectable(false)
+                    visibility = if (cleanBody.isNotEmpty()) View.VISIBLE else View.GONE
+                    layoutParams = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT
+                    ).apply {
+                        topMargin = dp(ctx, 6)
+                    }
+                }
+                inner.addView(streamTv)
+                streamTvRef = streamTv
+                lastRenderedStreamText = cleanBody
+
+                val thinkingTv = TextView(ctx).apply {
+                    text = "Thinking…"
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+                    setTextColor(mutedColor)
+                    setTypeface(typeface, Typeface.ITALIC)
+                    visibility = if (cleanBody.isEmpty() && events.isEmpty() && item.activeToolStatus.isNullOrBlank() && combinedThought.isNullOrBlank()) {
+                        View.VISIBLE
+                    } else {
+                        View.GONE
+                    }
+                    layoutParams = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT
+                    ).apply {
+                        topMargin = dp(ctx, 6)
+                    }
+                }
+                inner.addView(thinkingTv)
+                thinkingPlaceholderView = thinkingTv
+
+                val telemTv = TextView(ctx).apply {
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+                    typeface = Typeface.MONOSPACE
+                    setTextColor(Color.parseColor("#6B7280"))
+                    layoutParams = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT
+                    ).apply {
+                        topMargin = dp(ctx, 4)
+                    }
+                    if (item.outputTokens > 0 && item.tokensPerSecond > 0.0) {
+                        text = String.format(Locale.US, "⚡ %.1f tok/s · %d tok", item.tokensPerSecond, item.outputTokens)
+                        visibility = View.VISIBLE
+                    } else {
+                        visibility = View.GONE
+                    }
+                }
+                inner.addView(telemTv)
+                streamingTelemetryView = telemTv
+                lastTelemetryUiUpdateMs = System.currentTimeMillis()
+            } else if (item.isError && item.completionReport == null) {
+                inner.addView(createSubtleErrorBanner(ctx, cleanBody, tlTheme, onSurfaceColor))
+            } else if (cleanBody.isNotEmpty()) {
+                val blocks = getCachedMarkdownBlocks(cleanBody)
+                for (block in blocks) {
+                    when (block) {
+                        is MarkdownBlock.TextBlock -> {
+                            val textContent = block.text
+                            val isEditDirective = textContent.contains("/edit", ignoreCase = true) &&
+                                (textContent.contains("reply with", ignoreCase = true) ||
+                                 textContent.contains("To apply", ignoreCase = true) ||
+                                 textContent.contains("apply these", ignoreCase = true))
+
+                            if (isEditDirective) {
+                                val highlightCard = MaterialCardView(ctx).apply {
+                                    layoutParams = LinearLayout.LayoutParams(
+                                        ViewGroup.LayoutParams.MATCH_PARENT,
+                                        ViewGroup.LayoutParams.WRAP_CONTENT
+                                    ).apply {
+                                        topMargin = dp(ctx, 8)
+                                        bottomMargin = dp(ctx, 4)
+                                    }
+                                    radius = dp(ctx, 8).toFloat()
+                                    cardElevation = 0f
+                                    setCardBackgroundColor(Color.parseColor("#1A2238"))
+                                    strokeColor = Color.parseColor("#3A4D8F")
+                                    strokeWidth = dp(ctx, 1)
+                                }
+
+                                val tv = TextView(ctx).apply {
+                                    text = getCachedRenderedSpannable(ctx, textContent, item.id)
+                                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+                                    setTextColor(onSurfaceColor)
+                                    applySelectableText(this, handleLinks = true)
+                                    setPadding(dp(ctx, 12), dp(ctx, 10), dp(ctx, 12), dp(ctx, 10))
+                                    setTypeface(typeface, Typeface.BOLD)
+                                    setLineSpacing(0f, 1.28f)
+                                }
+
+                                highlightCard.addView(tv)
+                                inner.addView(highlightCard)
+                            } else {
+                                if (textContent.isBlank()) continue
+                                val tv = TextView(ctx).apply {
+                                    text = getCachedRenderedSpannable(ctx, textContent, item.id)
+                                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f)
+                                    setTextColor(onSurfaceColor)
+                                    applySelectableText(this, handleLinks = true)
+                                    setLineSpacing(0f, 1.32f)
+                                    layoutParams = LinearLayout.LayoutParams(
+                                        ViewGroup.LayoutParams.MATCH_PARENT,
+                                        ViewGroup.LayoutParams.WRAP_CONTENT
+                                    ).apply {
+                                        topMargin = dp(ctx, 6)
+                                    }
+                                }
+                                inner.addView(tv)
+                            }
+                        }
+
+                        is MarkdownBlock.CodeBlock -> {
+                            inner.addView(createCodeBlockView(ctx, block, tlTheme))
+                        }
+                        is MarkdownBlock.TableBlock -> {
+                            inner.addView(createTableBlockView(ctx, block, tlTheme))
+                        }
+                        is MarkdownBlock.HorizontalRuleBlock -> {
+                            inner.addView(createHorizontalRuleView(ctx, tlTheme))
+                        }
+                    }
+                }
+            }
+
+            // 5. Sleek 8dp Inline Status Bar (Build passed / Build failed / Reverted)
+            item.completionReport?.let { report ->
+                val isBuildCompleteOrFailed = report.verificationLevel == VerificationLevel.BUILT_AND_VERIFIED ||
+                        report.verificationLevel == VerificationLevel.FAILED_WITH_ERRORS ||
+                        report.isRolledBack ||
+                        report.validationChecksRun.any {
+                            it.contains("build", ignoreCase = true) ||
+                            it.contains("gradle", ignoreCase = true) ||
+                            it.contains("compile", ignoreCase = true) ||
+                            it.contains("aapt", ignoreCase = true)
+                        }
+                if (isBuildCompleteOrFailed) {
+                    inner.addView(createCompletionReportCard(ctx, report, item))
+                }
+            }
+
+            // 6. Verified Web Citations
+            if (item.citations.isNotEmpty()) {
+                inner.addView(createCitationsCard(ctx, item.citations))
+            }
+
+            // 7. Collapsible "Edited Files" Diff Summary Strip (Cursor Style) + Quiet Assistant Footer
+            this.streamingTextView = streamTvRef
+            root.addView(inner)
+            if (!item.isStreaming) {
+                val compReport = item.completionReport
+                val editedModItems = buildResolvedEditedFiles(item, events)
+                if (editedModItems.isNotEmpty()) {
+                    val canRollback = compReport != null &&
+                        compReport.rollbackSessionId != null &&
+                        !compReport.isRolledBack
+                    root.addView(
+                        createCollapsibleEditedFilesStrip(
+                            ctx = ctx,
+                            messageId = item.id,
+                            editedFiles = editedModItems,
+                            isRolledBack = compReport?.isRolledBack == true,
+                            onReview = if (compReport?.rollbackSessionId != null) {
+                                {
+                                    onReviewSessionChanges?.invoke(
+                                        item.id,
+                                        compReport.rollbackSessionId!!,
+                                        editedModItems.map { it.filePath }
+                                    )
+                                }
+                            } else null,
+                            onRevert = if (canRollback && compReport != null) {
+                                {
+                                    onRollbackSession?.invoke(
+                                        item.id,
+                                        compReport.rollbackSessionId!!,
+                                        editedModItems.map { it.filePath }
+                                    )
+                                }
+                            } else null
+                        )
+                    )
+                }
+
+                val footerRow = LinearLayout(ctx).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.START or Gravity.CENTER_VERTICAL
+                    layoutParams = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT
+                    ).apply {
+                        topMargin = dp(ctx, 6)
+                        bottomMargin = dp(ctx, 2)
+                    }
+                }
+                if (item.content.isNotBlank()) {
+                    footerRow.addView(
+                        createQuietIconButton(ctx, R.drawable.ic_copy, "Copy response") {
+                            copyToClipboard(ctx, "AI Response", item.content)
+                        }
+                    )
+                }
+                val retryLabel = if (item.isError || item.isCancelled) "Retry" else "Regenerate"
+                footerRow.addView(
+                    createQuietIconButton(ctx, R.drawable.ic_update, retryLabel) {
+                        onRetryMessage(item)
+                    }
+                )
+                val finalTelemetryLabel = formatCompletedTurnTelemetry(item)
+                if (finalTelemetryLabel != null) {
+                    footerRow.addView(
+                        TextView(ctx).apply {
+                            text = finalTelemetryLabel
+                            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+                            typeface = Typeface.MONOSPACE
+                            setTextColor(Color.parseColor("#6B7280"))
+                            maxLines = 1
+                            ellipsize = android.text.TextUtils.TruncateAt.END
+                            gravity = Gravity.END or Gravity.CENTER_VERTICAL
+                            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                                marginStart = dp(ctx, 8)
+                            }
+                        }
+                    )
+                }
+                root.addView(footerRow)
+            }
+        }
+
+        private fun formatCompletedTurnTelemetry(item: ChatMessageItem): String? {
+            if (item.outputTokens <= 0 && item.tokensPerSecond <= 0.0) return null
+            val ttftSec = if (item.requestStartMs > 0L && item.firstTokenMs > item.requestStartMs) {
+                (item.firstTokenMs - item.requestStartMs) / 1000.0
+            } else 0.0
+            return buildString {
+                if (item.tokensPerSecond > 0.0) {
+                    append(String.format(Locale.US, "%.1f tok/s", item.tokensPerSecond))
+                }
+                if (ttftSec > 0.05) {
+                    if (isNotEmpty()) append(" · ")
+                    append(String.format(Locale.US, "TTFT %.1fs", ttftSec))
+                }
+                if (item.outputTokens > 0) {
+                    if (isNotEmpty()) append(" · ")
+                    append("${item.outputTokens} tok")
+                }
+            }.takeIf { it.isNotBlank() }
+        }
+
+
+
+
+
+
+
+        private fun formatProviderDisplayName(providerId: String?, providerName: String?): String {
+            if (!providerName.isNullOrBlank() && !providerName.equals("null", ignoreCase = true)) {
+                return providerName
+            }
+            return when (providerId?.lowercase()?.trim()) {
+                "antigravity", "agy", "google-antigravity" -> "Google Antigravity"
+                "openai", "chatgpt" -> "ChatGPT"
+                "claude", "anthropic" -> "Claude"
+                "grok", "xai" -> "xAI Grok"
+                "kimi", "moonshot" -> "Moonshot Kimi"
+                "gemini", "google" -> "Google Gemini"
+                "deepseek" -> "DeepSeek"
+                "localllm" -> "Local LLM"
+                else -> providerId?.replaceFirstChar { if (it.isLowerCase()) it.titlecase(java.util.Locale.ROOT) else it.toString() } ?: "AI Assistant"
+            }
+        }
+
+        private fun formatModelDisplayName(providerId: String?, modelId: String?): String {
+            if (modelId.isNullOrBlank()) return "Default Model"
+            val clean = modelId.trim()
+            return when {
+                clean.contains("gemini-3.8-flash-tiered", ignoreCase = true) -> "Gemini 3.8 Flash"
+                clean.contains("gemini-3.8-flash-high", ignoreCase = true) -> "Gemini 3.8 Flash (High)"
+                clean.contains("gemini-3.8-flash-medium", ignoreCase = true) -> "Gemini 3.8 Flash (Medium)"
+                clean.contains("gemini-3.8-flash-low", ignoreCase = true) -> "Gemini 3.8 Flash (Low)"
+                clean.contains("claude-sonnet-4-6", ignoreCase = true) -> "Claude Sonnet 4.6"
+                clean.contains("claude-opus-4-6", ignoreCase = true) -> "Claude Opus 4.6"
+                clean.contains("gpt-oss-120b", ignoreCase = true) -> "GPT-OSS 120B"
+                clean.contains("gemini-2.5-pro", ignoreCase = true) -> "Gemini 2.5 Pro"
+                clean.contains("gemini-2.5-flash", ignoreCase = true) -> "Gemini 2.5 Flash"
+                else -> clean
+            }
+        }
+
+        private fun createHorizontalRuleView(ctx: Context, tlTheme: TimelineTheme): View {
+            return View(ctx).apply {
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    dp(ctx, 1)
+                ).apply {
+                    topMargin = dp(ctx, 10)
+                    bottomMargin = dp(ctx, 10)
+                }
+                setBackgroundColor(tlTheme.dividerColor)
+                alpha = 0.6f
+            }
+        }
+
+        private fun createTableBlockView(ctx: Context, block: MarkdownBlock.TableBlock, tlTheme: TimelineTheme): View {
+            val hScroll = HorizontalScrollView(ctx).apply {
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply {
+                    topMargin = dp(ctx, 8)
+                    bottomMargin = dp(ctx, 8)
+                }
+            }
+
+            val table = TableLayout(ctx).apply {
+                layoutParams = ViewGroup.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                )
+                background = GradientDrawable().apply {
+                    shape = GradientDrawable.RECTANGLE
+                    cornerRadius = dp(ctx, 8).toFloat()
+                    setStroke(dp(ctx, 1), Color.parseColor("#252B37"))
+                    setColor(Color.parseColor("#13161C"))
+                }
+                setPadding(dp(ctx, 1), dp(ctx, 1), dp(ctx, 1), dp(ctx, 1))
+            }
+
+            if (block.headers.isNotEmpty()) {
+                val headerRow = TableRow(ctx).apply {
+                    background = GradientDrawable().apply {
+                        shape = GradientDrawable.RECTANGLE
+                        setColor(Color.parseColor("#1A1E26"))
+                    }
+                }
+                for (header in block.headers) {
+                    val tv = TextView(ctx).apply {
+                        text = getCachedRenderedSpannable(ctx, header)
+                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+                        setTextColor(tlTheme.primaryText)
+                        setTypeface(typeface, Typeface.BOLD)
+                        setPadding(dp(ctx, 10), dp(ctx, 8), dp(ctx, 10), dp(ctx, 8))
+                    }
+                    headerRow.addView(tv)
+                }
+                table.addView(headerRow)
+            }
+
+            for ((rowIndex, rowData) in block.rows.withIndex()) {
+                val dataRow = TableRow(ctx).apply {
+                    if (rowIndex % 2 == 1) {
+                        setBackgroundColor(androidx.core.graphics.ColorUtils.setAlphaComponent(tlTheme.subCardBg, 110))
+                    }
+                }
+                for (cell in rowData) {
+                    val tv = TextView(ctx).apply {
+                        text = getCachedRenderedSpannable(ctx, cell)
+                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+                        setTextColor(tlTheme.primaryText)
+                        setPadding(dp(ctx, 10), dp(ctx, 7), dp(ctx, 10), dp(ctx, 7))
+                        applySelectableText(this, handleLinks = true)
+                    }
+                    dataRow.addView(tv)
+                }
+                table.addView(dataRow)
+            }
+
+            hScroll.addView(table)
+            return hScroll
+        }
+
+        private fun getEffectiveEvents(item: ChatMessageItem): List<AgentActivityEvent> {
+            if (item.activityTimeline.isNotEmpty()) {
+                return item.activityTimeline
+            }
+            val legacyEvents = mutableListOf<AgentActivityEvent>()
+            val (thoughtText, _) = extractThoughtContent(item.content)
+            if (!thoughtText.isNullOrBlank()) {
+                legacyEvents.add(
+                    AgentActivityEvent(
+                        id = "thought_${item.id}",
+                        eventType = ActivityEventType.THINKING,
+                        title = "Thought",
+                        status = if (item.isStreaming) ActivityEventStatus.RUNNING else ActivityEventStatus.COMPLETED,
+                        content = thoughtText,
+                        timestamp = item.timestamp
+                    )
+                )
+            }
+            item.toolStatusHistory
+                .filter { it.isNotBlank() && it != "Analyzing your request..." }
+                .forEachIndexed { idx, status ->
+                    val type = when {
+                        status.contains("read", true) || status.contains("file", true) -> ActivityEventType.FILE_READ
+                        status.contains("edit", true) || status.contains("write", true) || status.contains("patch", true) -> ActivityEventType.FILE_WRITE
+                        status.contains("command", true) || status.contains("exec", true) || status.contains("terminal", true) -> ActivityEventType.TERMINAL_COMMAND
+                        status.contains("search", true) || status.contains("grep", true) || status.contains("find", true) -> ActivityEventType.SEARCH
+                        status.contains("build", true) || status.contains("test", true) || status.contains("verify", true) -> ActivityEventType.VERIFICATION
+                        else -> ActivityEventType.TASK_PROGRESS
+                    }
+                    legacyEvents.add(
+                        AgentActivityEvent(
+                            id = "legacy_${item.id}_$idx",
+                            eventType = type,
+                            title = status,
+                            status = ActivityEventStatus.COMPLETED,
+                            timestamp = item.timestamp + (idx + 1) * 100
+                        )
+                    )
+                }
+            return legacyEvents
+        }
+
+        private fun populateFlatStepList(
+            ctx: Context,
+            container: LinearLayout,
+            events: List<AgentActivityEvent>,
+            tlTheme: TimelineTheme
+        ) {
+            container.removeAllViews()
+            if (events.isEmpty()) return
+
+            val mutedColor = Color.parseColor("#6B7280")
+            val targetTextColor = Color.parseColor("#CBD5E1")
+
+            for (ev in events) {
+                val row = LinearLayout(ctx).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    setPadding(dp(ctx, 2), dp(ctx, 3), dp(ctx, 2), dp(ctx, 3))
+                    if (!ev.filePath.isNullOrBlank()) {
+                        isClickable = true
+                        isFocusable = true
+                        setBackgroundResource(R.drawable.bg_ai_icon_flat_6dp)
+                        setOnClickListener { onOpenFile(ev.filePath) }
+                    }
+                }
+
+                val iconGlyph = when {
+                    ev.status == ActivityEventStatus.RUNNING -> "◦"
+                    ev.status == ActivityEventStatus.FAILED -> "✕"
+                    ev.eventType == ActivityEventType.FILE_READ -> "↗"
+                    ev.eventType == ActivityEventType.FILE_WRITE -> "✎"
+                    ev.eventType == ActivityEventType.TERMINAL_COMMAND -> ">"
+                    ev.eventType == ActivityEventType.SEARCH -> "?"
+                    ev.eventType == ActivityEventType.VERIFICATION -> "✓"
+                    ev.eventType == ActivityEventType.THINKING -> "~"
+                    else -> "•"
+                }
+                val iconColor = when {
+                    ev.status == ActivityEventStatus.RUNNING -> tlTheme.runningColor
+                    ev.status == ActivityEventStatus.FAILED -> tlTheme.errorColor
+                    ev.eventType == ActivityEventType.VERIFICATION -> tlTheme.successColor
+                    else -> tlTheme.secondaryText
+                }
+
+                val iconTv = TextView(ctx).apply {
+                    text = iconGlyph
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+                    typeface = Typeface.MONOSPACE
+                    setTextColor(iconColor)
+                    gravity = Gravity.CENTER_HORIZONTAL
+                    layoutParams = LinearLayout.LayoutParams(dp(ctx, 14), ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                        marginEnd = dp(ctx, 5)
+                    }
+                }
+                row.addView(iconTv)
+
+                val (verb, target, rightStatus) = splitStepVerbAndTarget(ev)
+
+                val verbTv = TextView(ctx).apply {
+                    text = verb
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                    setTextColor(tlTheme.secondaryText)
+                    maxLines = 1
+                    layoutParams = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT
+                    ).apply {
+                        marginEnd = dp(ctx, 6)
+                    }
+                }
+                row.addView(verbTv)
+
+                val targetTv = TextView(ctx).apply {
+                    text = target
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                    typeface = Typeface.MONOSPACE
+                    setTextColor(targetTextColor)
+                    maxLines = 1
+                    ellipsize = android.text.TextUtils.TruncateAt.MIDDLE
+                    layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                        marginEnd = dp(ctx, 6)
+                    }
+                }
+                row.addView(targetTv)
+
+                val statusTv = TextView(ctx).apply {
+                    text = rightStatus
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+                    typeface = Typeface.MONOSPACE
+                    setTextColor(
+                        when {
+                            ev.status == ActivityEventStatus.RUNNING -> tlTheme.runningColor
+                            ev.status == ActivityEventStatus.FAILED -> tlTheme.errorColor
+                            rightStatus == "✓" -> tlTheme.successColor
+                            else -> mutedColor
+                        }
+                    )
+                    maxLines = 1
+                }
+                row.addView(statusTv)
+
+                container.addView(row)
+            }
+        }
+
+        private fun createCodeBlockView(
+            ctx: Context,
+            block: MarkdownBlock.CodeBlock,
+            tlTheme: TimelineTheme
+        ): View {
+            val codeBg = Color.parseColor("#13161C")
+            val codeHeaderBg = Color.parseColor("#1A1E26")
+            val codeBorder = Color.parseColor("#252B37")
+            val radiusPx = dp(ctx, 8).toFloat()
+
+            val container = LinearLayout(ctx).apply {
+                orientation = LinearLayout.VERTICAL
+                background = GradientDrawable().apply {
+                    shape = GradientDrawable.RECTANGLE
+                    cornerRadius = radiusPx
+                    setColor(codeBg)
+                    setStroke(dp(ctx, 1), codeBorder)
+                }
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply {
+                    topMargin = dp(ctx, 8)
+                    bottomMargin = dp(ctx, 6)
+                }
+            }
+
+            val header = LinearLayout(ctx).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                minimumHeight = dp(ctx, 32)
+                setPadding(dp(ctx, 12), dp(ctx, 4), dp(ctx, 8), dp(ctx, 4))
+                background = GradientDrawable().apply {
+                    shape = GradientDrawable.RECTANGLE
+                    cornerRadii = floatArrayOf(
+                        radiusPx, radiusPx,
+                        radiusPx, radiusPx,
+                        0f, 0f, 0f, 0f
+                    )
+                    setColor(codeHeaderBg)
+                }
+            }
+
+            val langLabel = TextView(ctx).apply {
+                text = block.language.ifBlank { "code" }
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+                setTextColor(Color.parseColor("#9AA3B2"))
+                typeface = Typeface.MONOSPACE
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            }
+            header.addView(langLabel)
+
+            val copyActionRow = LinearLayout(ctx).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                minimumHeight = dp(ctx, 24)
+                setPadding(dp(ctx, 8), dp(ctx, 2), dp(ctx, 8), dp(ctx, 2))
+                background = GradientDrawable().apply {
+                    shape = GradientDrawable.RECTANGLE
+                    cornerRadius = dp(ctx, 6).toFloat()
+                    setColor(Color.parseColor("#1D212A"))
+                    setStroke(dp(ctx, 1), Color.parseColor("#282E3A"))
+                }
+                isClickable = true
+                isFocusable = true
+                contentDescription = "Copy code"
+                setOnClickListener {
+                    copyToClipboard(ctx, "Code snippet", block.code)
+                }
+            }
+            val copyIcon = ImageView(ctx).apply {
+                setImageResource(R.drawable.ic_copy)
+                imageTintList = android.content.res.ColorStateList.valueOf(Color.parseColor("#9AA3B2"))
+                layoutParams = LinearLayout.LayoutParams(dp(ctx, 12), dp(ctx, 12)).apply {
+                    marginEnd = dp(ctx, 4)
+                }
+            }
+            val copyLabel = TextView(ctx).apply {
+                text = "Copy"
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+                setTextColor(Color.parseColor("#E2E8F0"))
+            }
+            copyActionRow.addView(copyIcon)
+            copyActionRow.addView(copyLabel)
+            header.addView(copyActionRow)
+
+            container.addView(header)
+
+            val headerDivider = View(ctx).apply {
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(ctx, 1))
+                setBackgroundColor(codeBorder)
+            }
+            container.addView(headerDivider)
+
+            val hScroll = HorizontalScrollView(ctx).apply {
+                isHorizontalScrollBarEnabled = true
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                )
+            }
+
+            val codeTv = TextView(ctx).apply {
+                text = block.code
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+                setTextColor(Color.parseColor("#EEF1F6"))
+                typeface = Typeface.MONOSPACE
+                setTextIsSelectable(true)
+                setPadding(dp(ctx, 12), dp(ctx, 10), dp(ctx, 12), dp(ctx, 10))
+                setLineSpacing(0f, 1.32f)
+            }
+
+            hScroll.addView(codeTv)
+            container.addView(hScroll)
+
+            return container
+        }
+
+
+
+
+
+
+
+        private fun createModifiedFilesCard(
+            ctx: Context,
+            files: List<ChatFileModification>
+        ): View {
+            val box = LinearLayout(ctx).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(dp(ctx, 12), dp(ctx, 10), dp(ctx, 12), dp(ctx, 10))
+                background = GradientDrawable().apply {
+                    shape = GradientDrawable.RECTANGLE
+                    cornerRadius = dp(ctx, 8).toFloat()
+                    setColor(Color.parseColor("#16191F"))
+                    setStroke(dp(ctx, 1), Color.parseColor("#282E3A"))
+                }
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply {
+                    topMargin = dp(ctx, 8)
+                }
+            }
+
+            val title = TextView(ctx).apply {
+                text = "${files.size} file${if (files.size == 1) "" else "s"} changed"
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                setTextColor(Color.parseColor("#9AA3B2"))
+                setTypeface(typeface, Typeface.BOLD)
+            }
+            box.addView(title)
+
+            for (mod in files) {
+                val fileBtn = TextView(ctx).apply {
+                    val prefix = if (mod.success) (if (mod.isNewFile) "+" else "~") else "✕"
+                    text = "$prefix  ${mod.fileName}"
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                    setTextColor(if (mod.success) Color.parseColor("#CBD5E1") else Color.parseColor("#F85149"))
+                    typeface = Typeface.MONOSPACE
+                    gravity = Gravity.CENTER_VERTICAL
+                    minHeight = dp(ctx, 32)
+                    setPadding(dp(ctx, 10), dp(ctx, 6), dp(ctx, 10), dp(ctx, 6))
+                    background = GradientDrawable().apply {
+                        shape = GradientDrawable.RECTANGLE
+                        cornerRadius = dp(ctx, 6).toFloat()
+                        setColor(Color.parseColor("#1D212A"))
+                        setStroke(dp(ctx, 1), Color.parseColor("#282E3A"))
+                    }
+                    layoutParams = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT
+                    ).apply {
+                        topMargin = dp(ctx, 5)
+                    }
+                    setOnClickListener {
+                        onOpenFile(mod.filePath)
+                    }
+                }
+                box.addView(fileBtn)
+            }
+            return box
+        }
+
+        private fun createSubtleErrorBanner(
+            ctx: Context,
+            errorBody: String,
+            tlTheme: TimelineTheme,
+            onSurfaceColor: Int
+        ): View {
+            val errorAccent = Color.parseColor("#F85149")
+            val tintBg = Color.parseColor("#261316")
+            val softStroke = Color.parseColor("#522328")
+
+            val box = LinearLayout(ctx).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(dp(ctx, 12), dp(ctx, 10), dp(ctx, 12), dp(ctx, 10))
+                background = GradientDrawable().apply {
+                    shape = GradientDrawable.RECTANGLE
+                    cornerRadius = dp(ctx, 8).toFloat()
+                    setColor(tintBg)
+                    setStroke(dp(ctx, 1), softStroke)
+                }
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply {
+                    topMargin = dp(ctx, 6)
+                }
+            }
+
+            val topRow = LinearLayout(ctx).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            val iconView = ImageView(ctx).apply {
+                setImageResource(R.drawable.ic_clear)
+                imageTintList = android.content.res.ColorStateList.valueOf(errorAccent)
+                layoutParams = LinearLayout.LayoutParams(dp(ctx, 15), dp(ctx, 15)).apply {
+                    marginEnd = dp(ctx, 8)
+                }
+            }
+            val titleTv = TextView(ctx).apply {
+                text = "Request failed"
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+                setTextColor(errorAccent)
+                setTypeface(typeface, Typeface.BOLD)
+            }
+            topRow.addView(iconView)
+            topRow.addView(titleTv)
+            box.addView(topRow)
+
+            if (errorBody.isNotBlank()) {
+                val msgTv = TextView(ctx).apply {
+                    text = getCachedRenderedSpannable(ctx, errorBody)
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+                    setTextColor(onSurfaceColor)
+                    applySelectableText(this, handleLinks = true)
+                    setLineSpacing(0f, 1.28f)
+                    layoutParams = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT
+                    ).apply {
+                        topMargin = dp(ctx, 4)
+                    }
+                }
+                box.addView(msgTv)
+            }
+            return box
+        }
+
+        private fun createCompletionReportCard(
+            ctx: Context,
+            report: AgentCompletionReport,
+            item: ChatMessageItem
+        ): View {
+            val isVerifiedOk = report.validationPassed && !report.isRolledBack
+            val isRolledBack = report.isRolledBack || report.verificationLevel == VerificationLevel.ROLLED_BACK
+            val isFailed = report.verificationLevel == VerificationLevel.FAILED_WITH_ERRORS
+
+            val (accentColor, bgColor, borderColor) = when {
+                isRolledBack -> Triple(
+                    Color.parseColor("#9AA3B2"),
+                    Color.parseColor("#16191F"),
+                    Color.parseColor("#282E3A")
+                )
+                isVerifiedOk -> Triple(
+                    Color.parseColor("#3FB950"),
+                    Color.parseColor("#112419"),
+                    Color.parseColor("#1F4A2E")
+                )
+                isFailed -> Triple(
+                    Color.parseColor("#F85149"),
+                    Color.parseColor("#261316"),
+                    Color.parseColor("#522328")
+                )
+                else -> Triple(
+                    Color.parseColor("#D29922"),
+                    Color.parseColor("#261E0F"),
+                    Color.parseColor("#4D3B18")
+                )
+            }
+
+            val box = LinearLayout(ctx).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(dp(ctx, 12), dp(ctx, 8), dp(ctx, 10), dp(ctx, 8))
+                background = GradientDrawable().apply {
+                    shape = GradientDrawable.RECTANGLE
+                    cornerRadius = dp(ctx, 8).toFloat()
+                    setColor(bgColor)
+                    setStroke(dp(ctx, 1), borderColor)
+                }
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply {
+                    topMargin = dp(ctx, 8)
+                }
+            }
+
+            val errCount = report.remainingErrors.size
+            val statusLabel = when {
+                isRolledBack -> "Changes reverted"
+                isFailed && errCount > 0 -> "Build failed · $errCount error${if (errCount == 1) "" else "s"}"
+                isFailed -> "Build failed"
+                isVerifiedOk -> "Build passed"
+                else -> report.verificationLevel.label
+            }
+            var isReportExpanded = false
+
+            val headerRow = LinearLayout(ctx).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+
+            val dotView = View(ctx).apply {
+                val sz = dp(ctx, 6)
+                layoutParams = LinearLayout.LayoutParams(sz, sz).apply {
+                    marginEnd = dp(ctx, 8)
+                }
+                background = GradientDrawable().apply {
+                    shape = GradientDrawable.OVAL
+                    setColor(accentColor)
+                }
+            }
+            headerRow.addView(dotView)
+
+            val titleTv = TextView(ctx).apply {
+                text = statusLabel
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                setTextColor(accentColor)
+                setTypeface(typeface, Typeface.BOLD)
+                maxLines = 1
+                ellipsize = android.text.TextUtils.TruncateAt.END
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            }
+            headerRow.addView(titleTv)
+
+            val detailsText = report.formatSummaryText()
+            val detailsTv = TextView(ctx).apply {
+                text = detailsText
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                setTextColor(Color.parseColor("#CBD5E1"))
+                setLineSpacing(0f, 1.26f)
+                visibility = View.GONE
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply {
+                    topMargin = dp(ctx, 6)
+                }
+            }
+
+            if (detailsText.isNotBlank()) {
+                val detailsBtn = TextView(ctx).apply {
+                    text = "Details"
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+                    setTextColor(Color.parseColor("#E2E8F0"))
+                    gravity = Gravity.CENTER
+                    setPadding(dp(ctx, 8), dp(ctx, 3), dp(ctx, 8), dp(ctx, 3))
+                    background = GradientDrawable().apply {
+                        shape = GradientDrawable.RECTANGLE
+                        cornerRadius = dp(ctx, 6).toFloat()
+                        setColor(Color.parseColor("#1D212A"))
+                        setStroke(dp(ctx, 1), Color.parseColor("#282E3A"))
+                    }
+                    isClickable = true
+                    isFocusable = true
+                    setOnClickListener {
+                        isReportExpanded = !isReportExpanded
+                        detailsTv.visibility = if (isReportExpanded) View.VISIBLE else View.GONE
+                        text = if (isReportExpanded) "Hide" else "Details"
+                    }
+                }
+                headerRow.addView(detailsBtn)
+            }
+
+            box.addView(headerRow)
+            box.addView(detailsTv)
+            return box
+        }
+
+        private fun buildResolvedEditedFiles(
+            item: ChatMessageItem,
+            events: List<AgentActivityEvent>
+        ): List<ChatFileModification> {
+            val writeEventsByName = events
+                .filter { it.eventType == ActivityEventType.FILE_WRITE && it.status == ActivityEventStatus.COMPLETED }
+                .groupBy { File(it.filePath ?: it.title).name }
+
+            if (item.fileModifications.isNotEmpty()) {
+                return item.fileModifications.filter { it.success }.map { mod ->
+                    if (mod.linesAdded == 0 && mod.linesRemoved == 0 && mod.unifiedDiff.isNullOrBlank()) {
+                        val matching = writeEventsByName[mod.fileName].orEmpty()
+                        val sumAdded = matching.sumOf { it.linesAdded }
+                        val sumRemoved = matching.sumOf { it.linesRemoved }
+                        val diff = matching.lastOrNull { !it.metadata["unifiedDiff"].isNullOrBlank() }?.metadata?.get("unifiedDiff")
+                        mod.copy(linesAdded = sumAdded, linesRemoved = sumRemoved, unifiedDiff = diff)
+                    } else {
+                        mod
+                    }
+                }
+            }
+            val reportFiles = item.completionReport?.filesModified.orEmpty()
+            if (reportFiles.isNotEmpty()) {
+                return reportFiles.map { path ->
+                    val name = File(path).name
+                    val matching = writeEventsByName[name].orEmpty()
+                    ChatFileModification(
+                        filePath = path,
+                        fileName = name,
+                        isNewFile = matching.any { it.isNewFile },
+                        success = true,
+                        linesAdded = matching.sumOf { it.linesAdded },
+                        linesRemoved = matching.sumOf { it.linesRemoved },
+                        unifiedDiff = matching.lastOrNull { !it.metadata["unifiedDiff"].isNullOrBlank() }?.metadata?.get("unifiedDiff")
+                    )
+                }
+            }
+            return emptyList()
+        }
+
+        private fun createCollapsibleEditedFilesStrip(
+            ctx: Context,
+            messageId: String,
+            editedFiles: List<ChatFileModification>,
+            isRolledBack: Boolean,
+            onReview: (() -> Unit)?,
+            onRevert: (() -> Unit)?
+        ): View {
+            val container = LinearLayout(ctx).apply {
+                orientation = LinearLayout.VERTICAL
+                background = GradientDrawable().apply {
+                    shape = GradientDrawable.RECTANGLE
+                    cornerRadius = dp(ctx, 8).toFloat()
+                    setColor(Color.parseColor("#16191F"))
+                    setStroke(dp(ctx, 1), Color.parseColor("#282E3A"))
+                }
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply {
+                    topMargin = dp(ctx, 8)
+                }
+            }
+
+            val totalAdded = editedFiles.sumOf { it.linesAdded }
+            val totalRemoved = editedFiles.sumOf { it.linesRemoved }
+            val isExpanded = expandedEditedFilesMessageIds.contains(messageId)
+
+            val headerRow = LinearLayout(ctx).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                minimumHeight = dp(ctx, 40)
+                setPadding(dp(ctx, 12), dp(ctx, 7), dp(ctx, 10), dp(ctx, 7))
+                isClickable = true
+                isFocusable = true
+                setBackgroundResource(R.drawable.bg_ai_icon_flat_6dp)
+            }
+
+            val count = editedFiles.size
+            val labelTv = TextView(ctx).apply {
+                text = "$count file${if (count == 1) "" else "s"} changed"
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+                setTextColor(Color.parseColor("#E6EDF3"))
+                setTypeface(typeface, Typeface.BOLD)
+                maxLines = 1
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    marginEnd = dp(ctx, 8)
+                }
+            }
+            headerRow.addView(labelTv)
+
+            if (totalAdded > 0 || totalRemoved > 0) {
+                if (totalAdded > 0) {
+                    val addTv = TextView(ctx).apply {
+                        text = "+$totalAdded"
+                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                        typeface = Typeface.MONOSPACE
+                        setTextColor(Color.parseColor("#3FB950"))
+                        layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                            marginEnd = dp(ctx, 5)
+                        }
+                    }
+                    headerRow.addView(addTv)
+                }
+                if (totalRemoved > 0) {
+                    val remTv = TextView(ctx).apply {
+                        text = "-$totalRemoved"
+                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                        typeface = Typeface.MONOSPACE
+                        setTextColor(Color.parseColor("#F85149"))
+                        layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                            marginEnd = dp(ctx, 6)
+                        }
+                    }
+                    headerRow.addView(remTv)
+                }
+            }
+
+            val chevronTv = TextView(ctx).apply {
+                text = if (isExpanded) "⌄" else "›"
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+                setTextColor(Color.parseColor("#9AA3B2"))
+                setPadding(dp(ctx, 2), 0, dp(ctx, 4), 0)
+            }
+            headerRow.addView(chevronTv)
+
+            val spacer = View(ctx).apply {
+                layoutParams = LinearLayout.LayoutParams(0, 0, 1f)
+            }
+            headerRow.addView(spacer)
+
+            if (onReview != null) {
+                val reviewBtn = LinearLayout(ctx).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    minimumHeight = dp(ctx, 28)
+                    setPadding(dp(ctx, 9), dp(ctx, 4), dp(ctx, 10), dp(ctx, 4))
+                    background = GradientDrawable().apply {
+                        shape = GradientDrawable.RECTANGLE
+                        cornerRadius = dp(ctx, 6).toFloat()
+                        setColor(Color.parseColor("#1D212A"))
+                        setStroke(dp(ctx, 1), Color.parseColor("#2E3545"))
+                    }
+                    layoutParams = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT
+                    ).apply {
+                        if (onRevert != null || isRolledBack) marginEnd = dp(ctx, 6)
+                    }
+                    isClickable = true
+                    isFocusable = true
+                    setOnClickListener { onReview() }
+                }
+                val reviewIcon = ImageView(ctx).apply {
+                    val sz = dp(ctx, 13)
+                    layoutParams = LinearLayout.LayoutParams(sz, sz).apply {
+                        marginEnd = dp(ctx, 5)
+                    }
+                    setImageResource(R.drawable.ic_diff_review)
+                    scaleType = ImageView.ScaleType.FIT_CENTER
+                }
+                val reviewLabel = TextView(ctx).apply {
+                    text = "Review"
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+                    setTextColor(Color.parseColor("#F1F3F5"))
+                    setTypeface(typeface, Typeface.BOLD)
+                }
+                reviewBtn.addView(reviewIcon)
+                reviewBtn.addView(reviewLabel)
+                headerRow.addView(reviewBtn)
+            }
+
+            if (isRolledBack) {
+                val revertedTag = TextView(ctx).apply {
+                    text = "Reverted"
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+                    setTextColor(Color.parseColor("#9AA3B2"))
+                    setPadding(dp(ctx, 8), dp(ctx, 4), dp(ctx, 8), dp(ctx, 4))
+                    background = GradientDrawable().apply {
+                        shape = GradientDrawable.RECTANGLE
+                        cornerRadius = dp(ctx, 6).toFloat()
+                        setColor(Color.parseColor("#1D212A"))
+                    }
+                }
+                headerRow.addView(revertedTag)
+            } else if (onRevert != null) {
+                val revertBtn = TextView(ctx).apply {
+                    text = "Revert"
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+                    setTextColor(Color.parseColor("#F85149"))
+                    setTypeface(typeface, Typeface.BOLD)
+                    gravity = Gravity.CENTER
+                    minHeight = dp(ctx, 28)
+                    setPadding(dp(ctx, 9), dp(ctx, 4), dp(ctx, 9), dp(ctx, 4))
+                    background = GradientDrawable().apply {
+                        shape = GradientDrawable.RECTANGLE
+                        cornerRadius = dp(ctx, 6).toFloat()
+                        setColor(Color.parseColor("#261316"))
+                        setStroke(dp(ctx, 1), Color.parseColor("#522328"))
+                    }
+                    isClickable = true
+                    isFocusable = true
+                    setOnClickListener { onRevert() }
+                }
+                headerRow.addView(revertBtn)
+            }
+
+            container.addView(headerRow)
+
+            val listDivider = View(ctx).apply {
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(ctx, 1))
+                setBackgroundColor(Color.parseColor("#222733"))
+                visibility = if (isExpanded) View.VISIBLE else View.GONE
+            }
+            container.addView(listDivider)
+
+            val filesListCol = LinearLayout(ctx).apply {
+                orientation = LinearLayout.VERTICAL
+                visibility = if (isExpanded) View.VISIBLE else View.GONE
+            }
+
+            fun populateFilesList() {
+                filesListCol.removeAllViews()
+                editedFiles.forEachIndexed { idx, mod ->
+                    if (idx > 0) {
+                        filesListCol.addView(View(ctx).apply {
+                            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(ctx, 1))
+                            setBackgroundColor(Color.parseColor("#222733"))
+                        })
+                    }
+
+                    val fileKey = "${messageId}_${mod.filePath}"
+                    val hasDiff = !mod.unifiedDiff.isNullOrBlank()
+                    val isDiffOpen = hasDiff && expandedEditedFileDiffKeys.contains(fileKey)
+
+                    val row = LinearLayout(ctx).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        gravity = Gravity.CENTER_VERTICAL
+                        minimumHeight = dp(ctx, 36)
+                        setPadding(dp(ctx, 12), dp(ctx, 6), dp(ctx, 10), dp(ctx, 6))
+                        isClickable = true
+                        isFocusable = true
+                        setBackgroundResource(R.drawable.bg_ai_icon_flat_6dp)
+                    }
+
+                    val langIcon = ImageView(ctx).apply {
+                        val sz = dp(ctx, 15)
+                        layoutParams = LinearLayout.LayoutParams(sz, sz).apply {
+                            marginEnd = dp(ctx, 8)
+                        }
+                        scaleType = ImageView.ScaleType.FIT_CENTER
+                        FileTypeIconHelper.bindIconView(this, mod.filePath.ifBlank { mod.fileName })
+                    }
+                    row.addView(langIcon)
+
+                    val nameTv = TextView(ctx).apply {
+                        text = mod.fileName
+                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+                        setTextColor(Color.parseColor("#F1F3F5"))
+                        setTypeface(typeface, Typeface.BOLD)
+                        maxLines = 1
+                        layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                            marginEnd = dp(ctx, 6)
+                        }
+                    }
+                    row.addView(nameTv)
+
+                    val normalizedPath = mod.filePath.replace('\\', '/').trimStart('/')
+                    val parentDir = File(normalizedPath).parent?.replace('\\', '/').orEmpty()
+                    val dirTv = TextView(ctx).apply {
+                        text = if (parentDir.isNotBlank()) "...$parentDir" else ""
+                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+                        setTextColor(Color.parseColor("#6B7280"))
+                        maxLines = 1
+                        ellipsize = android.text.TextUtils.TruncateAt.START
+                        layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                            marginEnd = dp(ctx, 8)
+                        }
+                    }
+                    row.addView(dirTv)
+
+                    if (mod.linesAdded > 0) {
+                        val aTv = TextView(ctx).apply {
+                            text = "+${mod.linesAdded}"
+                            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+                            typeface = Typeface.MONOSPACE
+                            setTextColor(Color.parseColor("#3FB950"))
+                            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                                marginEnd = dp(ctx, 5)
+                            }
+                        }
+                        row.addView(aTv)
+                    }
+                    if (mod.linesRemoved > 0) {
+                        val rTv = TextView(ctx).apply {
+                            text = "-${mod.linesRemoved}"
+                            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+                            typeface = Typeface.MONOSPACE
+                            setTextColor(Color.parseColor("#F85149"))
+                            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                                marginEnd = dp(ctx, 4)
+                            }
+                        }
+                        row.addView(rTv)
+                    }
+
+                    val diffHolder = LinearLayout(ctx).apply {
+                        orientation = LinearLayout.VERTICAL
+                        visibility = View.GONE
+                        background = GradientDrawable().apply {
+                            shape = GradientDrawable.RECTANGLE
+                            cornerRadius = dp(ctx, 6).toFloat()
+                            setColor(Color.parseColor("#0F1218"))
+                            setStroke(dp(ctx, 1), Color.parseColor("#222733"))
+                        }
+                        setPadding(dp(ctx, 6), dp(ctx, 6), dp(ctx, 6), dp(ctx, 6))
+                        layoutParams = LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.WRAP_CONTENT
+                        ).apply {
+                            setMargins(dp(ctx, 10), dp(ctx, 2), dp(ctx, 10), dp(ctx, 8))
+                        }
+                    }
+
+                    fun populateDiffHolder() {
+                        if (diffHolder.childCount > 0 || mod.unifiedDiff.isNullOrBlank()) return
+                        val bar = LinearLayout(ctx).apply {
+                            orientation = LinearLayout.HORIZONTAL
+                            gravity = Gravity.CENTER_VERTICAL
+                            setPadding(dp(ctx, 4), 0, dp(ctx, 4), dp(ctx, 4))
+                        }
+                        val pathHint = TextView(ctx).apply {
+                            text = mod.filePath
+                            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+                            typeface = Typeface.MONOSPACE
+                            setTextColor(Color.parseColor("#8B949E"))
+                            maxLines = 1
+                            ellipsize = android.text.TextUtils.TruncateAt.START
+                            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                                marginEnd = dp(ctx, 8)
+                            }
+                        }
+                        val openBtn = TextView(ctx).apply {
+                            text = "Open ↗"
+                            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+                            setTextColor(Color.parseColor("#79C0FF"))
+                            setTypeface(typeface, Typeface.BOLD)
+                            setPadding(dp(ctx, 7), dp(ctx, 2), dp(ctx, 7), dp(ctx, 2))
+                            background = GradientDrawable().apply {
+                                shape = GradientDrawable.RECTANGLE
+                                cornerRadius = dp(ctx, 6).toFloat()
+                                setColor(Color.parseColor("#162233"))
+                                setStroke(dp(ctx, 1), Color.parseColor("#2A4266"))
+                            }
+                            isClickable = true
+                            isFocusable = true
+                            setOnClickListener { onOpenFile(mod.filePath) }
+                        }
+                        bar.addView(pathHint)
+                        bar.addView(openBtn)
+                        diffHolder.addView(bar)
+                        diffHolder.addView(createColorCodedDiffView(ctx, mod.unifiedDiff))
+                    }
+
+                    if (isDiffOpen) {
+                        populateDiffHolder()
+                        diffHolder.visibility = View.VISIBLE
+                    }
+
+                    row.setOnClickListener {
+                        if (hasDiff) {
+                            if (diffHolder.visibility == View.VISIBLE) {
+                                expandedEditedFileDiffKeys.remove(fileKey)
+                                diffHolder.visibility = View.GONE
+                            } else {
+                                expandedEditedFileDiffKeys.add(fileKey)
+                                populateDiffHolder()
+                                diffHolder.visibility = View.VISIBLE
+                            }
+                        } else {
+                            onOpenFile(mod.filePath)
+                        }
+                    }
+
+                    filesListCol.addView(row)
+                    filesListCol.addView(diffHolder)
+                }
+            }
+
+            if (isExpanded) {
+                populateFilesList()
+            }
+
+            headerRow.setOnClickListener {
+                val willExpand = filesListCol.visibility != View.VISIBLE
+                if (willExpand) {
+                    expandedEditedFilesMessageIds.add(messageId)
+                    if (filesListCol.childCount == 0) populateFilesList()
+                    listDivider.visibility = View.VISIBLE
+                    filesListCol.visibility = View.VISIBLE
+                    chevronTv.text = "⌄"
+                } else {
+                    expandedEditedFilesMessageIds.remove(messageId)
+                    listDivider.visibility = View.GONE
+                    filesListCol.visibility = View.GONE
+                    chevronTv.text = "›"
+                }
+            }
+
+            container.addView(filesListCol)
+            return container
+        }
+
+        private fun createDiffActionStrip(
+            ctx: Context,
+            fileCount: Int,
+            onReview: () -> Unit,
+            onRevert: () -> Unit
+        ): View {
+            val strip = LinearLayout(ctx).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(ctx, 12), dp(ctx, 8), dp(ctx, 10), dp(ctx, 8))
+                background = GradientDrawable().apply {
+                    shape = GradientDrawable.RECTANGLE
+                    cornerRadius = dp(ctx, 8).toFloat()
+                    setColor(Color.parseColor("#16191F"))
+                    setStroke(dp(ctx, 1), Color.parseColor("#282E3A"))
+                }
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply {
+                    topMargin = dp(ctx, 8)
+                }
+            }
+
+            val labelTv = TextView(ctx).apply {
+                text = "$fileCount file${if (fileCount == 1) "" else "s"} edited"
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                setTextColor(Color.parseColor("#9AA3B2"))
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            }
+            strip.addView(labelTv)
+
+            val reviewBtn = TextView(ctx).apply {
+                text = "Review"
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+                setTextColor(Color.parseColor("#F1F3F5"))
+                setTypeface(typeface, Typeface.BOLD)
+                gravity = Gravity.CENTER
+                minHeight = dp(ctx, 28)
+                setPadding(dp(ctx, 10), dp(ctx, 4), dp(ctx, 10), dp(ctx, 4))
+                background = GradientDrawable().apply {
+                    shape = GradientDrawable.RECTANGLE
+                    cornerRadius = dp(ctx, 6).toFloat()
+                    setColor(Color.parseColor("#1D212A"))
+                    setStroke(dp(ctx, 1), Color.parseColor("#282E3A"))
+                }
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply {
+                    marginEnd = dp(ctx, 6)
+                }
+                isClickable = true
+                isFocusable = true
+                setOnClickListener { onReview() }
+            }
+            strip.addView(reviewBtn)
+
+            val revertBtn = TextView(ctx).apply {
+                text = "Revert"
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+                setTextColor(Color.parseColor("#F85149"))
+                setTypeface(typeface, Typeface.BOLD)
+                gravity = Gravity.CENTER
+                minHeight = dp(ctx, 28)
+                setPadding(dp(ctx, 10), dp(ctx, 4), dp(ctx, 10), dp(ctx, 4))
+                background = GradientDrawable().apply {
+                    shape = GradientDrawable.RECTANGLE
+                    cornerRadius = dp(ctx, 6).toFloat()
+                    setColor(Color.parseColor("#261316"))
+                    setStroke(dp(ctx, 1), Color.parseColor("#522328"))
+                }
+                isClickable = true
+                isFocusable = true
+                setOnClickListener { onRevert() }
+            }
+            strip.addView(revertBtn)
+
+            return strip
+        }
+
+
+
+
+
+
+
+        private fun createCitationsCard(
+            ctx: Context,
+            citations: List<CitationItem>
+        ): View {
+            val box = LinearLayout(ctx).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(dp(ctx, 12), dp(ctx, 8), dp(ctx, 12), dp(ctx, 8))
+                background = GradientDrawable().apply {
+                    shape = GradientDrawable.RECTANGLE
+                    cornerRadius = dp(ctx, 8).toFloat()
+                    setColor(Color.parseColor("#16191F"))
+                    setStroke(dp(ctx, 1), Color.parseColor("#282E3A"))
+                }
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply {
+                    topMargin = dp(ctx, 8)
+                }
+            }
+
+            val citationsList = LinearLayout(ctx).apply {
+                orientation = LinearLayout.VERTICAL
+                visibility = View.GONE
+            }
+
+            val header = TextView(ctx).apply {
+                text = "▸ Sources (${citations.size})"
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                setTextColor(Color.parseColor("#6E8BFF"))
+                setTypeface(typeface, Typeface.BOLD)
+                setPadding(0, dp(ctx, 2), 0, dp(ctx, 2))
+                isClickable = true
+                isFocusable = true
+                setOnClickListener {
+                    if (citationsList.visibility == View.VISIBLE) {
+                        citationsList.visibility = View.GONE
+                        text = "▸ Sources (${citations.size})"
+                    } else {
+                        citationsList.visibility = View.VISIBLE
+                        text = "▾ Sources (${citations.size})"
+                    }
+                }
+            }
+
+            box.addView(header)
+            box.addView(citationsList)
+
+            citations.forEachIndexed { idx, citation ->
+                val itemTv = TextView(ctx).apply {
+                    text = "[${idx + 1}] ${citation.title}\n${citation.url}"
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+                    setTextColor(Color.parseColor("#9AA3B2"))
+                    gravity = Gravity.CENTER_VERTICAL
+                    setPadding(dp(ctx, 4), dp(ctx, 6), dp(ctx, 4), dp(ctx, 6))
+                    setOnClickListener {
+                        try {
+                            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(citation.url))
+                            ctx.startActivity(intent)
+                        } catch (_: Exception) {
+                            copyToClipboard(ctx, "Source URL", citation.url)
+                        }
+                    }
+                }
+                citationsList.addView(itemTv)
+            }
+
+            return box
+        }
+
+
+
+
+
+
+
+        private fun createQuietIconButton(
+            ctx: Context,
+            @androidx.annotation.DrawableRes iconRes: Int,
+            tooltip: String,
+            onClick: () -> Unit
+        ): View {
+            val sizePx = dp(ctx, 28)
+            return ImageView(ctx).apply {
+                layoutParams = LinearLayout.LayoutParams(sizePx, sizePx).apply {
+                    marginEnd = dp(ctx, 4)
+                }
+                setImageResource(iconRes)
+                val iconPadding = dp(ctx, 6)
+                setPadding(iconPadding, iconPadding, iconPadding, iconPadding)
+                scaleType = ImageView.ScaleType.FIT_CENTER
+                imageTintList = android.content.res.ColorStateList.valueOf(Color.parseColor("#6B7280"))
+                contentDescription = tooltip
+                androidx.appcompat.widget.TooltipCompat.setTooltipText(this, tooltip)
+
+                val rippleColor = android.content.res.ColorStateList.valueOf(Color.parseColor("#252B37"))
+                val mask = GradientDrawable().apply {
+                    shape = GradientDrawable.RECTANGLE
+                    cornerRadius = dp(ctx, 6).toFloat()
+                    setColor(Color.WHITE)
+                }
+                background = android.graphics.drawable.RippleDrawable(rippleColor, null, mask)
+                isClickable = true
+                isFocusable = true
+                setOnClickListener { onClick() }
+            }
+        }
+
+        private fun createIconButtonChip(
+
+
+
+            ctx: Context,
+
+
+
+            @androidx.annotation.DrawableRes iconRes: Int,
+
+
+
+            tooltip: String,
+
+
+
+            onClick: () -> Unit
+
+
+
+        ): View {
+
+
+
+            val sizePx = dp(ctx, 28)
+
+
+
+            return android.widget.ImageView(ctx).apply {
+
+
+
+                layoutParams = LinearLayout.LayoutParams(sizePx, sizePx).apply {
+
+
+
+                    marginStart = dp(ctx, 6)
+
+
+
+                }
+
+
+
+                setImageResource(iconRes)
+
+
+
+                val iconPadding = dp(ctx, 5)
+
+
+
+                setPadding(iconPadding, iconPadding, iconPadding, iconPadding)
+
+
+
+                scaleType = android.widget.ImageView.ScaleType.FIT_CENTER
+
+
+
+                val primaryColor = resolveAttrColor(
+
+
+
+                    ctx,
+
+
+
+                    android.R.attr.colorPrimary,
+
+
+
+                    Color.parseColor("#8AB4F8")
+
+
+
+                )
+
+
+
+                imageTintList = android.content.res.ColorStateList.valueOf(primaryColor)
+
+
+
+                contentDescription = tooltip
+
+
+
+                androidx.appcompat.widget.TooltipCompat.setTooltipText(this, tooltip)
+
+
+
+
+
+
+
+                val chipBg = resolveAttrColor(
+
+
+
+                    ctx,
+
+
+
+                    com.google.android.material.R.attr.colorSecondaryContainer,
+
+
+
+                    getStatusColor(ctx, R.color.status_in_progress_container, "#188AB4F8")
+
+
+
+                )
+
+
+
+                val shape = GradientDrawable().apply {
+
+
+
+                    shape = GradientDrawable.RECTANGLE
+
+
+
+                    cornerRadius = dp(ctx, 6).toFloat()
+
+
+
+                    setColor(chipBg)
+
+
+
+                }
+
+
+
+                val rippleColor = android.content.res.ColorStateList.valueOf(
+                    resolveAttrColor(ctx, android.R.attr.colorControlHighlight, Color.parseColor("#338AB4F8"))
+                )
+                background = android.graphics.drawable.RippleDrawable(rippleColor, shape, shape)
+
+
+
+                isClickable = true
+
+
+
+                isFocusable = true
+
+
+
+                setOnClickListener { onClick() }
+
+
+
+            }
+
+
+
+        }
+
+
+
+
+
+
+
+        private fun createCompactActionChip(
+
+
+
+            ctx: Context,
+
+
+
+            label: String,
+
+
+
+            onClick: () -> Unit
+
+
+
+        ): View {
+
+
+
+            return TextView(ctx).apply {
+
+
+
+                text = label
+
+
+
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+
+
+
+                val primaryColor = resolveAttrColor(
+
+
+
+                    ctx,
+
+
+
+                    android.R.attr.colorPrimary,
+
+
+
+                    Color.parseColor("#8AB4F8")
+
+
+
+                )
+
+
+
+                setTextColor(primaryColor)
+
+
+
+                setTypeface(typeface, Typeface.BOLD)
+
+
+
+                gravity = Gravity.CENTER
+
+
+
+                minHeight = dp(ctx, 36)
+
+
+
+                setPadding(dp(ctx, 10), dp(ctx, 6), dp(ctx, 10), dp(ctx, 6))
+
+
+
+                background = GradientDrawable().apply {
+
+
+
+                    shape = GradientDrawable.RECTANGLE
+
+
+
+                    cornerRadius = dp(ctx, 6).toFloat()
+
+
+
+                    val chipBg = resolveAttrColor(
+
+
+
+                        ctx,
+
+
+
+                        com.google.android.material.R.attr.colorSecondaryContainer,
+
+
+
+                        getStatusColor(ctx, R.color.status_in_progress_container, "#188AB4F8")
+
+
+
+                    )
+
+
+
+                    setColor(chipBg)
+
+
+
+                }
+
+
+
+                layoutParams = LinearLayout.LayoutParams(
+
+
+
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+
+
+
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+
+
+
+                ).apply {
+
+
+
+                    marginStart = dp(ctx, 6)
+
+
+
+                }
+
+
+
+                setOnClickListener { onClick() }
+
+
+
+            }
+
+
+
+        }
+
+
+
+    }
+
+
+    private fun copyToClipboard(context: Context, label: String, text: String) {
+
+
+
+        val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+
+
+
+        clipboard?.setPrimaryClip(ClipData.newPlainText(label, text))
+
+
+
+        Toast.makeText(context, "$label copied to clipboard", Toast.LENGTH_SHORT).show()
+
+
+
+    }
+
+
+
+
+
+
+
+    private fun resolveAttrResource(context: Context, attr: Int): Int {
+
+
+
+        val tv = TypedValue()
+
+
+
+        return if (context.theme.resolveAttribute(attr, tv, true)) {
+
+
+
+            tv.resourceId
+
+
+
+        } else {
+
+
+
+            0
+
+
+
+        }
+
+
+
+    }
+
+
+
+
+
+
+
+    private fun resolveAttrColor(context: Context, attr: Int, fallback: Int): Int {
+
+
+
+        val tv = TypedValue()
+
+
+
+        return if (context.theme.resolveAttribute(attr, tv, true)) {
+
+
+
+            tv.data
+
+
+
+        } else {
+
+
+
+            fallback
+
+
+
+        }
+
+
+
+    }
+
+
+
+
+
+
+
+    private fun getStatusColor(context: Context, colorResId: Int, fallbackHex: String): Int {
+
+
+
+        return try {
+
+
+
+            androidx.core.content.ContextCompat.getColor(context, colorResId)
+
+
+
+        } catch (_: Throwable) {
+
+
+
+            Color.parseColor(fallbackHex)
+
+
+
+        }
+
+
+
+    }
+
+
+
+
+
+
+
+    private fun showImagePreviewDialog(context: Context, bmp: android.graphics.Bitmap) {
+        val dialog = com.google.android.material.dialog.MaterialAlertDialogBuilder(context)
+            .create()
+        val scroll = android.widget.ScrollView(context).apply {
+            layoutParams = ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        }
+        val img = android.widget.ImageView(context).apply {
+            layoutParams = ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+            adjustViewBounds = true
+            scaleType = android.widget.ImageView.ScaleType.FIT_CENTER
+            setImageBitmap(bmp)
+            val pad = dp(context, 16)
+            setPadding(pad, pad, pad, pad)
+        }
+        scroll.addView(img)
+        dialog.setView(scroll)
+        dialog.setButton(android.content.DialogInterface.BUTTON_POSITIVE, context.getString(android.R.string.ok)) { d, _ ->
+            d.dismiss()
+        }
+        dialog.show()
+    }
+
+    private fun dp(context: Context, value: Int): Int {
+
+
+
+        return TypedValue.applyDimension(
+
+
+
+            TypedValue.COMPLEX_UNIT_DIP,
+
+
+
+            value.toFloat(),
+
+
+
+            context.resources.displayMetrics
+
+
+
+        ).toInt()
+
+
+
+    }
+}
+
+
+
+
+
+

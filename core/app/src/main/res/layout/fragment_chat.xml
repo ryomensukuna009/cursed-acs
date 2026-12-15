@@ -1,0 +1,874 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout
+    xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto"
+    android:id="@+id/chatRootLayout"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:background="@color/ai_canvas_bg"
+    android:orientation="vertical">
+
+    <!-- 1. Single Clean 48dp Top Bar -->
+    <LinearLayout
+        android:id="@+id/chatTopBar"
+        android:layout_width="match_parent"
+        android:layout_height="48dp"
+        android:background="@color/ai_canvas_bg"
+        android:gravity="center_vertical"
+        android:orientation="horizontal"
+        android:paddingHorizontal="10dp">
+
+        <FrameLayout
+            android:id="@+id/btnChatHistory"
+            android:layout_width="32dp"
+            android:layout_height="32dp"
+            android:background="@drawable/bg_ai_chip_6dp"
+            android:clickable="true"
+            android:contentDescription="Chat History"
+            android:focusable="true">
+
+            <ImageView
+                android:layout_width="16dp"
+                android:layout_height="16dp"
+                android:layout_gravity="center"
+                android:src="@drawable/ic_history"
+                app:tint="@color/ai_text_secondary" />
+        </FrameLayout>
+
+        <com.google.android.material.textview.MaterialTextView
+            android:id="@+id/conversationTitleText"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_marginStart="8dp"
+            android:layout_marginEnd="6dp"
+            android:layout_weight="1"
+            android:ellipsize="end"
+            android:singleLine="true"
+            android:text="New Conversation"
+            android:textColor="@color/ai_text_primary"
+            android:textSize="13.5sp"
+            android:textStyle="bold" />
+
+        <FrameLayout
+            android:id="@+id/newChatBtn"
+            android:layout_width="32dp"
+            android:layout_height="32dp"
+            android:layout_marginEnd="6dp"
+            android:background="@drawable/bg_ai_chip_6dp"
+            android:clickable="true"
+            android:contentDescription="New Chat"
+            android:focusable="true">
+
+            <ImageView
+                android:layout_width="17dp"
+                android:layout_height="17dp"
+                android:layout_gravity="center"
+                android:src="@drawable/ic_add"
+                app:tint="@color/ai_text_primary" />
+        </FrameLayout>
+
+        <com.google.android.material.progressindicator.CircularProgressIndicator
+            android:id="@+id/progressIndicator"
+            style="@style/Widget.Material3.CircularProgressIndicator"
+            android:layout_width="14dp"
+            android:layout_height="14dp"
+            android:layout_marginEnd="4dp"
+            android:indeterminate="true"
+            android:visibility="gone"
+            app:indicatorColor="@color/ai_accent_indigo"
+            app:indicatorSize="14dp"
+            app:trackThickness="2dp" />
+
+        <com.google.android.material.textview.MaterialTextView
+            android:id="@+id/liveTokenBadge"
+            android:layout_width="wrap_content"
+            android:layout_height="28dp"
+            android:layout_marginEnd="2dp"
+            android:background="@drawable/bg_ai_icon_flat_6dp"
+            android:clickable="true"
+            android:focusable="true"
+            android:fontFamily="monospace"
+            android:gravity="center"
+            android:paddingHorizontal="6dp"
+            android:text="0 / 272k"
+            android:textColor="@color/ai_text_muted"
+            android:textSize="11sp" />
+
+        <FrameLayout
+            android:id="@+id/btnChatSettings"
+            android:layout_width="32dp"
+            android:layout_height="32dp"
+            android:layout_marginEnd="2dp"
+            android:background="@drawable/bg_ai_icon_flat_6dp"
+            android:clickable="true"
+            android:contentDescription="AI Settings"
+            android:focusable="true">
+
+            <ImageView
+                android:layout_width="17dp"
+                android:layout_height="17dp"
+                android:layout_gravity="center"
+                android:src="@drawable/ic_settings"
+                app:tint="@color/ai_text_secondary" />
+        </FrameLayout>
+
+        <FrameLayout
+            android:id="@+id/chatOverflowMenuBtn"
+            android:layout_width="32dp"
+            android:layout_height="32dp"
+            android:background="@drawable/bg_ai_icon_flat_6dp"
+            android:clickable="true"
+            android:contentDescription="Chat options"
+            android:focusable="true">
+
+            <ImageView
+                android:layout_width="17dp"
+                android:layout_height="17dp"
+                android:layout_gravity="center"
+                android:src="@drawable/ic_more_vert"
+                app:tint="@color/ai_text_secondary" />
+        </FrameLayout>
+
+    </LinearLayout>
+
+    <View
+        android:layout_width="match_parent"
+        android:layout_height="1dp"
+        android:background="@color/ai_divider_topbar" />
+
+    <!-- 2. Chronological Message List & Empty State -->
+    <FrameLayout
+        android:id="@+id/messageAreaContainer"
+        android:layout_width="match_parent"
+        android:layout_height="0dp"
+        android:layout_weight="1"
+        android:background="@color/ai_canvas_bg">
+
+        <androidx.recyclerview.widget.RecyclerView
+            android:id="@+id/chatRecyclerView"
+            android:layout_width="match_parent"
+            android:layout_height="match_parent"
+            android:clipToPadding="false"
+            android:paddingTop="12dp"
+            android:paddingBottom="12dp"
+            android:scrollbars="vertical" />
+
+        <!-- Minimal Obsidian Empty State -->
+        <LinearLayout
+            android:id="@+id/emptyStateContainer"
+            android:layout_width="match_parent"
+            android:layout_height="match_parent"
+            android:background="@color/ai_canvas_bg"
+            android:gravity="center"
+            android:orientation="vertical"
+            android:padding="24dp">
+
+            <com.google.android.material.textview.MaterialTextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginBottom="6dp"
+                android:text="CURSED AI"
+                android:textColor="@color/ai_text_primary"
+                android:textSize="17sp"
+                android:textStyle="bold" />
+
+            <com.google.android.material.textview.MaterialTextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginBottom="20dp"
+                android:gravity="center"
+                android:lineSpacingMultiplier="1.3"
+                android:maxWidth="280dp"
+                android:text="Workspace-aware code edits, build diagnostics, and multi-turn memory."
+                android:textColor="@color/ai_text_muted"
+                android:textSize="13sp" />
+
+            <TextView
+                android:id="@+id/starterInspectBtn"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginBottom="8dp"
+                android:background="@drawable/bg_ai_surface_8dp"
+                android:clickable="true"
+                android:focusable="true"
+                android:paddingHorizontal="14dp"
+                android:paddingVertical="10dp"
+                android:text="Inspect project structure &amp; build mode"
+                android:textColor="@color/ai_text_chip"
+                android:textSize="12.5sp" />
+
+            <TextView
+                android:id="@+id/starterFixErrorsBtn"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginBottom="8dp"
+                android:background="@drawable/bg_ai_surface_8dp"
+                android:clickable="true"
+                android:focusable="true"
+                android:paddingHorizontal="14dp"
+                android:paddingVertical="10dp"
+                android:text="Diagnose &amp; fix current project errors"
+                android:textColor="@color/ai_text_chip"
+                android:textSize="12.5sp" />
+
+            <TextView
+                android:id="@+id/starterExplainBtn"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:background="@drawable/bg_ai_surface_8dp"
+                android:clickable="true"
+                android:focusable="true"
+                android:paddingHorizontal="14dp"
+                android:paddingVertical="10dp"
+                android:text="Summarize recent changes &amp; architecture"
+                android:textColor="@color/ai_text_chip"
+                android:textSize="12.5sp" />
+
+        </LinearLayout>
+
+        <!-- Floating Jump to Latest Rounded-Square Action -->
+        <TextView
+            android:id="@+id/jumpToLatestBtn"
+            android:layout_width="wrap_content"
+            android:layout_height="32dp"
+            android:layout_gravity="bottom|center_horizontal"
+            android:layout_marginBottom="10dp"
+            android:background="@drawable/bg_ai_chip_6dp"
+            android:clickable="true"
+            android:elevation="4dp"
+            android:focusable="true"
+            android:gravity="center"
+            android:paddingHorizontal="12dp"
+            android:text="↓ Jump to latest"
+            android:textColor="@color/ai_text_primary"
+            android:textSize="12sp"
+            android:visibility="gone" />
+
+    </FrameLayout>
+
+    <!-- 3. Unified Bottom Composer (8dp Rounded Square) -->
+    <LinearLayout
+        android:id="@+id/composerContainer"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:background="@color/ai_canvas_bg"
+        android:orientation="vertical"
+        android:paddingHorizontal="10dp"
+        android:paddingTop="4dp"
+        android:paddingBottom="10dp">
+
+        <!-- Hold Request Banner (8dp rounded square) -->
+        <LinearLayout
+            android:id="@+id/holdRequestBanner"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginBottom="8dp"
+            android:background="@drawable/bg_ai_hold_banner_8dp"
+            android:clickable="true"
+            android:focusable="true"
+            android:gravity="center_vertical"
+            android:orientation="horizontal"
+            android:paddingHorizontal="12dp"
+            android:paddingVertical="8dp"
+            android:visibility="gone">
+
+            <TextView
+                android:id="@+id/tvHoldBannerText"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:text="Approval on hold · Tap to review"
+                android:textColor="@color/ai_status_warning"
+                android:textSize="12sp"
+                android:textStyle="bold" />
+
+            <TextView
+                android:id="@+id/btnResumeHeldRequest"
+                android:layout_width="wrap_content"
+                android:layout_height="28dp"
+                android:background="@drawable/bg_ai_chip_6dp"
+                android:clickable="true"
+                android:focusable="true"
+                android:gravity="center"
+                android:paddingHorizontal="10dp"
+                android:text="Review"
+                android:textColor="@color/ai_text_primary"
+                android:textSize="11.5sp"
+                android:textStyle="bold" />
+        </LinearLayout>
+
+        <!-- Backup Model Failover Banner (8dp rounded square, #261E0F / #4D3B18) -->
+        <LinearLayout
+            android:id="@+id/backupFailoverBanner"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginBottom="8dp"
+            android:background="@drawable/bg_ai_hold_banner_8dp"
+            android:gravity="center_vertical"
+            android:orientation="horizontal"
+            android:paddingHorizontal="10dp"
+            android:paddingVertical="8dp"
+            android:visibility="gone">
+
+            <TextView
+                android:id="@+id/tvBackupFailoverText"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:layout_marginEnd="8dp"
+                android:maxLines="2"
+                android:ellipsize="end"
+                android:text="Provider limit/outage. Continue with backup?"
+                android:textColor="@color/ai_status_warning"
+                android:textSize="11.5sp"
+                android:textStyle="bold" />
+
+            <TextView
+                android:id="@+id/btnBackupContinue"
+                android:layout_width="wrap_content"
+                android:layout_height="28dp"
+                android:layout_marginEnd="6dp"
+                android:background="@drawable/bg_ai_chip_indigo_6dp"
+                android:clickable="true"
+                android:focusable="true"
+                android:gravity="center"
+                android:paddingHorizontal="10dp"
+                android:text="Continue"
+                android:textColor="@color/ai_accent_indigo"
+                android:textSize="11.5sp"
+                android:textStyle="bold" />
+
+            <TextView
+                android:id="@+id/btnBackupDismiss"
+                android:layout_width="wrap_content"
+                android:layout_height="28dp"
+                android:background="@drawable/bg_ai_chip_6dp"
+                android:clickable="true"
+                android:focusable="true"
+                android:gravity="center"
+                android:paddingHorizontal="8dp"
+                android:text="Dismiss"
+                android:textColor="@color/ai_text_secondary"
+                android:textSize="11.5sp" />
+        </LinearLayout>
+
+        <com.google.android.material.textview.MaterialTextView
+            android:id="@+id/toolStatusBanner"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:ellipsize="end"
+            android:paddingHorizontal="4dp"
+            android:paddingBottom="4dp"
+            android:singleLine="true"
+            android:textColor="@color/ai_text_muted"
+            android:textSize="11sp"
+            android:visibility="gone" />
+
+        <!-- Mid-Flight Steering Queue Banner (6dp rounded square) -->
+        <LinearLayout
+            android:id="@+id/steeringQueueBanner"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginBottom="6dp"
+            android:background="@drawable/bg_ai_chip_indigo_6dp"
+            android:gravity="center_vertical"
+            android:orientation="horizontal"
+            android:paddingStart="10dp"
+            android:paddingEnd="6dp"
+            android:paddingVertical="5dp"
+            android:visibility="gone">
+
+            <TextView
+                android:id="@+id/tvSteeringQueueText"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:ellipsize="end"
+                android:singleLine="true"
+                android:text="Queued for next step"
+                android:textColor="@color/ai_text_chip"
+                android:textSize="11.5sp" />
+
+            <FrameLayout
+                android:id="@+id/btnCancelQueuedSteer"
+                android:layout_width="24dp"
+                android:layout_height="24dp"
+                android:layout_marginStart="6dp"
+                android:background="@drawable/bg_ai_icon_flat_6dp"
+                android:clickable="true"
+                android:contentDescription="Cancel queued steering"
+                android:focusable="true">
+
+                <ImageView
+                    android:layout_width="13dp"
+                    android:layout_height="13dp"
+                    android:layout_gravity="center"
+                    android:src="@drawable/ic_clear"
+                    app:tint="@color/ai_text_secondary" />
+            </FrameLayout>
+        </LinearLayout>
+
+        <!-- Obsidian 8dp Rounded-Square Slash-Command & Skills Autocomplete Popup -->
+        <LinearLayout
+            android:id="@+id/slashAutocompletePopup"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginBottom="6dp"
+            android:background="@drawable/bg_ai_surface_8dp"
+            android:elevation="6dp"
+            android:orientation="vertical"
+            android:paddingVertical="6dp"
+            android:visibility="gone">
+
+            <TextView
+                android:id="@+id/tvSlashPopupHeader"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:paddingHorizontal="12dp"
+                android:paddingBottom="4dp"
+                android:text="Skills &amp; Commands"
+                android:textColor="@color/ai_text_muted"
+                android:textSize="10.5sp"
+                android:textStyle="bold" />
+
+            <EditText
+                android:id="@+id/etMentionSearch"
+                android:layout_width="match_parent"
+                android:layout_height="34dp"
+                android:layout_marginHorizontal="10dp"
+                android:layout_marginBottom="6dp"
+                android:background="@drawable/bg_ai_chip_6dp"
+                android:hint="Search any project file..."
+                android:imeOptions="actionSearch"
+                android:inputType="textNoSuggestions"
+                android:maxLines="1"
+                android:paddingHorizontal="10dp"
+                android:singleLine="true"
+                android:textColor="@color/ai_text_primary"
+                android:textColorHint="@color/ai_text_muted"
+                android:textSize="12sp"
+                android:visibility="gone" />
+
+            <androidx.recyclerview.widget.RecyclerView
+                android:id="@+id/slashCommandRecyclerView"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:nestedScrollingEnabled="true"
+                android:overScrollMode="never" />
+
+            <TextView
+                android:id="@+id/btnBrowseAllMentionFiles"
+                android:layout_width="match_parent"
+                android:layout_height="34dp"
+                android:layout_marginHorizontal="10dp"
+                android:layout_marginTop="4dp"
+                android:background="@drawable/bg_ai_chip_6dp"
+                android:clickable="true"
+                android:focusable="true"
+                android:gravity="center"
+                android:text="Browse All Project Files…"
+                android:textColor="@color/ai_accent_indigo"
+                android:textSize="12sp"
+                android:textStyle="bold"
+                android:visibility="gone" />
+
+        </LinearLayout>
+
+        <!-- Single Unified 8dp Rounded-Square Composer Container -->
+        <LinearLayout
+            android:id="@+id/composerCard"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:background="@drawable/bg_ai_composer_box"
+            android:orientation="vertical">
+
+            <!-- Subtle Removable 6dp Indigo Active-Skill Chip -->
+            <LinearLayout
+                android:id="@+id/activeSkillChipRow"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:gravity="center_vertical"
+                android:orientation="horizontal"
+                android:paddingHorizontal="10dp"
+                android:paddingTop="8dp"
+                android:visibility="gone">
+
+                <LinearLayout
+                    android:id="@+id/activeSkillChip"
+                    android:layout_width="wrap_content"
+                    android:layout_height="26dp"
+                    android:background="@drawable/bg_ai_chip_indigo_6dp"
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal"
+                    android:paddingStart="8dp"
+                    android:paddingEnd="4dp">
+
+                    <TextView
+                        android:id="@+id/tvArmedSkillName"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:fontFamily="monospace"
+                        android:maxLines="1"
+                        android:text="⚡ /skill"
+                        android:textColor="@color/ai_accent_indigo"
+                        android:textSize="11.5sp"
+                        android:textStyle="bold" />
+
+                    <FrameLayout
+                        android:id="@+id/btnClearArmedSkill"
+                        android:layout_width="20dp"
+                        android:layout_height="20dp"
+                        android:layout_marginStart="4dp"
+                        android:clickable="true"
+                        android:contentDescription="Remove armed skill"
+                        android:focusable="true">
+
+                        <ImageView
+                            android:layout_width="11dp"
+                            android:layout_height="11dp"
+                            android:layout_gravity="center"
+                            android:src="@drawable/ic_clear"
+                            app:tint="@color/ai_accent_indigo" />
+                    </FrameLayout>
+                </LinearLayout>
+            </LinearLayout>
+
+            <!-- Removable 6dp @ Mention Context Chips -->
+            <HorizontalScrollView
+                android:id="@+id/mentionChipsScroll"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:paddingHorizontal="10dp"
+                android:paddingTop="8dp"
+                android:scrollbars="none"
+                android:visibility="gone">
+
+                <LinearLayout
+                    android:id="@+id/mentionChipsContainer"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal" />
+            </HorizontalScrollView>
+
+            <!-- Attachment Preview Strip (inside top of composer) -->
+            <LinearLayout
+                android:id="@+id/attachmentStrip"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:gravity="center_vertical"
+                android:orientation="horizontal"
+                android:paddingHorizontal="10dp"
+                android:paddingTop="10dp"
+                android:visibility="gone">
+
+                <FrameLayout
+                    android:id="@+id/attachedImageContainer"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginEnd="8dp"
+                    android:visibility="gone">
+
+                    <com.google.android.material.imageview.ShapeableImageView
+                        android:id="@+id/attachedImagePreview"
+                        android:layout_width="52dp"
+                        android:layout_height="52dp"
+                        android:scaleType="centerCrop"
+                        app:shapeAppearanceOverlay="@style/ShapeAppearance.Obsidian.Corner6" />
+
+                    <FrameLayout
+                        android:id="@+id/btnRemoveAttachedImage"
+                        android:layout_width="18dp"
+                        android:layout_height="18dp"
+                        android:layout_gravity="top|end"
+                        android:background="@drawable/bg_ai_chip_6dp"
+                        android:clickable="true"
+                        android:contentDescription="Remove image"
+                        android:focusable="true">
+
+                        <ImageView
+                            android:layout_width="11dp"
+                            android:layout_height="11dp"
+                            android:layout_gravity="center"
+                            android:src="@drawable/ic_clear"
+                            app:tint="@color/ai_text_primary" />
+                    </FrameLayout>
+                </FrameLayout>
+
+                <LinearLayout
+                    android:id="@+id/attachedFileContainer"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:background="@drawable/bg_ai_chip_6dp"
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal"
+                    android:paddingHorizontal="8dp"
+                    android:paddingVertical="5dp"
+                    android:visibility="gone">
+
+                    <ImageView
+                        android:id="@+id/attachedFileIcon"
+                        android:layout_width="14dp"
+                        android:layout_height="14dp"
+                        android:src="@drawable/ic_folder"
+                        app:tint="@color/ai_accent_indigo" />
+
+                    <TextView
+                        android:id="@+id/attachedFileName"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_marginStart="6dp"
+                        android:ellipsize="middle"
+                        android:fontFamily="monospace"
+                        android:maxWidth="180dp"
+                        android:singleLine="true"
+                        android:textColor="@color/ai_text_primary"
+                        android:textSize="11.5sp" />
+
+                    <FrameLayout
+                        android:id="@+id/btnRemoveAttachedFile"
+                        android:layout_width="20dp"
+                        android:layout_height="20dp"
+                        android:layout_marginStart="4dp"
+                        android:clickable="true"
+                        android:contentDescription="Remove file"
+                        android:focusable="true">
+
+                        <ImageView
+                            android:layout_width="12dp"
+                            android:layout_height="12dp"
+                            android:layout_gravity="center"
+                            android:src="@drawable/ic_clear"
+                            app:tint="@color/ai_text_secondary" />
+                    </FrameLayout>
+                </LinearLayout>
+
+            </LinearLayout>
+
+            <!-- Borderless Multiline Input -->
+            <com.tom.rv2ide.ui.ChatComposerEditText
+                android:id="@+id/anyText"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:background="@android:color/transparent"
+                android:gravity="top|start"
+                android:hint="Ask anything, edit files, or run builds..."
+                android:includeFontPadding="false"
+                android:inputType="textMultiLine|textCapSentences"
+                android:lineSpacingMultiplier="1.22"
+                android:maxLines="6"
+                android:minHeight="40dp"
+                android:minLines="1"
+                android:nestedScrollingEnabled="true"
+                android:overScrollMode="always"
+                android:paddingHorizontal="12dp"
+                android:paddingTop="10dp"
+                android:paddingBottom="6dp"
+                android:scrollbars="vertical"
+                android:textColor="@color/ai_text_primary"
+                android:textColorHint="@color/ai_text_muted"
+                android:textSize="14.5sp" />
+
+            <!-- Integrated Composer Toolbar (Single 40dp Row) -->
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="40dp"
+                android:gravity="center_vertical"
+                android:orientation="horizontal"
+                android:paddingHorizontal="8dp"
+                android:paddingBottom="6dp">
+
+                <HorizontalScrollView
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_marginEnd="6dp"
+                    android:layout_weight="1"
+                    android:fadingEdge="horizontal"
+                    android:fadingEdgeLength="10dp"
+                    android:requiresFadingEdge="horizontal"
+                    android:scrollbars="none">
+
+                    <LinearLayout
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:gravity="center_vertical"
+                        android:orientation="horizontal">
+
+                        <!-- 1. '+' Attach Button -->
+                        <FrameLayout
+                            android:id="@+id/btnComposerAttach"
+                            android:layout_width="30dp"
+                            android:layout_height="30dp"
+                            android:layout_marginEnd="6dp"
+                            android:background="@drawable/bg_ai_chip_6dp"
+                            android:clickable="true"
+                            android:contentDescription="Attach file, image, or folder"
+                            android:focusable="true">
+
+                            <ImageView
+                                android:layout_width="16dp"
+                                android:layout_height="16dp"
+                                android:layout_gravity="center"
+                                android:src="@drawable/ic_add"
+                                app:tint="@color/ai_text_secondary" />
+                        </FrameLayout>
+
+                        <!-- 2. Model Chip (6dp rounded square) -->
+                        <LinearLayout
+                            android:id="@+id/activeModelChipBtn"
+                            android:layout_width="wrap_content"
+                            android:layout_height="28dp"
+                            android:layout_marginEnd="6dp"
+                            android:background="@drawable/bg_ai_chip_6dp"
+                            android:clickable="true"
+                            android:focusable="true"
+                            android:gravity="center_vertical"
+                            android:orientation="horizontal"
+                            android:paddingHorizontal="8dp">
+
+                            <ImageView
+                                android:id="@+id/ivActiveModelLogo"
+                                android:layout_width="15dp"
+                                android:layout_height="15dp"
+                                android:layout_marginEnd="5dp"
+                                android:contentDescription="Model provider logo"
+                                android:src="@drawable/ic_logo_ai_default"
+                                app:tint="@null" />
+
+                            <TextView
+                                android:id="@+id/tvActiveModelName"
+                                android:layout_width="wrap_content"
+                                android:layout_height="wrap_content"
+                                android:ellipsize="end"
+                                android:maxWidth="130dp"
+                                android:singleLine="true"
+                                android:text="Gemini Flash"
+                                android:textColor="@color/ai_text_chip"
+                                android:textSize="11.5sp" />
+
+                            <ImageView
+                                android:layout_width="12dp"
+                                android:layout_height="12dp"
+                                android:layout_marginStart="3dp"
+                                android:src="@drawable/ic_chevron_down"
+                                app:tint="@color/ai_text_secondary" />
+                        </LinearLayout>
+
+                        <!-- 3. Mode Chip (6dp dot + Turbo / Approve / Plan) -->
+                        <LinearLayout
+                            android:id="@+id/modeSwitcherChipBtn"
+                            android:layout_width="wrap_content"
+                            android:layout_height="28dp"
+                            android:layout_marginEnd="6dp"
+                            android:background="@drawable/bg_ai_chip_6dp"
+                            android:clickable="true"
+                            android:focusable="true"
+                            android:gravity="center_vertical"
+                            android:orientation="horizontal"
+                            android:paddingHorizontal="8dp">
+
+                            <View
+                                android:id="@+id/modeStatusDot"
+                                android:layout_width="6dp"
+                                android:layout_height="6dp"
+                                android:layout_marginEnd="5dp"
+                                android:background="@drawable/bg_ai_dot_6dp" />
+
+                            <TextView
+                                android:id="@+id/tvModeName"
+                                android:layout_width="wrap_content"
+                                android:layout_height="wrap_content"
+                                android:singleLine="true"
+                                android:text="Turbo"
+                                android:textColor="@color/ai_text_chip"
+                                android:textSize="11.5sp" />
+                        </LinearLayout>
+
+                        <!-- 4. Reasoning Chip (Auto / Low / Med / High / Max) -->
+                        <LinearLayout
+                            android:id="@+id/btnReasoningEffort"
+                            android:layout_width="wrap_content"
+                            android:layout_height="28dp"
+                            android:layout_marginEnd="6dp"
+                            android:background="@drawable/bg_ai_chip_6dp"
+                            android:clickable="true"
+                            android:focusable="true"
+                            android:gravity="center_vertical"
+                            android:orientation="horizontal"
+                            android:paddingHorizontal="8dp">
+
+                            <TextView
+                                android:id="@+id/tvReasoningName"
+                                android:layout_width="wrap_content"
+                                android:layout_height="wrap_content"
+                                android:singleLine="true"
+                                android:text="Auto"
+                                android:textColor="@color/ai_text_secondary"
+                                android:textSize="11.5sp" />
+                        </LinearLayout>
+
+                        <!-- 5. Web Search Globe Icon Toggle (30x30dp, 6dp radius) -->
+                        <FrameLayout
+                            android:id="@+id/webSearchToggleBtn"
+                            android:layout_width="30dp"
+                            android:layout_height="30dp"
+                            android:background="@drawable/bg_ai_chip_6dp"
+                            android:clickable="true"
+                            android:contentDescription="Toggle Web Search"
+                            android:focusable="true">
+
+                            <ImageView
+                                android:id="@+id/ivWebSearchIcon"
+                                android:layout_width="16dp"
+                                android:layout_height="16dp"
+                                android:layout_gravity="center"
+                                android:src="@drawable/ic_website"
+                                app:tint="@color/ai_text_muted" />
+                        </FrameLayout>
+
+                    </LinearLayout>
+                </HorizontalScrollView>
+
+                <!-- Mid-Flight Steer / Queue Button (ONLY visible when typing while generating) -->
+                <TextView
+                    android:id="@+id/btnSteerQueue"
+                    android:layout_width="wrap_content"
+                    android:layout_height="34dp"
+                    android:layout_marginEnd="6dp"
+                    android:background="@drawable/bg_ai_chip_indigo_6dp"
+                    android:clickable="true"
+                    android:focusable="true"
+                    android:gravity="center"
+                    android:paddingHorizontal="10dp"
+                    android:text="Queue"
+                    android:textColor="@color/ai_accent_indigo"
+                    android:textSize="12sp"
+                    android:textStyle="bold"
+                    android:visibility="gone" />
+
+                <!-- EXACTLY ONE 34x34dp 8dp Rounded-Square Send / Stop Button -->
+                <FrameLayout
+                    android:id="@+id/btnComposerSend"
+                    android:layout_width="34dp"
+                    android:layout_height="34dp"
+                    android:background="@drawable/bg_ai_send_btn_disabled_8dp"
+                    android:clickable="true"
+                    android:contentDescription="Send message"
+                    android:focusable="true">
+
+                    <ImageView
+                        android:id="@+id/ivComposerSendIcon"
+                        android:layout_width="18dp"
+                        android:layout_height="18dp"
+                        android:layout_gravity="center"
+                        android:src="@drawable/ic_arrow_upward"
+                        app:tint="@color/ai_send_btn_disabled_icon" />
+                </FrameLayout>
+
+            </LinearLayout>
+
+        </LinearLayout>
+
+    </LinearLayout>
+
+</LinearLayout>

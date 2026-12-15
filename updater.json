@@ -1,0 +1,23 @@
+{
+  "baseVersionCode": 20000,
+  "baseVersionName": "2.0.0+gh.r04",
+  "baseUrl": "https://github.com/ryomensukuna009/cursed-acs/releases/download/v{versionName}",
+  "variants": {
+    "armeabi-v7a": {
+      "versionCode": 20000,
+      "versionName": "2.0.0+gh.r04",
+      "apkUrl": "{baseUrl}/android-code-studio-armeabi-v7a-{versionName}.apk"
+    },
+    "arm64-v8a": {
+      "versionCode": 20000,
+      "versionName": "2.0.0+gh.r04",
+      "apkUrl": "{baseUrl}/android-code-studio-arm64-v8a-{versionName}.apk"
+    },
+    "x86_64": {
+      "versionCode": 20000,
+      "versionName": "2.0.0+gh.r04",
+      "apkUrl": "{baseUrl}/android-code-studio-x86_64-{versionName}.apk"
+    }
+  },
+  "changelog": "https://raw.githubusercontent.com/ryomensukuna009/cursed-acs/main/CHANGELOG.md"
+}

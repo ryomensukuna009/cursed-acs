@@ -1,0 +1,1334 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto"
+    xmlns:tools="http://schemas.android.com/tools"
+    android:id="@+id/root_layout"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:background="#0D0F12"
+    android:fitsSystemWindows="true"
+    android:orientation="vertical"
+    tools:context="com.tom.rv2ide.activities.IDEConfigurations">
+
+    <com.google.android.material.appbar.AppBarLayout
+        android:id="@+id/appbar"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:background="#0D0F12"
+        app:elevation="0dp">
+
+        <com.google.android.material.appbar.MaterialToolbar
+            android:id="@+id/toolbar"
+            android:layout_width="match_parent"
+            android:layout_height="?attr/actionBarSize"
+            app:navigationIcon="@drawable/ic_arrow_back"
+            app:navigationIconTint="#F1F3F5"
+            app:subtitle="Multi-Version Toolchain &amp; SDK Manager"
+            app:subtitleCentered="false"
+            app:subtitleTextAppearance="@style/TextAppearance.Material3.BodySmall"
+            app:subtitleTextColor="#9AA3B2"
+            app:title="Packages Configurations"
+            app:titleCentered="false"
+            app:titleTextAppearance="@style/TextAppearance.AndroidIDE.TitleLarge.Bold"
+            app:titleTextColor="#F1F3F5" />
+
+        <com.google.android.material.tabs.TabLayout
+            android:id="@+id/packagesTabLayout"
+            android:layout_width="match_parent"
+            android:layout_height="44dp"
+            android:background="#16191F"
+            app:tabGravity="fill"
+            app:tabIndicatorColor="#6E8BFF"
+            app:tabIndicatorFullWidth="true"
+            app:tabIndicatorHeight="2dp"
+            app:tabMode="fixed"
+            app:tabPaddingEnd="4dp"
+            app:tabPaddingStart="4dp"
+            app:tabRippleColor="#1A6E8BFF"
+            app:tabSelectedTextColor="#F1F3F5"
+            app:tabTextColor="#9AA3B2">
+
+            <com.google.android.material.tabs.TabItem
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="Toolchains" />
+
+            <com.google.android.material.tabs.TabItem
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="Android SDK" />
+
+            <com.google.android.material.tabs.TabItem
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="Offline NDK" />
+
+            <com.google.android.material.tabs.TabItem
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="Misc" />
+
+        </com.google.android.material.tabs.TabLayout>
+
+        <View
+            android:layout_width="match_parent"
+            android:layout_height="1dp"
+            android:background="#282E3A" />
+
+    </com.google.android.material.appbar.AppBarLayout>
+
+    <androidx.core.widget.NestedScrollView
+        android:id="@+id/packagesScrollView"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:fillViewport="true">
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="vertical"
+            android:padding="16dp">
+
+            <!-- ============================================================= -->
+            <!-- TAB 0: TOOLCHAINS (Policy, JDK, Gradle, Online NDK, Git/SSH)   -->
+            <!-- ============================================================= -->
+            <LinearLayout
+                android:id="@+id/tabContentToolchains"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="vertical"
+                android:visibility="visible">
+
+                <!-- Project Version Policy & Doctor Card -->
+                <com.google.android.material.card.MaterialCardView
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginBottom="12dp"
+                    app:cardBackgroundColor="#16191F"
+                    app:cardCornerRadius="8dp"
+                    app:cardElevation="0dp"
+                    app:strokeColor="#282E3A"
+                    app:strokeWidth="1dp">
+
+                    <LinearLayout
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:orientation="vertical"
+                        android:padding="16dp">
+
+                        <LinearLayout
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:gravity="center_vertical"
+                            android:orientation="horizontal">
+
+                            <LinearLayout
+                                android:layout_width="0dp"
+                                android:layout_height="wrap_content"
+                                android:layout_marginEnd="12dp"
+                                android:layout_weight="1"
+                                android:orientation="vertical">
+
+                                <TextView
+                                    android:layout_width="match_parent"
+                                    android:layout_height="wrap_content"
+                                    android:text="Project Version Policy"
+                                    android:textColor="#F1F3F5"
+                                    android:textSize="14.5sp"
+                                    android:textStyle="bold" />
+
+                                <TextView
+                                    android:id="@+id/tvPolicySummary"
+                                    android:layout_width="match_parent"
+                                    android:layout_height="wrap_content"
+                                    android:layout_marginTop="2dp"
+                                    android:text="Auto-match installed project-required Gradle, JDK &amp; Online NDK without overwriting global active defaults."
+                                    android:textColor="#9AA3B2"
+                                    android:textSize="12sp" />
+
+                            </LinearLayout>
+
+                            <com.google.android.material.materialswitch.MaterialSwitch
+                                android:id="@+id/switchAutoMatchProject"
+                                android:layout_width="wrap_content"
+                                android:layout_height="wrap_content"
+                                android:checked="true" />
+
+                        </LinearLayout>
+
+                        <com.google.android.material.button.MaterialButton
+                            android:id="@+id/btnRunToolchainDoctor"
+                            style="@style/Widget.Material3.Button.OutlinedButton"
+                            android:layout_width="match_parent"
+                            android:layout_height="40dp"
+                            android:layout_marginTop="12dp"
+                            android:insetTop="0dp"
+                            android:insetBottom="0dp"
+                            android:text="Run Toolchain Doctor"
+                            android:textAllCaps="false"
+                            android:textColor="#F1F3F5"
+                            android:textSize="12.5sp"
+                            app:backgroundTint="#1D212A"
+                            app:cornerRadius="6dp"
+                            app:icon="@drawable/ic_check_circle"
+                            app:iconSize="16dp"
+                            app:iconTint="#6E8BFF"
+                            app:strokeColor="#282E3A"
+                            app:strokeWidth="1dp" />
+
+                        <com.google.android.material.button.MaterialButton
+                            android:id="@+id/btnRepairPackageDb"
+                            style="@style/Widget.Material3.Button.OutlinedButton"
+                            android:layout_width="match_parent"
+                            android:layout_height="40dp"
+                            android:layout_marginTop="8dp"
+                            android:insetTop="0dp"
+                            android:insetBottom="0dp"
+                            android:text="Repair Package Database (APT/DPKG)"
+                            android:textAllCaps="false"
+                            android:textColor="#F1F3F5"
+                            android:textSize="12.5sp"
+                            app:backgroundTint="#1D212A"
+                            app:cornerRadius="6dp"
+                            app:strokeColor="#282E3A"
+                            app:strokeWidth="1dp" />
+
+                    </LinearLayout>
+
+                </com.google.android.material.card.MaterialCardView>
+
+                <include
+                    android:id="@+id/cardToolchainJdk"
+                    layout="@layout/layout_obsidian_toolchain_card" />
+
+                <include
+                    android:id="@+id/cardToolchainGradle"
+                    layout="@layout/layout_obsidian_toolchain_card" />
+
+                <include
+                    android:id="@+id/cardToolchainOnlineNdk"
+                    layout="@layout/layout_obsidian_toolchain_card" />
+
+                <!-- Terminal Utilities Card (Git & OpenSSH) -->
+                <com.google.android.material.card.MaterialCardView
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginBottom="12dp"
+                    app:cardBackgroundColor="#16191F"
+                    app:cardCornerRadius="8dp"
+                    app:cardElevation="0dp"
+                    app:strokeColor="#282E3A"
+                    app:strokeWidth="1dp">
+
+                    <LinearLayout
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:orientation="vertical"
+                        android:padding="16dp">
+
+                        <TextView
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:text="Terminal Utilities"
+                            android:textColor="#F1F3F5"
+                            android:textSize="15sp"
+                            android:textStyle="bold" />
+
+                        <TextView
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="2dp"
+                            android:layout_marginBottom="12dp"
+                            android:text="Core CLI tools installed inside $PREFIX/bin."
+                            android:textColor="#9AA3B2"
+                            android:textSize="12sp" />
+
+                        <LinearLayout
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:background="@drawable/bg_obsidian_row_6dp"
+                            android:gravity="center_vertical"
+                            android:orientation="horizontal"
+                            android:paddingHorizontal="12dp"
+                            android:paddingVertical="10dp">
+
+                            <LinearLayout
+                                android:layout_width="0dp"
+                                android:layout_height="wrap_content"
+                                android:layout_weight="1"
+                                android:orientation="vertical">
+
+                                <TextView
+                                    android:layout_width="wrap_content"
+                                    android:layout_height="wrap_content"
+                                    android:text="Git Version Control"
+                                    android:textColor="#F1F3F5"
+                                    android:textSize="13sp"
+                                    android:textStyle="bold" />
+
+                                <TextView
+                                    android:id="@+id/tvGitRow"
+                                    android:layout_width="wrap_content"
+                                    android:layout_height="wrap_content"
+                                    android:text="Checking..."
+                                    android:textColor="#9AA3B2"
+                                    android:textSize="11.5sp" />
+
+                            </LinearLayout>
+
+                            <com.google.android.material.button.MaterialButton
+                                android:id="@+id/btnInstallGit"
+                                style="@style/Widget.Material3.Button.OutlinedButton"
+                                android:layout_width="wrap_content"
+                                android:layout_height="34dp"
+                                android:insetTop="0dp"
+                                android:insetBottom="0dp"
+                                android:minHeight="0dp"
+                                android:paddingHorizontal="12dp"
+                                android:text="Install"
+                                android:textAllCaps="false"
+                                android:textColor="#F1F3F5"
+                                android:textSize="12sp"
+                                app:backgroundTint="#16191F"
+                                app:cornerRadius="6dp"
+                                app:strokeColor="#282E3A"
+                                app:strokeWidth="1dp" />
+
+                        </LinearLayout>
+
+                        <LinearLayout
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="8dp"
+                            android:background="@drawable/bg_obsidian_row_6dp"
+                            android:gravity="center_vertical"
+                            android:orientation="horizontal"
+                            android:paddingHorizontal="12dp"
+                            android:paddingVertical="10dp">
+
+                            <LinearLayout
+                                android:layout_width="0dp"
+                                android:layout_height="wrap_content"
+                                android:layout_weight="1"
+                                android:orientation="vertical">
+
+                                <TextView
+                                    android:layout_width="wrap_content"
+                                    android:layout_height="wrap_content"
+                                    android:text="OpenSSH Client"
+                                    android:textColor="#F1F3F5"
+                                    android:textSize="13sp"
+                                    android:textStyle="bold" />
+
+                                <TextView
+                                    android:id="@+id/tvOpensshRow"
+                                    android:layout_width="wrap_content"
+                                    android:layout_height="wrap_content"
+                                    android:text="Checking..."
+                                    android:textColor="#9AA3B2"
+                                    android:textSize="11.5sp" />
+
+                            </LinearLayout>
+
+                            <com.google.android.material.button.MaterialButton
+                                android:id="@+id/btnInstallOpenssh"
+                                style="@style/Widget.Material3.Button.OutlinedButton"
+                                android:layout_width="wrap_content"
+                                android:layout_height="34dp"
+                                android:insetTop="0dp"
+                                android:insetBottom="0dp"
+                                android:minHeight="0dp"
+                                android:paddingHorizontal="12dp"
+                                android:text="Install"
+                                android:textAllCaps="false"
+                                android:textColor="#F1F3F5"
+                                android:textSize="12sp"
+                                app:backgroundTint="#16191F"
+                                app:cornerRadius="6dp"
+                                app:strokeColor="#282E3A"
+                                app:strokeWidth="1dp" />
+
+                        </LinearLayout>
+
+                    </LinearLayout>
+
+                </com.google.android.material.card.MaterialCardView>
+
+            </LinearLayout>
+
+            <!-- ============================================================= -->
+            <!-- TAB 1: ANDROID SDK (Platforms, Build-Tools, CMake)            -->
+            <!-- ============================================================= -->
+            <LinearLayout
+                android:id="@+id/tabContentSdk"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="vertical"
+                android:visibility="gone">
+
+                <include
+                    android:id="@+id/cardSdkPlatforms"
+                    layout="@layout/layout_obsidian_toolchain_card" />
+
+                <include
+                    android:id="@+id/cardSdkBuildTools"
+                    layout="@layout/layout_obsidian_toolchain_card" />
+
+                <include
+                    android:id="@+id/cardSdkCmake"
+                    layout="@layout/layout_obsidian_toolchain_card" />
+
+            </LinearLayout>
+
+            <!-- ============================================================= -->
+            <!-- TAB 2: OFFLINE NDK ($HOME/offline-ndk ONLY, strict isolation) -->
+            <!-- ============================================================= -->
+            <LinearLayout
+                android:id="@+id/tabContentOfflineNdk"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="vertical"
+                android:visibility="gone">
+
+                <!-- Offline NDK Archive Import Card -->
+                <com.google.android.material.card.MaterialCardView
+                    android:id="@+id/cardOfflineNdkImport"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginBottom="12dp"
+                    app:cardBackgroundColor="#16191F"
+                    app:cardCornerRadius="8dp"
+                    app:cardElevation="0dp"
+                    app:strokeColor="#282E3A"
+                    app:strokeWidth="1dp">
+
+                    <LinearLayout
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:orientation="vertical"
+                        android:padding="16dp">
+
+                        <TextView
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:text="Offline NDK Archive Import"
+                            android:textColor="#F1F3F5"
+                            android:textSize="15sp"
+                            android:textStyle="bold" />
+
+                        <TextView
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="4dp"
+                            android:layout_marginBottom="12dp"
+                            android:text="Install standalone Offline NDK (e.g. aide_ndk_arm64) into $HOME/offline-ndk from .zip, .tar.gz, or .tar.xz."
+                            android:textColor="#9AA3B2"
+                            android:textSize="12sp" />
+
+                        <com.google.android.material.textfield.TextInputLayout
+                            android:id="@+id/tilOfflineNdkPath"
+                            style="@style/Widget.Material3.TextInputLayout.OutlinedBox"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:layout_marginBottom="10dp"
+                            android:hint="NDK Archive Path (.zip or .tar.gz)"
+                            app:boxBackgroundColor="#1D212A"
+                            app:boxCornerRadiusBottomEnd="6dp"
+                            app:boxCornerRadiusBottomStart="6dp"
+                            app:boxCornerRadiusTopEnd="6dp"
+                            app:boxCornerRadiusTopStart="6dp"
+                            app:boxStrokeColor="#282E3A"
+                            app:hintTextColor="#9AA3B2">
+
+                            <com.google.android.material.textfield.TextInputEditText
+                                android:id="@+id/etOfflineNdkPath"
+                                android:layout_width="match_parent"
+                                android:layout_height="wrap_content"
+                                android:inputType="textUri|textNoSuggestions"
+                                android:textColor="#F1F3F5"
+                                android:textSize="13sp" />
+
+                        </com.google.android.material.textfield.TextInputLayout>
+
+                        <LinearLayout
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:orientation="horizontal">
+
+                            <com.google.android.material.button.MaterialButton
+                                android:id="@+id/btnBrowseOfflineNdk"
+                                style="@style/Widget.Material3.Button.OutlinedButton"
+                                android:layout_width="0dp"
+                                android:layout_height="44dp"
+                                android:layout_marginEnd="6dp"
+                                android:layout_weight="1"
+                                android:insetTop="0dp"
+                                android:insetBottom="0dp"
+                                android:text="Browse File"
+                                android:textAllCaps="false"
+                                android:textColor="#F1F3F5"
+                                android:textSize="12.5sp"
+                                app:backgroundTint="#1D212A"
+                                app:cornerRadius="6dp"
+                                app:icon="@drawable/ic_folder"
+                                app:iconSize="16dp"
+                                app:iconTint="#9AA3B2"
+                                app:strokeColor="#282E3A"
+                                app:strokeWidth="1dp" />
+
+                            <com.google.android.material.button.MaterialButton
+                                android:id="@+id/btnImportOfflineNdkAction"
+                                style="@style/Widget.Material3.Button"
+                                android:layout_width="0dp"
+                                android:layout_height="44dp"
+                                android:layout_marginStart="6dp"
+                                android:layout_weight="1.2"
+                                android:insetTop="0dp"
+                                android:insetBottom="0dp"
+                                android:text="Import Offline NDK"
+                                android:textAllCaps="false"
+                                android:textColor="#0D0F12"
+                                android:textSize="12.5sp"
+                                android:textStyle="bold"
+                                app:backgroundTint="#6E8BFF"
+                                app:cornerRadius="6dp"
+                                app:icon="@drawable/ic_add"
+                                app:iconSize="16dp"
+                                app:iconTint="#0D0F12" />
+
+                        </LinearLayout>
+
+                        <com.google.android.material.progressindicator.LinearProgressIndicator
+                            android:id="@+id/ndkExtractProgress"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="10dp"
+                            android:indeterminate="true"
+                            android:visibility="gone"
+                            app:indicatorColor="#6E8BFF"
+                            app:trackColor="#282E3A" />
+
+                        <TextView
+                            android:id="@+id/tvNdkExtractStatus"
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="6dp"
+                            android:textColor="#6E8BFF"
+                            android:textSize="12sp"
+                            android:visibility="gone" />
+
+                    </LinearLayout>
+
+                </com.google.android.material.card.MaterialCardView>
+
+                <!-- Installed Offline Toolchains Card -->
+                <com.google.android.material.card.MaterialCardView
+                    android:id="@+id/cardOfflineNdkManagement"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginBottom="12dp"
+                    app:cardBackgroundColor="#16191F"
+                    app:cardCornerRadius="8dp"
+                    app:cardElevation="0dp"
+                    app:strokeColor="#282E3A"
+                    app:strokeWidth="1dp">
+
+                    <LinearLayout
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:orientation="vertical"
+                        android:padding="16dp">
+
+                        <LinearLayout
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:gravity="center_vertical"
+                            android:orientation="horizontal">
+
+                            <LinearLayout
+                                android:layout_width="0dp"
+                                android:layout_height="wrap_content"
+                                android:layout_marginEnd="8dp"
+                                android:layout_weight="1"
+                                android:orientation="vertical">
+
+                                <TextView
+                                    android:layout_width="match_parent"
+                                    android:layout_height="wrap_content"
+                                    android:text="Offline NDK Toolchains"
+                                    android:textColor="#F1F3F5"
+                                    android:textSize="15sp"
+                                    android:textStyle="bold" />
+
+                                <TextView
+                                    android:id="@+id/tvOfflineNdkPathHint"
+                                    android:layout_width="match_parent"
+                                    android:layout_height="wrap_content"
+                                    android:layout_marginTop="1dp"
+                                    android:text="$HOME/offline-ndk (OFFLINE_NDK mode only)"
+                                    android:textColor="#9AA3B2"
+                                    android:textSize="11.5sp" />
+
+                            </LinearLayout>
+
+                            <TextView
+                                android:id="@+id/tvOfflineNdkStatsBadge"
+                                android:layout_width="wrap_content"
+                                android:layout_height="26dp"
+                                android:background="@drawable/bg_obsidian_row_6dp"
+                                android:gravity="center"
+                                android:paddingHorizontal="8dp"
+                                android:text="0 installed"
+                                android:textColor="#9AA3B2"
+                                android:textSize="11sp" />
+
+                        </LinearLayout>
+
+                        <LinearLayout
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="12dp"
+                            android:background="@drawable/bg_obsidian_row_6dp"
+                            android:gravity="center_vertical"
+                            android:orientation="horizontal"
+                            android:paddingHorizontal="12dp"
+                            android:paddingVertical="8dp">
+
+                            <View
+                                android:id="@+id/viewOfflineNdkDot"
+                                android:layout_width="8dp"
+                                android:layout_height="8dp"
+                                android:layout_marginEnd="8dp"
+                                android:background="@drawable/bg_active_green_dot" />
+
+                            <TextView
+                                android:id="@+id/tvActiveOfflineNdkSummary"
+                                android:layout_width="match_parent"
+                                android:layout_height="wrap_content"
+                                android:text="Checking Offline NDK..."
+                                android:textColor="#F1F3F5"
+                                android:textSize="12.5sp" />
+
+                        </LinearLayout>
+
+                        <View
+                            android:layout_width="match_parent"
+                            android:layout_height="1dp"
+                            android:layout_marginTop="12dp"
+                            android:background="#222733" />
+
+                        <TextView
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="10dp"
+                            android:layout_marginBottom="4dp"
+                            android:text="INSTALLED OFFLINE NDKS"
+                            android:textColor="#9AA3B2"
+                            android:textSize="10.5sp"
+                            android:textStyle="bold" />
+
+                        <LinearLayout
+                            android:id="@+id/containerOfflineNdkVersions"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:orientation="vertical" />
+
+                        <TextView
+                            android:id="@+id/tvEmptyOfflineNdk"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:paddingVertical="8dp"
+                            android:text="No Offline NDK installed in $HOME/offline-ndk."
+                            android:textColor="#6B7280"
+                            android:textSize="12sp"
+                            android:visibility="gone" />
+
+                        <LinearLayout
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="10dp"
+                            android:orientation="horizontal">
+
+                            <com.google.android.material.button.MaterialButton
+                                android:id="@+id/btnSmokeTestOfflineNdk"
+                                style="@style/Widget.Material3.Button.OutlinedButton"
+                                android:layout_width="0dp"
+                                android:layout_height="40dp"
+                                android:layout_marginEnd="6dp"
+                                android:layout_weight="1"
+                                android:insetTop="0dp"
+                                android:insetBottom="0dp"
+                                android:text="Smoke Test"
+                                android:textAllCaps="false"
+                                android:textColor="#F1F3F5"
+                                android:textSize="12sp"
+                                app:backgroundTint="#1D212A"
+                                app:cornerRadius="6dp"
+                                app:icon="@drawable/ic_code"
+                                app:iconSize="16dp"
+                                app:iconTint="#6E8BFF"
+                                app:strokeColor="#282E3A"
+                                app:strokeWidth="1dp" />
+
+                            <com.google.android.material.button.MaterialButton
+                                android:id="@+id/btnRunDoctorOfflineNdk"
+                                style="@style/Widget.Material3.Button.OutlinedButton"
+                                android:layout_width="0dp"
+                                android:layout_height="40dp"
+                                android:layout_marginStart="6dp"
+                                android:layout_weight="1"
+                                android:insetTop="0dp"
+                                android:insetBottom="0dp"
+                                android:text="Toolchain Doctor"
+                                android:textAllCaps="false"
+                                android:textColor="#F1F3F5"
+                                android:textSize="12sp"
+                                app:backgroundTint="#1D212A"
+                                app:cornerRadius="6dp"
+                                app:icon="@drawable/ic_check_circle"
+                                app:iconSize="16dp"
+                                app:iconTint="#3FB950"
+                                app:strokeColor="#282E3A"
+                                app:strokeWidth="1dp" />
+
+                        </LinearLayout>
+
+                    </LinearLayout>
+
+                </com.google.android.material.card.MaterialCardView>
+
+            </LinearLayout>
+
+            <!-- ============================================================= -->
+            <!-- TAB 3: MISCELLANEOUS (LSPs & AI Skills / REA Toolchain)       -->
+            <!-- ============================================================= -->
+            <LinearLayout
+                android:id="@+id/tabContentMisc"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="vertical"
+                android:visibility="gone">
+
+                <!-- Kotlin Language Server Card -->
+                <com.google.android.material.card.MaterialCardView
+                    android:id="@+id/cardKotlinLsp"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginBottom="12dp"
+                    app:cardBackgroundColor="#16191F"
+                    app:cardCornerRadius="8dp"
+                    app:cardElevation="0dp"
+                    app:strokeColor="#282E3A"
+                    app:strokeWidth="1dp">
+
+                    <LinearLayout
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:orientation="vertical"
+                        android:padding="16dp">
+
+                        <TextView
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:text="Kotlin Language Server"
+                            android:textColor="#F1F3F5"
+                            android:textSize="15sp"
+                            android:textStyle="bold" />
+
+                        <TextView
+                            android:id="@+id/tvKotlinLspStatus"
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="4dp"
+                            android:layout_marginBottom="6dp"
+                            android:text="Checking status..."
+                            android:textColor="#9AA3B2"
+                            android:textSize="12sp" />
+
+                        <TextView
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:layout_marginBottom="12dp"
+                            android:text="Provides Kotlin code completion, diagnostics, and symbol navigation."
+                            android:textColor="#9AA3B2"
+                            android:textSize="12sp" />
+
+                        <LinearLayout
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:orientation="horizontal">
+
+                            <com.google.android.material.button.MaterialButton
+                                android:id="@+id/btnDownloadKotlinLsp"
+                                style="@style/Widget.Material3.Button"
+                                android:layout_width="0dp"
+                                android:layout_height="40dp"
+                                android:layout_marginEnd="6dp"
+                                android:layout_weight="1"
+                                android:insetTop="0dp"
+                                android:insetBottom="0dp"
+                                android:text="Download"
+                                android:textAllCaps="false"
+                                android:textColor="#0D0F12"
+                                android:textSize="12.5sp"
+                                android:textStyle="bold"
+                                app:backgroundTint="#6E8BFF"
+                                app:cornerRadius="6dp"
+                                app:icon="@drawable/download"
+                                app:iconSize="16dp"
+                                app:iconTint="#0D0F12" />
+
+                            <com.google.android.material.button.MaterialButton
+                                android:id="@+id/btnDeleteKotlinLsp"
+                                style="@style/Widget.Material3.Button.OutlinedButton"
+                                android:layout_width="0dp"
+                                android:layout_height="40dp"
+                                android:layout_marginStart="6dp"
+                                android:layout_weight="1"
+                                android:insetTop="0dp"
+                                android:insetBottom="0dp"
+                                android:text="Delete"
+                                android:textAllCaps="false"
+                                android:textColor="#F85149"
+                                android:textSize="12.5sp"
+                                app:backgroundTint="#261316"
+                                app:cornerRadius="6dp"
+                                app:icon="@drawable/ic_delete"
+                                app:iconSize="16dp"
+                                app:iconTint="#F85149"
+                                app:strokeColor="#522328"
+                                app:strokeWidth="1dp" />
+
+                        </LinearLayout>
+
+                    </LinearLayout>
+
+                </com.google.android.material.card.MaterialCardView>
+
+                <!-- Clangd C/C++ Language Server Card -->
+                <com.google.android.material.card.MaterialCardView
+                    android:id="@+id/cardClangdLsp"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginBottom="12dp"
+                    app:cardBackgroundColor="#16191F"
+                    app:cardCornerRadius="8dp"
+                    app:cardElevation="0dp"
+                    app:strokeColor="#282E3A"
+                    app:strokeWidth="1dp">
+
+                    <LinearLayout
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:orientation="vertical"
+                        android:padding="16dp">
+
+                        <TextView
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:text="Clang Language Server (C/C++)"
+                            android:textColor="#F1F3F5"
+                            android:textSize="15sp"
+                            android:textStyle="bold" />
+
+                        <TextView
+                            android:id="@+id/tvClangdLspStatus"
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="4dp"
+                            android:layout_marginBottom="6dp"
+                            android:text="Checking status..."
+                            android:textColor="#9AA3B2"
+                            android:textSize="12sp" />
+
+                        <TextView
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:layout_marginBottom="12dp"
+                            android:text="Clang &amp; Clangd completion, semantic diagnostics, and header navigation."
+                            android:textColor="#9AA3B2"
+                            android:textSize="12sp" />
+
+                        <LinearLayout
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:orientation="horizontal">
+
+                            <com.google.android.material.button.MaterialButton
+                                android:id="@+id/btnDownloadClangdLsp"
+                                style="@style/Widget.Material3.Button"
+                                android:layout_width="0dp"
+                                android:layout_height="40dp"
+                                android:layout_marginEnd="6dp"
+                                android:layout_weight="1"
+                                android:insetTop="0dp"
+                                android:insetBottom="0dp"
+                                android:text="Download"
+                                android:textAllCaps="false"
+                                android:textColor="#0D0F12"
+                                android:textSize="12.5sp"
+                                android:textStyle="bold"
+                                app:backgroundTint="#6E8BFF"
+                                app:cornerRadius="6dp"
+                                app:icon="@drawable/download"
+                                app:iconSize="16dp"
+                                app:iconTint="#0D0F12" />
+
+                            <com.google.android.material.button.MaterialButton
+                                android:id="@+id/btnDeleteClangdLsp"
+                                style="@style/Widget.Material3.Button.OutlinedButton"
+                                android:layout_width="0dp"
+                                android:layout_height="40dp"
+                                android:layout_marginStart="6dp"
+                                android:layout_weight="1"
+                                android:insetTop="0dp"
+                                android:insetBottom="0dp"
+                                android:text="Delete"
+                                android:textAllCaps="false"
+                                android:textColor="#F85149"
+                                android:textSize="12.5sp"
+                                app:backgroundTint="#261316"
+                                app:cornerRadius="6dp"
+                                app:icon="@drawable/ic_delete"
+                                app:iconSize="16dp"
+                                app:iconTint="#F85149"
+                                app:strokeColor="#522328"
+                                app:strokeWidth="1dp" />
+
+                        </LinearLayout>
+
+                    </LinearLayout>
+
+                </com.google.android.material.card.MaterialCardView>
+
+                <!-- Eclipse JDT Java Language Server Card -->
+                <com.google.android.material.card.MaterialCardView
+                    android:id="@+id/cardJavaLsp"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginBottom="12dp"
+                    app:cardBackgroundColor="#16191F"
+                    app:cardCornerRadius="8dp"
+                    app:cardElevation="0dp"
+                    app:strokeColor="#282E3A"
+                    app:strokeWidth="1dp">
+
+                    <LinearLayout
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:orientation="vertical"
+                        android:padding="16dp">
+
+                        <TextView
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:text="Eclipse JDT Java Language Server"
+                            android:textColor="#F1F3F5"
+                            android:textSize="15sp"
+                            android:textStyle="bold" />
+
+                        <TextView
+                            android:id="@+id/tvJavaLspStatus"
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="4dp"
+                            android:layout_marginBottom="6dp"
+                            android:text="Checking status..."
+                            android:textColor="#9AA3B2"
+                            android:textSize="12sp" />
+
+                        <TextView
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:layout_marginBottom="12dp"
+                            android:text="In-process compiler service providing Java auto-completion, quick fixes, and AST analysis."
+                            android:textColor="#9AA3B2"
+                            android:textSize="12sp" />
+
+                        <LinearLayout
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:orientation="horizontal">
+
+                            <com.google.android.material.button.MaterialButton
+                                android:id="@+id/btnDownloadJavaLsp"
+                                style="@style/Widget.Material3.Button"
+                                android:layout_width="0dp"
+                                android:layout_height="40dp"
+                                android:layout_marginEnd="6dp"
+                                android:layout_weight="1"
+                                android:insetTop="0dp"
+                                android:insetBottom="0dp"
+                                android:text="Download"
+                                android:textAllCaps="false"
+                                android:textColor="#0D0F12"
+                                android:textSize="12.5sp"
+                                android:textStyle="bold"
+                                app:backgroundTint="#6E8BFF"
+                                app:cornerRadius="6dp"
+                                app:icon="@drawable/download"
+                                app:iconSize="16dp"
+                                app:iconTint="#0D0F12" />
+
+                            <com.google.android.material.button.MaterialButton
+                                android:id="@+id/btnDeleteJavaLsp"
+                                style="@style/Widget.Material3.Button.OutlinedButton"
+                                android:layout_width="0dp"
+                                android:layout_height="40dp"
+                                android:layout_marginStart="6dp"
+                                android:layout_weight="1"
+                                android:insetTop="0dp"
+                                android:insetBottom="0dp"
+                                android:text="Delete"
+                                android:textAllCaps="false"
+                                android:textColor="#F85149"
+                                android:textSize="12.5sp"
+                                app:backgroundTint="#261316"
+                                app:cornerRadius="6dp"
+                                app:icon="@drawable/ic_delete"
+                                app:iconSize="16dp"
+                                app:iconTint="#F85149"
+                                app:strokeColor="#522328"
+                                app:strokeWidth="1dp" />
+
+                        </LinearLayout>
+
+                    </LinearLayout>
+
+                </com.google.android.material.card.MaterialCardView>
+
+                <!-- AI Skills & REA Packages Card -->
+                <com.google.android.material.card.MaterialCardView
+                    android:id="@+id/cardSkillsPackages"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginBottom="12dp"
+                    app:cardBackgroundColor="#16191F"
+                    app:cardCornerRadius="8dp"
+                    app:cardElevation="0dp"
+                    app:strokeColor="#282E3A"
+                    app:strokeWidth="1dp">
+
+                    <LinearLayout
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:orientation="vertical"
+                        android:padding="16dp">
+
+                        <TextView
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:text="AI Skills &amp; REA Toolchain"
+                            android:textColor="#F1F3F5"
+                            android:textSize="15sp"
+                            android:textStyle="bold" />
+
+                        <TextView
+                            android:id="@+id/tvSkillsPackagesStatus"
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="4dp"
+                            android:layout_marginBottom="6dp"
+                            android:text="Checking installed skill packages..."
+                            android:textColor="#9AA3B2"
+                            android:textSize="12sp" />
+
+                        <TextView
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:layout_marginBottom="12dp"
+                            android:text="CLI tools for Reverse Engineering (REA) and AI Agent skills."
+                            android:textColor="#9AA3B2"
+                            android:textSize="12sp" />
+
+                        <LinearLayout
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:layout_marginBottom="12dp"
+                            android:orientation="horizontal">
+
+                            <com.google.android.material.button.MaterialButton
+                                android:id="@+id/btnInstallAllSkillsPackages"
+                                style="@style/Widget.Material3.Button"
+                                android:layout_width="0dp"
+                                android:layout_height="40dp"
+                                android:layout_marginEnd="6dp"
+                                android:layout_weight="1"
+                                android:insetTop="0dp"
+                                android:insetBottom="0dp"
+                                android:text="Install All"
+                                android:textAllCaps="false"
+                                android:textColor="#0D0F12"
+                                android:textSize="12.5sp"
+                                android:textStyle="bold"
+                                app:backgroundTint="#6E8BFF"
+                                app:cornerRadius="6dp"
+                                app:icon="@drawable/download"
+                                app:iconSize="16dp"
+                                app:iconTint="#0D0F12" />
+
+                            <com.google.android.material.button.MaterialButton
+                                android:id="@+id/btnCheckSkillsPackages"
+                                style="@style/Widget.Material3.Button.OutlinedButton"
+                                android:layout_width="0dp"
+                                android:layout_height="40dp"
+                                android:layout_marginStart="6dp"
+                                android:layout_weight="1"
+                                android:insetTop="0dp"
+                                android:insetBottom="0dp"
+                                android:text="Refresh"
+                                android:textAllCaps="false"
+                                android:textColor="#F1F3F5"
+                                android:textSize="12.5sp"
+                                app:backgroundTint="#1D212A"
+                                app:cornerRadius="6dp"
+                                app:strokeColor="#282E3A"
+                                app:strokeWidth="1dp" />
+
+                        </LinearLayout>
+
+                        <LinearLayout
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:layout_marginBottom="6dp"
+                            android:orientation="horizontal">
+
+                            <com.google.android.material.button.MaterialButton
+                                android:id="@+id/btnPkgJadx"
+                                style="@style/Widget.Material3.Button.OutlinedButton"
+                                android:layout_width="0dp"
+                                android:layout_height="36dp"
+                                android:layout_marginEnd="4dp"
+                                android:layout_weight="1"
+                                android:insetTop="0dp"
+                                android:insetBottom="0dp"
+                                android:text="jadx"
+                                android:textAllCaps="false"
+                                android:textColor="#F1F3F5"
+                                android:textSize="12sp"
+                                app:backgroundTint="#1D212A"
+                                app:cornerRadius="6dp"
+                                app:strokeColor="#282E3A"
+                                app:strokeWidth="1dp" />
+
+                            <com.google.android.material.button.MaterialButton
+                                android:id="@+id/btnPkgApktool"
+                                style="@style/Widget.Material3.Button.OutlinedButton"
+                                android:layout_width="0dp"
+                                android:layout_height="36dp"
+                                android:layout_marginStart="4dp"
+                                android:layout_weight="1"
+                                android:insetTop="0dp"
+                                android:insetBottom="0dp"
+                                android:text="apktool"
+                                android:textAllCaps="false"
+                                android:textColor="#F1F3F5"
+                                android:textSize="12sp"
+                                app:backgroundTint="#1D212A"
+                                app:cornerRadius="6dp"
+                                app:strokeColor="#282E3A"
+                                app:strokeWidth="1dp" />
+
+                        </LinearLayout>
+
+                        <LinearLayout
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:layout_marginBottom="6dp"
+                            android:orientation="horizontal">
+
+                            <com.google.android.material.button.MaterialButton
+                                android:id="@+id/btnPkgPython"
+                                style="@style/Widget.Material3.Button.OutlinedButton"
+                                android:layout_width="0dp"
+                                android:layout_height="36dp"
+                                android:layout_marginEnd="4dp"
+                                android:layout_weight="1"
+                                android:insetTop="0dp"
+                                android:insetBottom="0dp"
+                                android:text="python"
+                                android:textAllCaps="false"
+                                android:textColor="#F1F3F5"
+                                android:textSize="12sp"
+                                app:backgroundTint="#1D212A"
+                                app:cornerRadius="6dp"
+                                app:strokeColor="#282E3A"
+                                app:strokeWidth="1dp" />
+
+                            <com.google.android.material.button.MaterialButton
+                                android:id="@+id/btnPkgNodejs"
+                                style="@style/Widget.Material3.Button.OutlinedButton"
+                                android:layout_width="0dp"
+                                android:layout_height="36dp"
+                                android:layout_marginStart="4dp"
+                                android:layout_weight="1"
+                                android:insetTop="0dp"
+                                android:insetBottom="0dp"
+                                android:text="nodejs-lts"
+                                android:textAllCaps="false"
+                                android:textColor="#F1F3F5"
+                                android:textSize="12sp"
+                                app:backgroundTint="#1D212A"
+                                app:cornerRadius="6dp"
+                                app:strokeColor="#282E3A"
+                                app:strokeWidth="1dp" />
+
+                        </LinearLayout>
+
+                        <LinearLayout
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:layout_marginBottom="6dp"
+                            android:orientation="horizontal">
+
+                            <com.google.android.material.button.MaterialButton
+                                android:id="@+id/btnPkgRipgrep"
+                                style="@style/Widget.Material3.Button.OutlinedButton"
+                                android:layout_width="0dp"
+                                android:layout_height="36dp"
+                                android:layout_marginEnd="4dp"
+                                android:layout_weight="1"
+                                android:insetTop="0dp"
+                                android:insetBottom="0dp"
+                                android:text="ripgrep"
+                                android:textAllCaps="false"
+                                android:textColor="#F1F3F5"
+                                android:textSize="12sp"
+                                app:backgroundTint="#1D212A"
+                                app:cornerRadius="6dp"
+                                app:strokeColor="#282E3A"
+                                app:strokeWidth="1dp" />
+
+                            <com.google.android.material.button.MaterialButton
+                                android:id="@+id/btnPkgJdk21"
+                                style="@style/Widget.Material3.Button.OutlinedButton"
+                                android:layout_width="0dp"
+                                android:layout_height="36dp"
+                                android:layout_marginStart="4dp"
+                                android:layout_weight="1"
+                                android:insetTop="0dp"
+                                android:insetBottom="0dp"
+                                android:text="openjdk-21"
+                                android:textAllCaps="false"
+                                android:textColor="#F1F3F5"
+                                android:textSize="12sp"
+                                app:backgroundTint="#1D212A"
+                                app:cornerRadius="6dp"
+                                app:strokeColor="#282E3A"
+                                app:strokeWidth="1dp" />
+
+                        </LinearLayout>
+
+                        <LinearLayout
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:orientation="horizontal">
+
+                            <com.google.android.material.button.MaterialButton
+                                android:id="@+id/btnPkgProot"
+                                style="@style/Widget.Material3.Button.OutlinedButton"
+                                android:layout_width="0dp"
+                                android:layout_height="36dp"
+                                android:layout_marginEnd="4dp"
+                                android:layout_weight="1"
+                                android:insetTop="0dp"
+                                android:insetBottom="0dp"
+                                android:text="proot-distro"
+                                android:textAllCaps="false"
+                                android:textColor="#F1F3F5"
+                                android:textSize="12sp"
+                                app:backgroundTint="#1D212A"
+                                app:cornerRadius="6dp"
+                                app:strokeColor="#282E3A"
+                                app:strokeWidth="1dp" />
+
+                            <com.google.android.material.button.MaterialButton
+                                android:id="@+id/btnPkgAndroidTools"
+                                style="@style/Widget.Material3.Button.OutlinedButton"
+                                android:layout_width="0dp"
+                                android:layout_height="36dp"
+                                android:layout_marginStart="4dp"
+                                android:layout_weight="1"
+                                android:insetTop="0dp"
+                                android:insetBottom="0dp"
+                                android:text="android-tools"
+                                android:textAllCaps="false"
+                                android:textColor="#F1F3F5"
+                                android:textSize="12sp"
+                                app:backgroundTint="#1D212A"
+                                app:cornerRadius="6dp"
+                                app:strokeColor="#282E3A"
+                                app:strokeWidth="1dp" />
+
+                        </LinearLayout>
+
+                    </LinearLayout>
+
+                </com.google.android.material.card.MaterialCardView>
+
+                <!-- Self-Healing APT/DPKG Repair Card -->
+                <com.google.android.material.card.MaterialCardView
+                    android:id="@+id/cardAptRepairMisc"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginBottom="12dp"
+                    app:cardBackgroundColor="#16191F"
+                    app:cardCornerRadius="8dp"
+                    app:cardElevation="0dp"
+                    app:strokeColor="#282E3A"
+                    app:strokeWidth="1dp">
+
+                    <LinearLayout
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:orientation="vertical"
+                        android:padding="16dp">
+
+                        <TextView
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:text="Package Database Maintenance"
+                            android:textColor="#F1F3F5"
+                            android:textSize="15sp"
+                            android:textStyle="bold" />
+
+                        <TextView
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="4dp"
+                            android:layout_marginBottom="12dp"
+                            android:text="Automatically clears stale dpkg locks, purges orphan openjdk-*-x stubs, repairs ndk-sysroot/clang conflicts, and runs apt-get --fix-broken install."
+                            android:textColor="#9AA3B2"
+                            android:textSize="12sp" />
+
+                        <com.google.android.material.button.MaterialButton
+                            android:id="@+id/btnRepairPackageDbMisc"
+                            style="@style/Widget.Material3.Button.OutlinedButton"
+                            android:layout_width="match_parent"
+                            android:layout_height="40dp"
+                            android:insetTop="0dp"
+                            android:insetBottom="0dp"
+                            android:text="Repair Package Database (APT/DPKG)"
+                            android:textAllCaps="false"
+                            android:textColor="#F1F3F5"
+                            android:textSize="12.5sp"
+                            app:backgroundTint="#1D212A"
+                            app:cornerRadius="6dp"
+                            app:strokeColor="#282E3A"
+                            app:strokeWidth="1dp" />
+
+                    </LinearLayout>
+
+                </com.google.android.material.card.MaterialCardView>
+
+            </LinearLayout>
+
+            <View
+                android:layout_width="match_parent"
+                android:layout_height="24dp" />
+
+        </LinearLayout>
+
+    </androidx.core.widget.NestedScrollView>
+
+</LinearLayout>

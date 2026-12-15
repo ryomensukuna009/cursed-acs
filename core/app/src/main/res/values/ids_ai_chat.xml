@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <item name="tag_activity_event_id" type="id" />
+    <item name="tag_activity_event_fp" type="id" />
+    <item name="tag_activity_event_obj" type="id" />
+</resources>

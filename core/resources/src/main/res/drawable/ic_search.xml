@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+
+    <!-- Solid Bold Magnifying Glass (Row 6, Col 1 in Reference) -->
+    <path
+        android:fillColor="@android:color/white"
+        android:fillType="evenOdd"
+        android:pathData="M10,2 C5.58,2 2,5.58 2,10 C2,14.42 5.58,18 10,18 C11.85,18 13.55,17.37 14.9,16.31 L19.29,20.7 C19.68,21.09 20.31,21.09 20.7,20.7 C21.09,20.31 21.09,19.68 20.7,19.29 L16.31,14.9 C17.37,13.55 18,11.85 18,10 C18,5.58 14.42,2 10,2 Z M10,5 C12.76,5 15,7.24 15,10 C15,12.76 12.76,15 10,15 C7.24,15 5,12.76 5,10 C5,7.24 7.24,5 10,5 Z" />
+
+</vector>

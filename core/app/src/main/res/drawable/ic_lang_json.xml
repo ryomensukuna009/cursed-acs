@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="14dp"
+    android:height="14dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <!-- Soft yellow {} JSON/YAML emblem -->
+    <path
+        android:fillColor="#E3B341"
+        android:pathData="M7.5,3H9.5V5.2H7.8C6.9,5.2 6.4,5.7 6.4,6.6V9.7C6.4,10.8 5.8,11.6 4.7,12C5.8,12.4 6.4,13.2 6.4,14.3V17.4C6.4,18.3 6.9,18.8 7.8,18.8H9.5V21H7.5C5.2,21 4.1,19.7 4.1,17.6V14.7C4.1,13.6 3.5,13.1 2.4,13.1H1.8V10.9H2.4C3.5,10.9 4.1,10.4 4.1,9.3V6.4C4.1,4.3 5.2,3 7.5,3ZM16.5,3C18.8,3 19.9,4.3 19.9,6.4V9.3C19.9,10.4 20.5,10.9 21.6,10.9H22.2V13.1H21.6C20.5,13.1 19.9,13.6 19.9,14.7V17.6C19.9,19.7 18.8,21 16.5,21H14.5V18.8H16.2C17.1,18.8 17.6,18.3 17.6,17.4V14.3C17.6,13.2 18.2,12.4 19.3,12C18.2,11.6 17.6,10.8 17.6,9.7V6.6C17.6,5.7 17.1,5.2 16.2,5.2H14.5V3H16.5Z" />
+</vector>

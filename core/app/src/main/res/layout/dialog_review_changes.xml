@@ -1,0 +1,192 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto"
+    android:layout_width="match_parent"
+    android:layout_height="wrap_content"
+    android:background="@color/ai_canvas_bg"
+    android:orientation="vertical"
+    android:padding="16dp">
+
+    <!-- Header & Subtitle -->
+    <TextView
+        android:id="@+id/tvReviewTitle"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:text="Review Changes"
+        android:textAppearance="@style/TextAppearance.Material3.TitleMedium"
+        android:textStyle="bold"
+        android:textColor="@color/ai_text_primary" />
+
+    <TextView
+        android:id="@+id/tvReviewSubtitle"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="2dp"
+        android:text="Inspect diff changes before keeping or reverting"
+        android:textAppearance="@style/TextAppearance.Material3.BodySmall"
+        android:textColor="@color/ai_text_secondary" />
+
+    <!-- Conflict Warning Card (visible only when conflicts exist) -->
+    <com.google.android.material.card.MaterialCardView
+        android:id="@+id/cardReviewConflictWarning"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="10dp"
+        app:cardCornerRadius="8dp"
+        app:strokeWidth="1dp"
+        app:strokeColor="@color/ai_status_warning_stroke"
+        app:cardBackgroundColor="@color/ai_status_warning_bg"
+        android:visibility="gone">
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="horizontal"
+            android:padding="10dp"
+            android:gravity="center_vertical">
+
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="⚠"
+                android:textColor="@color/ai_status_warning"
+                android:textSize="15sp" />
+
+            <TextView
+                android:id="@+id/tvReviewConflictDetail"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:layout_marginStart="8dp"
+                android:text="External manual edits detected. Those files will be protected from undo."
+                android:textSize="11sp"
+                android:textColor="@color/ai_text_primary" />
+        </LinearLayout>
+    </com.google.android.material.card.MaterialCardView>
+
+    <!-- File Selector Chips -->
+    <HorizontalScrollView
+        android:id="@+id/scrollReviewFiles"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="10dp"
+        android:scrollbars="none">
+
+        <LinearLayout
+            android:id="@+id/layoutReviewFileChips"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:orientation="horizontal" />
+    </HorizontalScrollView>
+
+    <!-- Details Card -->
+    <com.google.android.material.card.MaterialCardView
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="10dp"
+        app:cardCornerRadius="8dp"
+        app:strokeWidth="1dp"
+        app:strokeColor="@color/ai_stroke_hairline"
+        app:cardBackgroundColor="@color/ai_surface_elevated">
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="vertical"
+            android:padding="12dp">
+
+            <!-- File info and badges -->
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="horizontal"
+                android:gravity="center_vertical">
+
+                <ImageView
+                    android:id="@+id/ivReviewFileIcon"
+                    android:layout_width="16dp"
+                    android:layout_height="16dp"
+                    android:layout_marginEnd="6dp"
+                    android:scaleType="fitCenter"
+                    android:src="@drawable/ic_lang_doc" />
+
+                <TextView
+                    android:id="@+id/tvReviewFilePath"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:text="path/to/file.kt"
+                    android:typeface="monospace"
+                    android:textStyle="bold"
+                    android:textSize="12sp"
+                    android:ellipsize="start"
+                    android:singleLine="true"
+                    android:textColor="@color/ai_text_primary" />
+
+                <TextView
+                    android:id="@+id/tvReviewOperationBadge"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="MODIFIED"
+                    android:textSize="10sp"
+                    android:textStyle="bold"
+                    android:paddingStart="6dp"
+                    android:paddingEnd="6dp"
+                    android:paddingTop="2dp"
+                    android:paddingBottom="2dp"
+                    android:layout_marginStart="6dp"
+                    android:background="@drawable/bg_ai_chip_6dp"
+                    android:textColor="@color/ai_text_secondary" />
+
+                <TextView
+                    android:id="@+id/tvReviewLineStats"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="+0  -0"
+                    android:textSize="10.5sp"
+                    android:textStyle="bold"
+                    android:typeface="monospace"
+                    android:paddingStart="6dp"
+                    android:paddingEnd="2dp"
+                    android:paddingTop="2dp"
+                    android:paddingBottom="2dp"
+                    android:layout_marginStart="4dp"
+                    android:textColor="@color/ai_text_primary" />
+            </LinearLayout>
+
+            <TextView
+                android:id="@+id/tvReviewConflictStatus"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="4dp"
+                android:text="✓ In sync with AI output"
+                android:textSize="11sp"
+                android:textColor="@color/ai_status_success" />
+
+            <!-- Visual Diff View -->
+            <com.tom.rv2ide.ui.MaxHeightNestedScrollView
+                android:id="@+id/scrollReviewDiff"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="8dp"
+                android:background="@color/ai_surface_code"
+                android:padding="8dp">
+
+                <HorizontalScrollView
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content">
+
+                    <TextView
+                        android:id="@+id/tvReviewDiffContent"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:typeface="monospace"
+                        android:textSize="11sp"
+                        android:textColor="@color/ai_text_primary" />
+                </HorizontalScrollView>
+            </com.tom.rv2ide.ui.MaxHeightNestedScrollView>
+
+        </LinearLayout>
+    </com.google.android.material.card.MaterialCardView>
+
+</LinearLayout>

@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="14dp"
+    android:height="14dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <!-- Purple Kotlin K emblem -->
+    <path
+        android:fillColor="#8F5BFF"
+        android:pathData="M3,3H21L12,12L21,21H3Z" />
+    <path
+        android:fillColor="#A97BFF"
+        android:pathData="M3,3H12.5L3,12.5Z" />
+</vector>

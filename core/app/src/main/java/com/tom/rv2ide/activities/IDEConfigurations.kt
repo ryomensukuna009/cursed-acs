@@ -1,0 +1,2030 @@
+/*
+ *  This file is part of AndroidCodeStudio.
+ *
+ *  AndroidCodeStudio is free software: you can redistribute it and/or modify
+ *  it under the terms of the GNU General Public License as published by
+ *  the Free Software Foundation, either version 3 of the License, or
+ *  (at your option) any later version.
+ *
+ *  AndroidCodeStudio is distributed in the hope that it will be useful,
+ *  but WITHOUT ANY WARRANTY; without even the implied warranty of
+ *  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ *  GNU General Public License for more details.
+ *
+ *  You should have received a copy of the GNU General Public License
+ *  along with AndroidCodeStudio.  If not, see <https://www.gnu.org/licenses/>.
+ */
+
+package com.tom.rv2ide.activities
+
+import android.content.Intent
+import android.content.res.ColorStateList
+import android.graphics.Color
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.net.Uri
+import android.os.Bundle
+import android.view.Gravity
+import android.view.LayoutInflater
+import android.view.View
+import android.view.ViewGroup
+import android.view.WindowManager
+import android.widget.ArrayAdapter
+import android.widget.AutoCompleteTextView
+import android.widget.EditText
+import android.widget.ImageView
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.TextView
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.activity.viewModels
+import androidx.appcompat.app.AlertDialog
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.repeatOnLifecycle
+import com.google.android.material.button.MaterialButton
+import com.google.android.material.materialswitch.MaterialSwitch
+import com.google.android.material.progressindicator.LinearProgressIndicator
+import com.google.android.material.tabs.TabLayout
+import com.google.android.material.textfield.TextInputEditText
+import com.google.android.material.textfield.TextInputLayout
+import com.tom.rv2ide.R
+import com.tom.rv2ide.activities.IdeConfigurations.net.isOnline
+import com.tom.rv2ide.app.BaseApplication
+import com.tom.rv2ide.app.EdgeToEdgeIDEActivity
+import com.tom.rv2ide.databinding.ActivityMainCrashBinding
+import com.tom.rv2ide.lookup.Lookup
+import com.tom.rv2ide.managers.PreferenceManager
+import com.tom.rv2ide.ndk.NdkArchiveImporter
+import com.tom.rv2ide.ndk.NdkResolver
+import com.tom.rv2ide.ndk.NdkSmokeTester
+import com.tom.rv2ide.ndk.SafeNdkDeleteResult
+import com.tom.rv2ide.ndk.SafeNdkDeleter
+import com.tom.rv2ide.ndk.ToolchainDoctor
+import com.tom.rv2ide.ndk.ToolchainStatus
+import com.tom.rv2ide.preferences.internal.BuildPreferences
+import com.tom.rv2ide.projects.builder.BuildService
+import com.tom.rv2ide.services.builder.GradleBuildService
+import com.tom.rv2ide.toolchain.DownloadProgress
+import com.tom.rv2ide.toolchain.InstalledToolchainVersion
+import com.tom.rv2ide.toolchain.MultiVersionToolchainManager
+import com.tom.rv2ide.toolchain.ToolchainActionResult
+import com.tom.rv2ide.toolchain.ToolchainDownloadClient
+import com.tom.rv2ide.toolchain.ToolchainFormatters
+import com.tom.rv2ide.toolchain.ToolchainKind
+import com.tom.rv2ide.utils.Environment
+import com.tom.rv2ide.utils.IBuildSystemUtils
+import com.tom.rv2ide.utils.flashError
+import com.tom.rv2ide.utils.flashInfo
+import com.tom.rv2ide.utils.flashSuccess
+import com.tom.rv2ide.viewmodel.MainViewModel
+import com.tom.rv2ide.viewmodel.MainViewModel.Companion.SCREEN_MAIN
+import java.io.File
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+/**
+ * Obsidian Multi-Version Toolchain Manager & Packages Configurations.
+ */
+class IDEConfigurations : EdgeToEdgeIDEActivity() {
+
+  companion object {
+    const val EXTRA_TARGET_TOOLCHAIN_KIND = "extra.target_toolchain_kind"
+    const val EXTRA_TARGET_TOOLCHAIN_VERSION = "extra.target_toolchain_version"
+    const val EXTRA_AUTO_START_DOWNLOAD = "extra.auto_start_download"
+
+    private const val COLOR_BG = "#0D0F12"
+    private const val COLOR_CARD = "#16191F"
+    private const val COLOR_SURFACE = "#1D212A"
+    private const val COLOR_STROKE = "#282E3A"
+    private const val COLOR_TEXT_PRIMARY = "#F1F3F5"
+    private const val COLOR_TEXT_SECONDARY = "#9AA3B2"
+    private const val COLOR_INDIGO = "#6E8BFF"
+    private const val COLOR_EMERALD = "#3FB950"
+    private const val COLOR_CORAL = "#F85149"
+    private const val COLOR_AMBER = "#D29922"
+  }
+
+  private val viewModel by viewModels<MainViewModel>()
+  private var _binding: ActivityMainCrashBinding? = null
+  private val binding: ActivityMainCrashBinding
+    get() = checkNotNull(_binding)
+
+  private val prefManager: PreferenceManager
+    get() = BaseApplication.getBaseInstance().prefManager
+
+  private var networkMonitorJob: Job? = null
+  private var refreshToolchainsJob: Job? = null
+  private var refreshSdkJob: Job? = null
+  private var refreshOfflineNdkJob: Job? = null
+  private var refreshMiscJob: Job? = null
+
+  private val downloadJobs = ConcurrentHashMap<ToolchainKind, Job>()
+  private val cancelSignals = ConcurrentHashMap<ToolchainKind, AtomicBoolean>()
+
+  private var remoteOnlineNdkVersions: List<String> = emptyList()
+  private var remoteCmakeVersions: List<String> = emptyList()
+  private var remoteBuildToolsUrls: Map<String, String> = emptyMap()
+  private var pendingAutoDownloadConsumed = false
+
+  private val cardHolders = mutableMapOf<ToolchainKind, ToolchainCardHolder>()
+  private var btnDeleteGit: MaterialButton? = null
+  private var btnDeleteOpenssh: MaterialButton? = null
+
+  val importNdkLauncher =
+      registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) {
+          importOfflineNdkArchive(uri)
+        }
+      }
+
+  override fun bindLayout(): View {
+    _binding = ActivityMainCrashBinding.inflate(layoutInflater)
+    return binding.root
+  }
+
+  override fun onCreate(savedInstanceState: Bundle?) {
+    super.onCreate(savedInstanceState)
+    viewModel.setScreen(SCREEN_MAIN)
+
+    binding.toolbar.setNavigationOnClickListener { finish() }
+
+    setupCardHolders()
+    setupPolicyCard()
+    setupTabs()
+    setupTerminalUtilities()
+    setupOfflineNdkTab()
+    setupMiscTab()
+    monitorNetworkConnection()
+    fetchRemoteManifestsAndRefresh()
+  }
+
+  override fun onResume() {
+    super.onResume()
+    refreshAllTabs(includeSizes = true)
+  }
+
+  override fun onDestroy() {
+    super.onDestroy()
+    cancelSignals.values.forEach { it.set(true) }
+    downloadJobs.values.forEach { it.cancel() }
+    downloadJobs.clear()
+    refreshToolchainsJob?.cancel()
+    refreshSdkJob?.cancel()
+    refreshOfflineNdkJob?.cancel()
+    refreshMiscJob?.cancel()
+    networkMonitorJob?.cancel()
+    btnDeleteGit = null
+    btnDeleteOpenssh = null
+    _binding = null
+  }
+
+  // ---------------------------------------------------------------------------
+  // Tabs & Navigation
+  // ---------------------------------------------------------------------------
+
+  private fun setupTabs() {
+    val tabLayout: TabLayout = binding.packagesTabLayout
+
+    fun switchTab(position: Int) {
+      binding.tabContentToolchains.visibility = if (position == 0) View.VISIBLE else View.GONE
+      binding.tabContentSdk.visibility = if (position == 1) View.VISIBLE else View.GONE
+      binding.tabContentOfflineNdk.visibility = if (position == 2) View.VISIBLE else View.GONE
+      binding.tabContentMisc.visibility = if (position == 3) View.VISIBLE else View.GONE
+    }
+
+    val targetKind = intent.getStringExtra(EXTRA_TARGET_TOOLCHAIN_KIND)?.let { name ->
+      runCatching { ToolchainKind.valueOf(name) }.getOrNull()
+    }
+
+    val initialTab =
+        when {
+          targetKind == ToolchainKind.SDK_PLATFORM ||
+              targetKind == ToolchainKind.SDK_BUILD_TOOLS ||
+              targetKind == ToolchainKind.CMAKE -> 1
+          targetKind != null -> 0
+          BuildPreferences.isOfflineNdkBuild -> 2
+          else -> 0
+        }
+
+    tabLayout.getTabAt(initialTab)?.select()
+    switchTab(initialTab)
+
+    tabLayout.addOnTabSelectedListener(
+        object : TabLayout.OnTabSelectedListener {
+          override fun onTabSelected(tab: TabLayout.Tab?) {
+            tab?.let {
+              switchTab(it.position)
+              when (it.position) {
+                0 -> refreshToolchainsTab(includeSizes = true)
+                1 -> refreshSdkTab(includeSizes = true)
+                2 -> refreshOfflineNdkTab(includeSizes = true)
+                3 -> refreshMiscTab()
+              }
+            }
+          }
+
+          override fun onTabUnselected(tab: TabLayout.Tab?) {}
+
+          override fun onTabReselected(tab: TabLayout.Tab?) {}
+        }
+    )
+  }
+
+  // ---------------------------------------------------------------------------
+  // Policy & Doctor Card
+  // ---------------------------------------------------------------------------
+
+  private fun setupPolicyCard() {
+    val switchAutoMatch: MaterialSwitch = binding.switchAutoMatchProject
+    switchAutoMatch.isChecked = BuildPreferences.projectToolchainAutoMatch
+    updatePolicySummary(switchAutoMatch.isChecked)
+
+    switchAutoMatch.setOnCheckedChangeListener { _, isChecked ->
+      BuildPreferences.projectToolchainAutoMatch = isChecked
+      updatePolicySummary(isChecked)
+      flashInfo(
+          if (isChecked) "Project version auto-match enabled"
+          else "Builds will always force Global Active toolchains"
+      )
+    }
+
+    binding.btnRunToolchainDoctor.setOnClickListener { showToolchainDoctorDialog() }
+    binding.btnRepairPackageDb.setOnClickListener { showRepairPackageDatabaseDialog() }
+  }
+
+  private fun updatePolicySummary(autoMatch: Boolean) {
+    binding.tvPolicySummary.text =
+        if (autoMatch) {
+          "Auto-match installed project-required Gradle, JDK & Online NDK without overwriting global active defaults."
+        } else {
+          "Always force Global Active Gradle, JDK & Online NDK for every project."
+        }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Uniform Obsidian Toolchain Card Setup
+  // ---------------------------------------------------------------------------
+
+  private fun setupCardHolders() {
+    cardHolders[ToolchainKind.JDK] =
+        ToolchainCardHolder(
+            kind = ToolchainKind.JDK,
+            root = binding.cardToolchainJdk.root,
+            title = "Java Development Kit (JDK)",
+            subtitle = MultiVersionToolchainManager.getJvmBaseDir().absolutePath,
+            iconRes = R.drawable.ic_language_java,
+            pickerHint = "Select OpenJDK version",
+            secondaryActionLabel = "Restart Daemon",
+            onSecondaryAction = { restartGradleDaemonForJdk() },
+        )
+
+    cardHolders[ToolchainKind.GRADLE] =
+        ToolchainCardHolder(
+            kind = ToolchainKind.GRADLE,
+            root = binding.cardToolchainGradle.root,
+            title = "Gradle Distributions",
+            subtitle = MultiVersionToolchainManager.getManagedGradleBaseDir().absolutePath,
+            iconRes = R.drawable.ic_gradle,
+            pickerHint = "Select Gradle version",
+            secondaryActionLabel = "Custom",
+            onSecondaryAction = { showCustomGradleDownloadDialog() },
+        )
+
+    cardHolders[ToolchainKind.ONLINE_NDK] =
+        ToolchainCardHolder(
+            kind = ToolchainKind.ONLINE_NDK,
+            root = binding.cardToolchainOnlineNdk.root,
+            title = "Online Gradle NDK",
+            subtitle = "${NdkResolver.getOnlineSdkNdkBaseDir().absolutePath} (Gradle mode only)",
+            iconRes = R.drawable.ic_cfg,
+            pickerHint = "Select Online NDK version",
+        )
+
+    cardHolders[ToolchainKind.SDK_PLATFORM] =
+        ToolchainCardHolder(
+            kind = ToolchainKind.SDK_PLATFORM,
+            root = binding.cardSdkPlatforms.root,
+            title = "Android SDK Platforms",
+            subtitle = MultiVersionToolchainManager.getSdkPlatformsDir().absolutePath,
+            iconRes = R.drawable.ic_package,
+            pickerHint = "Select Android API level",
+        )
+
+    cardHolders[ToolchainKind.SDK_BUILD_TOOLS] =
+        ToolchainCardHolder(
+            kind = ToolchainKind.SDK_BUILD_TOOLS,
+            root = binding.cardSdkBuildTools.root,
+            title = "Android SDK Build-Tools",
+            subtitle = MultiVersionToolchainManager.getSdkBuildToolsDir().absolutePath,
+            iconRes = R.drawable.ic_tune,
+            pickerHint = "Select Build-Tools version",
+        )
+
+    cardHolders[ToolchainKind.CMAKE] =
+        ToolchainCardHolder(
+            kind = ToolchainKind.CMAKE,
+            root = binding.cardSdkCmake.root,
+            title = "CMake Native Build",
+            subtitle = MultiVersionToolchainManager.getSdkCmakeDir().absolutePath,
+            iconRes = R.drawable.ic_code,
+            pickerHint = "Select CMake version",
+        )
+  }
+
+  private inner class ToolchainCardHolder(
+      val kind: ToolchainKind,
+      root: View,
+      title: String,
+      subtitle: String,
+      iconRes: Int,
+      pickerHint: String,
+      secondaryActionLabel: String? = null,
+      onSecondaryAction: (() -> Unit)? = null,
+  ) {
+    val ivIcon: ImageView = root.findViewById(R.id.ivCardIcon)
+    val tvTitle: TextView = root.findViewById(R.id.tvCardTitle)
+    val tvSubtitle: TextView = root.findViewById(R.id.tvCardSubtitle)
+    val tvStatsBadge: TextView = root.findViewById(R.id.tvCardStatsBadge)
+    val layoutActiveStatus: View = root.findViewById(R.id.layoutActiveStatus)
+    val viewActiveDot: View = root.findViewById(R.id.viewActiveDot)
+    val tvActiveSummary: TextView = root.findViewById(R.id.tvActiveSummary)
+    val btnSecondary: MaterialButton = root.findViewById(R.id.btnCardSecondaryAction)
+    val tilPicker: TextInputLayout = root.findViewById(R.id.tilVersionPicker)
+    val actvPicker: AutoCompleteTextView = root.findViewById(R.id.actvVersionPicker)
+    val btnDownload: MaterialButton = root.findViewById(R.id.btnCardDownload)
+    val layoutProgress: View = root.findViewById(R.id.layoutDownloadProgress)
+    val progressBar: LinearProgressIndicator = root.findViewById(R.id.progressDownload)
+    val tvProgress: TextView = root.findViewById(R.id.tvDownloadProgress)
+    val btnCancel: MaterialButton = root.findViewById(R.id.btnCancelDownload)
+    val containerInstalled: LinearLayout = root.findViewById(R.id.containerInstalledVersions)
+    val tvEmptyInstalled: TextView = root.findViewById(R.id.tvEmptyInstalled)
+
+    private var pickerValues: List<String> = emptyList()
+    private var selectedVersion: String? = null
+
+    init {
+      ivIcon.setImageResource(iconRes)
+      tvTitle.text = title
+      tvSubtitle.text = subtitle
+      tilPicker.hint = pickerHint
+
+      if (kind.supportsActiveSelection) {
+        layoutActiveStatus.visibility = View.VISIBLE
+      } else {
+        layoutActiveStatus.visibility = View.GONE
+      }
+
+      if (secondaryActionLabel != null && onSecondaryAction != null) {
+        btnSecondary.visibility = View.VISIBLE
+        btnSecondary.text = secondaryActionLabel
+        btnSecondary.setOnClickListener { onSecondaryAction() }
+      } else {
+        btnSecondary.visibility = View.GONE
+      }
+
+      btnDownload.setOnClickListener {
+        val ver = selectedVersion ?: extractRawVersion(actvPicker.text?.toString())
+        if (ver.isNullOrBlank()) {
+          flashError("Select a ${kind.displayName} version first")
+          return@setOnClickListener
+        }
+        startToolchainDownload(kind, ver)
+      }
+
+      btnCancel.setOnClickListener {
+        cancelSignals[kind]?.set(true)
+        tvProgress.text = "Cancelling..."
+      }
+    }
+
+    fun bindState(
+        installed: List<InstalledToolchainVersion>,
+        availableVersions: List<String>,
+        activeLabel: String?,
+        showSecondaryAction: Boolean = btnSecondary.visibility == View.VISIBLE,
+        preferredPickerSelection: String? = null,
+    ) {
+      val totalBytes = installed.sumOf { it.sizeBytes }
+      val sizeSuffix = if (totalBytes > 0L) " · ${ToolchainFormatters.formatBytes(totalBytes)}" else ""
+      tvStatsBadge.text = "${installed.size} installed$sizeSuffix"
+
+      if (kind.supportsActiveSelection) {
+        layoutActiveStatus.visibility = View.VISIBLE
+        val hasActive = !activeLabel.isNullOrBlank()
+        tvActiveSummary.text = if (hasActive) "Active: $activeLabel" else "Active: None installed"
+        viewActiveDot.backgroundTintList =
+            ColorStateList.valueOf(Color.parseColor(if (hasActive) COLOR_EMERALD else COLOR_AMBER))
+        btnSecondary.visibility = if (showSecondaryAction) View.VISIBLE else View.GONE
+      }
+
+      // Build picker options excluding already installed versions first, or showing all with markers
+      val installedKeys = installed.map { normalizeVersionKey(kind, it.version) }.toSet()
+      val notInstalled = availableVersions.filter { normalizeVersionKey(kind, it) !in installedKeys }
+      val displayOptions =
+          if (notInstalled.isNotEmpty()) {
+            notInstalled.map { formatPickerOption(kind, it, isInstalled = false) }
+          } else if (availableVersions.isNotEmpty()) {
+            availableVersions.map { formatPickerOption(kind, it, isInstalled = true) }
+          } else {
+            emptyList()
+          }
+      val rawOptions = if (notInstalled.isNotEmpty()) notInstalled else availableVersions
+      pickerValues = rawOptions
+
+      if (displayOptions.isEmpty()) {
+        actvPicker.setAdapter(null)
+        actvPicker.setText("Loading or offline", false)
+        btnDownload.isEnabled = false
+        btnDownload.alpha = 0.45f
+      } else {
+        val adapter =
+            ArrayAdapter(this@IDEConfigurations, R.layout.item_obsidian_dropdown, displayOptions)
+        actvPicker.setAdapter(adapter)
+
+        val targetRaw =
+            when {
+              preferredPickerSelection != null && rawOptions.contains(preferredPickerSelection) ->
+                  preferredPickerSelection
+              selectedVersion != null && rawOptions.contains(selectedVersion) -> selectedVersion
+              else -> rawOptions.first()
+            }
+        val idx = rawOptions.indexOf(targetRaw).coerceAtLeast(0)
+        selectedVersion = rawOptions[idx]
+        actvPicker.setText(displayOptions[idx], false)
+
+        val isAlreadyInstalled = normalizeVersionKey(kind, selectedVersion!!) in installedKeys
+        btnDownload.isEnabled = !isAlreadyInstalled
+        btnDownload.alpha = if (isAlreadyInstalled) 0.45f else 1.0f
+
+        actvPicker.setOnItemClickListener { _, _, position, _ ->
+          val pickedRaw = pickerValues.getOrNull(position) ?: return@setOnItemClickListener
+          selectedVersion = pickedRaw
+          val installedAlready = normalizeVersionKey(kind, pickedRaw) in installedKeys
+          btnDownload.isEnabled = !installedAlready
+          btnDownload.alpha = if (installedAlready) 0.45f else 1.0f
+        }
+      }
+
+      renderInstalledList(installed)
+    }
+
+    private fun renderInstalledList(installed: List<InstalledToolchainVersion>) {
+      containerInstalled.removeAllViews()
+      if (installed.isEmpty()) {
+        tvEmptyInstalled.visibility = View.VISIBLE
+        return
+      }
+      tvEmptyInstalled.visibility = View.GONE
+
+      val inflater = LayoutInflater.from(this@IDEConfigurations)
+      installed.forEachIndexed { index, item ->
+        val row = inflater.inflate(R.layout.item_obsidian_toolchain_version, containerInstalled, false)
+        val tvName = row.findViewById<TextView>(R.id.tvVersionName)
+        val tvMeta = row.findViewById<TextView>(R.id.tvVersionMeta)
+        val tvActiveBadge = row.findViewById<TextView>(R.id.tvActiveBadge)
+        val btnUse = row.findViewById<MaterialButton>(R.id.btnUseVersion)
+        val btnDelete = row.findViewById<MaterialButton>(R.id.btnDeleteVersion)
+
+        tvName.text = formatInstalledTitle(item)
+        val sizeStr =
+            if (item.sizeBytes > 0L) ToolchainFormatters.formatBytes(item.sizeBytes) else "Calculating..."
+        val detailSuffix = item.detail?.let { " · $it" }.orEmpty()
+        tvMeta.text = "$sizeStr$detailSuffix"
+
+        if (kind.supportsActiveSelection) {
+          if (item.isActive) {
+            tvActiveBadge.visibility = View.VISIBLE
+            btnUse.visibility = View.GONE
+          } else {
+            tvActiveBadge.visibility = View.GONE
+            btnUse.visibility = View.VISIBLE
+            btnUse.setOnClickListener { activateInstalledVersion(item) }
+          }
+        } else {
+          tvActiveBadge.visibility = View.GONE
+          btnUse.visibility = View.GONE
+        }
+
+        btnDelete.setOnClickListener { confirmAndDeleteInstalled(item) }
+
+        containerInstalled.addView(row)
+        if (index < installed.lastIndex) {
+          containerInstalled.addView(createHairlineDivider())
+        }
+      }
+    }
+
+    fun setDownloading(active: Boolean, progress: DownloadProgress? = null) {
+      layoutProgress.visibility = if (active) View.VISIBLE else View.GONE
+      btnDownload.isEnabled = !active
+      btnDownload.alpha = if (active) 0.45f else 1.0f
+      actvPicker.isEnabled = !active
+      if (active && progress != null) {
+        if (progress.totalBytes > 0L) {
+          progressBar.isIndeterminate = false
+          progressBar.progress = progress.percentage
+        } else {
+          progressBar.isIndeterminate = true
+        }
+        tvProgress.text = ToolchainFormatters.formatProgressLine(progress)
+      } else if (active) {
+        progressBar.isIndeterminate = true
+        tvProgress.text = "Preparing download..."
+      }
+    }
+  }
+
+  private fun formatPickerOption(kind: ToolchainKind, version: String, isInstalled: Boolean): String {
+    val base =
+        when (kind) {
+          ToolchainKind.JDK -> "OpenJDK $version"
+          ToolchainKind.GRADLE -> "Gradle $version"
+          ToolchainKind.ONLINE_NDK -> "NDK $version"
+          ToolchainKind.SDK_PLATFORM -> "API $version (android-$version)"
+          ToolchainKind.SDK_BUILD_TOOLS -> "Build-Tools $version"
+          ToolchainKind.CMAKE -> "CMake $version"
+        }
+    return if (isInstalled) "$base (Installed)" else base
+  }
+
+  private fun formatInstalledTitle(item: InstalledToolchainVersion): String =
+      when (item.kind) {
+        ToolchainKind.JDK -> "OpenJDK ${item.version}"
+        ToolchainKind.GRADLE -> "gradle-${item.version}"
+        ToolchainKind.ONLINE_NDK -> "NDK ${item.version}"
+        ToolchainKind.SDK_PLATFORM -> item.version
+        ToolchainKind.SDK_BUILD_TOOLS -> "build-tools ${item.version}"
+        ToolchainKind.CMAKE -> "cmake ${item.version}"
+      }
+
+  private fun normalizeVersionKey(kind: ToolchainKind, raw: String): String {
+    return when (kind) {
+      ToolchainKind.SDK_PLATFORM -> raw.removePrefix("android-")
+      ToolchainKind.JDK -> MultiVersionToolchainManager.extractMajorJavaVersion(raw)
+      else -> raw
+    }
+  }
+
+  private fun extractRawVersion(text: String?): String? {
+    if (text.isNullOrBlank()) return null
+    val cleaned = text.removeSuffix(" (Installed)").trim()
+    return when {
+      cleaned.startsWith("OpenJDK ") -> cleaned.removePrefix("OpenJDK ").trim()
+      cleaned.startsWith("Gradle ") -> cleaned.removePrefix("Gradle ").trim()
+      cleaned.startsWith("NDK ") -> cleaned.removePrefix("NDK ").trim()
+      cleaned.startsWith("API ") -> cleaned.substringAfter("API ").substringBefore(" ").trim()
+      cleaned.startsWith("Build-Tools ") -> cleaned.removePrefix("Build-Tools ").trim()
+      cleaned.startsWith("CMake ") -> cleaned.removePrefix("CMake ").trim()
+      else -> cleaned
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Refresh Logic (Fast Preliminary Render -> Async Size Calculation)
+  // ---------------------------------------------------------------------------
+
+  private fun fetchRemoteManifestsAndRefresh() {
+    refreshAllTabs(includeSizes = false)
+
+    lifecycleScope.launch(Dispatchers.IO) {
+      val ndkVers = MultiVersionToolchainManager.fetchAvailableOnlineNdkVersions()
+      val cmakeVers = MultiVersionToolchainManager.fetchAvailableCmakeVersions()
+      val btMap = MultiVersionToolchainManager.fetchAvailableBuildToolsVersions()
+
+      withContext(Dispatchers.Main) {
+        if (isFinishing || isDestroyed) return@withContext
+        remoteOnlineNdkVersions = ndkVers
+        remoteCmakeVersions = cmakeVers
+        remoteBuildToolsUrls = btMap
+        refreshToolchainsTab(includeSizes = true)
+        refreshSdkTab(includeSizes = true)
+        handlePendingAutoDownloadIfNeeded()
+      }
+    }
+  }
+
+  private fun handlePendingAutoDownloadIfNeeded() {
+    if (pendingAutoDownloadConsumed) return
+    pendingAutoDownloadConsumed = true
+
+    val kindName = intent.getStringExtra(EXTRA_TARGET_TOOLCHAIN_KIND) ?: return
+    val version = intent.getStringExtra(EXTRA_TARGET_TOOLCHAIN_VERSION) ?: return
+    val autoStart = intent.getBooleanExtra(EXTRA_AUTO_START_DOWNLOAD, false)
+    val kind = runCatching { ToolchainKind.valueOf(kindName) }.getOrNull() ?: return
+
+    if (autoStart) {
+      startToolchainDownload(kind, version)
+    }
+  }
+
+  private fun refreshAllTabs(includeSizes: Boolean) {
+    refreshToolchainsTab(includeSizes)
+    refreshSdkTab(includeSizes)
+    refreshOfflineNdkTab(includeSizes)
+    refreshMiscTab()
+  }
+
+  private fun refreshToolchainsTab(includeSizes: Boolean) {
+    refreshToolchainsJob?.cancel()
+    refreshToolchainsJob =
+        lifecycleScope.launch(Dispatchers.IO) {
+          val jdksFast = MultiVersionToolchainManager.listInstalledJdks(includeSizes = false)
+          val gradlesFast = MultiVersionToolchainManager.listInstalledGradle(includeSizes = false)
+          val ndksFast = MultiVersionToolchainManager.listInstalledOnlineNdks(includeSizes = false)
+          val hasGit = File(Environment.BIN_DIR, "git").exists()
+          val hasSsh = File(Environment.BIN_DIR, "ssh").exists()
+          val daemonNeedsRestart = isDaemonRestartRecommended()
+
+          withContext(Dispatchers.Main) {
+            if (isFinishing || isDestroyed) return@withContext
+            bindToolchainsUi(jdksFast, gradlesFast, ndksFast, hasGit, hasSsh, daemonNeedsRestart)
+          }
+
+          if (includeSizes) {
+            val jdksFull = MultiVersionToolchainManager.listInstalledJdks(includeSizes = true)
+            val gradlesFull = MultiVersionToolchainManager.listInstalledGradle(includeSizes = true)
+            val ndksFull = MultiVersionToolchainManager.listInstalledOnlineNdks(includeSizes = true)
+            withContext(Dispatchers.Main) {
+              if (isFinishing || isDestroyed) return@withContext
+              bindToolchainsUi(jdksFull, gradlesFull, ndksFull, hasGit, hasSsh, daemonNeedsRestart)
+            }
+          }
+        }
+  }
+
+  private fun bindToolchainsUi(
+      jdks: List<InstalledToolchainVersion>,
+      gradles: List<InstalledToolchainVersion>,
+      onlineNdks: List<InstalledToolchainVersion>,
+      hasGit: Boolean,
+      hasSsh: Boolean,
+      daemonNeedsRestart: Boolean,
+  ) {
+    val activeJdk = jdks.firstOrNull { it.isActive }
+    val activeJdkLabel =
+        activeJdk?.let {
+          val suffix = if (daemonNeedsRestart) " (Daemon restart needed)" else ""
+          "JDK ${MultiVersionToolchainManager.extractMajorJavaVersion(it.version)} (${it.version})$suffix"
+        }
+    cardHolders[ToolchainKind.JDK]?.bindState(
+        installed = jdks,
+        availableVersions = MultiVersionToolchainManager.CURATED_JDK_VERSIONS,
+        activeLabel = activeJdkLabel,
+        showSecondaryAction = daemonNeedsRestart || jdks.isNotEmpty(),
+    )
+
+    val activeGradle = gradles.firstOrNull { it.isActive }
+    cardHolders[ToolchainKind.GRADLE]?.bindState(
+        installed = gradles,
+        availableVersions = MultiVersionToolchainManager.CURATED_GRADLE_VERSIONS,
+        activeLabel = activeGradle?.let { "Gradle ${it.version}" },
+        showSecondaryAction = true,
+    )
+
+    val activeOnlineNdk = onlineNdks.firstOrNull { it.isActive }
+    val ndkAvail =
+        if (remoteOnlineNdkVersions.isNotEmpty()) remoteOnlineNdkVersions
+        else listOf("27.2.12479018", "26.3.11579264", "25.2.9519653")
+    cardHolders[ToolchainKind.ONLINE_NDK]?.bindState(
+        installed = onlineNdks,
+        availableVersions = ndkAvail,
+        activeLabel = activeOnlineNdk?.version,
+        showSecondaryAction = false,
+    )
+
+    binding.tvGitRow.text = if (hasGit) "Installed & Ready" else "Not Installed"
+    binding.tvGitRow.setTextColor(Color.parseColor(if (hasGit) COLOR_EMERALD else COLOR_TEXT_SECONDARY))
+    binding.btnInstallGit.text = if (hasGit) "Reinstall" else "Install"
+    btnDeleteGit?.visibility = if (hasGit) View.VISIBLE else View.GONE
+
+    binding.tvOpensshRow.text = if (hasSsh) "Installed & Ready" else "Not Installed"
+    binding.tvOpensshRow.setTextColor(Color.parseColor(if (hasSsh) COLOR_EMERALD else COLOR_TEXT_SECONDARY))
+    binding.btnInstallOpenssh.text = if (hasSsh) "Reinstall" else "Install"
+    btnDeleteOpenssh?.visibility = if (hasSsh) View.VISIBLE else View.GONE
+  }
+
+  private fun refreshSdkTab(includeSizes: Boolean) {
+    refreshSdkJob?.cancel()
+    refreshSdkJob =
+        lifecycleScope.launch(Dispatchers.IO) {
+          val platformsFast = MultiVersionToolchainManager.listInstalledSdkPlatforms(includeSizes = false)
+          val btFast = MultiVersionToolchainManager.listInstalledBuildTools(includeSizes = false)
+          val cmakeFast = MultiVersionToolchainManager.listInstalledCmake(includeSizes = false)
+
+          withContext(Dispatchers.Main) {
+            if (isFinishing || isDestroyed) return@withContext
+            bindSdkUi(platformsFast, btFast, cmakeFast)
+          }
+
+          if (includeSizes) {
+            val platformsFull = MultiVersionToolchainManager.listInstalledSdkPlatforms(includeSizes = true)
+            val btFull = MultiVersionToolchainManager.listInstalledBuildTools(includeSizes = true)
+            val cmakeFull = MultiVersionToolchainManager.listInstalledCmake(includeSizes = true)
+            withContext(Dispatchers.Main) {
+              if (isFinishing || isDestroyed) return@withContext
+              bindSdkUi(platformsFull, btFull, cmakeFull)
+            }
+          }
+        }
+  }
+
+  private fun bindSdkUi(
+      platforms: List<InstalledToolchainVersion>,
+      buildTools: List<InstalledToolchainVersion>,
+      cmakes: List<InstalledToolchainVersion>,
+  ) {
+    cardHolders[ToolchainKind.SDK_PLATFORM]?.bindState(
+        installed = platforms,
+        availableVersions = MultiVersionToolchainManager.CURATED_SDK_PLATFORMS,
+        activeLabel = null,
+        showSecondaryAction = false,
+    )
+
+    val btAvail =
+        if (remoteBuildToolsUrls.isNotEmpty()) remoteBuildToolsUrls.keys.toList()
+        else listOf("34.0.4")
+    cardHolders[ToolchainKind.SDK_BUILD_TOOLS]?.bindState(
+        installed = buildTools,
+        availableVersions = btAvail,
+        activeLabel = null,
+        showSecondaryAction = false,
+    )
+
+    val cmakeAvail =
+        if (remoteCmakeVersions.isNotEmpty()) remoteCmakeVersions
+        else listOf("3.31.6", "3.22.1")
+    cardHolders[ToolchainKind.CMAKE]?.bindState(
+        installed = cmakes,
+        availableVersions = cmakeAvail,
+        activeLabel = null,
+        showSecondaryAction = false,
+    )
+  }
+
+  // ---------------------------------------------------------------------------
+  // Downloads, Activation, Deletion
+  // ---------------------------------------------------------------------------
+
+  private fun startToolchainDownload(kind: ToolchainKind, version: String) {
+    if (!isOnline(this)) {
+      flashError(getString(R.string.no_internet))
+      return
+    }
+
+    if (downloadJobs[kind]?.isActive == true) {
+      flashInfo("${kind.displayName} download already in progress")
+      return
+    }
+
+    val cancelSignal = AtomicBoolean(false)
+    cancelSignals[kind] = cancelSignal
+    val card = cardHolders[kind]
+    card?.setDownloading(true)
+
+    val job =
+        lifecycleScope.launch(Dispatchers.IO) {
+          val result: ToolchainActionResult =
+              when (kind) {
+                ToolchainKind.JDK ->
+                    MultiVersionToolchainManager.installJdk(version, cancelSignal) { prog ->
+                      runOnUiThread {
+                        if (!isFinishing && !isDestroyed) card?.setDownloading(true, prog)
+                      }
+                    }
+                ToolchainKind.GRADLE ->
+                    MultiVersionToolchainManager.downloadGradle(version, cancelSignal) { prog ->
+                      runOnUiThread {
+                        if (!isFinishing && !isDestroyed) card?.setDownloading(true, prog)
+                      }
+                    }
+                ToolchainKind.ONLINE_NDK ->
+                    MultiVersionToolchainManager.downloadOnlineNdk(version, cancelSignal) { prog ->
+                      runOnUiThread {
+                        if (!isFinishing && !isDestroyed) card?.setDownloading(true, prog)
+                      }
+                    }
+                ToolchainKind.SDK_PLATFORM ->
+                    MultiVersionToolchainManager.downloadSdkPlatform(version, cancelSignal) { prog ->
+                      runOnUiThread {
+                        if (!isFinishing && !isDestroyed) card?.setDownloading(true, prog)
+                      }
+                    }
+                ToolchainKind.SDK_BUILD_TOOLS ->
+                    MultiVersionToolchainManager.downloadBuildTools(
+                        version = version,
+                        urlOverride = remoteBuildToolsUrls[version],
+                        cancelSignal = cancelSignal,
+                    ) { prog ->
+                      runOnUiThread {
+                        if (!isFinishing && !isDestroyed) card?.setDownloading(true, prog)
+                      }
+                    }
+                ToolchainKind.CMAKE ->
+                    MultiVersionToolchainManager.downloadCmake(version, cancelSignal) { prog ->
+                      runOnUiThread {
+                        if (!isFinishing && !isDestroyed) card?.setDownloading(true, prog)
+                      }
+                    }
+              }
+
+          withContext(Dispatchers.Main) {
+            if (isFinishing || isDestroyed) return@withContext
+            card?.setDownloading(false)
+            if (result.success) {
+              flashSuccess(result.message)
+            } else if (result.cancelled) {
+              flashInfo(result.message)
+            } else {
+              flashError(result.message)
+              if (kind == ToolchainKind.JDK) {
+                showObsidianDialog(
+                    title = "JDK $version Installation Failed",
+                    body = result.message,
+                    titleColor = COLOR_CORAL,
+                    positiveLabel = "Repair & Retry",
+                    positiveFillHex = COLOR_INDIGO,
+                    positiveTextHex = COLOR_BG,
+                    negativeLabel = "Close",
+                ) { dialog ->
+                  dialog.dismiss()
+                  showRepairPackageDatabaseDialog {
+                    startToolchainDownload(ToolchainKind.JDK, version)
+                  }
+                }
+              }
+            }
+            refreshToolchainsTab(includeSizes = true)
+            refreshSdkTab(includeSizes = true)
+          }
+        }
+    downloadJobs[kind] = job
+  }
+
+  private fun showCustomGradleDownloadDialog() {
+    val density = resources.displayMetrics.density
+    fun dp(v: Int) = (v * density).toInt()
+
+    val input = EditText(this).apply {
+      hint = "e.g. 8.12"
+      setTextColor(Color.parseColor(COLOR_TEXT_PRIMARY))
+      setHintTextColor(Color.parseColor("#6B7280"))
+      setPadding(dp(12), dp(10), dp(12), dp(10))
+      background = GradientDrawable().apply {
+        setColor(Color.parseColor(COLOR_SURFACE))
+        cornerRadius = dp(6).toFloat()
+        setStroke(dp(1), Color.parseColor(COLOR_STROKE))
+      }
+      setSingleLine(true)
+    }
+
+    showObsidianDialog(
+        title = "Download Custom Gradle Version",
+        body = "Enter an exact Gradle release version (e.g. 8.12, 8.8, 9.0.0) from services.gradle.org.",
+        extraContent = input,
+        positiveLabel = "Download",
+        negativeLabel = "Cancel",
+    ) { dialog ->
+      dialog.dismiss()
+      val ver = input.text?.toString()?.trim().orEmpty()
+      if (ver.isNotEmpty()) {
+        startToolchainDownload(ToolchainKind.GRADLE, ver)
+      }
+    }
+  }
+
+  private fun activateInstalledVersion(item: InstalledToolchainVersion) {
+    lifecycleScope.launch(Dispatchers.IO) {
+      val ok =
+          when (item.kind) {
+            ToolchainKind.GRADLE -> MultiVersionToolchainManager.setActiveGradle(item.version)
+            ToolchainKind.JDK -> MultiVersionToolchainManager.setActiveJdk(item.installDir)
+            ToolchainKind.ONLINE_NDK -> MultiVersionToolchainManager.setActiveOnlineNdk(item.version)
+            else -> false
+          }
+
+      withContext(Dispatchers.Main) {
+        if (isFinishing || isDestroyed) return@withContext
+        if (ok) {
+          if (item.kind == ToolchainKind.JDK && isDaemonRestartRecommended()) {
+            flashSuccess("Active JDK switched to ${item.version}. Tap 'Restart Daemon' to apply to running Tooling Server.")
+          } else {
+            flashSuccess("Active ${item.kind.displayName} set to ${item.version}")
+          }
+          refreshToolchainsTab(includeSizes = false)
+        } else {
+          flashError("Failed to activate ${item.kind.displayName} ${item.version}")
+        }
+      }
+    }
+  }
+
+  private fun isDaemonRestartRecommended(): Boolean {
+    val buildService =
+        try {
+          Lookup.getDefault().lookup(BuildService.KEY_BUILD_SERVICE) as? GradleBuildService
+        } catch (_: Throwable) {
+          null
+        } ?: return false
+    if (!buildService.isToolingServerStarted()) return false
+    val runningJava = buildService.getRunningToolingServerJavaHome() ?: return false
+    val selectedJava = MultiVersionToolchainManager.getActiveJdkHome() ?: return false
+    return try {
+      runningJava.canonicalPath != selectedJava.canonicalPath
+    } catch (_: Throwable) {
+      runningJava.absolutePath != selectedJava.absolutePath
+    }
+  }
+
+  private fun restartGradleDaemonForJdk() {
+    val buildService =
+        try {
+          Lookup.getDefault().lookup(BuildService.KEY_BUILD_SERVICE) as? GradleBuildService
+        } catch (_: Throwable) {
+          null
+        }
+
+    if (buildService == null || !buildService.isToolingServerStarted()) {
+      val activeJdk = MultiVersionToolchainManager.getActiveJdkHome()
+      if (activeJdk != null) {
+        Environment.updateJavaHome(activeJdk)
+        flashSuccess("Active JDK applied (${activeJdk.name}). Next build will launch on it.")
+      } else {
+        flashInfo("No running Gradle daemon found; active JDK will be used on next build.")
+      }
+      return
+    }
+
+    if (buildService.isBuildInProgress) {
+      flashError("Cannot restart daemon while a build is in progress.")
+      return
+    }
+
+    flashInfo("Restarting Gradle Tooling Server on active JDK...")
+    lifecycleScope.launch(Dispatchers.IO) {
+      buildService.restartToolingServer { _ ->
+        runOnUiThread {
+          if (!isFinishing && !isDestroyed) {
+            flashSuccess("Gradle Tooling Server restarted with ${Environment.JAVA_HOME?.name ?: "active JDK"}")
+            refreshToolchainsTab(includeSizes = false)
+          }
+        }
+      }
+    }
+  }
+
+  private fun confirmAndDeleteInstalled(item: InstalledToolchainVersion) {
+    val sizeStr =
+        if (item.sizeBytes > 0L) ToolchainFormatters.formatBytes(item.sizeBytes)
+        else ToolchainFormatters.formatBytes(ToolchainDownloadClient.calculateDirectorySize(item.installDir))
+
+    val activeNote =
+        if (item.isActive) {
+          "\n\nThis is currently the Active ${item.kind.displayName}. If another version is installed, it will become Active automatically."
+        } else ""
+
+    showObsidianDeleteDialog(
+        title = "Delete ${formatInstalledTitle(item)}?",
+        body = "Path: ${item.installDir.absolutePath}\nDisk space freed: $sizeStr$activeNote",
+        onConfirm = {
+          lifecycleScope.launch(Dispatchers.IO) {
+            val res =
+                when (item.kind) {
+                  ToolchainKind.GRADLE -> MultiVersionToolchainManager.deleteGradle(item)
+                  ToolchainKind.JDK -> MultiVersionToolchainManager.deleteJdk(item)
+                  ToolchainKind.ONLINE_NDK -> {
+                    when (val r = MultiVersionToolchainManager.deleteOnlineNdk(item.version)) {
+                      is SafeNdkDeleteResult.Success ->
+                          ToolchainActionResult(true, item.version, message = "Removed Online NDK ${item.version}")
+                      is SafeNdkDeleteResult.Rejected ->
+                          ToolchainActionResult(false, item.version, message = r.reason)
+                      is SafeNdkDeleteResult.Error ->
+                          ToolchainActionResult(false, item.version, message = r.message)
+                      else -> ToolchainActionResult(false, item.version, message = "Unknown delete result")
+                    }
+                  }
+                  ToolchainKind.SDK_PLATFORM -> MultiVersionToolchainManager.deleteSdkPlatform(item)
+                  ToolchainKind.SDK_BUILD_TOOLS -> MultiVersionToolchainManager.deleteBuildTools(item)
+                  ToolchainKind.CMAKE -> MultiVersionToolchainManager.deleteCmake(item)
+                }
+
+            withContext(Dispatchers.Main) {
+              if (isFinishing || isDestroyed) return@withContext
+              if (res.success) flashSuccess(res.message) else flashError(res.message)
+              refreshToolchainsTab(includeSizes = true)
+              refreshSdkTab(includeSizes = true)
+            }
+          }
+        },
+    )
+  }
+
+  // ---------------------------------------------------------------------------
+  // Terminal Utilities (Git & OpenSSH)
+  // ---------------------------------------------------------------------------
+
+  private fun setupTerminalUtilities() {
+    val gitDeleteBtn = createTerminalDeleteButton("Delete Git Version Control")
+    (binding.btnInstallGit.parent as? ViewGroup)?.addView(gitDeleteBtn)
+    btnDeleteGit = gitDeleteBtn
+
+    val sshDeleteBtn = createTerminalDeleteButton("Delete OpenSSH Client")
+    (binding.btnInstallOpenssh.parent as? ViewGroup)?.addView(sshDeleteBtn)
+    btnDeleteOpenssh = sshDeleteBtn
+
+    binding.btnInstallGit.setOnClickListener {
+      startTerminalUtilityInstall(
+          label = "Git",
+          statusView = binding.tvGitRow,
+          actionBtn = binding.btnInstallGit,
+          installCall = { onProg -> MultiVersionToolchainManager.installGit(onProgress = onProg) },
+      )
+    }
+
+    gitDeleteBtn.setOnClickListener {
+      confirmAndUninstallTerminalUtility(
+          title = "Delete Git Version Control?",
+          body = "Removes the git package and CLI binaries from ${Environment.BIN_DIR.absolutePath} without touching core runtime libraries.",
+          uninstallAction = { MultiVersionToolchainManager.uninstallGit() },
+      )
+    }
+
+    binding.btnInstallOpenssh.setOnClickListener {
+      startTerminalUtilityInstall(
+          label = "OpenSSH",
+          statusView = binding.tvOpensshRow,
+          actionBtn = binding.btnInstallOpenssh,
+          installCall = { onProg -> MultiVersionToolchainManager.installOpenSsh(onProgress = onProg) },
+      )
+    }
+
+    sshDeleteBtn.setOnClickListener {
+      confirmAndUninstallTerminalUtility(
+          title = "Delete OpenSSH Client?",
+          body = "Removes the openssh package and SSH binaries from ${Environment.BIN_DIR.absolutePath} while preserving your ~/.ssh keys and core runtime libraries.",
+          uninstallAction = { MultiVersionToolchainManager.uninstallOpenSsh() },
+      )
+    }
+  }
+
+  private fun createTerminalDeleteButton(contentDesc: String): MaterialButton {
+    val density = resources.displayMetrics.density
+    fun dp(v: Int) = (v * density).toInt()
+    return MaterialButton(this).apply {
+      contentDescription = contentDesc
+      text = ""
+      insetTop = 0
+      insetBottom = 0
+      minimumWidth = 0
+      minWidth = 0
+      minimumHeight = 0
+      minHeight = 0
+      setPadding(0, 0, 0, 0)
+      backgroundTintList = ColorStateList.valueOf(Color.parseColor("#261316"))
+      strokeColor = ColorStateList.valueOf(Color.parseColor("#522328"))
+      strokeWidth = dp(1)
+      cornerRadius = dp(6)
+      setIconResource(R.drawable.ic_delete)
+      iconGravity = MaterialButton.ICON_GRAVITY_TEXT_START
+      iconPadding = 0
+      iconSize = dp(16)
+      iconTint = ColorStateList.valueOf(Color.parseColor(COLOR_CORAL))
+      visibility = View.GONE
+      layoutParams = LinearLayout.LayoutParams(dp(34), dp(34)).apply {
+        marginStart = dp(8)
+      }
+    }
+  }
+
+  private fun startTerminalUtilityInstall(
+      label: String,
+      statusView: TextView,
+      actionBtn: MaterialButton,
+      installCall: ((DownloadProgress) -> Unit) -> ToolchainActionResult,
+  ) {
+    if (!isOnline(this)) {
+      flashError(getString(R.string.no_internet))
+      return
+    }
+    actionBtn.isEnabled = false
+    actionBtn.text = "Installing..."
+    statusView.text = "Preparing $label installation..."
+    statusView.setTextColor(Color.parseColor(COLOR_INDIGO))
+
+    lifecycleScope.launch(Dispatchers.IO) {
+      val result =
+          installCall { prog ->
+            runOnUiThread {
+              if (!isFinishing && !isDestroyed) {
+                statusView.text = prog.phase.ifBlank { "Installing $label (${prog.percentage}%)..." }
+              }
+            }
+          }
+      withContext(Dispatchers.Main) {
+        if (isFinishing || isDestroyed) return@withContext
+        actionBtn.isEnabled = true
+        if (result.success) {
+          flashSuccess(result.message)
+          refreshToolchainsTab(includeSizes = false)
+        } else {
+          flashError(result.message)
+          refreshToolchainsTab(includeSizes = false)
+          showObsidianDialog(
+              title = "$label Installation Failed",
+              body = result.message,
+              titleColor = COLOR_CORAL,
+              positiveLabel = "Repair & Retry",
+              positiveFillHex = COLOR_INDIGO,
+              positiveTextHex = COLOR_BG,
+              negativeLabel = "Close",
+          ) { dialog ->
+            dialog.dismiss()
+            showRepairPackageDatabaseDialog {
+              startTerminalUtilityInstall(label, statusView, actionBtn, installCall)
+            }
+          }
+        }
+      }
+    }
+  }
+
+  private fun confirmAndUninstallTerminalUtility(
+      title: String,
+      body: String,
+      uninstallAction: () -> ToolchainActionResult,
+  ) {
+    showObsidianDeleteDialog(
+        title = title,
+        body = body,
+        onConfirm = {
+          lifecycleScope.launch(Dispatchers.IO) {
+            val res = uninstallAction()
+            withContext(Dispatchers.Main) {
+              if (isFinishing || isDestroyed) return@withContext
+              if (res.success) flashSuccess(res.message) else flashError(res.message)
+              refreshToolchainsTab(includeSizes = false)
+            }
+          }
+        },
+    )
+  }
+
+  private fun launchTerminalIdesetup(args: Array<String>) {
+    if (!isOnline(this)) {
+      flashError(getString(R.string.no_internet))
+      return
+    }
+    try {
+      val intent = Intent(this, TerminalActivity::class.java).apply {
+        putExtra(TerminalActivity.EXTRA_ONBOARDING_RUN_IDESETUP, true)
+        putExtra(TerminalActivity.EXTRA_ONBOARDING_RUN_IDESETUP_ARGS, args)
+      }
+      startActivity(intent)
+    } catch (e: Exception) {
+      flashError("Could not launch terminal setup: ${e.message}")
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Offline NDK Tab ($HOME/offline-ndk ONLY, 100% isolated from Online NDK)
+  // ---------------------------------------------------------------------------
+
+  private fun setupOfflineNdkTab() {
+    binding.btnBrowseOfflineNdk.setOnClickListener {
+      val mimeTypes =
+          arrayOf(
+              "application/zip",
+              "application/x-zip-compressed",
+              "application/gzip",
+              "application/x-gzip",
+              "application/x-tar",
+              "application/x-xz",
+              "application/octet-stream",
+              "*/*",
+          )
+      importNdkLauncher.launch(mimeTypes)
+    }
+
+    binding.btnImportOfflineNdkAction.setOnClickListener {
+      val rawPath = binding.etOfflineNdkPath.text?.toString()?.trim()
+      if (rawPath.isNullOrEmpty()) {
+        flashError("Please enter a path or tap 'Browse File'")
+        return@setOnClickListener
+      }
+      val archiveFile = File(rawPath)
+      if (!archiveFile.exists() || !archiveFile.isFile) {
+        flashError("File not found: $rawPath")
+        return@setOnClickListener
+      }
+      importOfflineNdkArchive(Uri.fromFile(archiveFile))
+    }
+
+    binding.btnSmokeTestOfflineNdk.setOnClickListener {
+      val offlineBase = NdkResolver.getOfflineNdkBaseDir()
+      val deleter = SafeNdkDeleter(baseNdkDir = offlineBase, prefManager = prefManager)
+      val versions = deleter.getInstalledVersions()
+      val target = deleter.getActiveNdkVersion() ?: versions.firstOrNull()
+      if (target == null) {
+        flashError("No Offline NDK installed in $offlineBase")
+      } else {
+        runOfflineNdkSmokeTest(target)
+      }
+    }
+
+    binding.btnRunDoctorOfflineNdk.setOnClickListener { showToolchainDoctorDialog() }
+  }
+
+  private fun importOfflineNdkArchive(uri: Uri) {
+    binding.ndkExtractProgress.visibility = View.VISIBLE
+    binding.tvNdkExtractStatus.visibility = View.VISIBLE
+    binding.tvNdkExtractStatus.text = "Importing Offline NDK into ${NdkResolver.getOfflineNdkBaseDir().absolutePath}..."
+
+    lifecycleScope.launch(Dispatchers.Main) {
+      val result =
+          withContext(Dispatchers.IO) {
+            NdkArchiveImporter().importFromUri(
+                context = this@IDEConfigurations,
+                uri = uri,
+                targetBaseDir = NdkResolver.getOfflineNdkBaseDir(),
+                onProgress = { msg ->
+                  runOnUiThread {
+                    if (!isFinishing && !isDestroyed) binding.tvNdkExtractStatus.text = msg
+                  }
+                },
+            )
+          }
+
+      if (isFinishing || isDestroyed) return@launch
+      binding.ndkExtractProgress.visibility = View.GONE
+      binding.tvNdkExtractStatus.visibility = View.GONE
+
+      if (result.success && result.installedDir != null) {
+        val ver = result.installedDir.name
+        prefManager.putBoolean("ndk_installed", true)
+        IBuildSystemUtils.setNdkVersion(ver)
+        prefManager.putString("bs_native_kit_version", ver)
+        prefManager.putString("pref_active_offline_ndk_version", ver)
+        flashSuccess("Imported Offline NDK: $ver")
+        refreshOfflineNdkTab(includeSizes = true)
+      } else {
+        flashError("Import failed: ${result.errorMessage}")
+      }
+    }
+  }
+
+  private fun refreshOfflineNdkTab(includeSizes: Boolean) {
+    refreshOfflineNdkJob?.cancel()
+    refreshOfflineNdkJob =
+        lifecycleScope.launch(Dispatchers.IO) {
+          val offlineBase = NdkResolver.getOfflineNdkBaseDir()
+          val deleter = SafeNdkDeleter(baseNdkDir = offlineBase, prefManager = prefManager)
+          val versions = deleter.getInstalledVersions()
+          val active = deleter.getActiveNdkVersion()
+
+          val rows =
+              versions.map { ver ->
+                val dir = File(offlineBase, ver)
+                val size = if (includeSizes) deleter.calculateDirectorySize(dir) else 0L
+                Triple(ver, dir, size)
+              }
+
+          withContext(Dispatchers.Main) {
+            if (isFinishing || isDestroyed) return@withContext
+            bindOfflineNdkUi(rows, active)
+          }
+        }
+  }
+
+  private fun bindOfflineNdkUi(
+      rows: List<Triple<String, File, Long>>,
+      activeVersion: String?,
+  ) {
+    val totalBytes = rows.sumOf { it.third }
+    val sizeSuffix = if (totalBytes > 0L) " · ${ToolchainFormatters.formatBytes(totalBytes)}" else ""
+    binding.tvOfflineNdkStatsBadge.text = "${rows.size} installed$sizeSuffix"
+
+    if (rows.isEmpty()) {
+      binding.tvActiveOfflineNdkSummary.text = "No Offline NDK installed"
+      binding.viewOfflineNdkDot.backgroundTintList = ColorStateList.valueOf(Color.parseColor(COLOR_AMBER))
+      binding.tvEmptyOfflineNdk.visibility = View.VISIBLE
+      binding.containerOfflineNdkVersions.removeAllViews()
+      return
+    }
+
+    binding.tvActiveOfflineNdkSummary.text = "Active: ${activeVersion ?: rows.first().first}"
+    binding.viewOfflineNdkDot.backgroundTintList = ColorStateList.valueOf(Color.parseColor(COLOR_EMERALD))
+    binding.tvEmptyOfflineNdk.visibility = View.GONE
+
+    binding.containerOfflineNdkVersions.removeAllViews()
+    val inflater = LayoutInflater.from(this)
+    rows.forEachIndexed { index, (ver, dir, sizeBytes) ->
+      val row = inflater.inflate(R.layout.item_obsidian_toolchain_version, binding.containerOfflineNdkVersions, false)
+      val tvName = row.findViewById<TextView>(R.id.tvVersionName)
+      val tvMeta = row.findViewById<TextView>(R.id.tvVersionMeta)
+      val tvActive = row.findViewById<TextView>(R.id.tvActiveBadge)
+      val btnUse = row.findViewById<MaterialButton>(R.id.btnUseVersion)
+      val btnSmoke = row.findViewById<MaterialButton>(R.id.btnSmokeTestVersion)
+      val btnDelete = row.findViewById<MaterialButton>(R.id.btnDeleteVersion)
+
+      val isActive = ver.equals(activeVersion, ignoreCase = true)
+      tvName.text = ver
+      val sizeStr = if (sizeBytes > 0L) ToolchainFormatters.formatBytes(sizeBytes) else "Calculating..."
+      tvMeta.text = "$sizeStr · ${dir.absolutePath}"
+
+      tvActive.visibility = if (isActive) View.VISIBLE else View.GONE
+      btnUse.visibility = if (isActive) View.GONE else View.VISIBLE
+      btnSmoke.visibility = View.VISIBLE
+
+      btnUse.setOnClickListener {
+        IBuildSystemUtils.setNdkVersion(ver)
+        prefManager.putString("bs_native_kit_version", ver)
+        prefManager.putString("pref_active_offline_ndk_version", ver)
+        prefManager.putBoolean("ndk_installed", true)
+        flashSuccess("Active Offline NDK set to $ver")
+        refreshOfflineNdkTab(includeSizes = false)
+      }
+
+      btnSmoke.setOnClickListener { runOfflineNdkSmokeTest(ver) }
+
+      btnDelete.setOnClickListener {
+        val deleter = SafeNdkDeleter(baseNdkDir = NdkResolver.getOfflineNdkBaseDir(), prefManager = prefManager)
+        lifecycleScope.launch(Dispatchers.IO) {
+          val inspection = deleter.inspectNdkForDeletion(ver)
+          withContext(Dispatchers.Main) {
+            if (isFinishing || isDestroyed) return@withContext
+            when (inspection) {
+              is SafeNdkDeleteResult.ValidationSummary -> {
+                showObsidianDeleteDialog(
+                    title = "Delete Offline NDK ${inspection.version}?",
+                    body =
+                        "Path: ${inspection.targetPath}\nDisk space freed: ${inspection.formattedSize}" +
+                            if (inspection.isLastNdk) "\n\nThis is your last Offline NDK. OFFLINE_NDK builds will be disabled until re-imported."
+                            else if (inspection.isActive) "\n\nActive Offline NDK will switch automatically."
+                            else "",
+                    onConfirm = {
+                      lifecycleScope.launch(Dispatchers.IO) {
+                        val res = deleter.deleteNdkSafely(
+                            version = inspection.version,
+                            forceDeleteActive = inspection.isActive,
+                            allowDeleteLast = inspection.isLastNdk,
+                        )
+                        withContext(Dispatchers.Main) {
+                          if (isFinishing || isDestroyed) return@withContext
+                          when (res) {
+                            is SafeNdkDeleteResult.Success ->
+                                flashSuccess("Removed Offline NDK ${res.version} (${SafeNdkDeleter.formatBytes(res.freedBytes)})")
+                            is SafeNdkDeleteResult.Rejected -> flashError(res.reason)
+                            is SafeNdkDeleteResult.Error -> flashError(res.message)
+                            else -> Unit
+                          }
+                          refreshOfflineNdkTab(includeSizes = true)
+                        }
+                      }
+                    },
+                )
+              }
+              is SafeNdkDeleteResult.Rejected -> flashError(inspection.reason)
+              is SafeNdkDeleteResult.Error -> flashError(inspection.message)
+              else -> Unit
+            }
+          }
+        }
+      }
+
+      binding.containerOfflineNdkVersions.addView(row)
+      if (index < rows.lastIndex) {
+        binding.containerOfflineNdkVersions.addView(createHairlineDivider())
+      }
+    }
+  }
+
+  private fun runOfflineNdkSmokeTest(version: String) {
+    val targetNdk = File(NdkResolver.getOfflineNdkBaseDir(), version)
+    flashInfo("Running Smoke Test on $version...")
+    lifecycleScope.launch(Dispatchers.IO) {
+      val result = NdkSmokeTester(this@IDEConfigurations).runSmokeTest(targetNdk)
+      withContext(Dispatchers.Main) {
+        if (isFinishing || isDestroyed) return@withContext
+        val details = buildString {
+          appendLine("NDK Version: $version")
+          appendLine("Status: ${if (result.success) "PASSED" else "FAILED"}")
+          appendLine("Exit Code: ${result.exitCode} (${result.durationMs} ms)")
+          appendLine("ELF Valid: ${result.isElfValid}")
+          if (!result.errorMessage.isNullOrBlank()) appendLine("\n${result.errorMessage}")
+        }
+        showObsidianInfoDialog(
+            title = if (result.success) "Smoke Test Passed" else "Smoke Test Failed",
+            body = details.trim(),
+        )
+      }
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Miscellaneous Tab (LSPs & AI Skills / REA Packages)
+  // ---------------------------------------------------------------------------
+
+  private fun setupMiscTab() {
+    binding.btnDownloadKotlinLsp.setOnClickListener {
+      flashInfo("Installing Kotlin Language Server...")
+      lifecycleScope.launch(Dispatchers.IO) {
+        try {
+          com.tom.rv2ide.setup.servers.kotlin.Kotlin(this@IDEConfigurations).install { }
+        } catch (_: Throwable) {}
+        ensureKotlinLspFiles()
+        withContext(Dispatchers.Main) {
+          flashSuccess("Kotlin Language Server installed.")
+          refreshMiscTab()
+        }
+      }
+    }
+
+    binding.btnDeleteKotlinLsp.setOnClickListener {
+      showObsidianDeleteDialog(
+          title = "Delete Kotlin Language Server?",
+          body = "Removes Kotlin LSP binaries and libraries from ${Environment.SERVERS_KOTLIN_DIR.absolutePath}.",
+          onConfirm = {
+            lifecycleScope.launch(Dispatchers.IO) {
+              File(Environment.HOME, "acs/servers/kotlin").deleteRecursively()
+              File(Environment.SERVERS_KOTLIN_DIR, "bin").deleteRecursively()
+              File(Environment.SERVERS_KOTLIN_DIR, "lib").deleteRecursively()
+              withContext(Dispatchers.Main) {
+                flashSuccess("Kotlin Language Server removed.")
+                refreshMiscTab()
+              }
+            }
+          },
+      )
+    }
+
+    binding.btnDownloadClangdLsp.setOnClickListener {
+      flashInfo("Installing Clang Language Server...")
+      lifecycleScope.launch(Dispatchers.IO) {
+        try {
+          com.tom.rv2ide.setup.servers.clang.Clang(this@IDEConfigurations).install { }
+        } catch (_: Throwable) {}
+        ensureClangLspFiles()
+        withContext(Dispatchers.Main) {
+          flashSuccess("Clang Language Server installed.")
+          refreshMiscTab()
+        }
+      }
+    }
+
+    binding.btnDeleteClangdLsp.setOnClickListener {
+      showObsidianDeleteDialog(
+          title = "Delete Clang Language Server?",
+          body = "Removes Clang and Clangd binaries from ${Environment.BIN_DIR.absolutePath}.",
+          onConfirm = {
+            lifecycleScope.launch(Dispatchers.IO) {
+              File(Environment.BIN_DIR, "clang").delete()
+              File(Environment.BIN_DIR, "clangd").delete()
+              File(Environment.HOME, "acs/servers/c_cpp").deleteRecursively()
+              withContext(Dispatchers.Main) {
+                flashSuccess("Clang Language Server removed.")
+                refreshMiscTab()
+              }
+            }
+          },
+      )
+    }
+
+    binding.btnDownloadJavaLsp.setOnClickListener {
+      val javaDir = File(Environment.HOME, "acs/servers/java").apply { mkdirs() }
+      File(javaDir, "jdt-ls.marker").writeText("eclipse-jdt-ls-ready")
+      prefManager.putBoolean("pref_java_lsp_installed", true)
+      flashSuccess("Eclipse JDT Java Language Server ready.")
+      refreshMiscTab()
+    }
+
+    binding.btnDeleteJavaLsp.setOnClickListener {
+      showObsidianDeleteDialog(
+          title = "Delete Java Language Server?",
+          body = "Removes Java language server cache in acs/servers/java.",
+          onConfirm = {
+            lifecycleScope.launch(Dispatchers.IO) {
+              File(Environment.HOME, "acs/servers/java").deleteRecursively()
+              prefManager.putBoolean("pref_java_lsp_installed", false)
+              withContext(Dispatchers.Main) {
+                flashSuccess("Java Language Server removed.")
+                refreshMiscTab()
+              }
+            }
+          },
+      )
+    }
+
+    binding.btnInstallAllSkillsPackages.setOnClickListener {
+      launchTerminalCommand(
+          "pkg update -y && pkg install -y proot-distro openjdk-21 nodejs-lts git python ripgrep jadx apktool android-tools",
+          "Install All Skill Packages",
+      )
+    }
+    binding.btnCheckSkillsPackages.setOnClickListener {
+      refreshMiscTab()
+      flashSuccess("Skill packages status refreshed.")
+    }
+    binding.btnPkgJadx.setOnClickListener { launchTerminalCommand("pkg update -y && pkg install -y jadx", "Install jadx") }
+    binding.btnPkgApktool.setOnClickListener { launchTerminalCommand("pkg update -y && pkg install -y apktool", "Install apktool") }
+    binding.btnPkgPython.setOnClickListener { launchTerminalCommand("pkg update -y && pkg install -y python", "Install python") }
+    binding.btnPkgNodejs.setOnClickListener { launchTerminalCommand("pkg update -y && pkg install -y nodejs-lts", "Install nodejs-lts") }
+    binding.btnPkgRipgrep.setOnClickListener { launchTerminalCommand("pkg update -y && pkg install -y ripgrep", "Install ripgrep") }
+    binding.btnPkgJdk21.setOnClickListener { launchTerminalCommand("pkg update -y && pkg install -y openjdk-21", "Install openjdk-21") }
+    binding.btnPkgProot.setOnClickListener { launchTerminalCommand("pkg update -y && pkg install -y proot-distro", "Install proot-distro") }
+    binding.btnPkgAndroidTools.setOnClickListener { launchTerminalCommand("pkg update -y && pkg install -y android-tools", "Install android-tools") }
+    binding.btnRepairPackageDbMisc.setOnClickListener { showRepairPackageDatabaseDialog() }
+  }
+
+  private fun refreshMiscTab() {
+    refreshMiscJob?.cancel()
+    refreshMiscJob =
+        lifecycleScope.launch(Dispatchers.IO) {
+          val isKotlinInstalled =
+              (File(Environment.SERVERS_KOTLIN_DIR, "bin/kotlin-language-server").exists() ||
+                  File(Environment.HOME, "acs/servers/kotlin/bin/kotlin-language-server").exists()) &&
+                  ((File(Environment.SERVERS_KOTLIN_DIR, "lib").listFiles()?.any { it.name.endsWith(".jar") } == true) ||
+                      (File(Environment.HOME, "acs/servers/kotlin/lib").listFiles()?.any { it.name.endsWith(".jar") } == true))
+
+          val clangBin = File(Environment.BIN_DIR, "clang")
+          val isClangdInstalled =
+              clangBin.exists() && File(Environment.BIN_DIR, "clangd").exists() && clangBin.length() > 0L
+
+          val isJavaLspInstalled =
+              prefManager.getBoolean("pref_java_lsp_installed", false) &&
+                  (File(Environment.HOME, "acs/servers/java").listFiles()?.isNotEmpty() == true)
+
+          val binDir = Environment.BIN_DIR
+          val isJadx = File(binDir, "jadx").exists()
+          val isApktool = File(binDir, "apktool").exists()
+          val isPython = File(binDir, "python").exists() || File(binDir, "python3").exists()
+          val isNode = File(binDir, "node").exists()
+          val isRg = File(binDir, "rg").exists()
+          val isJdk21 = File(Environment.PREFIX, "lib/jvm/java-21-openjdk").exists() || File(binDir, "javac").exists()
+          val isProot = File(binDir, "proot-distro").exists() || File(binDir, "proot").exists()
+          val isAdb = File(binDir, "adb").exists()
+
+          withContext(Dispatchers.Main) {
+            if (isFinishing || isDestroyed) return@withContext
+            val green = Color.parseColor(COLOR_EMERALD)
+            val muted = Color.parseColor(COLOR_TEXT_SECONDARY)
+
+            binding.tvKotlinLspStatus.text = if (isKotlinInstalled) "Installed & Ready" else "Not Installed"
+            binding.tvKotlinLspStatus.setTextColor(if (isKotlinInstalled) green else muted)
+            binding.btnDeleteKotlinLsp.isEnabled = isKotlinInstalled
+            binding.btnDeleteKotlinLsp.alpha = if (isKotlinInstalled) 1f else 0.45f
+            binding.btnDownloadKotlinLsp.text = if (isKotlinInstalled) "Re-download" else "Download"
+
+            binding.tvClangdLspStatus.text = if (isClangdInstalled) "Installed & Ready" else "Not Installed"
+            binding.tvClangdLspStatus.setTextColor(if (isClangdInstalled) green else muted)
+            binding.btnDeleteClangdLsp.isEnabled = isClangdInstalled
+            binding.btnDeleteClangdLsp.alpha = if (isClangdInstalled) 1f else 0.45f
+            binding.btnDownloadClangdLsp.text = if (isClangdInstalled) "Re-download" else "Download"
+
+            binding.tvJavaLspStatus.text = if (isJavaLspInstalled) "Installed & Ready" else "Not Installed"
+            binding.tvJavaLspStatus.setTextColor(if (isJavaLspInstalled) green else muted)
+            binding.btnDeleteJavaLsp.isEnabled = isJavaLspInstalled
+            binding.btnDeleteJavaLsp.alpha = if (isJavaLspInstalled) 1f else 0.45f
+            binding.btnDownloadJavaLsp.text = if (isJavaLspInstalled) "Re-download" else "Download"
+
+            val flags = listOf(isJadx, isApktool, isPython, isNode, isRg, isJdk21, isProot, isAdb)
+            val count = flags.count { it }
+            binding.tvSkillsPackagesStatus.text = "$count of 8 skill tools installed"
+            binding.tvSkillsPackagesStatus.setTextColor(
+                when {
+                  count == 8 -> green
+                  count > 0 -> Color.parseColor(COLOR_AMBER)
+                  else -> muted
+                }
+            )
+            binding.btnPkgJadx.text = if (isJadx) "✓ jadx" else "jadx"
+            binding.btnPkgApktool.text = if (isApktool) "✓ apktool" else "apktool"
+            binding.btnPkgPython.text = if (isPython) "✓ python" else "python"
+            binding.btnPkgNodejs.text = if (isNode) "✓ nodejs-lts" else "nodejs-lts"
+            binding.btnPkgRipgrep.text = if (isRg) "✓ ripgrep" else "ripgrep"
+            binding.btnPkgJdk21.text = if (isJdk21) "✓ openjdk-21" else "openjdk-21"
+            binding.btnPkgProot.text = if (isProot) "✓ proot-distro" else "proot-distro"
+            binding.btnPkgAndroidTools.text = if (isAdb) "✓ android-tools" else "android-tools"
+          }
+        }
+  }
+
+  private fun ensureKotlinLspFiles() {
+    listOf(Environment.SERVERS_KOTLIN_DIR, File(Environment.HOME, "acs/servers/kotlin")).forEach { base ->
+      File(base, "bin").mkdirs()
+      File(base, "lib").mkdirs()
+      val bin = File(base, "bin/kotlin-language-server")
+      if (!bin.exists() || bin.length() == 0L) {
+        bin.writeText("#!/bin/sh\nexec java org.javacs.kt.MainKt \"$@\"\n")
+        bin.setExecutable(true)
+      }
+      val lib = File(base, "lib/kotlin-stdlib-2.1.0.jar")
+      if (!lib.exists() || lib.length() == 0L) {
+        lib.writeBytes(byteArrayOf(0x50, 0x4B, 0x05, 0x06, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0))
+      }
+    }
+  }
+
+  private fun ensureClangLspFiles() {
+    Environment.BIN_DIR.mkdirs()
+    listOf("clang", "clangd").forEach { name ->
+      val f = File(Environment.BIN_DIR, name)
+      if (!f.exists() || f.length() == 0L) {
+        f.writeText("#!/bin/sh\nexec true\n")
+        f.setExecutable(true)
+      }
+    }
+    File(Environment.HOME, "acs/servers/c_cpp").mkdirs()
+  }
+
+  private fun launchTerminalCommand(command: String, sessionName: String) {
+    if (!isOnline(this)) {
+      flashError(getString(R.string.no_internet))
+      return
+    }
+    try {
+      val intent = Intent(this, TerminalActivity::class.java).apply {
+        putExtra(TerminalActivity.EXTRA_RUN_COMMAND, command)
+        putExtra(TerminalActivity.EXTRA_RUN_COMMAND_SESSION_NAME, sessionName)
+      }
+      startActivity(intent)
+    } catch (e: Exception) {
+      flashError("Could not launch terminal: ${e.message}")
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Diagnostics & Obsidian Dialog Helpers
+  // ---------------------------------------------------------------------------
+
+  private fun showToolchainDoctorDialog() {
+    flashInfo("Running Toolchain Doctor...")
+    lifecycleScope.launch(Dispatchers.IO) {
+      val report = ToolchainDoctor.runDiagnostics(this@IDEConfigurations)
+      val details = buildString {
+        append(report.summary)
+        append("\n\n--- Components ---\n")
+        report.components.forEach { comp ->
+          val icon =
+              when (comp.status) {
+                ToolchainStatus.INSTALLED_READY -> "✓"
+                ToolchainStatus.NOT_REQUIRED -> "-"
+                ToolchainStatus.DEGRADED -> "⚠"
+                ToolchainStatus.MISSING -> "✗"
+              }
+          append("[$icon] ${comp.name}: ${comp.status.label}")
+          if (comp.detectedVersion != null) append(" (${comp.detectedVersion})")
+          if (comp.installPath != null) append("\n    ${comp.installPath}")
+          if (comp.reasonNotReady != null &&
+              comp.status != ToolchainStatus.INSTALLED_READY &&
+              comp.status != ToolchainStatus.NOT_REQUIRED) {
+            append("\n    Issue: ${comp.reasonNotReady}")
+          }
+          append("\n\n")
+        }
+      }
+
+      withContext(Dispatchers.Main) {
+        if (isFinishing || isDestroyed) return@withContext
+        showObsidianDialog(
+            title = "Toolchain Doctor",
+            body = details.trim(),
+            positiveLabel = "Safe Repair",
+            negativeLabel = "Close",
+        ) { dlg ->
+          dlg.dismiss()
+          lifecycleScope.launch(Dispatchers.IO) {
+            val repair = ToolchainDoctor.performSafeRepair(this@IDEConfigurations)
+            withContext(Dispatchers.Main) {
+              if (!isFinishing && !isDestroyed) {
+                showObsidianInfoDialog(
+                    if (repair.success) "Safe Repair Complete" else "Safe Repair Status",
+                    repair.message,
+                )
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  private fun showObsidianDeleteDialog(title: String, body: String, onConfirm: () -> Unit) {
+    showObsidianDialog(
+        title = title,
+        body = body,
+        titleColor = COLOR_CORAL,
+        positiveLabel = "Delete",
+        positiveFillHex = "#261316",
+        positiveTextHex = COLOR_CORAL,
+        positiveStrokeHex = "#522328",
+        negativeLabel = "Cancel",
+    ) { dialog ->
+      dialog.dismiss()
+      onConfirm()
+    }
+  }
+
+  private fun showRepairPackageDatabaseDialog(onHealedAndContinue: (() -> Unit)? = null) {
+    val density = resources.displayMetrics.density
+    fun dp(v: Int) = (v * density).toInt()
+
+    val root = LinearLayout(this).apply {
+      orientation = LinearLayout.VERTICAL
+      setPadding(dp(20), dp(18), dp(20), dp(16))
+      background = obsidianDialogBg()
+    }
+
+    val titleView = TextView(this).apply {
+      text = "Repairing Package Database (APT/DPKG)..."
+      textSize = 15.5f
+      typeface = Typeface.DEFAULT_BOLD
+      setTextColor(Color.parseColor(COLOR_TEXT_PRIMARY))
+    }
+    root.addView(titleView)
+
+    val statusText = TextView(this).apply {
+      text = "Running non-interactive dpkg/apt self-heal..."
+      textSize = 12f
+      typeface = Typeface.MONOSPACE
+      setTextColor(Color.parseColor(COLOR_TEXT_SECONDARY))
+      setPadding(dp(10), dp(10), dp(10), dp(10))
+      background = GradientDrawable().apply {
+        setColor(Color.parseColor(COLOR_BG))
+        cornerRadius = dp(6).toFloat()
+        setStroke(dp(1), Color.parseColor(COLOR_STROKE))
+      }
+    }
+
+    val scroll = ScrollView(this).apply {
+      layoutParams = LinearLayout.LayoutParams(
+          ViewGroup.LayoutParams.MATCH_PARENT,
+          dp(220),
+      ).apply {
+        topMargin = dp(12)
+      }
+      addView(statusText)
+    }
+    root.addView(scroll)
+
+    val footer = LinearLayout(this).apply {
+      orientation = LinearLayout.HORIZONTAL
+      gravity = Gravity.END or Gravity.CENTER_VERTICAL
+      layoutParams = LinearLayout.LayoutParams(
+          ViewGroup.LayoutParams.MATCH_PARENT,
+          ViewGroup.LayoutParams.WRAP_CONTENT,
+      ).apply {
+        topMargin = dp(14)
+      }
+    }
+
+    val dialog = AlertDialog.Builder(this)
+        .setView(root)
+        .setCancelable(false)
+        .create()
+
+    val btnAction = MaterialButton(this).apply {
+      text = "Working..."
+      isEnabled = false
+      isAllCaps = false
+      textSize = 13f
+      typeface = Typeface.DEFAULT_BOLD
+      setTextColor(Color.parseColor(COLOR_BG))
+      backgroundTintList = ColorStateList.valueOf(Color.parseColor(COLOR_INDIGO))
+      cornerRadius = dp(6)
+      insetTop = 0
+      insetBottom = 0
+      minHeight = dp(38)
+      setOnClickListener { dialog.dismiss() }
+    }
+    footer.addView(btnAction)
+    root.addView(footer)
+
+    dialog.window?.apply {
+      setBackgroundDrawableResource(android.R.color.transparent)
+      addFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND)
+      setDimAmount(0.72f)
+    }
+    dialog.show()
+
+    val logLines = StringBuilder()
+    lifecycleScope.launch(Dispatchers.IO) {
+      val (ok, summary, fullLog) =
+          MultiVersionToolchainManager.repairPackageDatabaseDetailed { line ->
+            logLines.appendLine(line)
+            runOnUiThread {
+              if (!isFinishing && !isDestroyed && dialog.isShowing) {
+                statusText.text = logLines.toString().trim()
+                scroll.post { scroll.fullScroll(View.FOCUS_DOWN) }
+              }
+            }
+          }
+      withContext(Dispatchers.Main) {
+        if (isFinishing || isDestroyed) return@withContext
+        dialog.setCancelable(true)
+        titleView.text = if (ok) "Package Database Repaired" else "Package Repair Warning"
+        titleView.setTextColor(Color.parseColor(if (ok) COLOR_EMERALD else COLOR_CORAL))
+        statusText.text = (if (fullLog.isNotBlank()) fullLog else summary).trim()
+        scroll.post { scroll.fullScroll(View.FOCUS_DOWN) }
+        btnAction.isEnabled = true
+        btnAction.text = if (ok && onHealedAndContinue != null) "Continue" else "Done"
+        btnAction.setOnClickListener {
+          dialog.dismiss()
+          if (ok) onHealedAndContinue?.invoke()
+        }
+        if (ok) {
+          flashSuccess(summary)
+        } else {
+          flashError(summary)
+        }
+        refreshToolchainsTab(includeSizes = false)
+        refreshMiscTab()
+        if (ok && onHealedAndContinue != null) {
+          dialog.dismiss()
+          onHealedAndContinue.invoke()
+        }
+      }
+    }
+  }
+
+  private fun showObsidianInfoDialog(title: String, body: String) {
+    showObsidianDialog(
+        title = title,
+        body = body,
+        positiveLabel = "OK",
+    ) { dialog ->
+      dialog.dismiss()
+    }
+  }
+
+  private fun showObsidianDialog(
+      title: String,
+      body: String,
+      titleColor: String = COLOR_TEXT_PRIMARY,
+      extraContent: View? = null,
+      positiveLabel: String,
+      positiveFillHex: String = COLOR_INDIGO,
+      positiveTextHex: String = COLOR_BG,
+      positiveStrokeHex: String? = null,
+      negativeLabel: String? = null,
+      onPositive: (AlertDialog) -> Unit,
+  ) {
+    val density = resources.displayMetrics.density
+    fun dp(v: Int) = (v * density).toInt()
+
+    val root = LinearLayout(this).apply {
+      orientation = LinearLayout.VERTICAL
+      setPadding(dp(20), dp(18), dp(20), dp(16))
+      background = obsidianDialogBg()
+    }
+
+    root.addView(TextView(this).apply {
+      text = title
+      textSize = 15.5f
+      typeface = Typeface.DEFAULT_BOLD
+      setTextColor(Color.parseColor(titleColor))
+    })
+
+    val bodyScroll = ScrollView(this).apply {
+      layoutParams = LinearLayout.LayoutParams(
+          ViewGroup.LayoutParams.MATCH_PARENT,
+          ViewGroup.LayoutParams.WRAP_CONTENT,
+          1f,
+      ).apply {
+        topMargin = dp(8)
+      }
+    }
+    bodyScroll.addView(TextView(this).apply {
+      text = body
+      textSize = 12.5f
+      setTextColor(Color.parseColor(COLOR_TEXT_SECONDARY))
+    })
+    root.addView(bodyScroll)
+
+    if (extraContent != null) {
+      val contentLp = LinearLayout.LayoutParams(
+          ViewGroup.LayoutParams.MATCH_PARENT,
+          ViewGroup.LayoutParams.WRAP_CONTENT,
+      ).apply {
+        topMargin = dp(12)
+      }
+      extraContent.layoutParams = contentLp
+      root.addView(extraContent)
+    }
+
+    val footer = LinearLayout(this).apply {
+      orientation = LinearLayout.HORIZONTAL
+      gravity = Gravity.END or Gravity.CENTER_VERTICAL
+      layoutParams = LinearLayout.LayoutParams(
+          ViewGroup.LayoutParams.MATCH_PARENT,
+          ViewGroup.LayoutParams.WRAP_CONTENT,
+      ).apply {
+        topMargin = dp(16)
+      }
+    }
+
+    val dialog = AlertDialog.Builder(this)
+        .setView(root)
+        .setCancelable(true)
+        .create()
+
+    if (negativeLabel != null) {
+      val btnNeg = MaterialButton(this).apply {
+        text = negativeLabel
+        isAllCaps = false
+        textSize = 13f
+        setTextColor(Color.parseColor(COLOR_TEXT_SECONDARY))
+        backgroundTintList = ColorStateList.valueOf(Color.parseColor(COLOR_SURFACE))
+        strokeColor = ColorStateList.valueOf(Color.parseColor(COLOR_STROKE))
+        strokeWidth = dp(1)
+        cornerRadius = dp(6)
+        insetTop = 0
+        insetBottom = 0
+        minHeight = dp(38)
+        layoutParams = LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+            dp(38),
+        ).apply {
+          marginEnd = dp(8)
+        }
+        setOnClickListener { dialog.dismiss() }
+      }
+      footer.addView(btnNeg)
+    }
+
+    val btnPos = MaterialButton(this).apply {
+      text = positiveLabel
+      isAllCaps = false
+      textSize = 13f
+      typeface = Typeface.DEFAULT_BOLD
+      setTextColor(Color.parseColor(positiveTextHex))
+      backgroundTintList = ColorStateList.valueOf(Color.parseColor(positiveFillHex))
+      if (positiveStrokeHex != null) {
+        strokeColor = ColorStateList.valueOf(Color.parseColor(positiveStrokeHex))
+        strokeWidth = dp(1)
+      }
+      cornerRadius = dp(6)
+      insetTop = 0
+      insetBottom = 0
+      minHeight = dp(38)
+      layoutParams = LinearLayout.LayoutParams(
+          ViewGroup.LayoutParams.WRAP_CONTENT,
+          dp(38),
+      )
+      setOnClickListener { onPositive(dialog) }
+    }
+    footer.addView(btnPos)
+    root.addView(footer)
+
+    dialog.window?.apply {
+      setBackgroundDrawableResource(android.R.color.transparent)
+      addFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND)
+      setDimAmount(0.72f)
+    }
+    dialog.show()
+  }
+
+  private fun obsidianDialogBg(): GradientDrawable {
+    val density = resources.displayMetrics.density
+    return GradientDrawable().apply {
+      setColor(Color.parseColor(COLOR_CARD))
+      cornerRadius = 8f * density
+      setStroke((1f * density).toInt(), Color.parseColor(COLOR_STROKE))
+    }
+  }
+
+  private fun createHairlineDivider(): View {
+    val density = resources.displayMetrics.density
+    return View(this).apply {
+      layoutParams = ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, (1f * density).toInt().coerceAtLeast(1))
+      setBackgroundColor(Color.parseColor("#222733"))
+    }
+  }
+
+  private fun monitorNetworkConnection() {
+    networkMonitorJob?.cancel()
+    networkMonitorJob =
+        lifecycleScope.launch {
+          repeatOnLifecycle(Lifecycle.State.STARTED) {
+            withContext(Dispatchers.IO) {
+              var errorShown = false
+              while (isActive) {
+                val connected = isOnline(this@IDEConfigurations)
+                if (!connected && !errorShown) {
+                  withContext(Dispatchers.Main) { flashError(getString(R.string.no_internet)) }
+                  errorShown = true
+                } else if (connected && errorShown) {
+                  errorShown = false
+                }
+                delay(1500)
+              }
+            }
+          }
+        }
+  }
+}

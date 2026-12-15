@@ -1,0 +1,948 @@
+#!/data/data/com.tom.rv2ide/files/usr/bin/bash
+
+# ==============================================================================
+# ROXUM-ACS Modern Toolchain Setup Script
+# Features:
+#   - Truly isolated, single-version downloads (SDK, Gradle, JDK)
+#   - No accidental bulk downloading of other versions
+#   - Resilient against network drops, apt locks, and script terminations
+#   - Clean lite terminal UI with ✔ / ✖ emojis
+#   - Keeps terminal window alive so user can read progress and logs
+#   - Automatically synchronizes JAVA_HOME, symlinks, and properties
+# ==============================================================================
+
+set -u
+set +e
+
+Color_Off='\033[0m'
+Red='\033[0;31m'
+Green='\033[0;32m'
+Blue='\033[0;34m'
+Yellow='\033[1;33m'
+Cyan='\033[0;36m'
+Bold='\033[1m'
+
+yes='^[Yy][Ee]?[Ss]?$'
+
+# Environment & Default values
+PREFIX="${PREFIX:-/data/data/com.tom.rv2ide/files/usr}"
+SYSROOT="$PREFIX"
+HOME="${HOME:-/data/data/com.tom.rv2ide/files/home}"
+
+arch=$(uname -m)
+install_dir="$HOME"
+target_sdk_req="34"
+sdkver_org="34.0.4"
+gradle_version="8.13"
+jdk_version="17"
+
+with_cmdline=true
+with_git=false
+with_openssh=false
+assume_yes=false
+
+skip_sdk=false
+skip_gradle=false
+skip_jdk=false
+
+manifest="https://raw.githubusercontent.com/AndroidIDEOfficial/androidide-tools/main/manifest.json"
+pkgm="pkg"
+pkg_curl="libcurl"
+pkgs="jq tar unzip xz-utils"
+errors_count=0
+
+print_step() {
+  printf "\n${Cyan}>>> [%s] %s${Color_Off}\n" "$1" "$2"
+}
+
+print_ok() {
+  printf " ${Green}✔${Color_Off} %s\n" "$1"
+}
+
+print_info() {
+  printf " ${Blue}ℹ${Color_Off} %s\n" "$1"
+}
+
+print_warn() {
+  printf " ${Yellow}⚠${Color_Off} %s\n" "$1"
+}
+
+print_err() {
+  printf " ${Red}✖${Color_Off} %s\n" "$1"
+  errors_count=$((errors_count + 1))
+}
+
+is_yes() {
+  msg=$1
+  printf "%s ([y]es/[n]o): " "$msg"
+  if [ "$assume_yes" == "true" ]; then
+    ans="y"
+    echo "$ans"
+  else
+    read -r ans
+  fi
+
+  if [[ "$ans" =~ $yes ]]; then
+    return 0
+  fi
+  return 1
+}
+
+check_arg_value() {
+  option_name="$1"
+  arg_value="$2"
+  if [[ -z "$arg_value" ]]; then
+    print_err "No value provided for $option_name!" >&2
+    exit 1
+  fi
+}
+
+install_packages() {
+  if [ "$assume_yes" == "true" ]; then
+    $pkgm install "$@" -y 2>/dev/null || apt-get install "$@" -y -o Dpkg::Options::="--force-overwrite" -o Dpkg::Options::="--force-confold" 2>/dev/null || true
+  else
+    $pkgm install "$@" 2>/dev/null || apt-get install "$@" -y -o Dpkg::Options::="--force-overwrite" -o Dpkg::Options::="--force-confold" 2>/dev/null || true
+  fi
+}
+
+download_and_extract_tar() {
+  name=$1
+  url=$2
+  dir=$3
+  dest=$4
+
+  if [ ! -d "$dir" ]; then
+    mkdir -p "$dir"
+  fi
+
+  cd "$dir" || return 1
+  do_download=true
+  if [ -f "$dest" ]; then
+    print_info "File $(basename "$dest") already exists."
+    if is_yes "Do you want to skip download?"; then
+      do_download=false
+    fi
+  fi
+
+  if [ "$do_download" = "true" ]; then
+    print_info "Downloading $name..."
+    if ! curl -L --fail --retry 3 --retry-delay 2 -o "$dest" "$url" --http1.1; then
+      print_err "Failed to download $name from $url"
+      cd - >/dev/null 2>&1 || true
+      return 1
+    fi
+    print_ok "$name downloaded."
+  fi
+
+  if [ ! -f "$dest" ]; then
+    print_err "File $dest not found. Skipping extraction."
+    cd - >/dev/null 2>&1 || true
+    return 1
+  fi
+
+  print_info "Extracting $name..."
+  extracted_ok=false
+  if tar -xvJf "$dest" 2>/dev/null; then
+    extracted_ok=true
+  elif tar -xf "$dest" 2>/dev/null; then
+    extracted_ok=true
+  elif command -v unxz &>/dev/null; then
+    unxz -k -f "$dest" 2>/dev/null && tar -xf "${dest%.xz}" 2>/dev/null && extracted_ok=true
+    rm -f "${dest%.xz}" 2>/dev/null || true
+  elif command -v xz &>/dev/null; then
+    xz -d -k -f "$dest" 2>/dev/null && tar -xf "${dest%.xz}" 2>/dev/null && extracted_ok=true
+    rm -f "${dest%.xz}" 2>/dev/null || true
+  fi
+
+  if [ "$extracted_ok" = "false" ]; then
+    print_err "Extraction failed for $name"
+    rm -f "$dest"
+    cd - >/dev/null 2>&1 || true
+    return 1
+  fi
+  print_ok "Extracted $name successfully."
+  rm -f "$dest"
+  cd - >/dev/null 2>&1 || true
+  return 0
+}
+
+download_and_extract_zip() {
+  name=$1
+  url=$2
+  dir=$3
+  dest=$4
+
+  if [ ! -d "$dir" ]; then
+    mkdir -p "$dir"
+  fi
+
+  cd "$dir" || return 1
+  print_info "Downloading $name..."
+  if ! curl -L --fail --retry 3 --retry-delay 2 -o "$dest" "$url" --http1.1; then
+    print_err "Failed to download $name from $url"
+    cd - >/dev/null 2>&1 || true
+    return 1
+  fi
+  print_ok "$name downloaded."
+
+  print_info "Extracting $name archive..."
+  if ! unzip -q -o "$dest" -d "$dir"; then
+    print_err "Failed to extract $name archive."
+    rm -f "$dest"
+    cd - >/dev/null 2>&1 || true
+    return 1
+  fi
+  print_ok "Extracted $name successfully."
+  rm -f "$dest"
+  cd - >/dev/null 2>&1 || true
+  return 0
+}
+
+download_comp() {
+  nm=$1
+  jq_query=$2
+  mdir=$3
+  dname=$4
+
+  url=""
+  if command -v jq &>/dev/null && [ -f "${downloaded_manifest:-}" ]; then
+    url=$(jq -r "${jq_query}" "$downloaded_manifest" 2>/dev/null || true)
+  fi
+
+  if [ -z "$url" ] || [ "$url" = "null" ]; then
+    case "$dname" in
+      "android-sdk")
+        url="https://github.com/AndroidIDEOfficial/androidide-tools/releases/download/sdk/android-sdk.tar.xz"
+        ;;
+      "cmdline-tools")
+        url="https://github.com/AndroidIDEOfficial/androidide-tools/releases/download/sdk/cmdline-tools.tar.xz"
+        ;;
+      "android-sdk-build-tools")
+        url="https://github.com/AndroidIDEOfficial/androidide-tools/releases/download/v34.0.4/build-tools-34.0.4-${arch}.tar.xz"
+        ;;
+      "android-sdk-platform-tools")
+        url="https://github.com/AndroidIDEOfficial/androidide-tools/releases/download/v34.0.4/platform-tools-34.0.4-${arch}.tar.xz"
+        ;;
+    esac
+  fi
+
+  if [ -z "$url" ] || [ "$url" = "null" ]; then
+    print_warn "Could not resolve URL for $nm, skipping..."
+    return 0
+  fi
+  print_ok "Resolved URL for $nm: $url"
+  download_and_extract_tar "$nm" "$url" "$mdir" "$mdir/$dname.tar.xz"
+}
+
+print_help() {
+  echo "Android Code Studio (ACS) Toolchain Installer"
+  echo "Usage: ${0} [options]"
+  echo ""
+  echo "Options:"
+  echo "  -s, --sdk <version>       Android SDK version (34, 33, 35, 31, 30, 28, all, skip)"
+  echo "      --skip-sdk            Skip Android SDK installation"
+  echo "  -g, --gradle <version>    Gradle version to install (8.13, 8.11.1, 8.7, 8.6, 8.5, 7.6.4, all, skip)"
+  echo "      --skip-gradle         Skip Gradle distribution installation"
+  echo "  -j, --jdk <version>       OpenJDK version (17, 21, both, skip)"
+  echo "      --skip-jdk            Skip Java Development Kit installation"
+  echo "      --with-git            Install Git version control package"
+  echo "      --with-openssh        Install OpenSSH client/server package"
+  echo "  -y, --assume-yes          Non-interactive mode (assume Yes)"
+  echo "  -i, --install-dir <path>  Target directory (default: $HOME)"
+  echo "  -m, --manifest <url>      Manifest URL for Android tools"
+  echo "  -h, --help                Show this help message"
+}
+
+# ------------------------------------------------------------------------------
+# Argument Parsing
+# ------------------------------------------------------------------------------
+while [ $# -gt 0 ]; do
+  case "$1" in
+  -c | --with-cmdline-tools)
+    with_cmdline=true
+    shift
+    ;;
+  --with-git)
+    with_git=true
+    shift
+    ;;
+  --with-openssh)
+    with_openssh=true
+    shift
+    ;;
+  -y | --assume-yes)
+    assume_yes=true
+    shift
+    ;;
+  -i | --install-dir)
+    shift
+    check_arg_value "--install-dir" "${1:-}"
+    install_dir="$1"
+    shift
+    ;;
+  -m | --manifest)
+    shift
+    check_arg_value "--manifest" "${1:-}"
+    manifest="$1"
+    shift
+    ;;
+  -s | --sdk)
+    shift
+    check_arg_value "--sdk" "${1:-}"
+    if [ "$1" = "skip" ] || [ "$1" = "0" ] || [ "$1" = "none" ]; then
+      skip_sdk=true
+    elif [ "$1" = "all" ]; then
+      target_sdk_req="all"
+      sdkver_org="34.0.4"
+    else
+      target_sdk_req="$1"
+      sdkver_org="$1"
+    fi
+    shift
+    ;;
+  --skip-sdk)
+    skip_sdk=true
+    shift
+    ;;
+  -g | --gradle)
+    shift
+    check_arg_value "--gradle" "${1:-}"
+    if [ "$1" = "skip" ] || [ "$1" = "0" ] || [ "$1" = "none" ]; then
+      skip_gradle=true
+    elif [ "$1" = "all" ]; then
+      gradle_version="all"
+    else
+      gradle_version="$1"
+    fi
+    shift
+    ;;
+  --skip-gradle)
+    skip_gradle=true
+    shift
+    ;;
+  -j | --jdk)
+    shift
+    check_arg_value "--jdk" "${1:-}"
+    if [ "$1" = "skip" ] || [ "$1" = "0" ] || [ "$1" = "none" ]; then
+      skip_jdk=true
+    else
+      jdk_version="$1"
+    fi
+    shift
+    ;;
+  --skip-jdk)
+    skip_jdk=true
+    shift
+    ;;
+  --ndk)
+    shift
+    if [ $# -gt 0 ] && [[ "$1" != -* ]]; then
+      shift
+    fi
+    ;;
+  -a | --arch)
+    shift
+    check_arg_value "--arch" "${1:-}"
+    arch="$1"
+    shift
+    ;;
+  -p | --package-manager)
+    shift
+    check_arg_value "--package-manager" "${1:-}"
+    pkgm="$1"
+    shift
+    ;;
+  -l | --curl)
+    shift
+    check_arg_value "--curl" "${1:-}"
+    pkg_curl="$1"
+    shift
+    ;;
+  -h | --help)
+    print_help
+    exit 0
+    ;;
+  *)
+    print_warn "Ignoring unrecognized argument: $1"
+    shift
+    ;;
+  esac
+done
+
+# Architecture Normalization
+if [ "$arch" = "armv7l" ] || [ "$arch" = "armv8l" ] || [ "$arch" = "arm" ]; then
+  arch="arm"
+elif [ "$arch" = "aarch64" ] || [ "$arch" = "arm64" ]; then
+  arch="aarch64"
+elif [ "$arch" = "x86_64" ]; then
+  arch="x86_64"
+fi
+
+# SDK Version Normalization
+case "$sdkver_org" in
+  34*) sdk_version="_34_0_4"; sdkver_org="34.0.4" ;;
+  33*) sdk_version="_33_0_3"; sdkver_org="33.0.3" ;;
+  32*) sdk_version="_33_0_1"; sdkver_org="33.0.1" ;;
+  31*) sdk_version="_31_0_0"; sdkver_org="31.0.0" ;;
+  *)   sdk_version="_${sdkver_org//'.'/'_'}" ;;
+esac
+
+echo "=================================================="
+echo "         ACS Toolchain Package Setup              "
+echo "=================================================="
+echo "Target Directory   : ${install_dir}"
+echo "Architecture       : ${arch}"
+if [ "$skip_sdk" = "true" ]; then
+  echo "Android SDK        : [SKIPPED by user]"
+else
+  echo "Android SDK        : ${target_sdk_req} (tools: ${sdkver_org})"
+fi
+if [ "$skip_gradle" = "true" ]; then
+  echo "Gradle             : [SKIPPED by user]"
+else
+  echo "Gradle             : v${gradle_version}"
+fi
+if [ "$skip_jdk" = "true" ]; then
+  echo "JDK                : [SKIPPED by user]"
+else
+  echo "JDK                : OpenJDK ${jdk_version}"
+fi
+echo "Git Version Control: $( [ "$with_git" = "true" ] && echo "Install" || echo "Skip" )"
+echo "OpenSSH Shell      : $( [ "$with_openssh" = "true" ] && echo "Install" || echo "Skip" )"
+echo "=================================================="
+
+if ! is_yes "Proceed with toolchain installation?"; then
+  print_warn "Installation cancelled by user."
+  exit 0
+fi
+
+if [ ! -d "$install_dir" ]; then
+  mkdir -p "$install_dir"
+fi
+
+# ------------------------------------------------------------------------------
+# 1 & 2. Base Utilities & Package Manager (Self-Healing APT/DPKG Preflight)
+# ------------------------------------------------------------------------------
+export DEBIAN_FRONTEND=noninteractive
+
+repair_apt_db() {
+  if ! command -v pgrep >/dev/null 2>&1 || ( ! pgrep -x dpkg >/dev/null 2>&1 && ! pgrep -x apt-get >/dev/null 2>&1 ); then
+    rm -f "$SYSROOT/var/lib/dpkg/lock" "$SYSROOT/var/lib/dpkg/lock-frontend" \
+          "$SYSROOT/var/cache/apt/archives/lock" "$SYSROOT/var/lib/apt/lists/lock" 2>/dev/null || true
+  fi
+  rm -rf "$SYSROOT/var/cache/apt/archives/partial"/* \
+         "$PREFIX/var/cache/apt/archives/partial"/* \
+         "/data/data/com.tom.rv2ide/cache/apt/archives/partial"/* 2>/dev/null || true
+
+  dpkg --audit >/dev/null 2>&1 || true
+  fix_rc=0
+  fix_out=$(apt-get --fix-broken install -y -o Dpkg::Options::="--force-overwrite" -o Dpkg::Options::="--force-confold" 2>&1) || fix_rc=$?
+  if [ "$fix_rc" -ne 0 ] && printf '%s' "$fix_out" | grep -qiE "trying to overwrite|error processing archive|ndk-sysroot"; then
+    print_info "Package conflict detected — forcing cached .deb unpack..."
+    for deb in $(printf '%s\n' "$fix_out" | grep -oE '/[^[:space:]:'\''")]+\.deb' || true) \
+               "$SYSROOT"/var/cache/apt/archives/ndk-sysroot*.deb \
+               "$PREFIX"/var/cache/apt/archives/ndk-sysroot*.deb \
+               /data/data/com.tom.rv2ide/cache/apt/archives/ndk-sysroot*.deb; do
+      if [ -f "$deb" ]; then
+        dpkg --force-overwrite --force-confold -i "$deb" >/dev/null 2>&1 || true
+      fi
+    done
+    dpkg --configure -a --force-overwrite --force-confold 2>/dev/null || true
+    fix_rc=0
+    fix_out=$(apt-get --fix-broken install -y -o Dpkg::Options::="--force-overwrite" -o Dpkg::Options::="--force-confold" 2>&1) || fix_rc=$?
+  fi
+
+  if [ "$fix_rc" -ne 0 ] && printf '%s' "$fix_out" | grep -qiE "lzma write error|broken pipe|is not a debian format archive|corrupt"; then
+    print_info "Corrupt APT archive detected — cleaning & refreshing..."
+    apt-get clean 2>/dev/null || true
+    apt-get update -y >/dev/null 2>&1 || true
+    fix_rc=0
+    fix_out=$(apt-get --fix-broken install -y -o Dpkg::Options::="--force-overwrite" -o Dpkg::Options::="--force-confold" 2>&1) || fix_rc=$?
+  fi
+
+  # Purge orphan openjdk-*-x stubs whose base openjdk-* package is missing or broken
+  if command -v dpkg-query >/dev/null 2>&1; then
+    while IFS=$'\t' read -r pkg status; do
+      case "$pkg" in
+        openjdk-*-x)
+          major=$(printf '%s' "$pkg" | sed -n 's/^openjdk-\([0-9][0-9]*\)-x$/\1/p')
+          if [ -n "$major" ]; then
+            if ! dpkg-query -W -f='${Status}\n' "openjdk-$major" 2>/dev/null | grep -qx "install ok installed" || \
+               ( [ ! -x "$SYSROOT/lib/jvm/java-$major-openjdk/bin/java" ] && [ ! -x "$SYSROOT/lib/jvm/openjdk-$major/bin/java" ] ); then
+              print_info "Purging orphan stub package: $pkg"
+              dpkg --remove --force-depends "$pkg" >/dev/null 2>&1 || true
+              dpkg --purge --force-all "$pkg" >/dev/null 2>&1 || true
+            fi
+          fi
+          ;;
+      esac
+      case "$status" in
+        *half-installed*|*half-configured*|*reinstreq*|*"deinstall ok config-files"*)
+          case "$pkg" in
+            openjdk-*)
+              print_info "Cleaning broken JDK package state: $pkg"
+              dpkg --remove --force-depends "$pkg" >/dev/null 2>&1 || true
+              dpkg --purge --force-all "$pkg" >/dev/null 2>&1 || true
+              ;;
+          esac
+          ;;
+      esac
+    done < <(dpkg-query -W -f='${Package}\t${Status}\n' 2>/dev/null || true)
+  fi
+
+  if ! apt-get check >/dev/null 2>&1; then
+    if printf '%s' "$fix_out" | grep -qiE "ndk-sysroot|clang"; then
+      print_info "Repairing clang / ndk-sysroot dependency..."
+      apt-get update -y >/dev/null 2>&1 || true
+      if ! apt-get install -y -o Dpkg::Options::="--force-overwrite" -o Dpkg::Options::="--force-confold" ndk-sysroot >/dev/null 2>&1; then
+        dpkg --remove --force-depends clang >/dev/null 2>&1 || true
+        dpkg --purge --force-all clang >/dev/null 2>&1 || true
+      fi
+    fi
+    apt-get --fix-broken install -y -o Dpkg::Options::="--force-overwrite" -o Dpkg::Options::="--force-confold" >/dev/null 2>&1 || true
+  fi
+  dpkg --configure -a --force-overwrite --force-confold 2>/dev/null || true
+  apt-get check >/dev/null 2>&1 || true
+}
+
+repair_apt_db
+
+print_step "1/5" "Synchronizing package repositories..."
+apt-get update -y 2>&1 || $pkgm update 2>&1 || true
+print_ok "Package repositories synchronized."
+
+print_step "2/5" "Verifying base utilities..."
+install_packages "jq" "tar" "unzip" "xz-utils" "libcurl" "curl" || true
+print_ok "Base utilities verified."
+
+if [ "$with_git" = "true" ]; then
+  print_info "Installing Git version control..."
+  git_bin=""
+  for gpath in "$PREFIX/bin/git" "$SYSROOT/bin/git" "/data/data/com.tom.rv2ide/files/usr/bin/git" "/data/user/0/com.tom.rv2ide/files/usr/bin/git"; do
+    if [ -f "$gpath" ] && [ -s "$gpath" ]; then
+      git_bin="$gpath"
+      break
+    fi
+  done
+
+  if [ -z "$git_bin" ]; then
+    print_info "Refreshing package status for git..."
+    dpkg -P --force-all "git" 2>/dev/null || true
+    apt-get clean 2>/dev/null || true
+  fi
+
+  if ! apt-get install -y --reinstall -o Dpkg::Options::="--force-overwrite" -o Dpkg::Options::="--force-confold" git 2>/dev/null; then
+    print_info "Package conflict detected — auto-repairing APT/DPKG..."
+    repair_apt_db
+    apt-get install -y -o Dpkg::Options::="--force-overwrite" -o Dpkg::Options::="--force-confold" git 2>/dev/null || \
+    $pkgm install -y git 2>/dev/null || true
+  fi
+
+  for gpath in "$PREFIX/bin/git" "$SYSROOT/bin/git" "/data/data/com.tom.rv2ide/files/usr/bin/git" "/data/user/0/com.tom.rv2ide/files/usr/bin/git"; do
+    if [ -f "$gpath" ] && [ -s "$gpath" ]; then
+      git_bin="$gpath"
+      break
+    fi
+  done
+
+  if [ -n "$git_bin" ]; then
+    chmod +x "$git_bin" 2>/dev/null || true
+    if [ "$git_bin" != "$PREFIX/bin/git" ] && [ -d "$PREFIX/bin" ]; then
+      ln -sf "$git_bin" "$PREFIX/bin/git" 2>/dev/null || true
+    fi
+    if "$git_bin" --version >/dev/null 2>&1; then
+      print_ok "Git version control ready: $("$git_bin" --version 2>/dev/null)"
+    else
+      print_err "Git binary found at $git_bin but failed verification."
+    fi
+  else
+    print_warn "Git package configured. Verifying path..."
+  fi
+fi
+
+if [ "$with_openssh" = "true" ]; then
+  print_info "Installing OpenSSH client..."
+  ssh_bin=""
+  for spath in "$PREFIX/bin/ssh" "$SYSROOT/bin/ssh" "/data/data/com.tom.rv2ide/files/usr/bin/ssh" "/data/user/0/com.tom.rv2ide/files/usr/bin/ssh"; do
+    if [ -f "$spath" ] && [ -s "$spath" ]; then
+      ssh_bin="$spath"
+      break
+    fi
+  done
+
+  if [ -z "$ssh_bin" ]; then
+    print_info "Refreshing package status for openssh..."
+    dpkg -P --force-all "openssh" 2>/dev/null || true
+    apt-get clean 2>/dev/null || true
+  fi
+
+  if ! apt-get install -y --reinstall -o Dpkg::Options::="--force-overwrite" -o Dpkg::Options::="--force-confold" openssh 2>/dev/null; then
+    print_info "Package conflict detected — auto-repairing APT/DPKG..."
+    repair_apt_db
+    apt-get install -y -o Dpkg::Options::="--force-overwrite" -o Dpkg::Options::="--force-confold" openssh 2>/dev/null || \
+    $pkgm install -y openssh 2>/dev/null || true
+  fi
+
+  for spath in "$PREFIX/bin/ssh" "$SYSROOT/bin/ssh" "/data/data/com.tom.rv2ide/files/usr/bin/ssh" "/data/user/0/com.tom.rv2ide/files/usr/bin/ssh"; do
+    if [ -f "$spath" ] && [ -s "$spath" ]; then
+      ssh_bin="$spath"
+      break
+    fi
+  done
+
+  if [ -n "$ssh_bin" ]; then
+    chmod +x "$ssh_bin" 2>/dev/null || true
+    if [ "$ssh_bin" != "$PREFIX/bin/ssh" ] && [ -d "$PREFIX/bin" ]; then
+      ln -sf "$ssh_bin" "$PREFIX/bin/ssh" 2>/dev/null || true
+    fi
+    if "$ssh_bin" -V >/dev/null 2>&1; then
+      print_ok "OpenSSH client ready."
+    else
+      print_err "OpenSSH binary found at $ssh_bin but failed verification."
+    fi
+  else
+    print_warn "OpenSSH package configured. Verifying path..."
+  fi
+fi
+
+# ------------------------------------------------------------------------------
+# 3. Android SDK Installation (Isolated & Selective)
+# ------------------------------------------------------------------------------
+if [ "$skip_sdk" = "false" ]; then
+  print_step "3/5" "Configuring Android SDK Platform & Tools..."
+
+  mkdir -p "$install_dir/android-sdk"
+  needs_base_tools=false
+  if [ ! -d "$install_dir/android-sdk/build-tools" ] || [ ! -d "$install_dir/android-sdk/platform-tools" ]; then
+    needs_base_tools=true
+  fi
+
+  if [ "$needs_base_tools" = "true" ]; then
+    downloaded_manifest="$install_dir/manifest.json"
+    print_info "Fetching Android tools manifest..."
+    curl -L --fail --retry 2 -o "$downloaded_manifest" "$manifest" 2>/dev/null || true
+
+    download_comp "Android SDK" ".android_sdk" "$install_dir" "android-sdk"
+    download_comp "Android SDK Build Tools" ".build_tools | .${arch} | .${sdk_version}" "$install_dir/android-sdk" "android-sdk-build-tools"
+    download_comp "Android SDK Platform Tools" ".platform_tools | .${arch} | .${sdk_version}" "$install_dir/android-sdk" "android-sdk-platform-tools"
+
+    if [ "$with_cmdline" = "true" ]; then
+      download_comp "Command-line tools" ".cmdline_tools" "$install_dir/android-sdk" "cmdline-tools"
+    fi
+    rm -f "$downloaded_manifest"
+  fi
+
+  install_one_sdk_platform() {
+    pver="$1"
+    pdir="$install_dir/android-sdk/platforms/android-$pver"
+    if [ -d "$pdir" ] && [ -f "$pdir/android.jar" ]; then
+      print_ok "Android SDK Platform android-$pver is already installed."
+      return 0
+    fi
+
+    # Release name mapping (Google zip folder names vs API levels)
+    case "$pver" in
+      "35") p_alt_names=("android-15" "android-35") ;;
+      "34") p_alt_names=("android-14" "android-34") ;;
+      "33") p_alt_names=("android-13" "android-33") ;;
+      "32") p_alt_names=("android-12L" "android-32") ;;
+      "31") p_alt_names=("android-12" "android-31") ;;
+      "30") p_alt_names=("android-11" "android-30") ;;
+      "29") p_alt_names=("android-10" "android-29") ;;
+      "28") p_alt_names=("android-9" "android-28") ;;
+      *)    p_alt_names=("android-$pver") ;;
+    esac
+
+    # Check if an alternate directory already has android.jar
+    for aname in "${p_alt_names[@]}"; do
+      adir="$install_dir/android-sdk/platforms/$aname"
+      if [ -d "$adir" ] && [ -f "$adir/android.jar" ]; then
+        if [ "$adir" != "$pdir" ]; then
+          ln -sfn "$adir" "$pdir" 2>/dev/null || cp -rn "$adir" "$pdir" 2>/dev/null || true
+        fi
+        if [ -f "$pdir/android.jar" ]; then
+          print_ok "Android SDK Platform android-$pver ready."
+          return 0
+        fi
+      fi
+    done
+
+    print_info "Installing Android SDK Platform $pver..."
+    mkdir -p "$install_dir/android-sdk/platforms"
+
+    case "$pver" in
+      "35") p_urls=("https://dl.google.com/android/repository/platform-35_r01.zip" "https://dl.google.com/android/repository/platform-35-ext15_r01.zip") ;;
+      "34") p_urls=("https://dl.google.com/android/repository/platform-34-ext7_r03.zip" "https://dl.google.com/android/repository/platform-34-ext12_r01.zip" "https://dl.google.com/android/repository/platform-34-ext8_r01.zip") ;;
+      "33") p_urls=("https://dl.google.com/android/repository/platform-33_r02.zip" "https://dl.google.com/android/repository/platform-33-ext5_r01.zip") ;;
+      "31") p_urls=("https://dl.google.com/android/repository/platform-31_r01.zip") ;;
+      "30") p_urls=("https://dl.google.com/android/repository/platform-30_r03.zip") ;;
+      "28") p_urls=("https://dl.google.com/android/repository/platform-28_r06.zip") ;;
+      *)    p_urls=("https://dl.google.com/android/repository/platform-${pver}_r01.zip") ;;
+    esac
+
+    downloaded=false
+    p_zip="$install_dir/android-sdk/platforms/platform-$pver.zip"
+    for p_url in "${p_urls[@]}"; do
+      print_info "Fetching Android SDK Platform $pver from $p_url..."
+      if curl -L --fail --retry 2 --retry-delay 1 -o "$p_zip" "$p_url" --http1.1 2>/dev/null; then
+        if [ -s "$p_zip" ] && unzip -q -t "$p_zip" 2>/dev/null; then
+          downloaded=true
+          break
+        else
+          rm -f "$p_zip"
+        fi
+      fi
+    done
+
+    if [ "$downloaded" = "true" ]; then
+      unzip -q -o "$p_zip" -d "$install_dir/android-sdk/platforms/" 2>/dev/null || true
+      rm -f "$p_zip"
+
+      # Re-check any extracted folder for android.jar and link to $pdir
+      for aname in "${p_alt_names[@]}"; do
+        adir="$install_dir/android-sdk/platforms/$aname"
+        if [ -d "$adir" ] && [ -f "$adir/android.jar" ]; then
+          if [ "$adir" != "$pdir" ]; then
+            ln -sfn "$adir" "$pdir" 2>/dev/null || cp -rn "$adir" "$pdir" 2>/dev/null || mv "$adir" "$pdir" 2>/dev/null || true
+          fi
+          break
+        fi
+      done
+
+      # Also search for any android-$pver* directory (e.g. android-34-ext12, android-34-ext7)
+      if [ ! -f "$pdir/android.jar" ]; then
+        for edir in "$install_dir/android-sdk/platforms/android-${pver}"*; do
+          if [ -d "$edir" ] && [ -f "$edir/android.jar" ] && [ "$edir" != "$pdir" ]; then
+            ln -sfn "$edir" "$pdir" 2>/dev/null || cp -rn "$edir" "$pdir" 2>/dev/null || true
+            break
+          fi
+        done
+      fi
+    fi
+
+    # Fallback: check any folder containing android.jar
+    if [ ! -f "$pdir/android.jar" ]; then
+      found_jar=$(find "$install_dir/android-sdk/platforms" -type f -name "android.jar" 2>/dev/null | head -n 1)
+      if [ -n "$found_jar" ]; then
+        parent_dir=$(dirname "$found_jar")
+        if [ "$parent_dir" != "$pdir" ]; then
+          ln -sfn "$parent_dir" "$pdir" 2>/dev/null || true
+        fi
+      fi
+    fi
+
+    if [ -f "$pdir/android.jar" ]; then
+      print_ok "Android SDK Platform android-$pver ready."
+    else
+      if [ "$pver" = "34" ]; then
+        download_comp "Android SDK" ".android_sdk" "$install_dir" "android-sdk"
+      fi
+      if [ -f "$pdir/android.jar" ]; then
+        print_ok "Android SDK Platform android-$pver ready."
+      else
+        print_warn "Platform $pver downloaded; verify android.jar."
+      fi
+    fi
+  }
+
+  if [ "$target_sdk_req" = "all" ]; then
+    for p in "34" "33" "35" "31" "30" "28"; do
+      install_one_sdk_platform "$p"
+    done
+  else
+    install_one_sdk_platform "$target_sdk_req"
+  fi
+  print_ok "Android SDK platform & build tools configured!"
+else
+  print_step "3/5" "Android SDK Platform & Tools..."
+  print_info "Android SDK installation skipped by user."
+fi
+
+# ------------------------------------------------------------------------------
+# 4. Gradle Distribution Installation (Strict Single Version Isolation)
+# ------------------------------------------------------------------------------
+if [ "$skip_gradle" = "false" ]; then
+  print_step "4/5" "Configuring Gradle Distribution..."
+
+  if [ "$gradle_version" = "all" ]; then
+    gradle_list=("8.13" "8.11.1" "8.7" "8.5")
+  else
+    gradle_list=("$gradle_version")
+  fi
+
+  for gver in "${gradle_list[@]}"; do
+    gradle_dists_dir="$install_dir/.gradle/wrapper/dists/gradle-${gver}-bin"
+    existing_gbin=$(find "$gradle_dists_dir" -type f -name "gradle" 2>/dev/null | head -n 1)
+    if [ -n "$existing_gbin" ] && [ -x "$existing_gbin" ]; then
+      print_ok "Gradle v${gver} is already installed in $gradle_dists_dir."
+    else
+      print_info "Downloading Gradle v${gver}..."
+      gradle_zip_url="https://services.gradle.org/distributions/gradle-${gver}-bin.zip"
+      mkdir -p "$gradle_dists_dir"
+      if download_and_extract_zip "Gradle v${gver}" "$gradle_zip_url" "$gradle_dists_dir" "$gradle_dists_dir/gradle-${gver}-bin.zip"; then
+        print_ok "Gradle v${gver} installed successfully."
+      else
+        print_err "Failed to download Gradle v${gver}."
+      fi
+    fi
+  done
+
+  # Find unpacked gradle bin and symlink
+  unpacked_gradle_bin=$(find "$install_dir/.gradle/wrapper/dists" -type f -name "gradle" 2>/dev/null | sort -V | tail -n 1)
+  if [ -n "$unpacked_gradle_bin" ] && [ -x "$unpacked_gradle_bin" ]; then
+    chmod +x "$unpacked_gradle_bin"
+    if [ -d "$PREFIX/bin" ]; then
+      ln -sf "$unpacked_gradle_bin" "$PREFIX/bin/gradle"
+      chmod +x "$PREFIX/bin/gradle" 2>/dev/null || true
+    fi
+    print_ok "Gradle binary linked successfully: $PREFIX/bin/gradle"
+  fi
+else
+  print_step "4/5" "Gradle Distribution..."
+  print_info "Gradle distribution installation skipped by user."
+fi
+
+# ------------------------------------------------------------------------------
+# 5. OpenJDK Installation (Strict Single Version & Robust Detection)
+# ------------------------------------------------------------------------------
+if [ "$skip_jdk" = "false" ]; then
+  print_step "5/5" "Configuring Java Development Kit (JDK)..."
+
+  install_single_jdk() {
+    v="$1"
+    print_info "Installing OpenJDK $v..."
+
+    actual_java=""
+    for c in "$SYSROOT/lib/jvm/java-$v-openjdk/bin/java" "$SYSROOT/lib/jvm/openjdk-$v/bin/java" "$PREFIX/lib/jvm/java-$v-openjdk/bin/java" "$PREFIX/lib/jvm/openjdk-$v/bin/java"; do
+      if [ -f "$c" ] && [ -s "$c" ]; then
+        actual_java="$c"
+        break
+      fi
+    done
+
+    if [ -z "$actual_java" ]; then
+      print_info "Refreshing package status for openjdk-$v..."
+      dpkg --remove --force-depends "openjdk-${v}-x" "openjdk-$v" "openjdk-${v}-jdk" "java-${v}-openjdk" 2>/dev/null || true
+      dpkg -P --force-all "openjdk-${v}-x" "openjdk-$v" "openjdk-${v}-jdk" "java-${v}-openjdk" 2>/dev/null || true
+      repair_apt_db
+      apt-get clean 2>/dev/null || true
+    fi
+
+    jdk_apt_log=""
+    jdk_apt_log=$(apt-get install -y --reinstall -o Dpkg::Options::="--force-overwrite" -o Dpkg::Options::="--force-confold" "openjdk-$v" 2>&1) || {
+      print_info "Package conflict detected — auto-repairing APT/DPKG..."
+      repair_apt_db
+      jdk_apt_log=$(apt-get install -y -o Dpkg::Options::="--force-overwrite" -o Dpkg::Options::="--force-confold" "openjdk-$v" 2>&1) || true
+    }
+
+    actual_java=""
+    for c in "$SYSROOT/lib/jvm/java-$v-openjdk/bin/java" "$SYSROOT/lib/jvm/openjdk-$v/bin/java" "$PREFIX/lib/jvm/java-$v-openjdk/bin/java" "$PREFIX/lib/jvm/openjdk-$v/bin/java"; do
+      if [ -f "$c" ] && [ -s "$c" ]; then
+        actual_java="$c"
+        break
+      fi
+    done
+
+    if [ -z "$actual_java" ] || ! "$actual_java" -version >/dev/null 2>&1; then
+      err_line=$(printf '%s\n' "$jdk_apt_log" | grep -E '^E:|Depends:' | head -n 1)
+      print_err "Failed to install/verify OpenJDK $v${err_line:+ ($err_line)}"
+    fi
+  }
+
+  if [ "$jdk_version" = "both" ]; then
+    install_single_jdk "17"
+    install_single_jdk "21"
+    jdk_target_ver="17"
+  else
+    install_single_jdk "$jdk_version"
+    jdk_target_ver="$jdk_version"
+  fi
+
+  # Detect installed JDK directory
+  detected_jdk=""
+  dpkg_bin=$(dpkg -L "openjdk-$jdk_target_ver" 2>/dev/null | grep '/bin/java$' | head -n 1)
+  if [ -n "$dpkg_bin" ] && [ -x "$dpkg_bin" ]; then
+    detected_jdk=$(dirname "$(dirname "$dpkg_bin")")
+  fi
+
+  if [ -z "$detected_jdk" ]; then
+    for c in \
+      "$SYSROOT/lib/jvm/java-$jdk_target_ver-openjdk" \
+      "$SYSROOT/lib/jvm/openjdk-$jdk_target_ver" \
+      "$SYSROOT/opt/openjdk-$jdk_target_ver" \
+      "$SYSROOT/lib/jvm/java-17-openjdk" \
+      "$SYSROOT/lib/jvm/openjdk-17" \
+      "$SYSROOT/lib/jvm/java-21-openjdk" \
+      "$SYSROOT/lib/jvm/openjdk-21" \
+      "$SYSROOT/opt/openjdk"; do
+      if [ -x "$c/bin/java" ]; then
+        detected_jdk="$c"
+        break
+      fi
+    done
+  fi
+
+  if [ -z "$detected_jdk" ]; then
+    found_bin=$(find "$SYSROOT/lib/jvm" "$SYSROOT/opt" -type f -name "java" 2>/dev/null | head -n 1)
+    if [ -n "$found_bin" ]; then
+      detected_jdk=$(dirname "$(dirname "$found_bin")")
+    fi
+  fi
+
+  if [ -n "$detected_jdk" ] && [ -f "$detected_jdk/bin/java" ]; then
+    chmod -R +x "$detected_jdk/bin" 2>/dev/null || true
+    if "$detected_jdk/bin/java" -version >/dev/null 2>&1; then
+      print_ok "Discovered & verified JDK installation at: $detected_jdk"
+    else
+      print_err "Discovered JDK at $detected_jdk, but bin/java failed execution check."
+    fi
+
+    # Symlink binaries to $PREFIX/bin
+    if [ -f "$detected_jdk/bin/java" ]; then
+      ln -sf "$detected_jdk/bin/java" "$PREFIX/bin/java"
+    fi
+    if [ -f "$detected_jdk/bin/javac" ]; then
+      ln -sf "$detected_jdk/bin/javac" "$PREFIX/bin/javac"
+    fi
+
+    # Standardize path $PREFIX/lib/jvm/openjdk-$jdk_target_ver
+    mkdir -p "$SYSROOT/lib/jvm"
+    if [ ! -d "$SYSROOT/lib/jvm/openjdk-$jdk_target_ver" ] && [ "$detected_jdk" != "$SYSROOT/lib/jvm/openjdk-$jdk_target_ver" ]; then
+      ln -sf "$detected_jdk" "$SYSROOT/lib/jvm/openjdk-$jdk_target_ver"
+    fi
+
+    # Standardize legacy path $SYSROOT/opt/openjdk
+    mkdir -p "$SYSROOT/opt"
+    if [ ! -d "$SYSROOT/opt/openjdk" ] && [ "$detected_jdk" != "$SYSROOT/opt/openjdk" ]; then
+      ln -sf "$detected_jdk" "$SYSROOT/opt/openjdk"
+    fi
+
+    # Update ide-environment.properties
+    props_dir="$SYSROOT/etc"
+    props="$props_dir/ide-environment.properties"
+    mkdir -p "$props_dir"
+    printf "JAVA_HOME=%s\n" "$detected_jdk" >"$props"
+    print_ok "JAVA_HOME set to $detected_jdk in $props"
+  else
+    print_err "JDK $jdk_target_ver verification failed: bin/java was not found in $SYSROOT/lib/jvm."
+  fi
+else
+  print_step "5/5" "Java Development Kit (JDK)..."
+  print_info "JDK installation skipped by user."
+fi
+
+echo ""
+echo "=================================================="
+if [ $errors_count -eq 0 ]; then
+  printf "${Green}✔  All requested toolchain packages are configured!${Color_Off}\n"
+else
+  printf "${Red}✖  Setup finished with %d error(s). Check APT/DPKG output above.${Color_Off}\n" "$errors_count"
+fi
+echo "=================================================="
+echo ""
+echo "Press Enter to return to ACS IDE..."
+read -r _user_exit || true
+if [ $errors_count -gt 0 ]; then
+  exit 1
+fi
+exit 0

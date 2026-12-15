@@ -1,0 +1,779 @@
+<?xml version="1.0" encoding="utf-8"?>
+<androidx.core.widget.NestedScrollView xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto"
+    android:layout_width="match_parent"
+    android:layout_height="wrap_content"
+    android:background="@drawable/bg_ai_surface_8dp"
+    android:fillViewport="true">
+
+<LinearLayout
+    android:layout_width="match_parent"
+    android:layout_height="wrap_content"
+    android:background="@drawable/bg_ai_composer_box"
+    android:orientation="vertical"
+    android:padding="16dp">
+
+    <!-- Header: Colorful Cached Provider Logo, Model Name, Status & Close Button -->
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:gravity="center_vertical"
+        android:orientation="horizontal">
+
+        <FrameLayout
+            android:layout_width="38dp"
+            android:layout_height="38dp"
+            android:background="@drawable/bg_ai_chip_6dp">
+
+            <ImageView
+                android:id="@+id/dialogModelIcon"
+                android:layout_width="22dp"
+                android:layout_height="22dp"
+                android:layout_gravity="center"
+                android:contentDescription="Model Logo"
+                android:src="@drawable/ic_logo_ai_default"
+                app:tint="@null" />
+        </FrameLayout>
+
+        <LinearLayout
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_marginStart="12dp"
+            android:layout_weight="1"
+            android:orientation="vertical">
+
+            <TextView
+                android:id="@+id/dialogModelTitle"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:ellipsize="middle"
+                android:singleLine="true"
+                android:text="gemini-2.5-flash"
+                android:textColor="@color/ai_text_primary"
+                android:textSize="15sp"
+                android:textStyle="bold" />
+
+            <TextView
+                android:id="@+id/dialogProviderStatus"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="2dp"
+                android:ellipsize="end"
+                android:singleLine="true"
+                android:text="Google Gemini • ● Ready"
+                android:textColor="@color/ai_text_secondary"
+                android:textSize="11.5sp" />
+
+        </LinearLayout>
+
+        <TextView
+            android:id="@+id/dialogBtnCloseModelInfo"
+            android:layout_width="28dp"
+            android:layout_height="28dp"
+            android:layout_marginStart="8dp"
+            android:background="@drawable/bg_ai_chip_6dp"
+            android:clickable="true"
+            android:contentDescription="Close"
+            android:focusable="true"
+            android:gravity="center"
+            android:text="✕"
+            android:textColor="@color/ai_text_secondary"
+            android:textSize="13sp" />
+
+    </LinearLayout>
+
+    <!-- Specs Grid Card (8dp rounded square) -->
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="12dp"
+        android:background="@drawable/bg_ai_surface_8dp"
+        android:orientation="vertical"
+        android:paddingHorizontal="12dp"
+        android:paddingVertical="8dp">
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:gravity="center_vertical"
+            android:orientation="horizontal"
+            android:paddingVertical="5dp">
+
+            <TextView
+                android:layout_width="112dp"
+                android:layout_height="wrap_content"
+                android:text="Context Window"
+                android:textColor="@color/ai_text_muted"
+                android:textSize="11.5sp" />
+
+            <TextView
+                android:id="@+id/dialogContextLength"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:fontFamily="monospace"
+                android:text="1,048,576 tokens"
+                android:textColor="@color/ai_text_primary"
+                android:textSize="12sp"
+                android:textStyle="bold" />
+        </LinearLayout>
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:gravity="center_vertical"
+            android:orientation="horizontal"
+            android:paddingVertical="5dp">
+
+            <TextView
+                android:layout_width="112dp"
+                android:layout_height="wrap_content"
+                android:text="Max Output"
+                android:textColor="@color/ai_text_muted"
+                android:textSize="11.5sp" />
+
+            <TextView
+                android:id="@+id/dialogMaxOutput"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:fontFamily="monospace"
+                android:text="65,536 tokens"
+                android:textColor="@color/ai_accent_indigo"
+                android:textSize="12sp"
+                android:textStyle="bold" />
+        </LinearLayout>
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:gravity="center_vertical"
+            android:orientation="horizontal"
+            android:paddingVertical="5dp">
+
+            <TextView
+                android:layout_width="112dp"
+                android:layout_height="wrap_content"
+                android:text="Reasoning"
+                android:textColor="@color/ai_text_muted"
+                android:textSize="11.5sp" />
+
+            <TextView
+                android:id="@+id/dialogReasoningEngine"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:text="Extended CoT"
+                android:textColor="@color/ai_text_secondary"
+                android:textSize="12sp" />
+        </LinearLayout>
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:gravity="center_vertical"
+            android:orientation="horizontal"
+            android:paddingVertical="5dp">
+
+            <TextView
+                android:layout_width="112dp"
+                android:layout_height="wrap_content"
+                android:text="Knowledge"
+                android:textColor="@color/ai_text_muted"
+                android:textSize="11.5sp" />
+
+            <TextView
+                android:id="@+id/dialogKnowledgeCutoff"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:text="Live Grounded"
+                android:textColor="@color/ai_text_secondary"
+                android:textSize="12sp" />
+        </LinearLayout>
+
+    </LinearLayout>
+
+    <!-- Token Budget & Live Quota Card (8dp rounded square) -->
+    <LinearLayout
+        android:id="@+id/dialogUsageTelemetrySection"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="10dp"
+        android:background="@drawable/bg_ai_surface_8dp"
+        android:orientation="vertical"
+        android:padding="12dp">
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:gravity="center_vertical"
+            android:orientation="horizontal">
+
+            <TextView
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:text="Context Window Occupancy"
+                android:textColor="@color/ai_text_primary"
+                android:textSize="12sp"
+                android:textStyle="bold" />
+
+            <TextView
+                android:id="@+id/dialogContextMeterText"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:fontFamily="monospace"
+                android:text="0 / 32,000 tk (0%)"
+                android:textColor="@color/ai_accent_indigo"
+                android:textSize="11sp" />
+        </LinearLayout>
+
+        <com.google.android.material.progressindicator.LinearProgressIndicator
+            android:id="@+id/dialogContextProgress"
+            style="@style/Widget.Material3.LinearProgressIndicator"
+            android:layout_width="match_parent"
+            android:layout_height="5dp"
+            android:layout_marginTop="6dp"
+            android:layout_marginBottom="8dp"
+            android:max="100"
+            android:progress="0"
+            app:indicatorColor="@color/ai_accent_indigo"
+            app:trackColor="#252B37"
+            app:trackCornerRadius="3dp"
+            app:trackThickness="5dp" />
+
+        <!-- Standard Quota Container -->
+        <LinearLayout
+            android:id="@+id/dialogStandardQuotaContainer"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="vertical">
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="6dp"
+                android:gravity="center_vertical"
+                android:orientation="horizontal">
+
+                <TextView
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="Account Quota"
+                    android:textColor="@color/ai_text_primary"
+                    android:textSize="12sp"
+                    android:textStyle="bold" />
+
+                <TextView
+                    android:id="@+id/dialogRemainingBudgetText"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_marginStart="8dp"
+                    android:layout_weight="1"
+                    android:ellipsize="end"
+                    android:gravity="end"
+                    android:maxLines="2"
+                    android:text="Quota not exposed"
+                    android:textAlignment="viewEnd"
+                    android:textColor="@color/ai_text_secondary"
+                    android:textSize="11sp" />
+
+                <TextView
+                    android:id="@+id/dialogBtnRefreshQuota"
+                    android:layout_width="wrap_content"
+                    android:layout_height="26dp"
+                    android:layout_marginStart="8dp"
+                    android:background="@drawable/bg_ai_chip_6dp"
+                    android:clickable="true"
+                    android:focusable="true"
+                    android:gravity="center"
+                    android:paddingHorizontal="8dp"
+                    android:text="Refresh"
+                    android:textColor="@color/ai_accent_indigo"
+                    android:textSize="11sp"
+                    android:textStyle="bold" />
+            </LinearLayout>
+
+            <com.google.android.material.progressindicator.LinearProgressIndicator
+                android:id="@+id/dialogRemainingBudgetProgress"
+                style="@style/Widget.Material3.LinearProgressIndicator"
+                android:layout_width="match_parent"
+                android:layout_height="4dp"
+                android:layout_marginTop="5dp"
+                android:layout_marginBottom="8dp"
+                android:max="100"
+                android:progress="0"
+                app:indicatorColor="#22C55E"
+                app:trackColor="#252B37"
+                app:trackCornerRadius="2dp"
+                app:trackThickness="4dp" />
+
+        </LinearLayout>
+
+        <!-- Antigravity Dual Quota Container -->
+        <LinearLayout
+            android:id="@+id/dialogAntigravityQuotaContainer"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="vertical"
+            android:visibility="gone">
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="6dp"
+                android:gravity="center_vertical"
+                android:orientation="horizontal">
+
+                <TextView
+                    android:id="@+id/dialogAntigravityHeaderTitle"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:ellipsize="end"
+                    android:singleLine="true"
+                    android:text="Google Antigravity Quota"
+                    android:textColor="@color/ai_text_primary"
+                    android:textSize="12sp"
+                    android:textStyle="bold" />
+
+                <TextView
+                    android:id="@+id/dialogBtnRefreshAntigravityQuota"
+                    android:layout_width="wrap_content"
+                    android:layout_height="26dp"
+                    android:layout_marginStart="8dp"
+                    android:background="@drawable/bg_ai_chip_6dp"
+                    android:clickable="true"
+                    android:focusable="true"
+                    android:gravity="center"
+                    android:paddingHorizontal="10dp"
+                    android:text="Refresh"
+                    android:textColor="@color/ai_accent_indigo"
+                    android:textSize="11sp"
+                    android:textStyle="bold" />
+            </LinearLayout>
+
+            <TextView
+                android:id="@+id/dialogAgyActiveQuotaBucketHint"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="3dp"
+                android:layout_marginBottom="6dp"
+                android:text="Active model draws from Google Gemini quota pool"
+                android:textColor="@color/ai_text_muted"
+                android:textSize="11sp" />
+
+            <!-- 1. Gemini 5-Hour -->
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="4dp"
+                android:gravity="center_vertical"
+                android:orientation="horizontal">
+
+                <TextView
+                    android:id="@+id/dialogAgyGemini5hLabel"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:maxWidth="150dp"
+                    android:singleLine="true"
+                    android:text="Gemini 5-Hour"
+                    android:textColor="@color/ai_text_secondary"
+                    android:textSize="11.5sp" />
+
+                <TextView
+                    android:id="@+id/dialogAntigravity5hText"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_marginStart="8dp"
+                    android:layout_weight="1"
+                    android:ellipsize="end"
+                    android:gravity="end"
+                    android:singleLine="true"
+                    android:text="Fetching..."
+                    android:textAlignment="viewEnd"
+                    android:textColor="#22C55E"
+                    android:textSize="11sp"
+                    android:textStyle="bold" />
+            </LinearLayout>
+
+            <com.google.android.material.progressindicator.LinearProgressIndicator
+                android:id="@+id/dialogAntigravity5hProgress"
+                style="@style/Widget.Material3.LinearProgressIndicator"
+                android:layout_width="match_parent"
+                android:layout_height="4dp"
+                android:layout_marginTop="3dp"
+                android:layout_marginBottom="6dp"
+                android:max="100"
+                android:progress="0"
+                app:indicatorColor="#22C55E"
+                app:trackColor="#252B37"
+                app:trackCornerRadius="2dp"
+                app:trackThickness="4dp" />
+
+            <!-- 2. Gemini Weekly -->
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:gravity="center_vertical"
+                android:orientation="horizontal">
+
+                <TextView
+                    android:id="@+id/dialogAgyGeminiWeeklyLabel"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:maxWidth="150dp"
+                    android:singleLine="true"
+                    android:text="Gemini Weekly (7-Day)"
+                    android:textColor="@color/ai_text_secondary"
+                    android:textSize="11.5sp" />
+
+                <TextView
+                    android:id="@+id/dialogAntigravityWeeklyText"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_marginStart="8dp"
+                    android:layout_weight="1"
+                    android:ellipsize="end"
+                    android:gravity="end"
+                    android:singleLine="true"
+                    android:text="Fetching..."
+                    android:textAlignment="viewEnd"
+                    android:textColor="#3B82F6"
+                    android:textSize="11sp"
+                    android:textStyle="bold" />
+            </LinearLayout>
+
+            <com.google.android.material.progressindicator.LinearProgressIndicator
+                android:id="@+id/dialogAntigravityWeeklyProgress"
+                style="@style/Widget.Material3.LinearProgressIndicator"
+                android:layout_width="match_parent"
+                android:layout_height="4dp"
+                android:layout_marginTop="3dp"
+                android:layout_marginBottom="6dp"
+                android:max="100"
+                android:progress="0"
+                app:indicatorColor="#3B82F6"
+                app:trackColor="#252B37"
+                app:trackCornerRadius="2dp"
+                app:trackThickness="4dp" />
+
+            <!-- 3. Third-Party 5-Hour -->
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:gravity="center_vertical"
+                android:orientation="horizontal">
+
+                <TextView
+                    android:id="@+id/dialogAgyClaude5hLabel"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:maxWidth="150dp"
+                    android:singleLine="true"
+                    android:text="Third-Party 5-Hour"
+                    android:textColor="@color/ai_text_secondary"
+                    android:textSize="11.5sp" />
+
+                <TextView
+                    android:id="@+id/dialogAntigravityClaude5hText"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_marginStart="8dp"
+                    android:layout_weight="1"
+                    android:ellipsize="end"
+                    android:gravity="end"
+                    android:singleLine="true"
+                    android:text="Fetching..."
+                    android:textAlignment="viewEnd"
+                    android:textColor="#F59E0B"
+                    android:textSize="11sp"
+                    android:textStyle="bold" />
+            </LinearLayout>
+
+            <com.google.android.material.progressindicator.LinearProgressIndicator
+                android:id="@+id/dialogAntigravityClaude5hProgress"
+                style="@style/Widget.Material3.LinearProgressIndicator"
+                android:layout_width="match_parent"
+                android:layout_height="4dp"
+                android:layout_marginTop="3dp"
+                android:layout_marginBottom="6dp"
+                android:max="100"
+                android:progress="0"
+                app:indicatorColor="#F59E0B"
+                app:trackColor="#252B37"
+                app:trackCornerRadius="2dp"
+                app:trackThickness="4dp" />
+
+            <!-- 4. Third-Party Weekly -->
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:gravity="center_vertical"
+                android:orientation="horizontal">
+
+                <TextView
+                    android:id="@+id/dialogAgyClaudeWeeklyLabel"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:maxWidth="150dp"
+                    android:singleLine="true"
+                    android:text="Third-Party Weekly"
+                    android:textColor="@color/ai_text_secondary"
+                    android:textSize="11.5sp" />
+
+                <TextView
+                    android:id="@+id/dialogAntigravityClaudeWeeklyText"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_marginStart="8dp"
+                    android:layout_weight="1"
+                    android:ellipsize="end"
+                    android:gravity="end"
+                    android:singleLine="true"
+                    android:text="Fetching..."
+                    android:textAlignment="viewEnd"
+                    android:textColor="#A855F7"
+                    android:textSize="11sp"
+                    android:textStyle="bold" />
+            </LinearLayout>
+
+            <com.google.android.material.progressindicator.LinearProgressIndicator
+                android:id="@+id/dialogAntigravityClaudeWeeklyProgress"
+                style="@style/Widget.Material3.LinearProgressIndicator"
+                android:layout_width="match_parent"
+                android:layout_height="4dp"
+                android:layout_marginTop="3dp"
+                android:layout_marginBottom="6dp"
+                android:max="100"
+                android:progress="0"
+                app:indicatorColor="#A855F7"
+                app:trackColor="#252B37"
+                app:trackCornerRadius="2dp"
+                app:trackThickness="4dp" />
+
+            <!-- Concise Diagnostic Hint on Quota Error / Empty Response -->
+            <TextView
+                android:id="@+id/dialogAgyDiagnosticHint"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginBottom="6dp"
+                android:fontFamily="monospace"
+                android:textColor="@color/ai_text_muted"
+                android:textSize="10.5sp"
+                android:visibility="gone" />
+
+        </LinearLayout>
+
+        <!-- Capabilities 6dp Chips -->
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="4dp"
+            android:layout_marginBottom="6dp"
+            android:text="Capabilities"
+            android:textColor="@color/ai_text_primary"
+            android:textSize="12sp"
+            android:textStyle="bold" />
+
+        <HorizontalScrollView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginBottom="8dp"
+            android:scrollbars="none">
+
+            <LinearLayout
+                android:id="@+id/dialogCapabilitiesLayout"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:orientation="horizontal">
+
+                <TextView
+                    android:id="@+id/chipVision"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginEnd="6dp"
+                    android:background="@drawable/bg_ai_chip_6dp"
+                    android:paddingHorizontal="8dp"
+                    android:paddingVertical="3dp"
+                    android:text="Vision"
+                    android:textColor="#3FB950"
+                    android:textSize="11sp"
+                    android:textStyle="bold" />
+
+                <TextView
+                    android:id="@+id/chipToolCalling"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginEnd="6dp"
+                    android:background="@drawable/bg_ai_chip_6dp"
+                    android:paddingHorizontal="8dp"
+                    android:paddingVertical="3dp"
+                    android:text="Tools"
+                    android:textColor="@color/ai_accent_indigo"
+                    android:textSize="11sp"
+                    android:textStyle="bold" />
+
+                <TextView
+                    android:id="@+id/chipReasoning"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginEnd="6dp"
+                    android:background="@drawable/bg_ai_chip_6dp"
+                    android:paddingHorizontal="8dp"
+                    android:paddingVertical="3dp"
+                    android:text="Thinking"
+                    android:textColor="#A78BFA"
+                    android:textSize="11sp"
+                    android:textStyle="bold" />
+
+                <TextView
+                    android:id="@+id/chipStreaming"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginEnd="6dp"
+                    android:background="@drawable/bg_ai_chip_6dp"
+                    android:paddingHorizontal="8dp"
+                    android:paddingVertical="3dp"
+                    android:text="Stream"
+                    android:textColor="#F59E0B"
+                    android:textSize="11sp"
+                    android:textStyle="bold" />
+
+                <TextView
+                    android:id="@+id/chipWebSearch"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginEnd="6dp"
+                    android:background="@drawable/bg_ai_chip_6dp"
+                    android:paddingHorizontal="8dp"
+                    android:paddingVertical="3dp"
+                    android:text="Grounding"
+                    android:textColor="#38BDF8"
+                    android:textSize="11sp"
+                    android:textStyle="bold" />
+
+                <TextView
+                    android:id="@+id/chipCodeEdit"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:background="@drawable/bg_ai_chip_6dp"
+                    android:paddingHorizontal="8dp"
+                    android:paddingVertical="3dp"
+                    android:text="Auto-Patch"
+                    android:textColor="@color/ai_text_chip"
+                    android:textSize="11sp"
+                    android:textStyle="bold" />
+
+            </LinearLayout>
+        </HorizontalScrollView>
+
+        <TextView
+            android:id="@+id/dialogTokenBreakdownText"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="Last Request: In: 0 • Out: 0 • Latency: --"
+            android:textColor="@color/ai_text_secondary"
+            android:textSize="11sp" />
+
+        <TextView
+            android:id="@+id/dialogCumulativeText"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="2dp"
+            android:text="Session Usage: 0 prompt + 0 completion tokens"
+            android:textColor="@color/ai_text_secondary"
+            android:textSize="11sp" />
+
+        <TextView
+            android:id="@+id/dialogAccountQuotaText"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="3dp"
+            android:text="Account Quota: Checking..."
+            android:textColor="@color/ai_text_muted"
+            android:textSize="11sp" />
+
+    </LinearLayout>
+
+    <!-- Action Buttons (6dp rounded-square Obsidian controls) -->
+    <com.google.android.material.button.MaterialButton
+        android:id="@+id/dialogBtnCompactContext"
+        style="@style/Widget.Material3.Button.TonalButton"
+        android:layout_width="match_parent"
+        android:layout_height="38dp"
+        android:layout_marginTop="10dp"
+        android:insetTop="0dp"
+        android:insetBottom="0dp"
+        android:text="Compact Context Now"
+        android:textAllCaps="false"
+        android:textColor="@color/ai_text_primary"
+        android:textSize="12.5sp"
+        app:backgroundTint="@color/ai_surface_chip"
+        app:cornerRadius="6dp"
+        app:strokeColor="@color/ai_stroke_hairline"
+        app:strokeWidth="1dp" />
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="8dp"
+        android:orientation="horizontal">
+
+        <com.google.android.material.button.MaterialButton
+            android:id="@+id/dialogBtnSearchModels"
+            style="@style/Widget.Material3.Button.TonalButton"
+            android:layout_width="0dp"
+            android:layout_height="38dp"
+            android:layout_marginEnd="6dp"
+            android:layout_weight="1"
+            android:insetTop="0dp"
+            android:insetBottom="0dp"
+            android:text="Search Models"
+            android:textAllCaps="false"
+            android:textColor="@color/ai_text_primary"
+            android:textSize="12sp"
+            app:backgroundTint="@color/ai_surface_chip"
+            app:cornerRadius="6dp"
+            app:strokeColor="@color/ai_stroke_hairline"
+            app:strokeWidth="1dp" />
+
+        <com.google.android.material.button.MaterialButton
+            android:id="@+id/dialogBtnSwitchProvider"
+            style="@style/Widget.Material3.Button.OutlinedButton"
+            android:layout_width="0dp"
+            android:layout_height="38dp"
+            android:layout_marginStart="6dp"
+            android:layout_weight="1"
+            android:insetTop="0dp"
+            android:insetBottom="0dp"
+            android:text="Switch Provider"
+            android:textAllCaps="false"
+            android:textColor="@color/ai_text_primary"
+            android:textSize="12sp"
+            app:backgroundTint="@color/ai_surface_elevated"
+            app:cornerRadius="6dp"
+            app:strokeColor="@color/ai_stroke_hairline"
+            app:strokeWidth="1dp" />
+
+    </LinearLayout>
+
+    <com.google.android.material.button.MaterialButton
+        android:id="@+id/dialogBtnConfigureKey"
+        style="@style/Widget.Material3.Button"
+        android:layout_width="match_parent"
+        android:layout_height="40dp"
+        android:layout_marginTop="8dp"
+        android:insetTop="0dp"
+        android:insetBottom="0dp"
+        android:text="Configure Provider &amp; API Key"
+        android:textAllCaps="false"
+        android:textColor="@color/ai_send_btn_icon"
+        android:textSize="12.5sp"
+        android:textStyle="bold"
+        app:backgroundTint="@color/ai_send_btn_bg"
+        app:cornerRadius="6dp" />
+
+</LinearLayout>
+</androidx.core.widget.NestedScrollView>
