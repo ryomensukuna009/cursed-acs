@@ -1,95 +1,105 @@
 <p align="center">
-  <img src="core/resources/src/main/res/drawable/logo_dual_aura.jpg" alt="CURSED ACS Logo" width="120" height="120" style="border-radius: 20px;"/>
+  <img src="core/resources/src/main/res/drawable/logo_dual_aura.jpg" alt="CURSED ACS Logo" width="116" height="116" style="border-radius: 22px;" />
 </p>
 
 <h1 align="center">CURSED ACS</h1>
 
 <p align="center">
-  <b>Advanced On-Device Android IDE with Offline Native NDK Toolchains, Full Gradle Build System & Powerful AI Agent</b>
+  <b>Obsidian v3.0.0 — Desktop-Grade On-Device Android IDE, Multi-Version NDK/Gradle Toolchain & Autonomous AI Coding Agent</b>
 </p>
 
 <p align="center">
-  <a href="https://github.com/ryomensukuna009/cursed-acs/releases"><img src="https://img.shields.io/badge/Release-v2.0.0--Beta-crimson?style=flat-square" alt="Release"></a>
-  <img src="https://img.shields.io/badge/Platform-Android%208.0%2B%20(API%2026%2B)-brightgreen?style=flat-square&logo=android" alt="Platform">
-  <img src="https://img.shields.io/badge/Architecture-arm64--v8a%20%7C%20armeabi--v7a-blue?style=flat-square" alt="Architecture">
-  <img src="https://img.shields.io/badge/Build%20System-Gradle%208.x%20%2B%20AGP-orange?style=flat-square&logo=gradle" alt="Gradle">
-  <img src="https://img.shields.io/badge/Native-Clang%20%7C%20CMake%20%7C%20NDK-red?style=flat-square" alt="Native">
-  <img src="https://img.shields.io/badge/License-GNU%20GPL%20v3.0-blue.svg?style=flat-square" alt="License">
+  <a href="https://github.com/ryomensukuna009/cursed-acs/releases/tag/v3.0.0"><img src="https://img.shields.io/badge/Release-v3.0.0%20Obsidian-6E8BFF?style=flat-square" alt="Release v3.0.0"></a>
+  <img src="https://img.shields.io/badge/Android-8.0%2B%20(API%2026%E2%80%9336)-3FB950?style=flat-square&logo=android&logoColor=white" alt="Android 8.0+">
+  <img src="https://img.shields.io/badge/ABI-arm64--v8a%20%7C%20armeabi--v7a%20%7C%20x86__64-1D212A?style=flat-square" alt="Supported ABIs">
+  <img src="https://img.shields.io/badge/Gradle-8.x%20%2B%20AGP-02303A?style=flat-square&logo=gradle&logoColor=white" alt="Gradle 8.x">
+  <img src="https://img.shields.io/badge/Native-Clang%20%7C%20CMake%20%7C%20NDK-D97757?style=flat-square" alt="Native NDK">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPL--3.0-blue?style=flat-square" alt="GPL-3.0 License"></a>
 </p>
 
 ---
 
-## ⚡ What's New in V2.0
-
-- **🚀 Direct OAuth & Account Integration:** Full ChatGPT subscriber account login via direct Codex wire protocol (`backend-api/codex/responses`) and xAI Grok login with seamless session persistence via hardware Keystore.
-- **🎨 Unified Theming & Ergonomics:** Seamless layout parity across **Violet**, **Cyan**, and **Crimson** themes with standardized button positioning and clean prompt composer cards.
-- **📊 Model Telemetry & Capability Badges:** Real-time usage budget tracking with sleek progress indicators and live capability chips (Tool Calling, Vision, Streaming, Reasoning, Auto-Patch, Web Grounding).
-- **🌐 Dynamic Glowing Web Grounding:** Theme-aware glowing indicator for active web search grounding.
-- **🩺 Package Configuration Dashboard:** Live emerald status indicators (`● Installed & Ready`) for Gradle, OpenJDK 17, Git, and OpenSSH runtimes.
-- **🛡️ Hardened Autonomous Coordinator:** Strict regex boundaries preventing unintended build triggers from casual conversational prompts.
+**CURSED ACS** is a full-featured, on-device Android IDE built for Java, Kotlin, and native C/C++ (JNI/NDK) development directly on Android devices. Powered by the **Obsidian v3.0.0** design system, it combines an isolated multi-version toolchain manager, an embedded Termux Linux environment, and a desktop-class autonomous AI coding agent with MCP, skills, rules, and strict human-in-the-loop build controls.
 
 ---
 
-## ⚡ Core Capabilities
+## Highlights in Obsidian v3.0.0
 
-- **🛠️ Standalone Offline Native NDK & CMake:** Zero-internet C/C++ compilation via embedded Clang, LLVM, and CMake. Direct `.zip` / `.tar.gz` NDK archive import with zip-slip protection.
-- **📦 Full Gradle Build System & OpenJDK 17:** Compiles production Java & Kotlin Android apps with official AGP 7.2–8.x, AAPT2, D8/R8, and one-tap on-device APK signing.
-- **🧠 Jujutsu Cursed AI Coding Agent:**
-  - Multiple API Support: Google Gemini, Anthropic Claude, OpenAI / ChatGPT OAuth, DeepSeek-R1, xAI Grok, and Custom Providers.
-  - Advance errors detection: Advance Error Detection system and fix them with AI in one click.
-  - Collapsible `<thought>` Block: Clean separation between reasoning CoT and response text.
-  - Autonomous Multi-File Editing: Context-aware codebase indexing and atomic code diff application.
-  - One-Tap Compiler Diagnostics: Ingests Gradle/NDK build failures and auto-generates contextual fixes.
-  - Token Telemetry: Live context usage metering, budget remaining progress bar, and auto-compaction.
-- **💻 Embedded Linux Terminal & Git:** Full Termux bash environment with package manager (`clang`, `make`, `git`, `openssh`). Built-in Git client for branches, diffs, commits, and remotes.
-- **🩺 Build Toolchain Doctor:** 10-point automated IDE diagnostic auditing SDK, Java runtime, Gradle, NDK versions, CMake, storage, and permissions.
-- **🎨 Modern Editor & Material 3 UI:** Sora Editor with Tree-Sitter highlighting, Eclipse JDT (Java) / Kotlin / Clangd LSP, visual XML layout designer, dynamic Day/Night theming, and edge-to-edge support.
-- **🔒 Hardened Security & R8 Optimization:** Hardware-backed Keystore AES-256-GCM encryption for credentials, unexported sensitive services, and full R8 bytecode shrinkage.
-
-**BEST FOR MODDERS, CHEAT MAKERS**
-
-**for NDK BUILD - aide_ndk_arm64.tar.gz or aide_ndk_arm32.tar.gz**
+- **Obsidian Design System:** High-contrast dark workspace (`#0D0F12` / `#16191F`), crisp `6dp–8dp` geometry, opaque modal surfaces, and 20 untinted multi-color official brand vector logos.
+- **Multi-Version Toolchain Manager:** Side-by-side installation, switching, and clean removal of Gradle distributions, OpenJDK versions, Online Gradle NDKs, Android SDK components, Git, and OpenSSH—complete with per-project version auto-matching.
+- **Strict Online vs. Offline NDK Isolation:** Hard path separation between Gradle's Online NDK and standalone Offline NDK archives (`aide_ndk_arm64` / `aide_ndk_arm32`) with zero unintended cross-fallback.
+- **Self-Healing APT/DPKG Engine:** Automatic recovery from interrupted package states, stale locks, orphan OpenJDK stubs, and package file-overwrite conflicts (`--force-overwrite` / `--force-confold`) with strict binary verification.
+- **Antigravity-Class AI Coding Agent:** Full multi-provider orchestration with MCP (HTTP/SSE & Stdio), `/skills`, 3-layer `.acsrules` engine, `@` mention picker, live `tok/s` telemetry, mandatory pre-build confirmation, and safe per-message file revert.
+- **Mobile Build Hardening:** Isolated child process-tree cancellation (`ProcessTreeKiller`) preventing app termination on build stop, plus thermal-aware parallel build throttling (`-j`).
 
 ---
 
-## 📱 System Requirements
+## Architecture & Core Capabilities
 
-| Parameter | Specification |
+### 1. Autonomous AI Coding Agent
+- **Multi-Provider & Model Support:** Native integrations for Google Gemini, Antigravity, Anthropic Claude, OpenAI (API & OAuth), OpenRouter, DeepSeek, Qwen, xAI Grok, Meta Llama, Ollama, Mistral, Groq, Perplexity, Cohere, NVIDIA, GitHub Models, HuggingFace, Kimi, Zhipu/GLM, and MiniMax.
+- **Mandatory Ask-Before-Build Gate:** Across all execution modes (`Plan`, `Approve`, and `Turbo`), the agent pauses before triggering any build and requests explicit confirmation (**Build & Fix Errors** vs. **Skip Build**). Once approved for a turn, it iteratively resolves compiler and linker errors until the build succeeds.
+- **Smart Context & `@` Mentions:**
+  - Floating `@` picker with live search and a **Browse All Project Files** multi-select modal.
+  - Built-in context resolvers: `@active` (open editor file & cursor context), `@errors` (structured Gradle/NDK diagnostics), and `@logcat` (filtered runtime crashes & native tombstones).
+  - Compact `6dp` file chips in user messages—raw file contents are injected strictly into the model payload, never cluttering chat history.
+- **Extensibility Engines:**
+  - **MCP (Model Context Protocol):** Supports both remote HTTP/SSE and local Termux Stdio MCP servers.
+  - **3-Layer Rules Engine (`/rules`):** Combines Global Rules (`~/.acs/global_rules.md`), Project Core Rules (`.acsrules` / `AGENT.md`), and glob-scoped rules (`.acs/rules/*.md`) with built-in starter templates.
+  - **Reusable Skills (`/skills`):** Slash-command workflows triggered directly from the composer.
+- **Editor & Diagnostics Integration:** 1-tap **Ask AI**, **Explain**, and **Fix with AI** actions directly from code selections, open file tabs, and Problems/Diagnostics rows, plus JNI linker missing-source and ABI mismatch hints.
+- **Telemetry, Resilience & Rollback:**
+  - Throttled live & final **`tok/s`**, **TTFT**, and token usage metrics with 80% context auto-compaction.
+  - Optional **Backup Model Failover** banner on HTTP `429`, quota exhaustion, or provider outages.
+  - **Edit & Re-run** and **Per-Message File Revert** with safe main-thread Sora Editor / Tree-Sitter synchronization.
+  - **Redacted Debug Bundle Export** with automatic regex scrubbing of API keys, OAuth tokens, and authorization headers.
+
+### 2. Multi-Version Toolchain Manager & Strict Path Isolation
+
+| Component | Install Location | Scope & Behavior |
+| :--- | :--- | :--- |
+| **Gradle Distributions** | `$HOME/.androidide/gradle/<ver>` | Side-by-side versions + wrapper cache scan; per-project auto-match via `gradle-wrapper.properties` |
+| **OpenJDK** | `$PREFIX/lib/jvm/<ver>` | Symlink-deduplicated discovery, clean `dpkg` uninstall, self-healing APT install & `java -version` verification |
+| **Online Gradle NDK** | `$ANDROID_HOME/ndk/<ver>` | Strictly for **Gradle** builds (`ndkVersion` auto-matched); never falls back to Offline NDK |
+| **Offline Native NDK** | `$HOME/offline-ndk` | Strictly for **Offline NDK** builds (`aide_ndk_arm64` / `aide_ndk_arm32`); never falls back to Online NDK |
+| **Android SDK & CMake** | `$ANDROID_HOME/{platforms,build-tools,cmake}` | Multi-version management via Packages Configurations |
+| **CLI Utilities** | `$PREFIX/bin` | Managed Git & OpenSSH install, reinstall, and clean uninstall |
+
+### 3. Editor, Terminal & Security
+- **Code Editor:** Sora Editor with Tree-Sitter syntax highlighting, Java (Eclipse JDT) / Kotlin / Clangd LSP support, and visual XML layout inspection.
+- **Embedded Linux Environment:** Full Termux shell with APT package management, built-in **Toolchain Doctor**, and 1-tap **Repair Package Database (APT/DPKG)**.
+- **Security:** Hardware-backed Android Keystore AES-256-GCM encryption for stored credentials, zero hardcoded OAuth secrets in source, and full R8 bytecode optimization for release builds.
+
+---
+
+## Offline NDK Setup
+
+For standalone zero-internet C/C++ (`ndk-build` / Clang) compilation:
+1. Open **Packages Configurations → Offline NDK**.
+2. Import a compatible offline NDK archive (`aide_ndk_arm64.tar.gz` for 64-bit devices or `aide_ndk_arm32.tar.gz` for 32-bit devices).
+3. CURSED ACS validates the archive with zip-slip protection and activates it strictly inside `$HOME/offline-ndk`.
+
+---
+
+## System Requirements
+
+| Requirement | Specification |
 | :--- | :--- |
-| **Android Version** | Android 8.0 (API 26) through Android 17 (tested on Android 10 to Android 17) |
-| **Supported ABIs** | `arm64-v8a` (Primary), `armeabi-v7a` (32-bit legacy), `x86_64` (Emulators, WSA & PC) |
-| **RAM** | 2 GB minimum (4 GB+ recommended for large Gradle/NDK builds) |
-| **Storage** | 3 GB free storage for SDK, compilers, and dependencies [Gradle (~1.5 GB) & NDK (~1.5 GB)] |
+| **Android Version** | Android 8.0 (API 26) – Android 17 (tested across Android 10–17) |
+| **Architectures** | `arm64-v8a` (recommended), `armeabi-v7a`, `x86_64` |
+| **Memory (RAM)** | 2 GB minimum (4 GB+ recommended for large Gradle/NDK projects) |
+| **Storage** | 3 GB+ free space for SDK, OpenJDK, Gradle, and NDK toolchains |
 
 ---
 
-## 🛠️ Building from Source
+## Building from Source
 
-```bash
-# Clone repository
-git clone https://github.com/ryomensukuna009/cursed-acs.git
-cd cursed-acs
-
-# Build Debug APKs
-./gradlew :core:app:assembleDebug
-
-# Build Hardened & Obfuscated Release APKs (Triple ABI: arm64-v8a, armeabi-v7a, x86_64)
-./gradlew :core:app:assembleRelease
-```
-
-Generated APKs:
-- `core/app/build/outputs/apk/debug/android-code-studio-arm64-v8a-debug-*.apk`
-- `core/app/build/outputs/apk/debug/android-code-studio-armeabi-v7a-debug-*.apk`
-- `core/app/build/outputs/apk/debug/android-code-studio-x86_64-debug-*.apk`
-- `core/app/build/outputs/apk/release/android-code-studio-arm64-v8a-*.apk`
-- `core/app/build/outputs/apk/release/android-code-studio-armeabi-v7a-*.apk`
-- `core/app/build/outputs/apk/release/android-code-studio-x86_64-*.apk`
-
----
-
-## 📜 Upstream Attribution & License
-
-CURSED ACS is derived from and builds upon the open-source **[AndroidIDE](https://github.com/AndroidIDE-Official/AndroidIDE)** project by itsaky & contributors, utilizing [Sora Editor](https://github.com/Rosemoe/sora-editor), [Termux](https://github.com/termux), [Tree-Sitter](https://github.com/tree-sitter/tree-sitter), and [Eclipse JDT](https://github.com/eclipse-jdt/eclipse.jdt.core).
-
-Licensed under **GNU General Public License v3.0 (GPL-3.0)**.
-See [LICENSE](LICENSE) for full details. Detailed version history is available in [CHANGELOG.md](CHANGELOG.md).
+### Prerequisites
+- JDK 17
+- Android SDK configured via `ANDROID_HOME` or `local.properties`
+- Optional OAuth credentials (if using Antigravity OAuth locally) in your gitignored `local.properties`:
+  ```properties
+  antigravity.clientId=YOUR_CLIENT_ID
+  antigravity.clientSecret=YOUR_CLIENT_SECRET
+  antigravity.altClientId=YOUR_ALT_CLIENT_ID
+  antigravity.altClientSecret=YOUR_ALT_CLIENT_SECRET
