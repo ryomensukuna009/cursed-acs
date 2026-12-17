@@ -266,11 +266,18 @@ class GeminiNativeAdapter : ProtocolAdapter {
             } else if (request.tools.isNotEmpty()) {
                 val fnDecls = JSONArray()
                 for (tool in request.tools) {
+                    val cleanName = tool.name.replace(Regex("[^a-zA-Z0-9_.-]"), "_").let {
+                        if (it.isEmpty() || (!it[0].isLetter() && it[0] != '_')) "t_$it" else it
+                    }.take(64)
+                    val schemaObj = tool.toGeminiSchemaObject()
+                    val propsObj = schemaObj.optJSONObject("properties")
                     fnDecls.put(
                         JSONObject().apply {
-                            put("name", tool.name)
+                            put("name", cleanName)
                             put("description", tool.description)
-                            put("parameters", tool.toGeminiSchemaObject())
+                            if (propsObj != null && propsObj.length() > 0) {
+                                put("parameters", schemaObj)
+                            }
                         }
                     )
                 }
@@ -278,6 +285,15 @@ class GeminiNativeAdapter : ProtocolAdapter {
             }
             if (toolsArr.length() > 0) {
                 put("tools", toolsArr)
+                if (!request.enableGeminiNativeGrounding) {
+                    put(
+                        "toolConfig",
+                        JSONObject().put(
+                            "functionCallingConfig",
+                            JSONObject().put("mode", "AUTO")
+                        )
+                    )
+                }
             }
         }
 

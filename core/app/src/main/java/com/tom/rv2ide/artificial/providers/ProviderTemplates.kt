@@ -64,13 +64,14 @@ object ProviderTemplates {
 
     fun defaultGeminiOpenAI(): ProviderProfile = ProviderProfile(
         id = "gemini",
-        displayName = "Google Gemini",
-        protocol = ApiProtocol.GEMINI_OPENAI,
-        baseUrl = "https://generativelanguage.googleapis.com/v1beta/openai",
-        authStyle = AuthStyle.BEARER_HEADER,
+        displayName = "Google Gemini (AI Studio)",
+        protocol = ApiProtocol.GEMINI_NATIVE,
+        baseUrl = "https://generativelanguage.googleapis.com/v1beta",
+        authStyle = AuthStyle.X_GOOG_API_KEY_HEADER,
         modelsEndpointPath = "/models",
-        chatEndpointPath = "/chat/completions",
+        chatEndpointPath = "/models/{model}:generateContent",
         selectedModelId = "gemini-2.5-flash",
+        enableNativeGeminiGrounding = false,
         isPresetTemplate = true
     )
 
@@ -103,7 +104,7 @@ object ProviderTemplates {
 
     fun defaultOllama(): ProviderProfile = ProviderProfile(
         id = "ollama",
-        displayName = "Ollama (LAN / Custom Host)",
+        displayName = "Ollama / Local OpenAI",
         protocol = ApiProtocol.OLLAMA_NATIVE,
         // Note: on Android phone, localhost is the phone itself, so default to an editable LAN IP template
         baseUrl = "http://192.168.1.100:11434",
@@ -184,6 +185,90 @@ object ProviderTemplates {
         modelsEndpointPath = "/models",
         chatEndpointPath = "/chat/completions",
         selectedModelId = "moonshot-v1-8k",
+        isPresetTemplate = true
+    )
+
+    fun defaultOpenCode(): ProviderProfile = ProviderProfile(
+        id = "opencode",
+        displayName = "OpenCode Zen",
+        protocol = ApiProtocol.OPENAI_COMPATIBLE,
+        baseUrl = "https://opencode.ai/zen/v1",
+        authStyle = AuthStyle.BEARER_HEADER,
+        modelsEndpointPath = "/models",
+        chatEndpointPath = "/chat/completions",
+        selectedModelId = "big-pickle",
+        isPresetTemplate = true
+    )
+
+    fun defaultQwenCode(): ProviderProfile = ProviderProfile(
+        id = "qwen",
+        displayName = "Qwen (DashScope / Model Studio)",
+        protocol = ApiProtocol.OPENAI_COMPATIBLE,
+        baseUrl = "https://dashscope-intl.aliyuncs.com/compatible-mode/v1",
+        authStyle = AuthStyle.BEARER_HEADER,
+        modelsEndpointPath = "/models",
+        chatEndpointPath = "/chat/completions",
+        selectedModelId = "qwen3-coder-plus",
+        isPresetTemplate = true
+    )
+
+    fun defaultSambaNova(): ProviderProfile = ProviderProfile(
+        id = "sambanova",
+        displayName = "SambaNova Cloud",
+        protocol = ApiProtocol.OPENAI_COMPATIBLE,
+        baseUrl = "https://api.sambanova.ai/v1",
+        authStyle = AuthStyle.BEARER_HEADER,
+        modelsEndpointPath = "/models",
+        chatEndpointPath = "/chat/completions",
+        selectedModelId = "DeepSeek-R1-Distill-Llama-70B",
+        isPresetTemplate = true
+    )
+
+    fun defaultNvidiaNim(): ProviderProfile = ProviderProfile(
+        id = "nvidia",
+        displayName = "NVIDIA NIM",
+        protocol = ApiProtocol.OPENAI_COMPATIBLE,
+        baseUrl = "https://integrate.api.nvidia.com/v1",
+        authStyle = AuthStyle.BEARER_HEADER,
+        modelsEndpointPath = "/models",
+        chatEndpointPath = "/chat/completions",
+        selectedModelId = "qwen/qwen2.5-coder-32b-instruct",
+        isPresetTemplate = true
+    )
+
+    fun defaultCerebras(): ProviderProfile = ProviderProfile(
+        id = "cerebras",
+        displayName = "Cerebras",
+        protocol = ApiProtocol.OPENAI_COMPATIBLE,
+        baseUrl = "https://api.cerebras.ai/v1",
+        authStyle = AuthStyle.BEARER_HEADER,
+        modelsEndpointPath = "/models",
+        chatEndpointPath = "/chat/completions",
+        selectedModelId = "qwen-3-32b",
+        isPresetTemplate = true
+    )
+
+    fun defaultHuggingFace(): ProviderProfile = ProviderProfile(
+        id = "huggingface",
+        displayName = "Hugging Face Router",
+        protocol = ApiProtocol.OPENAI_COMPATIBLE,
+        baseUrl = "https://router.huggingface.co/v1",
+        authStyle = AuthStyle.BEARER_HEADER,
+        modelsEndpointPath = "/models",
+        chatEndpointPath = "/chat/completions",
+        selectedModelId = "Qwen/Qwen2.5-Coder-32B-Instruct",
+        isPresetTemplate = true
+    )
+
+    fun defaultKiloGateway(): ProviderProfile = ProviderProfile(
+        id = "kilo",
+        displayName = "Kilo Gateway",
+        protocol = ApiProtocol.OPENAI_COMPATIBLE,
+        baseUrl = "https://api.kilo.ai/api/gateway",
+        authStyle = AuthStyle.BEARER_HEADER,
+        modelsEndpointPath = "/models",
+        chatEndpointPath = "/chat/completions",
+        selectedModelId = "kilo-auto/free",
         isPresetTemplate = true
     )
 
@@ -297,19 +382,18 @@ object ProviderTemplates {
         legacyLocalModel: String? = null
     ): List<ProviderProfile> = listOf(
         defaultAntigravity(),
-        defaultGeminiOpenAI(),
-        defaultGeminiNative(),
-        defaultOpenAI(),
         defaultOpenRouter(),
-        defaultAnthropic(),
-        defaultDeepSeek(),
+        defaultGeminiOpenAI(),
         defaultGroq(),
+        defaultCerebras(),
         defaultMistral(),
-        defaultTogether(),
-        defaultGrok(),
-        defaultKimi(),
-        defaultXKiro(),
-        defaultOllama(),
-        defaultLocalLLM(legacyLocalBaseUrl, legacyLocalModel)
+        defaultNvidiaNim(),
+        defaultSambaNova(),
+        defaultHuggingFace(),
+        defaultKiloGateway(),
+        defaultDeepSeek(),
+        defaultOpenAI(),
+        defaultAnthropic(),
+        defaultOllama()
     )
 }

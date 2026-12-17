@@ -9,15 +9,20 @@ import com.google.android.material.button.MaterialButton
 import com.google.android.material.progressindicator.CircularProgressIndicator
 import com.google.android.material.textview.MaterialTextView
 import com.tom.rv2ide.adapters.FileModificationAdapter
+import com.tom.rv2ide.artificial.agents.AIAgent
 import com.tom.rv2ide.artificial.agents.AIAgentManager
+import com.tom.rv2ide.artificial.agents.StreamingToolCapableAgent
 import com.tom.rv2ide.artificial.chat.ActivityEventStatus
 import com.tom.rv2ide.artificial.chat.ActivityEventType
 import com.tom.rv2ide.artificial.chat.AgentActivityEvent
+import com.tom.rv2ide.artificial.chat.AgentCompletionReport
 import com.tom.rv2ide.artificial.chat.ChatFileModification
 import com.tom.rv2ide.artificial.chat.ConversationSessionManager
 import com.tom.rv2ide.artificial.services.AIAgentForegroundService
 import com.tom.rv2ide.artificial.transport.CitationItem
 import java.io.File
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CancellationException
@@ -51,63 +56,58 @@ class AIRequestHandler(
     private val hostContext: android.content.Context? = null
 ) {
 
-    private var executionJob: Job? = null
+    data class ActiveSessionRun(
+        val sessionId: String,
+        val reqId: Long,
+        val providerId: String,
+        val providerName: String,
+        val modelId: String,
+        val isolatedAgent: AIAgent?,
+        @Volatile var acpClient: com.tom.rv2ide.artificial.hermes.AcpAgentClient? = null,
+        @Volatile var hermesCompletionReport: AgentCompletionReport? = null,
+        var job: Job? = null,
+        @Volatile var userMessageId: String? = null,
+        @Volatile var assistantMessageId: String? = null,
+        val inFlightFileMods: MutableMap<String, ChatFileModification> = ConcurrentHashMap(),
+        val pendingSteerTexts: CopyOnWriteArrayList<String> = CopyOnWriteArrayList(),
+        @Volatile var explicitWebSearch: Boolean = false,
+        @Volatile var submittedUserRequest: String = "",
+        @Volatile var submittedAttachmentContext: String? = null,
+        @Volatile var turnRequestStartMs: Long = System.currentTimeMillis(),
+        @Volatile var turnFirstTokenMs: Long = 0L,
+        @Volatile var lastTokRateFlushMs: Long = 0L,
+        @Volatile var streamedReasoningChars: Int = 0,
+        @Volatile var streamedOutputChars: Int = 0,
+        val failedEventIdsInTurn: MutableSet<String> = ConcurrentHashMap.newKeySet(),
+        val reasoningCharsByEventId: MutableMap<String, Int> = ConcurrentHashMap(),
+        @Volatile var isBackupOverride: Boolean = false,
+        @Volatile var savedPrimaryProviderId: String? = null,
+        @Volatile var savedPrimaryModelId: String? = null,
+        val streamCoalesceLock: Any = Any(),
+        var coalesceTickerJob: Job? = null,
+        @Volatile var pendingStreamText: String? = null,
+        @Volatile var lastFlushedStreamLen: Int = 0,
+        @Volatile var lastToolBannerSnapshot: String? = null,
+        var pendingToolStatus: String? = null,
+        var pendingToolBannerText: String? = null,
+        val pendingToolHistoryEntries: MutableList<String> = mutableListOf(),
+        var pendingCitations: List<CitationItem>? = null,
+        val pendingActivityEvents: LinkedHashMap<String, AgentActivityEvent> = LinkedHashMap()
+    )
+
     private val requestSeq = AtomicLong(0L)
-    private val activeRequestId = AtomicLong(0L)
+    private val activeRunsBySession = ConcurrentHashMap<String, ActiveSessionRun>()
+
     @Volatile
-    private var activeAssistantMessageId: String? = null
-    @Volatile
-    private var activeUserMessageId: String? = null
-    private val inFlightFileMods = mutableMapOf<String, ChatFileModification>()
-    private val pendingSteerTexts = java.util.concurrent.CopyOnWriteArrayList<String>()
-    @Volatile
-    private var lastExplicitWebSearch: Boolean = false
-    @Volatile
-    private var lastSubmittedUserRequest: String = ""
-    @Volatile
-    private var lastSubmittedAttachmentContext: String? = null
-    @Volatile
-    private var turnRequestStartMs: Long = 0L
-    @Volatile
-    private var turnFirstTokenMs: Long = 0L
-    @Volatile
-    private var lastTokRateFlushMs: Long = 0L
-    @Volatile
-    private var streamedReasoningChars: Int = 0
-    @Volatile
-    private var streamedOutputChars: Int = 0
-    private val failedEventIdsInTurn = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
-    private val reasoningCharsByEventId = java.util.concurrent.ConcurrentHashMap<String, Int>()
-    @Volatile
-    private var activeTurnIsBackupOverride: Boolean = false
-    @Volatile
-    private var savedPrimaryProviderId: String? = null
-    @Volatile
-    private var savedPrimaryModelId: String? = null
+    var currentDisplayedSessionId: String? = null
+        private set
+
     var onGenerationStateChanged: ((Boolean) -> Unit)? = null
     var onSteeringQueueChanged: ((List<String>) -> Unit)? = null
     var onSteeringConsumed: ((List<String>) -> Unit)? = null
     var onContextCompacted: ((beforePct: Int, afterPct: Int, beforeTokens: Int, afterTokens: Int, notice: String) -> Unit)? = null
     var onBackupFailoverAvailable: ((primaryLabel: String, backupProviderId: String, backupModelId: String, errorSummary: String, continuationPrompt: String) -> Unit)? = null
 
-    fun enqueueSteering(message: String) {
-        val trimmed = message.trim()
-        if (trimmed.isEmpty()) return
-        pendingSteerTexts.add(trimmed)
-        aiAgent.enqueueSteeringMessage(trimmed)
-        val snapshot = pendingSteerTexts.toList()
-        runOnMain { onSteeringQueueChanged?.invoke(snapshot) }
-    }
-
-    fun clearSteeringQueue() {
-        pendingSteerTexts.clear()
-        aiAgent.clearSteeringQueue()
-        runOnMain { onSteeringQueueChanged?.invoke(emptyList()) }
-    }
-
-    fun getPendingSteeringMessages(): List<String> = pendingSteerTexts.toList()
-
-    private fun isCurrentRequest(reqId: Long): Boolean = activeRequestId.get() == reqId
     private val appContext: android.content.Context
         get() = hostContext?.applicationContext
             ?: executeBtn?.context?.applicationContext
@@ -124,7 +124,93 @@ class AIRequestHandler(
         }
     }
 
-    private fun setRunningUiState() {
+    private fun isDisplayed(sessionId: String): Boolean {
+        val displayed = currentDisplayedSessionId
+        return displayed == null || displayed == sessionId
+    }
+
+    private fun isRunStillActive(run: ActiveSessionRun): Boolean {
+        return activeRunsBySession[run.sessionId] === run
+    }
+
+    fun setDisplayedSession(sessionId: String?) {
+        currentDisplayedSessionId = sessionId
+        val activeRun = sessionId?.let { activeRunsBySession[it] }?.takeIf { it.job?.isActive == true }
+        runOnMain {
+            if (currentDisplayedSessionId != sessionId) return@runOnMain
+            if (activeRun != null) {
+                setRunningUiState(activeRun.lastToolBannerSnapshot ?: "Working...")
+                onSteeringQueueChanged?.invoke(activeRun.pendingSteerTexts.toList())
+            } else {
+                setIdleUiState()
+                onSteeringQueueChanged?.invoke(emptyList())
+            }
+        }
+    }
+
+    fun isGenerating(): Boolean = isSessionGenerating(currentDisplayedSessionId)
+
+    fun isSessionGenerating(sessionId: String?): Boolean {
+        if (sessionId.isNullOrBlank()) {
+            return activeRunsBySession.values.any { it.job?.isActive == true }
+        }
+        return activeRunsBySession[sessionId]?.job?.isActive == true
+    }
+
+    fun getActiveRunningSessionIds(): Set<String> {
+        return activeRunsBySession.entries
+            .filter { it.value.job?.isActive == true }
+            .map { it.key }
+            .toSet()
+    }
+
+    fun enqueueSteering(message: String, sessionId: String? = currentDisplayedSessionId) {
+        val trimmed = message.trim()
+        if (trimmed.isEmpty()) return
+        val targetId = sessionId ?: return
+        val run = activeRunsBySession[targetId] ?: return
+        run.pendingSteerTexts.add(trimmed)
+        (run.isolatedAgent as? StreamingToolCapableAgent)?.enqueueSteeringMessage(trimmed)
+            ?: aiAgent.enqueueSteeringMessage(trimmed)
+        val snapshot = run.pendingSteerTexts.toList()
+        if (isDisplayed(targetId)) {
+            runOnMain {
+                if (isDisplayed(targetId)) {
+                    onSteeringQueueChanged?.invoke(snapshot)
+                }
+            }
+        }
+    }
+
+    fun clearSteeringQueue(sessionId: String? = currentDisplayedSessionId) {
+        val targetId = sessionId
+        if (targetId == null) {
+            activeRunsBySession.values.forEach { r ->
+                r.pendingSteerTexts.clear()
+                (r.isolatedAgent as? StreamingToolCapableAgent)?.clearSteeringQueue()
+            }
+            aiAgent.clearSteeringQueue()
+            runOnMain { onSteeringQueueChanged?.invoke(emptyList()) }
+            return
+        }
+        val run = activeRunsBySession[targetId]
+        run?.pendingSteerTexts?.clear()
+        (run?.isolatedAgent as? StreamingToolCapableAgent)?.clearSteeringQueue()
+        if (isDisplayed(targetId)) {
+            runOnMain {
+                if (isDisplayed(targetId)) {
+                    onSteeringQueueChanged?.invoke(emptyList())
+                }
+            }
+        }
+    }
+
+    fun getPendingSteeringMessages(sessionId: String? = currentDisplayedSessionId): List<String> {
+        val targetId = sessionId ?: return emptyList()
+        return activeRunsBySession[targetId]?.pendingSteerTexts?.toList() ?: emptyList()
+    }
+
+    private fun setRunningUiState(bannerText: String = "Analyzing your request...") {
         if (stopBtn != null) {
             executeBtn?.isEnabled = false
             stopBtn.visibility = View.VISIBLE
@@ -132,7 +218,7 @@ class AIRequestHandler(
         progressIndicator?.visibility = View.VISIBLE
         if (com.tom.rv2ide.artificial.preferences.AIAgentPreferences.isTimelineHidden(appContext)) {
             toolStatusBanner?.visibility = View.VISIBLE
-            toolStatusBanner?.text = "Analyzing your request..."
+            toolStatusBanner?.text = bannerText
         } else {
             toolStatusBanner?.visibility = View.GONE
         }
@@ -151,28 +237,14 @@ class AIRequestHandler(
         onGenerationStateChanged?.invoke(false)
     }
 
-    private val streamCoalesceLock = Any()
-    private var coalesceTickerJob: Job? = null
-    @Volatile
-    private var pendingStreamReqId: Long = 0L
-    @Volatile
-    private var pendingStreamText: String? = null
-    @Volatile
-    private var lastFlushedStreamLen: Int = 0
-    private var pendingToolStatus: String? = null
-    private var pendingToolBannerText: String? = null
-    private val pendingToolHistoryEntries = mutableListOf<String>()
-    private var pendingCitations: List<CitationItem>? = null
-    private val pendingActivityEvents = LinkedHashMap<String, AgentActivityEvent>()
-
-    private fun ensureCoalesceTicker(reqId: Long) {
-        synchronized(streamCoalesceLock) {
-            if (coalesceTickerJob?.isActive == true || !isCurrentRequest(reqId)) return
-            coalesceTickerJob = lifecycleScope.launch(Dispatchers.Main) {
-                while (isActive && isCurrentRequest(reqId)) {
-                    flushCoalescedBuffersOnMain(reqId)
-                    val streamedLen = synchronized(streamCoalesceLock) {
-                        pendingStreamText?.length ?: lastFlushedStreamLen
+    private fun ensureCoalesceTicker(run: ActiveSessionRun) {
+        synchronized(run.streamCoalesceLock) {
+            if (run.coalesceTickerJob?.isActive == true || !isRunStillActive(run)) return
+            run.coalesceTickerJob = lifecycleScope.launch(Dispatchers.Main) {
+                while (isActive && isRunStillActive(run)) {
+                    flushCoalescedBuffersOnMain(run)
+                    val streamedLen = synchronized(run.streamCoalesceLock) {
+                        run.pendingStreamText?.length ?: run.lastFlushedStreamLen
                     }
                     val intervalMs = when {
                         streamedLen >= 8192 -> 280L
@@ -180,28 +252,28 @@ class AIRequestHandler(
                         else -> 100L
                     }
                     kotlinx.coroutines.delay(intervalMs)
-                    if (!isCurrentRequest(reqId)) break
-                    val hasPending = synchronized(streamCoalesceLock) {
-                        pendingStreamText != null ||
-                            pendingToolStatus != null ||
-                            pendingToolBannerText != null ||
-                            pendingToolHistoryEntries.isNotEmpty() ||
-                            pendingCitations != null ||
-                            pendingActivityEvents.isNotEmpty()
+                    if (!isRunStillActive(run)) break
+                    val hasPending = synchronized(run.streamCoalesceLock) {
+                        run.pendingStreamText != null ||
+                            run.pendingToolStatus != null ||
+                            run.pendingToolBannerText != null ||
+                            run.pendingToolHistoryEntries.isNotEmpty() ||
+                            run.pendingCitations != null ||
+                            run.pendingActivityEvents.isNotEmpty()
                     }
                     if (!hasPending) break
                 }
-                synchronized(streamCoalesceLock) {
-                    if (coalesceTickerJob === coroutineContext[Job]) {
-                        coalesceTickerJob = null
+                synchronized(run.streamCoalesceLock) {
+                    if (run.coalesceTickerJob === coroutineContext[Job]) {
+                        run.coalesceTickerJob = null
                     }
                 }
             }
         }
     }
 
-    private fun flushCoalescedBuffersOnMain(reqId: Long) {
-        if (!isCurrentRequest(reqId)) return
+    private fun flushCoalescedBuffersOnMain(run: ActiveSessionRun) {
+        if (!isRunStillActive(run)) return
         var textToDisplay: String? = null
         var toolStatusToApply: String? = null
         var toolBannerToApply: String? = null
@@ -209,50 +281,55 @@ class AIRequestHandler(
         var citationsToApply: List<CitationItem>? = null
         var eventsToApply: List<AgentActivityEvent> = emptyList()
 
-        synchronized(streamCoalesceLock) {
-            if (pendingStreamReqId == reqId && pendingStreamText != null) {
-                textToDisplay = pendingStreamText
-                pendingStreamText = null
+        synchronized(run.streamCoalesceLock) {
+            if (run.pendingStreamText != null) {
+                textToDisplay = run.pendingStreamText
+                run.pendingStreamText = null
             }
-            if (pendingToolStatus != null) {
-                toolStatusToApply = pendingToolStatus
-                pendingToolStatus = null
+            if (run.pendingToolStatus != null) {
+                toolStatusToApply = run.pendingToolStatus
+                run.pendingToolStatus = null
             }
-            if (pendingToolBannerText != null) {
-                toolBannerToApply = pendingToolBannerText
-                pendingToolBannerText = null
+            if (run.pendingToolBannerText != null) {
+                toolBannerToApply = run.pendingToolBannerText
+                run.pendingToolBannerText = null
             }
-            if (pendingToolHistoryEntries.isNotEmpty()) {
-                toolHistoryToApply = pendingToolHistoryEntries.toList()
-                pendingToolHistoryEntries.clear()
+            if (run.pendingToolHistoryEntries.isNotEmpty()) {
+                toolHistoryToApply = run.pendingToolHistoryEntries.toList()
+                run.pendingToolHistoryEntries.clear()
             }
-            if (pendingCitations != null) {
-                citationsToApply = pendingCitations
-                pendingCitations = null
+            if (run.pendingCitations != null) {
+                citationsToApply = run.pendingCitations
+                run.pendingCitations = null
             }
-            if (pendingActivityEvents.isNotEmpty()) {
-                eventsToApply = pendingActivityEvents.values.toList()
-                pendingActivityEvents.clear()
-            }
-        }
-
-        toolBannerToApply?.let { banner ->
-            if (com.tom.rv2ide.artificial.preferences.AIAgentPreferences.isTimelineHidden(appContext)) {
-                toolStatusBanner?.visibility = View.VISIBLE
-                toolStatusBanner?.text = banner
+            if (run.pendingActivityEvents.isNotEmpty()) {
+                eventsToApply = run.pendingActivityEvents.values.toList()
+                run.pendingActivityEvents.clear()
             }
         }
 
-        citationsToApply?.let { cites ->
-            onCitationsUpdated?.invoke(cites)
+        val showOnScreen = isDisplayed(run.sessionId)
+        if (showOnScreen) {
+            toolBannerToApply?.let { banner ->
+                if (com.tom.rv2ide.artificial.preferences.AIAgentPreferences.isTimelineHidden(appContext)) {
+                    toolStatusBanner?.visibility = View.VISIBLE
+                    toolStatusBanner?.text = banner
+                }
+            }
+            citationsToApply?.let { cites ->
+                onCitationsUpdated?.invoke(cites)
+            }
         }
 
-        val msgId = activeAssistantMessageId
+        val msgId = run.assistantMessageId
         if (msgId != null) {
-            for (ev in eventsToApply) {
+            val hasTrailingTextOrToolUpdate = textToDisplay != null || toolStatusToApply != null || citationsToApply != null
+            eventsToApply.forEachIndexed { idx, ev ->
+                val isFinalEventOnly = !hasTrailingTextOrToolUpdate && idx == eventsToApply.lastIndex
                 sessionManager?.appendOrUpdateActivityEvent(
                     messageId = msgId,
-                    event = ev
+                    event = ev,
+                    forceNotify = isFinalEventOnly
                 )
             }
             for (histEntry in toolHistoryToApply) {
@@ -262,10 +339,10 @@ class AIRequestHandler(
                     appendToolStatusToHistory = true
                 )
             }
-            if (textToDisplay != null || toolStatusToApply != null || citationsToApply != null) {
+            if (hasTrailingTextOrToolUpdate) {
                 textToDisplay?.let { full ->
-                    lastFlushedStreamLen = full.length
-                    if (statusText?.isShown == true) {
+                    run.lastFlushedStreamLen = full.length
+                    if (showOnScreen && statusText?.isShown == true) {
                         val cur = statusText.text
                         if (cur.isNotEmpty() && full.startsWith(cur)) {
                             statusText.append(full, cur.length, full.length)
@@ -275,13 +352,11 @@ class AIRequestHandler(
                     }
                 }
                 val nowMs = System.currentTimeMillis()
-                val shouldUpdateTelemetry = (nowMs - lastTokRateFlushMs) >= 450L && turnFirstTokenMs > 0L
-                val estTokens = if (shouldUpdateTelemetry) {
-                    computeEstimatedOutputTokens()
-                } else null
+                val shouldUpdateTelemetry = (nowMs - run.lastTokRateFlushMs) >= 450L && run.turnFirstTokenMs > 0L
+                val estTokens = if (shouldUpdateTelemetry) computeEstimatedOutputTokens(run) else null
                 val tokRate = if (shouldUpdateTelemetry && estTokens != null && estTokens > 0) {
-                    lastTokRateFlushMs = nowMs
-                    val genSec = ((nowMs - turnFirstTokenMs).coerceAtLeast(250L)) / 1000.0
+                    run.lastTokRateFlushMs = nowMs
+                    val genSec = ((nowMs - run.turnFirstTokenMs).coerceAtLeast(250L)) / 1000.0
                     estTokens / genSec
                 } else null
                 sessionManager?.updateAssistantStreamingState(
@@ -289,29 +364,30 @@ class AIRequestHandler(
                     fullTextSoFar = textToDisplay,
                     activeToolStatus = toolStatusToApply,
                     citations = citationsToApply,
-                    firstTokenMs = turnFirstTokenMs.takeIf { it > 0L },
+                    firstTokenMs = run.turnFirstTokenMs.takeIf { it > 0L },
                     outputTokens = estTokens,
-                    tokensPerSecond = tokRate
+                    tokensPerSecond = tokRate,
+                    forceNotify = true
                 )
             } else {
                 val nowMs = System.currentTimeMillis()
-                if ((nowMs - lastTokRateFlushMs) >= 450L && turnFirstTokenMs > 0L) {
-                    val estTokens = computeEstimatedOutputTokens()
+                if ((nowMs - run.lastTokRateFlushMs) >= 450L && run.turnFirstTokenMs > 0L) {
+                    val estTokens = computeEstimatedOutputTokens(run)
                     if (estTokens > 0) {
-                        lastTokRateFlushMs = nowMs
-                        val genSec = ((nowMs - turnFirstTokenMs).coerceAtLeast(250L)) / 1000.0
+                        run.lastTokRateFlushMs = nowMs
+                        val genSec = ((nowMs - run.turnFirstTokenMs).coerceAtLeast(250L)) / 1000.0
                         sessionManager?.updateAssistantStreamingState(
                             messageId = msgId,
-                            firstTokenMs = turnFirstTokenMs,
+                            firstTokenMs = run.turnFirstTokenMs,
                             outputTokens = estTokens,
                             tokensPerSecond = estTokens / genSec
                         )
                     }
                 }
             }
-        } else {
+        } else if (showOnScreen) {
             textToDisplay?.let { full ->
-                lastFlushedStreamLen = full.length
+                run.lastFlushedStreamLen = full.length
                 if (statusText != null && (statusText.isShown || sessionManager == null)) {
                     val cur = statusText.text
                     if (cur.isNotEmpty() && full.startsWith(cur)) {
@@ -324,15 +400,16 @@ class AIRequestHandler(
         }
     }
 
-    private fun flushPendingActivityEventsOnTerminal(msgId: String?) {
+    private fun flushPendingActivityEventsOnTerminal(run: ActiveSessionRun) {
+        val msgId = run.assistantMessageId ?: return
         var eventsToApply: List<AgentActivityEvent> = emptyList()
-        synchronized(streamCoalesceLock) {
-            if (pendingActivityEvents.isNotEmpty()) {
-                eventsToApply = pendingActivityEvents.values.toList()
-                pendingActivityEvents.clear()
+        synchronized(run.streamCoalesceLock) {
+            if (run.pendingActivityEvents.isNotEmpty()) {
+                eventsToApply = run.pendingActivityEvents.values.toList()
+                run.pendingActivityEvents.clear()
             }
         }
-        if (msgId != null && eventsToApply.isNotEmpty()) {
+        if (eventsToApply.isNotEmpty()) {
             for (ev in eventsToApply) {
                 sessionManager?.appendOrUpdateActivityEvent(
                     messageId = msgId,
@@ -342,43 +419,43 @@ class AIRequestHandler(
         }
     }
 
-    private fun resetStreamBuffers() {
+    private fun resetStreamBuffers(run: ActiveSessionRun) {
         val jobToCancel: Job?
-        synchronized(streamCoalesceLock) {
-            jobToCancel = coalesceTickerJob
-            coalesceTickerJob = null
-            pendingStreamReqId = 0L
-            pendingStreamText = null
-            lastFlushedStreamLen = 0
-            pendingToolStatus = null
-            pendingToolBannerText = null
-            pendingToolHistoryEntries.clear()
-            pendingCitations = null
-            pendingActivityEvents.clear()
+        synchronized(run.streamCoalesceLock) {
+            jobToCancel = run.coalesceTickerJob
+            run.coalesceTickerJob = null
+            run.pendingStreamText = null
+            run.lastFlushedStreamLen = 0
+            run.pendingToolStatus = null
+            run.pendingToolBannerText = null
+            run.pendingToolHistoryEntries.clear()
+            run.pendingCitations = null
+            run.pendingActivityEvents.clear()
         }
         jobToCancel?.cancel()
     }
 
-    private fun computeEstimatedOutputTokens(): Int {
-        val totalChars = streamedOutputChars + streamedReasoningChars
+    private fun computeEstimatedOutputTokens(run: ActiveSessionRun): Int {
+        val totalChars = run.streamedOutputChars + run.streamedReasoningChars
         return if (totalChars <= 0) 0 else ((totalChars + 3) / 4).coerceAtLeast(1)
     }
 
-    private fun computeFinalTurnMetrics(): Triple<Long, Int, Double> {
+    private fun computeFinalTurnMetrics(run: ActiveSessionRun): Triple<Long, Int, Double> {
         val nowMs = System.currentTimeMillis()
-        val realUsageOut = aiAgent.getLastTokenUsage()?.completionTokens?.takeIf { it > 0 }
-        val finalOut = realUsageOut ?: computeEstimatedOutputTokens()
+        val realUsageOut = (run.isolatedAgent as? StreamingToolCapableAgent)?.getLastTokenUsage()?.completionTokens?.takeIf { it > 0 }
+            ?: aiAgent.getLastTokenUsage()?.completionTokens?.takeIf { it > 0 }
+        val finalOut = realUsageOut ?: computeEstimatedOutputTokens(run)
         val genStart = when {
-            turnFirstTokenMs > 0L -> turnFirstTokenMs
-            turnRequestStartMs > 0L -> turnRequestStartMs
+            run.turnFirstTokenMs > 0L -> run.turnFirstTokenMs
+            run.turnRequestStartMs > 0L -> run.turnRequestStartMs
             else -> nowMs
         }
         val genSec = ((nowMs - genStart).coerceAtLeast(100L)) / 1000.0
         val tokPerSec = if (finalOut > 0) finalOut / genSec else 0.0
-        val ttftMs = if (turnRequestStartMs > 0L && turnFirstTokenMs > turnRequestStartMs) {
-            turnFirstTokenMs - turnRequestStartMs
+        val ttftMs = if (run.turnRequestStartMs > 0L && run.turnFirstTokenMs > run.turnRequestStartMs) {
+            run.turnFirstTokenMs - run.turnRequestStartMs
         } else 0L
-        val totalLatencyMs = if (turnRequestStartMs > 0L) (nowMs - turnRequestStartMs).coerceAtLeast(0L) else 0L
+        val totalLatencyMs = if (run.turnRequestStartMs > 0L) (nowMs - run.turnRequestStartMs).coerceAtLeast(0L) else 0L
         if (finalOut > 0 || totalLatencyMs > 0L) {
             try {
                 com.tom.rv2ide.artificial.stats.TokenTelemetryTracker.getInstance(appContext)
@@ -388,13 +465,13 @@ class AIRequestHandler(
         return Triple(nowMs, finalOut, tokPerSec)
     }
 
-    private fun restorePrimaryModelIfBackupOverride() {
-        if (!activeTurnIsBackupOverride) return
-        val prevProv = savedPrimaryProviderId
-        val prevModel = savedPrimaryModelId
-        activeTurnIsBackupOverride = false
-        savedPrimaryProviderId = null
-        savedPrimaryModelId = null
+    private fun restorePrimaryModelIfBackupOverride(run: ActiveSessionRun?) {
+        if (run == null || !run.isBackupOverride) return
+        val prevProv = run.savedPrimaryProviderId
+        val prevModel = run.savedPrimaryModelId
+        run.isBackupOverride = false
+        run.savedPrimaryProviderId = null
+        run.savedPrimaryModelId = null
         try {
             val agents = com.tom.rv2ide.artificial.agents.Agents(appContext)
             if (!prevProv.isNullOrBlank()) {
@@ -413,33 +490,42 @@ class AIRequestHandler(
         backupModelId: String,
         continuationPrompt: String
     ) {
+        val targetSessionId = currentDisplayedSessionId ?: sessionManager?.getActiveConversation()?.id
+        val prevRun = targetSessionId?.let { activeRunsBySession[it] }
         val agents = com.tom.rv2ide.artificial.agents.Agents(appContext)
-        savedPrimaryProviderId = agents.getProvider()
-        savedPrimaryModelId = agents.getAgent()
-        activeTurnIsBackupOverride = true
+        val savedProv = agents.getProvider()
+        val savedModel = agents.getAgent()
         agents.setProvider(backupProviderId)
         agents.setAgent(backupModelId)
         aiAgent.setProvider(backupProviderId)
         aiAgent.reinitializeWithSelectedModel()
+        val handoff = sessionManager?.getTaskHandoffState(conversationId = targetSessionId)?.formatCompactBlock().orEmpty()
         val promptToRun = buildString {
             appendLine("Continue the previous task seamlessly from where the prior model stopped.")
+            if (handoff.isNotBlank()) {
+                appendLine()
+                appendLine(handoff)
+            }
             if (continuationPrompt.isNotBlank()) {
+                appendLine()
                 appendLine("Original user request:")
                 append(continuationPrompt)
             }
         }.trim()
         execute(
             userRequest = promptToRun,
-            explicitWebSearch = lastExplicitWebSearch,
+            explicitWebSearch = prevRun?.explicitWebSearch ?: false,
             appendUserTurn = false,
             overrideModelId = backupModelId,
             keepBackupOverride = true,
-            llmContextPrefix = lastSubmittedAttachmentContext
+            llmContextPrefix = prevRun?.submittedAttachmentContext,
+            targetSessionId = targetSessionId,
+            backupSavedPrimary = savedProv to savedModel
         )
     }
 
-    private fun maybeNotifyBackupFailover(errorMessage: String) {
-        if (activeTurnIsBackupOverride) return
+    private fun maybeNotifyBackupFailover(run: ActiveSessionRun, errorMessage: String) {
+        if (run.isBackupOverride || !isDisplayed(run.sessionId)) return
         val lower = errorMessage.lowercase()
         val isFailoverTrigger = com.tom.rv2ide.artificial.tools.ToolOrchestrator.isExternalBlockerMessage(errorMessage) ||
             lower.contains("429") ||
@@ -454,22 +540,18 @@ class AIRequestHandler(
             lower.contains("connection")
         if (!isFailoverTrigger) return
         val backup = com.tom.rv2ide.artificial.preferences.AIAgentPreferences.getBackupModel(appContext) ?: return
-        val currentProv = aiAgent.getCurrentProviderId()
-        val currentModel = getActiveModelId?.invoke() ?: ""
-        if (backup.first.equals(currentProv, ignoreCase = true) && backup.second.equals(currentModel, ignoreCase = true)) {
+        if (backup.first.equals(run.providerId, ignoreCase = true) && backup.second.equals(run.modelId, ignoreCase = true)) {
             return
         }
-        val primaryLabel = currentModel.ifBlank { aiAgent.getCurrentProviderName() }
+        val primaryLabel = run.modelId.ifBlank { run.providerName }
         onBackupFailoverAvailable?.invoke(
             primaryLabel,
             backup.first,
             backup.second,
             errorMessage,
-            lastSubmittedUserRequest
+            run.submittedUserRequest
         )
     }
-
-    fun isGenerating(): Boolean = activeRequestId.get() != 0L && executionJob?.isActive == true
 
     fun execute(
         userRequest: String,
@@ -480,40 +562,50 @@ class AIRequestHandler(
         overrideModelId: String? = null,
         keepBackupOverride: Boolean = false,
         llmContextPrefix: String? = null,
-        attachedMentions: List<com.tom.rv2ide.artificial.chat.AttachedMentionRef> = emptyList()
+        attachedMentions: List<com.tom.rv2ide.artificial.chat.AttachedMentionRef> = emptyList(),
+        targetSessionId: String? = null,
+        backupSavedPrimary: Pair<String, String>? = null
     ) {
-        if (!keepBackupOverride) {
-            restorePrimaryModelIfBackupOverride()
+        val resolvedSessionId = targetSessionId
+            ?: currentDisplayedSessionId?.takeIf { it.isNotBlank() }
+            ?: sessionManager?.getActiveConversation()?.id
+            ?: "default"
+        currentDisplayedSessionId = resolvedSessionId
+
+        // Cancel ONLY any prior active run in this exact session (never touch other chats!)
+        activeRunsBySession.remove(resolvedSessionId)?.let { prev ->
+            prev.acpClient?.cancel()
+            (prev.isolatedAgent as? StreamingToolCapableAgent)?.cancelActiveRequest()
+            prev.job?.cancel()
+            resetStreamBuffers(prev)
+            prev.assistantMessageId?.let { prevMsgId ->
+                sessionManager?.cancelAssistantMessage(prevMsgId)
+            }
         }
+
         val reqId = requestSeq.incrementAndGet()
-        activeRequestId.set(reqId)
-        lastExplicitWebSearch = explicitWebSearch
-        if (appendUserTurn) {
-            lastSubmittedUserRequest = userRequest
-            lastSubmittedAttachmentContext = llmContextPrefix
-        }
-        turnRequestStartMs = System.currentTimeMillis()
-        turnFirstTokenMs = 0L
-        lastTokRateFlushMs = 0L
-        streamedReasoningChars = 0
-        streamedOutputChars = 0
-        failedEventIdsInTurn.clear()
-        reasoningCharsByEventId.clear()
-
-        aiAgent.cancelActiveRequest()
-        executionJob?.cancel()
-        resetStreamBuffers()
-        activeAssistantMessageId?.let { prevMsgId ->
-            sessionManager?.cancelAssistantMessage(prevMsgId)
-        }
-        activeAssistantMessageId = null
-        activeUserMessageId = null
-
         val providerId = aiAgent.getCurrentProviderId()
         val providerName = aiAgent.getCurrentProviderName()
         val modelId = overrideModelId?.takeIf { it.isNotBlank() } ?: (getActiveModelId?.invoke() ?: "")
+        val isolated = aiAgent.createIsolatedAgent(providerId)
 
-        inFlightFileMods.clear()
+        val run = ActiveSessionRun(
+            sessionId = resolvedSessionId,
+            reqId = reqId,
+            providerId = providerId,
+            providerName = providerName,
+            modelId = modelId,
+            isolatedAgent = isolated,
+            explicitWebSearch = explicitWebSearch,
+            submittedUserRequest = userRequest,
+            submittedAttachmentContext = llmContextPrefix,
+            turnRequestStartMs = System.currentTimeMillis(),
+            isBackupOverride = keepBackupOverride,
+            savedPrimaryProviderId = backupSavedPrimary?.first,
+            savedPrimaryModelId = backupSavedPrimary?.second
+        )
+        activeRunsBySession[resolvedSessionId] = run
+        sessionManager?.markSessionRunning(resolvedSessionId, true)
 
         if (appendUserTurn) {
             val userMsg = sessionManager?.appendUserMessage(
@@ -523,11 +615,12 @@ class AIRequestHandler(
                 modelId = modelId,
                 imageBase64 = imageBase64,
                 imageMimeType = imageMimeType,
-                attachedMentions = attachedMentions
+                attachedMentions = attachedMentions,
+                conversationId = resolvedSessionId
             )
-            activeUserMessageId = userMsg?.id
+            run.userMessageId = userMsg?.id
         } else {
-            activeUserMessageId = sessionManager?.getActiveConversation()
+            run.userMessageId = sessionManager?.getConversation(resolvedSessionId)
                 ?.messages
                 ?.lastOrNull { it.role == com.tom.rv2ide.artificial.transport.ChatRole.USER }
                 ?.id
@@ -538,33 +631,36 @@ class AIRequestHandler(
             providerName = providerName,
             modelId = modelId,
             initialStatus = "Analyzing your request...",
-            requestStartMs = turnRequestStartMs
+            requestStartMs = run.turnRequestStartMs,
+            conversationId = resolvedSessionId
         )
-        activeAssistantMessageId = placeholder?.id
+        run.assistantMessageId = placeholder?.id
 
         val terminalCallbackDispatched = AtomicBoolean(false)
         AIAgentForegroundService.start(appContext, "Analyzing your request...")
 
-        executionJob = lifecycleScope.launch {
+        run.job = lifecycleScope.launch {
             try {
                 withContext(Dispatchers.Main) {
-                    if (!isCurrentRequest(reqId)) return@withContext
-                    setRunningUiState()
+                    if (!isRunStillActive(run)) return@withContext
+                    if (isDisplayed(run.sessionId)) {
+                        setRunningUiState("Analyzing your request...")
+                    }
                 }
 
-                if (!isCurrentRequest(reqId)) return@launch
-
-                executeAIRequest(userRequest, explicitWebSearch, reqId, terminalCallbackDispatched, llmContextPrefix)
+                if (!isRunStillActive(run)) return@launch
+                executeAIRequest(run, terminalCallbackDispatched)
             } catch (e: CancellationException) {
                 withContext(Dispatchers.Main + NonCancellable) {
-                    if (activeRequestId.compareAndSet(reqId, 0L)) {
-                        resetStreamBuffers()
-                        val rep = aiAgent.getLastCompletionReport()
-                        val mods = inFlightFileMods.values.toList()
-                        bindTurnCheckpointIfAny(rep, mods)
+                    if (activeRunsBySession.remove(run.sessionId, run)) {
+                        sessionManager?.markSessionRunning(run.sessionId, false)
+                        resetStreamBuffers(run)
+                        val rep = getRunCompletionReport(run)
+                        val mods = run.inFlightFileMods.values.toList()
+                        bindTurnCheckpointIfAny(run, rep, mods)
                         if (e is TimeoutCancellationException) {
                             val timeoutMsg = e.message?.takeIf { it.isNotBlank() } ?: "Request timed out"
-                            activeAssistantMessageId?.let { msgId ->
+                            run.assistantMessageId?.let { msgId ->
                                 sessionManager?.failAssistantMessage(
                                     messageId = msgId,
                                     errorMessage = timeoutMsg,
@@ -572,206 +668,240 @@ class AIRequestHandler(
                                     completionReport = rep
                                 )
                             }
-                            statusText?.text = timeoutMsg
+                            if (isDisplayed(run.sessionId)) {
+                                statusText?.text = timeoutMsg
+                            }
                         } else {
-                            activeAssistantMessageId?.let { msgId ->
+                            run.assistantMessageId?.let { msgId ->
                                 sessionManager?.cancelAssistantMessage(msgId)
                             }
                         }
-                        activeAssistantMessageId = null
-                        activeUserMessageId = null
-                        setIdleUiState()
-                        AIAgentForegroundService.stop(appContext)
+                        if (isDisplayed(run.sessionId)) {
+                            setIdleUiState()
+                        }
+                        stopForegroundServiceIfIdle()
                     }
                 }
             } catch (e: Exception) {
                 val err = e.message.orEmpty().lowercase()
-                val isQuotaError = err.contains("quota") || err.contains("rate limit") || err.contains("429") || err.contains("credit") || err.contains("balance")
-                if (isQuotaError && isCurrentRequest(reqId)) {
+                val isQuotaError = err.contains("quota") || err.contains("rate limit") || err.contains("429") ||
+                    err.contains("402") || err.contains("credit") || err.contains("balance") ||
+                    err.contains("free-models-per-day") || err.contains("resource_exhausted")
+                if (isQuotaError && isRunStillActive(run)) {
                     val ctx = appContext
-                    val isAntigravity = providerId.equals("antigravity", ignoreCase = true) || providerId.equals("agy", ignoreCase = true)
                     val registry = com.tom.rv2ide.artificial.auth.OAuthAccountRegistry.getInstance(ctx)
-                    val currentAcc = registry.getActiveAccount(providerId)
-                    val nextAcc = registry.getNextAvailableAccount(providerId)
-                    if (nextAcc != null && nextAcc.id != currentAcc?.id) {
-                        if (currentAcc != null && !isAntigravity) {
-                            registry.markQuotaExhausted(currentAcc.id)
-                        }
-                        withContext(Dispatchers.Main) {
-                            if (isCurrentRequest(reqId)) {
-                                toolStatusBanner?.text = "Quota reached. Auto-switching to ${nextAcc.email.ifBlank { "Fallback Account" }}..."
-                                statusText?.text = "Switching to fallback account ${nextAcc.email}..."
+                    val currentAcc = registry.getActiveAccount(run.providerId)
+                    if (currentAcc != null) {
+                        val (_, nextAcc) = registry.rotateToNextHealthyAccount(
+                            provider = run.providerId,
+                            failingAccountId = currentAcc.id,
+                            isExhausted = err.contains("quota") || err.contains("402") || err.contains("credit"),
+                            cooldownSeconds = 120L
+                        )
+                        if (nextAcc != null && nextAcc.accessToken.isNotBlank() && nextAcc.id != currentAcc.id) {
+                            withContext(Dispatchers.Main) {
+                                if (isRunStillActive(run) && isDisplayed(run.sessionId)) {
+                                    toolStatusBanner?.text = "Quota reached. Auto-switching to ${nextAcc.email.ifBlank { "Fallback Account" }}..."
+                                    statusText?.text = "Switching to fallback account ${nextAcc.email}..."
+                                }
                             }
-                        }
-                        com.tom.rv2ide.artificial.secrets.SecureKeyStore.putProviderApiKey(ctx, providerId, nextAcc.accessToken)
-                        aiAgent.reinitializeWithSelectedModel()
-                        try {
-                            terminalCallbackDispatched.set(false)
-                            executeAIRequest(userRequest, explicitWebSearch, reqId, terminalCallbackDispatched, llmContextPrefix)
-                            return@launch
-                        } catch (retryEx: Exception) {
-                            if (retryEx is CancellationException) throw retryEx
+                            com.tom.rv2ide.artificial.secrets.SecureKeyStore.putProviderApiKey(ctx, run.providerId, nextAcc.accessToken)
+                            run.isolatedAgent?.reinitializeWithNewModel(nextAcc.accessToken, ctx)
+                            try {
+                                terminalCallbackDispatched.set(false)
+                                executeAIRequest(run, terminalCallbackDispatched)
+                                return@launch
+                            } catch (retryEx: Exception) {
+                                if (retryEx is CancellationException) throw retryEx
+                            }
                         }
                     }
                 }
                 withContext(Dispatchers.Main + NonCancellable) {
-                    if (activeRequestId.compareAndSet(reqId, 0L)) {
-                        resetStreamBuffers()
-                        val (compMs, finalOut, tokPerSec) = computeFinalTurnMetrics()
-                        val wasBackup = activeTurnIsBackupOverride
-                        restorePrimaryModelIfBackupOverride()
-                        val rep = aiAgent.getLastCompletionReport()
-                        val mods = inFlightFileMods.values.toList()
-                        bindTurnCheckpointIfAny(rep, mods)
+                    if (activeRunsBySession.remove(run.sessionId, run)) {
+                        sessionManager?.markSessionRunning(run.sessionId, false)
+                        resetStreamBuffers(run)
+                        val (compMs, finalOut, tokPerSec) = computeFinalTurnMetrics(run)
+                        val wasBackup = run.isBackupOverride
+                        restorePrimaryModelIfBackupOverride(run)
+                        val rep = getRunCompletionReport(run)
+                        val mods = run.inFlightFileMods.values.toList()
+                        bindTurnCheckpointIfAny(run, rep, mods)
                         val errText = e.message ?: "Unexpected error"
-                        activeAssistantMessageId?.let { msgId ->
+                        run.assistantMessageId?.let { msgId ->
                             sessionManager?.failAssistantMessage(
                                 messageId = msgId,
                                 errorMessage = errText,
                                 fileModifications = mods,
                                 completionReport = rep,
-                                requestStartMs = turnRequestStartMs,
-                                firstTokenMs = turnFirstTokenMs,
+                                requestStartMs = run.turnRequestStartMs,
+                                firstTokenMs = run.turnFirstTokenMs,
                                 completionMs = compMs,
                                 outputTokens = finalOut,
                                 tokensPerSecond = tokPerSec
                             )
                         }
-                        activeAssistantMessageId = null
-                        activeUserMessageId = null
-                        setIdleUiState()
-                        AIAgentForegroundService.stop(appContext)
-                        statusText?.text = errText
-                        if (!wasBackup) {
-                            maybeNotifyBackupFailover(errText)
+                        if (isDisplayed(run.sessionId)) {
+                            setIdleUiState()
+                            statusText?.text = errText
+                            if (!wasBackup) {
+                                maybeNotifyBackupFailover(run, errText)
+                            }
                         }
+                        stopForegroundServiceIfIdle()
                     }
                 }
             } finally {
                 withContext(NonCancellable) {
-                    if (!terminalCallbackDispatched.get() && isCurrentRequest(reqId)) {
+                    if (!terminalCallbackDispatched.get() && isRunStillActive(run)) {
                         withContext(Dispatchers.Main) {
-                            if (activeRequestId.compareAndSet(reqId, 0L)) {
-                                resetStreamBuffers()
-                                activeAssistantMessageId?.let { msgId ->
+                            if (activeRunsBySession.remove(run.sessionId, run)) {
+                                sessionManager?.markSessionRunning(run.sessionId, false)
+                                resetStreamBuffers(run)
+                                run.assistantMessageId?.let { msgId ->
                                     sessionManager?.cancelAssistantMessage(msgId)
                                 }
-                                activeAssistantMessageId = null
-                                setIdleUiState()
+                                if (isDisplayed(run.sessionId)) {
+                                    setIdleUiState()
+                                }
                             }
                         }
                     }
-                    if (activeRequestId.get() == 0L || isCurrentRequest(reqId)) {
-                        if (terminalCallbackDispatched.get() || activeRequestId.get() == 0L) {
-                            AIAgentForegroundService.stop(appContext)
-                        }
-                    }
+                    stopForegroundServiceIfIdle()
                 }
             }
         }
     }
 
+    private fun stopForegroundServiceIfIdle() {
+        if (activeRunsBySession.values.none { it.job?.isActive == true }) {
+            AIAgentForegroundService.stop(appContext)
+        }
+    }
+
+    private fun getRunCompletionReport(run: ActiveSessionRun): AgentCompletionReport? {
+        return run.hermesCompletionReport
+            ?: (run.isolatedAgent as? StreamingToolCapableAgent)?.getLastCompletionReport()
+            ?: aiAgent.getLastCompletionReport()
+    }
+
+    private fun getRunCitations(run: ActiveSessionRun): List<CitationItem> {
+        return (run.isolatedAgent as? StreamingToolCapableAgent)?.getLastCitations()
+            ?: aiAgent.getLastCitations()
+    }
+
     private suspend fun executeAIRequest(
-        userRequest: String,
-        explicitWebSearch: Boolean,
-        reqId: Long,
-        terminalCallbackDispatched: AtomicBoolean,
-        attachmentContext: String? = null
+        run: ActiveSessionRun,
+        terminalCallbackDispatched: AtomicBoolean
     ) {
         val activeEditorFile = getCurrentFile()
         val problemRegistry = com.tom.rv2ide.problems.ProjectProblemRegistry.getInstance()
         if (problemRegistry.getActiveEditorFile()?.absolutePath != activeEditorFile?.absolutePath) {
             problemRegistry.setActiveEditorFile(activeEditorFile)
         }
+        val engine = sessionManager?.getConversationEngine(run.sessionId)
+            ?: com.tom.rv2ide.artificial.chat.AgentEngineType.CURSED
+        if (engine == com.tom.rv2ide.artificial.chat.AgentEngineType.HERMES) {
+            executeHermesRequest(run, terminalCallbackDispatched)
+            return
+        }
         aiAgent.executeRequest(
-            userRequest = userRequest,
-            explicitWebSearch = explicitWebSearch,
-            attachmentContext = attachmentContext,
+            userRequest = run.submittedUserRequest,
+            explicitWebSearch = run.explicitWebSearch,
+            attachmentContext = run.submittedAttachmentContext,
+            sessionId = run.sessionId,
+            isolatedAgent = run.isolatedAgent,
+            overrideModelId = run.modelId.takeIf { it.isNotBlank() },
             callback = object : AIAgentManager.AIAgentCallback {
                 override fun onProcessing(message: String) {
+                    if (!isRunStillActive(run)) return
                     AIAgentForegroundService.updateProgress(appContext, message)
-                    if (!isCurrentRequest(reqId)) return
-                    synchronized(streamCoalesceLock) {
-                        if (!isCurrentRequest(reqId)) return
-                        pendingToolBannerText = message
-                        pendingToolStatus = message
+                    run.lastToolBannerSnapshot = message
+                    synchronized(run.streamCoalesceLock) {
+                        if (!isRunStillActive(run)) return
+                        run.pendingToolBannerText = message
+                        run.pendingToolStatus = message
                     }
-                    ensureCoalesceTicker(reqId)
+                    ensureCoalesceTicker(run)
                 }
 
                 override fun onToolStatus(statusMessage: String) {
+                    if (!isRunStillActive(run)) return
                     AIAgentForegroundService.updateProgress(appContext, statusMessage)
-                    if (!isCurrentRequest(reqId)) return
-                    synchronized(streamCoalesceLock) {
-                        if (!isCurrentRequest(reqId)) return
-                        pendingToolBannerText = "🔎 $statusMessage"
-                        pendingToolStatus = statusMessage
-                        if (pendingToolHistoryEntries.lastOrNull() != statusMessage) {
-                            pendingToolHistoryEntries.add(statusMessage)
+                    run.lastToolBannerSnapshot = "🔎 $statusMessage"
+                    synchronized(run.streamCoalesceLock) {
+                        if (!isRunStillActive(run)) return
+                        run.pendingToolBannerText = "🔎 $statusMessage"
+                        run.pendingToolStatus = statusMessage
+                        if (run.pendingToolHistoryEntries.lastOrNull() != statusMessage) {
+                            run.pendingToolHistoryEntries.add(statusMessage)
                         }
                     }
-                    ensureCoalesceTicker(reqId)
+                    ensureCoalesceTicker(run)
                 }
 
                 override fun onStreamTextDelta(delta: String, fullTextSoFar: String) {
-                    if (!isCurrentRequest(reqId)) return
-                    if (turnFirstTokenMs == 0L && (delta.isNotEmpty() || fullTextSoFar.isNotEmpty())) {
-                        turnFirstTokenMs = System.currentTimeMillis()
+                    if (!isRunStillActive(run)) return
+                    if (run.turnFirstTokenMs == 0L && (delta.isNotEmpty() || fullTextSoFar.isNotEmpty())) {
+                        run.turnFirstTokenMs = System.currentTimeMillis()
                     }
-                    streamedOutputChars = maxOf(streamedOutputChars + delta.length, fullTextSoFar.length)
-                    synchronized(streamCoalesceLock) {
-                        if (!isCurrentRequest(reqId)) return
-                        pendingStreamReqId = reqId
-                        pendingStreamText = fullTextSoFar
+                    run.streamedOutputChars = maxOf(run.streamedOutputChars + delta.length, fullTextSoFar.length)
+                    synchronized(run.streamCoalesceLock) {
+                        if (!isRunStillActive(run)) return
+                        run.pendingStreamText = fullTextSoFar
                     }
-                    ensureCoalesceTicker(reqId)
+                    ensureCoalesceTicker(run)
                 }
 
                 override fun onCitationsUpdated(citations: List<CitationItem>) {
-                    if (!isCurrentRequest(reqId)) return
-                    synchronized(streamCoalesceLock) {
-                        if (!isCurrentRequest(reqId)) return
-                        pendingCitations = citations
+                    if (!isRunStillActive(run)) return
+                    synchronized(run.streamCoalesceLock) {
+                        if (!isRunStillActive(run)) return
+                        run.pendingCitations = citations
                     }
-                    ensureCoalesceTicker(reqId)
+                    ensureCoalesceTicker(run)
                 }
 
                 override fun onActivityEvent(event: AgentActivityEvent) {
-                    if (!isCurrentRequest(reqId)) return
+                    if (!isRunStillActive(run)) return
                     if (event.eventType == ActivityEventType.THINKING && !event.content.isNullOrBlank()) {
-                        if (turnFirstTokenMs == 0L) {
-                            turnFirstTokenMs = System.currentTimeMillis()
+                        if (run.turnFirstTokenMs == 0L) {
+                            run.turnFirstTokenMs = System.currentTimeMillis()
                         }
-                        val prevLen = reasoningCharsByEventId.put(event.id, event.content.length) ?: 0
+                        val prevLen = run.reasoningCharsByEventId.put(event.id, event.content.length) ?: 0
                         if (event.content.length > prevLen) {
-                            streamedReasoningChars += (event.content.length - prevLen)
+                            run.streamedReasoningChars += (event.content.length - prevLen)
                         }
                     }
                     if (event.status == ActivityEventStatus.FAILED &&
                         event.eventType != ActivityEventType.THINKING &&
-                        failedEventIdsInTurn.add(event.id)
+                        run.failedEventIdsInTurn.add(event.id)
                     ) {
                         try {
                             com.tom.rv2ide.artificial.stats.TokenTelemetryTracker.getInstance(appContext)
                                 .recordToolFailure()
                         } catch (_: Throwable) {}
                     }
-                    synchronized(streamCoalesceLock) {
-                        if (!isCurrentRequest(reqId)) return
-                        pendingActivityEvents[event.id] = event
+                    synchronized(run.streamCoalesceLock) {
+                        if (!isRunStillActive(run)) return
+                        run.pendingActivityEvents[event.id] = event
                     }
-                    ensureCoalesceTicker(reqId)
+                    ensureCoalesceTicker(run)
                 }
 
                 override fun onSteeringApplied(instructions: List<String>) {
-                    if (!isCurrentRequest(reqId)) return
+                    if (!isRunStillActive(run)) return
                     for (inst in instructions) {
-                        pendingSteerTexts.remove(inst)
+                        run.pendingSteerTexts.remove(inst)
                     }
-                    val remaining = pendingSteerTexts.toList()
-                    runOnMain {
-                        onSteeringQueueChanged?.invoke(remaining)
-                        onSteeringConsumed?.invoke(instructions)
+                    val remaining = run.pendingSteerTexts.toList()
+                    if (isDisplayed(run.sessionId)) {
+                        runOnMain {
+                            if (isDisplayed(run.sessionId)) {
+                                onSteeringQueueChanged?.invoke(remaining)
+                                onSteeringConsumed?.invoke(instructions)
+                            }
+                        }
                     }
                 }
 
@@ -782,37 +912,42 @@ class AIRequestHandler(
                     afterTokens: Int,
                     notice: String
                 ) {
-                    if (!isCurrentRequest(reqId)) return
+                    if (!isRunStillActive(run)) return
                     runOnMain {
-                        if (!isCurrentRequest(reqId)) return@runOnMain
+                        if (!isRunStillActive(run)) return@runOnMain
                         sessionManager?.recordAutoCompaction(
                             notice = notice,
-                            afterTokens = afterTokens
+                            afterTokens = afterTokens,
+                            conversationId = run.sessionId
                         )
-                        onContextCompacted?.invoke(beforePct, afterPct, beforeTokens, afterTokens, notice)
+                        if (isDisplayed(run.sessionId)) {
+                            onContextCompacted?.invoke(beforePct, afterPct, beforeTokens, afterTokens, notice)
+                        }
                     }
                 }
 
                 override fun onFileModifying(filePath: String, fileName: String) {
                     AIAgentForegroundService.updateProgress(appContext, "Writing $fileName...")
                     lifecycleScope.launch(Dispatchers.Main) {
-                        if (!isCurrentRequest(reqId)) return@launch
-                        if (fileModificationList?.visibility == View.GONE) {
-                            fileModificationList.visibility = View.VISIBLE
+                        if (!isRunStillActive(run)) return@launch
+                        if (isDisplayed(run.sessionId)) {
+                            if (fileModificationList?.visibility == View.GONE) {
+                                fileModificationList.visibility = View.VISIBLE
+                            }
+                            fileModificationAdapter?.addItem(fileName)
                         }
-                        fileModificationAdapter?.addItem(fileName)
-                        inFlightFileMods[filePath] = ChatFileModification(
+                        run.inFlightFileMods[filePath] = ChatFileModification(
                             filePath = filePath,
                             fileName = fileName,
                             isNewFile = false,
                             success = true,
                             statusMessage = "Writing…"
                         )
-                        activeAssistantMessageId?.let { msgId ->
+                        run.assistantMessageId?.let { msgId ->
                             sessionManager?.updateAssistantStreamingState(
                                 messageId = msgId,
                                 activeToolStatus = "Writing $fileName…",
-                                fileModifications = inFlightFileMods.values.toList()
+                                fileModifications = run.inFlightFileMods.values.toList()
                             )
                             val event = AgentActivityEvent(
                                 id = "file_write_${File(filePath).name}",
@@ -830,19 +965,21 @@ class AIRequestHandler(
 
                 override fun onFileModified(filePath: String, fileName: String, success: Boolean) {
                     lifecycleScope.launch(Dispatchers.Main) {
-                        if (!isCurrentRequest(reqId)) return@launch
-                        fileModificationAdapter?.updateItemStatus(fileName, success)
-                        inFlightFileMods[filePath] = ChatFileModification(
+                        if (!isRunStillActive(run)) return@launch
+                        if (isDisplayed(run.sessionId)) {
+                            fileModificationAdapter?.updateItemStatus(fileName, success)
+                        }
+                        run.inFlightFileMods[filePath] = ChatFileModification(
                             filePath = filePath,
                             fileName = fileName,
                             isNewFile = false,
                             success = success,
                             statusMessage = if (success) "Modified" else "Failed"
                         )
-                        activeAssistantMessageId?.let { msgId ->
+                        run.assistantMessageId?.let { msgId ->
                             sessionManager?.updateAssistantStreamingState(
                                 messageId = msgId,
-                                fileModifications = inFlightFileMods.values.toList()
+                                fileModifications = run.inFlightFileMods.values.toList()
                             )
                             val event = AgentActivityEvent(
                                 id = "file_write_${File(filePath).name}",
@@ -867,12 +1004,13 @@ class AIRequestHandler(
                     modifications: List<AIAgentManager.ModificationResult>,
                     summary: AIAgentManager.ModificationSummary
                 ) {
-                    if (!isCurrentRequest(reqId)) return
+                    if (!isRunStillActive(run)) return
                     terminalCallbackDispatched.set(true)
-                    AIAgentForegroundService.stop(appContext)
                     lifecycleScope.launch(Dispatchers.Main) {
-                        if (!activeRequestId.compareAndSet(reqId, 0L)) return@launch
-                        handleSuccess(response, modifications, summary)
+                        if (activeRunsBySession.remove(run.sessionId, run)) {
+                            sessionManager?.markSessionRunning(run.sessionId, false)
+                            handleSuccess(run, response, modifications, summary)
+                        }
                     }
                 }
 
@@ -880,84 +1018,88 @@ class AIRequestHandler(
                     response: String,
                     summary: AIAgentManager.ModificationSummary
                 ) {
-                    if (!isCurrentRequest(reqId)) return
+                    if (!isRunStillActive(run)) return
                     terminalCallbackDispatched.set(true)
-                    AIAgentForegroundService.stop(appContext)
                     lifecycleScope.launch(Dispatchers.Main) {
-                        if (!activeRequestId.compareAndSet(reqId, 0L)) return@launch
-                        handleTextResponse(response)
+                        if (activeRunsBySession.remove(run.sessionId, run)) {
+                            sessionManager?.markSessionRunning(run.sessionId, false)
+                            handleTextResponse(run, response)
+                        }
                     }
                 }
 
                 override fun onError(message: String) {
-                    if (!isCurrentRequest(reqId)) return
+                    if (!isRunStillActive(run)) return
                     terminalCallbackDispatched.set(true)
-                    AIAgentForegroundService.stop(appContext)
                     lifecycleScope.launch(Dispatchers.Main) {
-                        if (!activeRequestId.compareAndSet(reqId, 0L)) return@launch
-                        handleError(message)
+                        if (activeRunsBySession.remove(run.sessionId, run)) {
+                            sessionManager?.markSessionRunning(run.sessionId, false)
+                            handleError(run, message)
+                        }
                     }
                 }
 
                 override fun onRetry(attemptNumber: Int, message: String) {
+                    if (!isRunStillActive(run)) return
                     AIAgentForegroundService.updateProgress(appContext, "Retry #$attemptNumber: $message")
-                    if (!isCurrentRequest(reqId)) return
                     val retryStatus = "Retry #$attemptNumber: $message"
-                    synchronized(streamCoalesceLock) {
-                        if (!isCurrentRequest(reqId)) return
-                        pendingToolBannerText = "🔄 $retryStatus"
-                        pendingToolStatus = retryStatus
-                        if (pendingToolHistoryEntries.lastOrNull() != retryStatus) {
-                            pendingToolHistoryEntries.add(retryStatus)
+                    run.lastToolBannerSnapshot = "🔄 $retryStatus"
+                    synchronized(run.streamCoalesceLock) {
+                        if (!isRunStillActive(run)) return
+                        run.pendingToolBannerText = "🔄 $retryStatus"
+                        run.pendingToolStatus = retryStatus
+                        if (run.pendingToolHistoryEntries.lastOrNull() != retryStatus) {
+                            run.pendingToolHistoryEntries.add(retryStatus)
                         }
                     }
-                    ensureCoalesceTicker(reqId)
+                    ensureCoalesceTicker(run)
                 }
             }
         )
     }
 
     private fun handleSuccess(
+        run: ActiveSessionRun,
         response: String,
         modifications: List<AIAgentManager.ModificationResult>,
         summary: AIAgentManager.ModificationSummary
     ) {
-        statusText?.text = "Operation completed"
-        summaryText?.text = buildSummaryText(summary)
-        summaryCard?.visibility = View.VISIBLE
+        val showOnScreen = isDisplayed(run.sessionId)
+        if (showOnScreen) {
+            statusText?.text = "Operation completed"
+            summaryText?.text = buildSummaryText(summary)
+            summaryCard?.visibility = View.VISIBLE
+        }
 
-        val report = aiAgent.getLastCompletionReport()
+        val report = getRunCompletionReport(run)
         val chatMods = enrichFileModificationsWithDiffs(
             modifications = modifications,
             rollbackSessionId = report?.rollbackSessionId
         )
 
-        val activeMsgId = activeAssistantMessageId
-        flushPendingActivityEventsOnTerminal(activeMsgId)
-        resetStreamBuffers()
-        val (compMs, finalOut, tokPerSec) = computeFinalTurnMetrics()
-        restorePrimaryModelIfBackupOverride()
+        flushPendingActivityEventsOnTerminal(run)
+        resetStreamBuffers(run)
+        val (compMs, finalOut, tokPerSec) = computeFinalTurnMetrics(run)
+        restorePrimaryModelIfBackupOverride(run)
 
-        activeAssistantMessageId?.let { msgId ->
+        run.assistantMessageId?.let { msgId ->
             sessionManager?.completeAssistantMessage(
                 messageId = msgId,
                 finalModelText = response,
-                citations = aiAgent.getLastCitations(),
+                citations = getRunCitations(run),
                 fileModifications = chatMods,
                 completionReport = report,
-                requestStartMs = turnRequestStartMs,
-                firstTokenMs = turnFirstTokenMs,
+                requestStartMs = run.turnRequestStartMs,
+                firstTokenMs = run.turnFirstTokenMs,
                 completionMs = compMs,
                 outputTokens = finalOut,
                 tokensPerSecond = tokPerSec
             )
-            bindTurnCheckpointIfAny(report, chatMods)
-            triggerAiAutoRenamingIfEligible()
+            bindTurnCheckpointIfAny(run, report, chatMods)
+            triggerAiAutoRenamingIfEligible(run)
         }
-        activeAssistantMessageId = null
-        activeUserMessageId = null
 
-        if (modifications.isNotEmpty()) {
+        if (showOnScreen && modifications.isNotEmpty()) {
             val firstMod = modifications.first()
             val file = File(firstMod.filePath)
             if (file.exists()) {
@@ -965,9 +1107,11 @@ class AIRequestHandler(
             }
         }
 
-        setIdleUiState()
-        AIAgentForegroundService.stop(appContext)
-        dispatchNextQueuedSteeringIfAny()
+        if (showOnScreen) {
+            setIdleUiState()
+        }
+        stopForegroundServiceIfIdle()
+        dispatchNextQueuedSteeringIfAny(run)
     }
 
     private fun enrichFileModificationsWithDiffs(
@@ -1021,60 +1165,65 @@ class AIRequestHandler(
         }
     }
 
-    private fun dispatchNextQueuedSteeringIfAny() {
-        if (pendingSteerTexts.isEmpty()) return
-        val queued = pendingSteerTexts.toList()
-        pendingSteerTexts.clear()
-        aiAgent.clearSteeringQueue()
-        onSteeringQueueChanged?.invoke(emptyList())
+    private fun dispatchNextQueuedSteeringIfAny(run: ActiveSessionRun) {
+        if (run.pendingSteerTexts.isEmpty()) return
+        val queued = run.pendingSteerTexts.toList()
+        run.pendingSteerTexts.clear()
+        (run.isolatedAgent as? StreamingToolCapableAgent)?.clearSteeringQueue()
+        if (isDisplayed(run.sessionId)) {
+            onSteeringQueueChanged?.invoke(emptyList())
+        }
         val combined = queued.joinToString("\n\n").trim()
         if (combined.isNotEmpty()) {
             execute(
                 userRequest = combined,
-                explicitWebSearch = lastExplicitWebSearch,
-                appendUserTurn = true
+                explicitWebSearch = run.explicitWebSearch,
+                appendUserTurn = true,
+                targetSessionId = run.sessionId
             )
         }
     }
 
-    private fun handleTextResponse(response: String) {
-        statusText?.text = response
-        summaryCard?.visibility = View.GONE
-        fileModificationList?.visibility = View.GONE
+    private fun handleTextResponse(run: ActiveSessionRun, response: String) {
+        val showOnScreen = isDisplayed(run.sessionId)
+        if (showOnScreen) {
+            statusText?.text = response
+            summaryCard?.visibility = View.GONE
+            fileModificationList?.visibility = View.GONE
+        }
 
-        val activeMsgId = activeAssistantMessageId
-        flushPendingActivityEventsOnTerminal(activeMsgId)
-        resetStreamBuffers()
-        val (compMs, finalOut, tokPerSec) = computeFinalTurnMetrics()
-        restorePrimaryModelIfBackupOverride()
+        flushPendingActivityEventsOnTerminal(run)
+        resetStreamBuffers(run)
+        val (compMs, finalOut, tokPerSec) = computeFinalTurnMetrics(run)
+        restorePrimaryModelIfBackupOverride(run)
 
-        val report = aiAgent.getLastCompletionReport()
-        activeAssistantMessageId?.let { msgId ->
+        val report = getRunCompletionReport(run)
+        run.assistantMessageId?.let { msgId ->
             sessionManager?.completeAssistantMessage(
                 messageId = msgId,
                 finalModelText = response,
-                citations = aiAgent.getLastCitations(),
+                citations = getRunCitations(run),
                 fileModifications = emptyList(),
                 completionReport = report,
-                requestStartMs = turnRequestStartMs,
-                firstTokenMs = turnFirstTokenMs,
+                requestStartMs = run.turnRequestStartMs,
+                firstTokenMs = run.turnFirstTokenMs,
                 completionMs = compMs,
                 outputTokens = finalOut,
                 tokensPerSecond = tokPerSec
             )
-            bindTurnCheckpointIfAny(report, emptyList())
-            triggerAiAutoRenamingIfEligible()
+            bindTurnCheckpointIfAny(run, report, emptyList())
+            triggerAiAutoRenamingIfEligible(run)
         }
-        activeAssistantMessageId = null
-        activeUserMessageId = null
-        setIdleUiState()
-        AIAgentForegroundService.stop(appContext)
-        dispatchNextQueuedSteeringIfAny()
+        if (showOnScreen) {
+            setIdleUiState()
+        }
+        stopForegroundServiceIfIdle()
+        dispatchNextQueuedSteeringIfAny(run)
     }
 
-    private fun triggerAiAutoRenamingIfEligible() {
+    private fun triggerAiAutoRenamingIfEligible(run: ActiveSessionRun) {
         val sm = sessionManager ?: return
-        val conv = sm.getActiveConversation()
+        val conv = sm.getConversation(run.sessionId) ?: return
         if (conv.isTitleUserEdited || conv.isCustomTitle) return
 
         val substantiveMsgs = conv.messages.filter {
@@ -1100,46 +1249,50 @@ class AIRequestHandler(
         }
     }
 
-    private fun handleError(message: String) {
-        flushPendingActivityEventsOnTerminal(activeAssistantMessageId)
-        resetStreamBuffers()
-        val (compMs, finalOut, tokPerSec) = computeFinalTurnMetrics()
-        val wasBackup = activeTurnIsBackupOverride
-        restorePrimaryModelIfBackupOverride()
+    private fun handleError(run: ActiveSessionRun, message: String) {
+        val showOnScreen = isDisplayed(run.sessionId)
+        flushPendingActivityEventsOnTerminal(run)
+        resetStreamBuffers(run)
+        val (compMs, finalOut, tokPerSec) = computeFinalTurnMetrics(run)
+        val wasBackup = run.isBackupOverride
+        restorePrimaryModelIfBackupOverride(run)
 
         val displayMsg = message.removePrefix("PROVIDER_SWITCH_REQUIRED::").trim()
-        statusText?.text = displayMsg
+        if (showOnScreen) {
+            statusText?.text = displayMsg
+        }
 
-        val report = aiAgent.getLastCompletionReport()
-        val mods = inFlightFileMods.values.toList()
-        activeAssistantMessageId?.let { msgId ->
+        val report = getRunCompletionReport(run)
+        val mods = run.inFlightFileMods.values.toList()
+        run.assistantMessageId?.let { msgId ->
             sessionManager?.failAssistantMessage(
                 messageId = msgId,
                 errorMessage = displayMsg,
                 fileModifications = mods,
                 completionReport = report,
-                requestStartMs = turnRequestStartMs,
-                firstTokenMs = turnFirstTokenMs,
+                requestStartMs = run.turnRequestStartMs,
+                firstTokenMs = run.turnFirstTokenMs,
                 completionMs = compMs,
                 outputTokens = finalOut,
                 tokensPerSecond = tokPerSec
             )
-            bindTurnCheckpointIfAny(report, mods)
+            bindTurnCheckpointIfAny(run, report, mods)
         }
-        activeAssistantMessageId = null
-        activeUserMessageId = null
-        setIdleUiState()
-        AIAgentForegroundService.stop(appContext)
-        if (!wasBackup) {
-            maybeNotifyBackupFailover(displayMsg)
+        if (showOnScreen) {
+            setIdleUiState()
+            if (!wasBackup) {
+                maybeNotifyBackupFailover(run, displayMsg)
+            }
         }
+        stopForegroundServiceIfIdle()
     }
 
     private fun bindTurnCheckpointIfAny(
-        report: com.tom.rv2ide.artificial.chat.AgentCompletionReport?,
+        run: ActiveSessionRun,
+        report: AgentCompletionReport?,
         mods: List<ChatFileModification>
     ) {
-        val uId = activeUserMessageId ?: return
+        val uId = run.userMessageId ?: return
         val sid = report?.rollbackSessionId?.takeIf { it.isNotBlank() } ?: return
         val files = (report.filesModified.takeIf { it.isNotEmpty() } ?: mods.map { it.filePath }).distinct()
         if (files.isNotEmpty()) {
@@ -1167,26 +1320,186 @@ class AIRequestHandler(
         return builder.toString()
     }
 
-    fun cancel() {
-        val cancelledId = activeRequestId.getAndSet(0L)
-        val prevJob = executionJob
-        executionJob = null
-        clearSteeringQueue()
-        aiAgent.cancelActiveRequest()
-        prevJob?.cancel()
-        resetStreamBuffers()
-        restorePrimaryModelIfBackupOverride()
-        AIAgentForegroundService.stop(appContext)
-        val msgId = activeAssistantMessageId
-        val reportOnCancel = aiAgent.getLastCompletionReport()
-        val modsOnCancel = inFlightFileMods.values.toList()
-        bindTurnCheckpointIfAny(reportOnCancel, modsOnCancel)
-        activeAssistantMessageId = null
-        activeUserMessageId = null
-        if (cancelledId != 0L || prevJob?.isActive == true || msgId != null) {
-            runOnMain {
-                msgId?.let { sessionManager?.cancelAssistantMessage(it) }
+    fun cancel(sessionId: String? = currentDisplayedSessionId) {
+        val targetId = sessionId
+        if (targetId.isNullOrBlank()) {
+            val allRuns = activeRunsBySession.values.toList()
+            activeRunsBySession.clear()
+            for (r in allRuns) {
+                cancelSingleRun(r, updateUi = true)
+            }
+            if (allRuns.isEmpty()) {
+                aiAgent.cancelActiveRequest()
+                runOnMain { setIdleUiState() }
+            }
+            stopForegroundServiceIfIdle()
+            return
+        }
+        val run = activeRunsBySession.remove(targetId)
+        if (run != null) {
+            cancelSingleRun(run, updateUi = isDisplayed(targetId))
+        } else if (isDisplayed(targetId)) {
+            runOnMain { setIdleUiState() }
+        }
+        stopForegroundServiceIfIdle()
+    }
+
+    private suspend fun executeHermesRequest(
+        run: ActiveSessionRun,
+        terminalCallbackDispatched: AtomicBoolean
+    ) {
+        val projectRoot = try {
+            com.tom.rv2ide.builder.SharedBuildOrchestrator.getActiveProjectDir()
+        } catch (_: Throwable) {
+            null
+        }
+        val client = com.tom.rv2ide.artificial.hermes.AcpAgentClient(appContext)
+        run.acpClient = client
+        val callback = object : AIAgentManager.AIAgentCallback {
+            override fun onProcessing(message: String) {
+                if (!isRunStillActive(run)) return
+                AIAgentForegroundService.updateProgress(appContext, message)
+                run.lastToolBannerSnapshot = message
+                synchronized(run.streamCoalesceLock) {
+                    if (!isRunStillActive(run)) return
+                    run.pendingToolBannerText = message
+                    run.pendingToolStatus = message
+                }
+                ensureCoalesceTicker(run)
+            }
+
+            override fun onToolStatus(statusMessage: String) {
+                if (!isRunStillActive(run)) return
+                AIAgentForegroundService.updateProgress(appContext, statusMessage)
+                run.lastToolBannerSnapshot = "🔎 $statusMessage"
+                synchronized(run.streamCoalesceLock) {
+                    if (!isRunStillActive(run)) return
+                    run.pendingToolBannerText = "🔎 $statusMessage"
+                    run.pendingToolStatus = statusMessage
+                    if (run.pendingToolHistoryEntries.lastOrNull() != statusMessage) {
+                        run.pendingToolHistoryEntries.add(statusMessage)
+                    }
+                }
+                ensureCoalesceTicker(run)
+            }
+
+            override fun onStreamTextDelta(delta: String, fullTextSoFar: String) {
+                if (!isRunStillActive(run)) return
+                if (run.turnFirstTokenMs == 0L && (delta.isNotEmpty() || fullTextSoFar.isNotEmpty())) {
+                    run.turnFirstTokenMs = System.currentTimeMillis()
+                }
+                run.streamedOutputChars = maxOf(run.streamedOutputChars + delta.length, fullTextSoFar.length)
+                synchronized(run.streamCoalesceLock) {
+                    if (!isRunStillActive(run)) return
+                    run.pendingStreamText = fullTextSoFar
+                }
+                ensureCoalesceTicker(run)
+            }
+
+            override fun onCitationsUpdated(citations: List<CitationItem>) {}
+
+            override fun onActivityEvent(event: AgentActivityEvent) {
+                if (!isRunStillActive(run)) return
+                if (event.eventType == ActivityEventType.THINKING && !event.content.isNullOrBlank()) {
+                    if (run.turnFirstTokenMs == 0L) run.turnFirstTokenMs = System.currentTimeMillis()
+                    val prevLen = run.reasoningCharsByEventId.put(event.id, event.content.length) ?: 0
+                    if (event.content.length > prevLen) {
+                        run.streamedReasoningChars += (event.content.length - prevLen)
+                    }
+                }
+                synchronized(run.streamCoalesceLock) {
+                    if (!isRunStillActive(run)) return
+                    run.pendingActivityEvents[event.id] = event
+                }
+                ensureCoalesceTicker(run)
+            }
+
+            override fun onSteeringApplied(instructions: List<String>) {}
+            override fun onContextCompacted(beforePct: Int, afterPct: Int, beforeTokens: Int, afterTokens: Int, notice: String) {}
+            override fun onFileModifying(filePath: String, fileName: String) {}
+            override fun onFileModified(filePath: String, fileName: String, success: Boolean) {}
+            override fun onSuccess(response: String, modifications: List<AIAgentManager.ModificationResult>, summary: AIAgentManager.ModificationSummary) {}
+            override fun onTextResponse(response: String, summary: AIAgentManager.ModificationSummary) {}
+            override fun onError(message: String) {}
+            override fun onRetry(attemptNumber: Int, message: String) {}
+        }
+
+        val llmProxy = com.tom.rv2ide.artificial.hermes.LocalAgentLlmProxy.getInstance(appContext)
+        llmProxy.setActiveTurnRoute(run.providerId, run.modelId, run.sessionId)
+        val result = try {
+            client.executePrompt(
+                userPrompt = run.submittedUserRequest,
+                attachmentContext = run.submittedAttachmentContext,
+                projectRoot = projectRoot,
+                chatSessionId = run.sessionId,
+                callback = callback
+            )
+        } finally {
+            llmProxy.clearActiveTurnRouteIfSession(run.sessionId)
+        }
+
+        if (!result.rollbackSessionId.isNullOrBlank() && result.modifiedFiles.isNotEmpty()) {
+            run.hermesCompletionReport = AgentCompletionReport(
+                goalOrRootCause = run.submittedUserRequest.take(200),
+                filesModified = result.modifiedFiles.map { it.filePath },
+                mainChangesSummary = "Completed by Hermes ACP (${result.modifiedFiles.size} file(s) changed).",
+                validationChecksRun = listOf("Hermes ACP Execution"),
+                validationPassed = true,
+                verificationLevel = com.tom.rv2ide.artificial.chat.VerificationLevel.EDITED_UNVERIFIED,
+                rollbackSessionId = result.rollbackSessionId
+            )
+        }
+
+        if (!isRunStillActive(run)) return
+        terminalCallbackDispatched.set(true)
+        withContext(Dispatchers.Main) {
+            if (activeRunsBySession.remove(run.sessionId, run)) {
+                sessionManager?.markSessionRunning(run.sessionId, false)
+                if (result.modifiedFiles.isNotEmpty()) {
+                    val created = result.modifiedFiles.count { it.isNewFile }
+                    val modified = result.modifiedFiles.size - created
+                    val details = result.modifiedFiles.map {
+                        AIAgentManager.FileDetail(
+                            fileName = File(it.filePath).name,
+                            filePath = it.filePath,
+                            status = if (it.success) AIAgentManager.FileStatus.SUCCESS else AIAgentManager.FileStatus.FAILED,
+                            changeType = if (it.isNewFile) AIAgentManager.ChangeType.CREATED else AIAgentManager.ChangeType.MODIFIED
+                        )
+                    }
+                    val summary = AIAgentManager.ModificationSummary(
+                        totalFiles = result.modifiedFiles.size,
+                        successfulFiles = result.modifiedFiles.count { it.success },
+                        failedFiles = result.modifiedFiles.count { !it.success },
+                        newFiles = created,
+                        modifiedFiles = modified,
+                        fileDetails = details
+                    )
+                    handleSuccess(run, result.responseText, result.modifiedFiles, summary)
+                } else {
+                    handleTextResponse(run, result.responseText)
+                }
+            }
+        }
+    }
+
+    private fun cancelSingleRun(run: ActiveSessionRun, updateUi: Boolean) {
+        sessionManager?.markSessionRunning(run.sessionId, false)
+        run.pendingSteerTexts.clear()
+        run.acpClient?.cancel()
+        (run.isolatedAgent as? StreamingToolCapableAgent)?.clearSteeringQueue()
+        (run.isolatedAgent as? StreamingToolCapableAgent)?.cancelActiveRequest()
+        run.job?.cancel()
+        resetStreamBuffers(run)
+        restorePrimaryModelIfBackupOverride(run)
+        val msgId = run.assistantMessageId
+        val reportOnCancel = getRunCompletionReport(run)
+        val modsOnCancel = run.inFlightFileMods.values.toList()
+        bindTurnCheckpointIfAny(run, reportOnCancel, modsOnCancel)
+        runOnMain {
+            msgId?.let { sessionManager?.cancelAssistantMessage(it) }
+            if (updateUi) {
                 setIdleUiState()
+                onSteeringQueueChanged?.invoke(emptyList())
             }
         }
     }

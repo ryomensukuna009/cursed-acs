@@ -151,7 +151,14 @@ class EditorCompletionWindow(val editor: IDEEditor) : EditorAutoCompletion(edito
               }
 
               editor.getComponent(EditorAutoCompletion::class.java).updateCompletionWindowPosition()
-              setSize(width, min(newHeight, maxHeight.toFloat()).toInt())
+              val visibleFrame = android.graphics.Rect()
+              editor.getWindowVisibleDisplayFrame(visibleFrame)
+              val keyboardSafeMax = if (visibleFrame.height() > 0) {
+                min(maxHeight, (visibleFrame.height() * 0.34f).toInt().coerceAtLeast(180))
+              } else {
+                maxHeight
+              }
+              setSize(width, min(newHeight, keyboardSafeMax.toFloat()).toInt())
               if (!isShowing) {
                 show()
               }

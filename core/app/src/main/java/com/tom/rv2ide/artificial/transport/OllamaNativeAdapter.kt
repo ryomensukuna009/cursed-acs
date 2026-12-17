@@ -30,8 +30,7 @@ class OllamaNativeAdapter : ProtocolAdapter {
         )
 
         val messagesArray = JSONArray()
-        val hasSystemMessage = request.messages.any { it.role == ChatRole.SYSTEM }
-        if (!hasSystemMessage && !request.systemPrompt.isNullOrBlank()) {
+        if (!request.systemPrompt.isNullOrBlank()) {
             messagesArray.put(
                 JSONObject().apply {
                     put("role", "system")

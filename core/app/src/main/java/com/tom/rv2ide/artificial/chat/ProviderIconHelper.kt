@@ -63,6 +63,8 @@ object ProviderIconHelper {
                 return R.drawable.ic_logo_minimax
             model.contains("huggingface") || model.contains("smollm") || model.contains("starcoder") ->
                 return R.drawable.ic_logo_huggingface
+            model.contains("kilo") ->
+                return R.drawable.ic_logo_kilo
         }
 
         // 2. Provider fallback
@@ -74,6 +76,8 @@ object ProviderIconHelper {
             prov.contains("openrouter") -> R.drawable.ic_logo_openrouter
             prov.contains("deepseek") -> R.drawable.ic_logo_deepseek
             prov.contains("qwen") || prov.contains("alibaba") || prov.contains("dashscope") -> R.drawable.ic_logo_qwen
+            prov.contains("opencode") -> R.drawable.ic_logo_opencode
+            prov.contains("cerebras") -> R.drawable.ic_logo_cerebras
             prov.contains("grok") || prov.contains("xai") -> R.drawable.ic_logo_grok
             prov.contains("ollama") || prov.contains("local") || prov.contains("lmstudio") -> R.drawable.ic_logo_ollama
             prov.contains("llama") || prov.contains("meta") -> R.drawable.ic_logo_meta
@@ -82,8 +86,9 @@ object ProviderIconHelper {
             prov.contains("perplexity") -> R.drawable.ic_logo_perplexity
             prov.contains("cohere") -> R.drawable.ic_logo_cohere
             prov.contains("nvidia") -> R.drawable.ic_logo_nvidia
-            prov.contains("github") || prov.contains("copilot") -> R.drawable.ic_logo_github
+            prov.contains("sambanova") -> R.drawable.ic_logo_ai_default
             prov.contains("huggingface") || prov == "hf" -> R.drawable.ic_logo_huggingface
+            prov.contains("kilo") -> R.drawable.ic_logo_kilo
             prov.contains("kimi") || prov.contains("moonshot") -> R.drawable.ic_logo_kimi
             prov.contains("zhipu") || prov.contains("glm") || prov.contains("bigmodel") -> R.drawable.ic_logo_zhipu
             prov.contains("minimax") -> R.drawable.ic_logo_minimax
@@ -92,6 +97,9 @@ object ProviderIconHelper {
     }
 
     fun resolveBrandAccentColor(providerId: String?, modelId: String?): Int {
+        if (providerId?.contains("sambanova", ignoreCase = true) == true) {
+            return Color.parseColor("#FF6B00")
+        }
         return when (resolveLogoRes(providerId, modelId)) {
             R.drawable.ic_logo_openai -> Color.parseColor("#10A37F")
             R.drawable.ic_logo_anthropic -> Color.parseColor("#D97757")
@@ -100,6 +108,8 @@ object ProviderIconHelper {
             R.drawable.ic_logo_openrouter -> Color.parseColor("#6366F1")
             R.drawable.ic_logo_deepseek -> Color.parseColor("#4D6BFE")
             R.drawable.ic_logo_qwen -> Color.parseColor("#615CED")
+            R.drawable.ic_logo_opencode -> Color.parseColor("#38BDF8")
+            R.drawable.ic_logo_cerebras -> Color.parseColor("#F97316")
             R.drawable.ic_logo_grok -> Color.parseColor("#F1F3F5")
             R.drawable.ic_logo_ollama -> Color.parseColor("#F1F3F5")
             R.drawable.ic_logo_meta -> Color.parseColor("#0082FB")
@@ -108,8 +118,8 @@ object ProviderIconHelper {
             R.drawable.ic_logo_perplexity -> Color.parseColor("#20B8CD")
             R.drawable.ic_logo_cohere -> Color.parseColor("#D18EE2")
             R.drawable.ic_logo_nvidia -> Color.parseColor("#76B900")
-            R.drawable.ic_logo_github -> Color.parseColor("#F1F3F5")
             R.drawable.ic_logo_huggingface -> Color.parseColor("#FFD21E")
+            R.drawable.ic_logo_kilo -> Color.parseColor("#F59E0B")
             R.drawable.ic_logo_kimi -> Color.parseColor("#38BDF8")
             R.drawable.ic_logo_zhipu -> Color.parseColor("#3B82F6")
             R.drawable.ic_logo_minimax -> Color.parseColor("#F43F5E")

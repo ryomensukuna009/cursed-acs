@@ -205,6 +205,42 @@ class ChatFragment : Fragment() {
         }
     }
 
+    private var pendingRuleImportCallback: ((String, String) -> Unit)? = null
+
+    private val openRuleDocumentLauncher = registerForActivityResult(
+        androidx.activity.result.contract.ActivityResultContracts.OpenDocument()
+    ) { uri: android.net.Uri? ->
+        val cb = pendingRuleImportCallback
+        pendingRuleImportCallback = null
+        if (uri == null || cb == null) return@registerForActivityResult
+        val ctx = context ?: return@registerForActivityResult
+        viewLifecycleOwner.lifecycleScope.launch(Dispatchers.IO) {
+            val result = try {
+                var displayName = "imported_rules.md"
+                ctx.contentResolver.query(uri, arrayOf(android.provider.OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+                    if (cursor.moveToFirst()) {
+                        val idx = cursor.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME)
+                        if (idx >= 0) {
+                            displayName = cursor.getString(idx)?.takeIf { it.isNotBlank() } ?: displayName
+                        }
+                    }
+                }
+                val text = ctx.contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
+                Pair(text, displayName)
+            } catch (_: Throwable) {
+                null
+            }
+            withContext(Dispatchers.Main) {
+                if (!isAdded) return@withContext
+                if (result == null) {
+                    showSnackbar("Failed to read selected rule file")
+                } else {
+                    cb.invoke(result.first, result.second)
+                }
+            }
+        }
+    }
+
     private val requestNotificationPermissionLauncher = registerForActivityResult(
         androidx.activity.result.contract.ActivityResultContracts.RequestPermission()
     ) { _ ->
@@ -222,6 +258,9 @@ class ChatFragment : Fragment() {
     private lateinit var activeModelChipBtn: View
     private var ivActiveModelLogo: ImageView? = null
     private lateinit var tvActiveModelName: TextView
+    private var agentSwitcherPill: LinearLayout? = null
+    private var tvAgentCursedOption: TextView? = null
+    private var tvAgentHermesOption: TextView? = null
 
     private lateinit var webSearchToggleBtn: View
     private lateinit var ivWebSearchIcon: ImageView
@@ -467,12 +506,18 @@ class ChatFragment : Fragment() {
 
 
     @Volatile
+    private var currentDisplayedSessionId: String = ""
+
+    @Volatile
     private var pendingConversationUpdate: ChatConversation? = null
 
     private val conversationUpdateRunnable = Runnable {
         if (!isAdded || view == null) return@Runnable
         val conversation = pendingConversationUpdate ?: return@Runnable
         pendingConversationUpdate = null
+        if (currentDisplayedSessionId.isNotBlank() && conversation.id != currentDisplayedSessionId) {
+            return@Runnable
+        }
         val lastMsg = conversation.messages.lastOrNull()
         conversationTitleText.text = conversation.title.ifBlank { "New Conversation" }
         if (lastMsg != null && lastMsg.isStreaming && chatMessageAdapter.itemCount == conversation.messages.size) {
@@ -485,7 +530,7 @@ class ChatFragment : Fragment() {
                 val providerId = agentsHelper.getProvider()
                 val modelId = agentsHelper.getAgent()
                 val caps = registryManager.getEffectiveModelCapabilities(providerId, modelId)
-                val estTokens = sessionManager.estimateActiveContextTokens(conversation)
+                val estTokens = sessionManager.getEffectiveContextTokens(conversation)
                 val limit = caps.contextLength ?: com.tom.rv2ide.artificial.chat.ConversationCompactor.DEFAULT_CONSERVATIVE_CONTEXT_LIMIT
                 val estStr = if (estTokens >= 1000) String.format(Locale.US, "%.1fk", estTokens / 1000.0) else "$estTokens"
                 val limitStr = if (limit >= 1000) String.format(Locale.US, "%dk", limit / 1000) else "$limit"
@@ -503,6 +548,9 @@ class ChatFragment : Fragment() {
 
         override fun onConversationUpdated(conversation: ChatConversation) {
             if (!isAdded || view == null) return
+            if (currentDisplayedSessionId.isNotBlank() && conversation.id != currentDisplayedSessionId) {
+                return
+            }
             pendingConversationUpdate = conversation
             view?.let { v ->
                 v.removeCallbacks(conversationUpdateRunnable)
@@ -706,6 +754,16 @@ class ChatFragment : Fragment() {
 
         renderConversationState(sessionManager.getActiveConversation(userRootProject))
 
+        viewLifecycleOwner.lifecycleScope.launch {
+            sessionManager.activeConversationFlow.collect { activeConv ->
+                if (!isAdded || view == null) return@collect
+                if (activeConv.id != currentDisplayedSessionId) {
+                    renderConversationState(activeConv)
+                    refreshHeaderBar()
+                }
+            }
+        }
+
 
 
         com.tom.rv2ide.artificial.policy.ActionPolicyGate.onHoldStateChanged = { isHeld, _ ->
@@ -765,6 +823,16 @@ class ChatFragment : Fragment() {
         }
 
         renderConversationState(sessionManager.getActiveConversation(userRootProject))
+
+        viewLifecycleOwner.lifecycleScope.launch {
+            sessionManager.activeConversationFlow.collect { activeConv ->
+                if (!isAdded || view == null) return@collect
+                if (activeConv.id != currentDisplayedSessionId) {
+                    renderConversationState(activeConv)
+                    refreshHeaderBar()
+                }
+            }
+        }
 
         startFileMonitoring()
 
@@ -941,6 +1009,7 @@ class ChatFragment : Fragment() {
         activeModelChipBtn = view.findViewById(R.id.activeModelChipBtn)
         ivActiveModelLogo = view.findViewById(R.id.ivActiveModelLogo)
         tvActiveModelName = view.findViewById(R.id.tvActiveModelName)
+        injectAgentSwitcherPill()
 
         webSearchToggleBtn = view.findViewById(R.id.webSearchToggleBtn)
         ivWebSearchIcon = view.findViewById(R.id.ivWebSearchIcon)
@@ -1508,9 +1577,6 @@ class ChatFragment : Fragment() {
 
     private fun resetToNewChatCleanly() {
         com.tom.rv2ide.artificial.policy.ActionPolicyGate.cancelHold()
-        aiRequestHandler.cancel()
-        aiRequestHandler.clearSteeringQueue()
-        aiAgent.clearConversation()
         clearAttachedImage()
         clearAttachedFile()
         clearAllMentions()
@@ -2032,7 +2098,16 @@ class ChatFragment : Fragment() {
             context = ctx,
             projectDir = projectDir,
             onOpenFileInIde = { file -> openFileInEditor(file.absolutePath) },
-            onRulesUpdated = { showSnackbar("Project rules updated") }
+            onRulesUpdated = { showSnackbar("Project rules updated") },
+            onRequestImportFile = { onImported ->
+                pendingRuleImportCallback = onImported
+                try {
+                    openRuleDocumentLauncher.launch(arrayOf("text/*", "text/markdown", "*/*"))
+                } catch (_: Throwable) {
+                    pendingRuleImportCallback = null
+                    showSnackbar("Unable to open system file picker")
+                }
+            }
         )
     }
 
@@ -2445,6 +2520,138 @@ class ChatFragment : Fragment() {
 
             holder.root.setOnClickListener { onClick(item) }
         }
+    }
+
+    private fun injectAgentSwitcherPill() {
+        val parentRow = activeModelChipBtn.parent as? LinearLayout ?: return
+        if (agentSwitcherPill != null) return
+        val ctx = requireContext()
+        val d = resources.displayMetrics.density
+        fun px(v: Int) = (v * d).toInt()
+
+        val pill = LinearLayout(ctx).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(px(2), px(2), px(2), px(2))
+            background = android.graphics.drawable.GradientDrawable().apply {
+                cornerRadius = 6 * d
+                setColor(Color.parseColor("#16191F"))
+                setStroke(px(1), Color.parseColor("#282E3A"))
+            }
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                px(28)
+            ).apply { marginEnd = px(6) }
+        }
+
+        val cursedTv = TextView(ctx).apply {
+            text = "CURSED"
+            textSize = 10.5f
+            typeface = Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER
+            setPadding(px(7), px(3), px(7), px(3))
+            isClickable = true
+            isFocusable = true
+            setOnClickListener {
+                val sid = currentDisplayedSessionId.ifBlank { sessionManager.getActiveConversation(userRootProject).id }
+                sessionManager.setConversationEngine(sid, com.tom.rv2ide.artificial.chat.AgentEngineType.CURSED)
+                updateAgentSwitcherPillUi(com.tom.rv2ide.artificial.chat.AgentEngineType.CURSED)
+                showSnackbar("Switched chat to CURSED Default Agent")
+            }
+        }
+        val hermesTv = TextView(ctx).apply {
+            text = "Hermes"
+            textSize = 10.5f
+            typeface = Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER
+            setPadding(px(7), px(3), px(7), px(3))
+            isClickable = true
+            isFocusable = true
+            setOnClickListener {
+                val hermesMgr = com.tom.rv2ide.artificial.hermes.HermesEngineManager.getInstance(ctx)
+                if (!hermesMgr.isReady()) {
+                    showHermesSetupPromptDialog()
+                    return@setOnClickListener
+                }
+                val sid = currentDisplayedSessionId.ifBlank { sessionManager.getActiveConversation(userRootProject).id }
+                sessionManager.setConversationEngine(sid, com.tom.rv2ide.artificial.chat.AgentEngineType.HERMES)
+                updateAgentSwitcherPillUi(com.tom.rv2ide.artificial.chat.AgentEngineType.HERMES)
+                showSnackbar("Switched chat to Hermes Agent (ACP)")
+            }
+        }
+
+        pill.addView(cursedTv)
+        pill.addView(hermesTv)
+        tvAgentCursedOption = cursedTv
+        tvAgentHermesOption = hermesTv
+        agentSwitcherPill = pill
+
+        val modelIdx = parentRow.indexOfChild(activeModelChipBtn).coerceAtLeast(0)
+        parentRow.addView(pill, modelIdx + 1)
+        val activeEngine = sessionManager.getConversationEngine(
+            currentDisplayedSessionId.ifBlank { sessionManager.getActiveConversation(userRootProject).id }
+        )
+        updateAgentSwitcherPillUi(activeEngine)
+    }
+
+    private fun updateAgentSwitcherPillUi(engineType: com.tom.rv2ide.artificial.chat.AgentEngineType) {
+        val d = resources.displayMetrics.density
+        val isHermes = engineType == com.tom.rv2ide.artificial.chat.AgentEngineType.HERMES
+        fun styleOption(tv: TextView?, active: Boolean, hermesAccent: Boolean) {
+            if (tv == null) return
+            if (active) {
+                tv.setTextColor(Color.WHITE)
+                tv.background = android.graphics.drawable.GradientDrawable().apply {
+                    cornerRadius = 5 * d
+                    setColor(Color.parseColor(if (hermesAccent) "#1E3A8A" else "#282E3A"))
+                }
+            } else {
+                tv.setTextColor(Color.parseColor("#9AA3B2"))
+                tv.background = null
+            }
+        }
+        styleOption(tvAgentCursedOption, !isHermes, false)
+        styleOption(tvAgentHermesOption, isHermes, true)
+    }
+
+    private fun showHermesSetupPromptDialog() {
+        val ctx = context ?: return
+        val helper = com.tom.rv2ide.artificial.dialogs.ObsidianDialogHelper
+        val shell = helper.createDialogShell(ctx)
+        var dRef: androidx.appcompat.app.AlertDialog? = null
+        shell.addView(
+            helper.createHeader(
+                ctx = ctx,
+                title = "Hermes Agent Not Installed",
+                subtitle = "On-Demand Download · 0 MB APK Bloat",
+                onClose = { dRef?.dismiss() }
+            )
+        )
+        shell.addView(TextView(ctx).apply {
+            text = "Hermes Agent downloads cleanly into ~/.acs/engines/hermes/ on demand and automatically connects to your active CURSED ACS provider, OAuth accounts, Rules, Skills, Plugins, and MCP tools."
+            textSize = 12.5f
+            setTextColor(helper.TEXT_SECONDARY)
+            setPadding(0, helper.dp(ctx, 10), 0, helper.dp(ctx, 14))
+        })
+        val row = LinearLayout(ctx).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.END
+        }
+        row.addView(helper.createButton(ctx, "Cancel", heightDp = 36) { dRef?.dismiss() }.apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                helper.dp(ctx, 36)
+            ).apply { marginEnd = helper.dp(ctx, 8) }
+        })
+        row.addView(helper.createButton(ctx, "Download & Setup Hermes", primary = true, heightDp = 36) {
+            dRef?.dismiss()
+            val intent = android.content.Intent(ctx, com.tom.rv2ide.activities.IDEConfigurations::class.java).apply {
+                putExtra(com.tom.rv2ide.activities.IDEConfigurations.EXTRA_TARGET_TAB, 3)
+            }
+            startActivity(intent)
+        })
+        shell.addView(row)
+        dRef = helper.showCustomDialog(ctx, shell)
     }
 
     private fun openObsidianModelPicker() {
@@ -3371,6 +3578,16 @@ class ChatFragment : Fragment() {
 
         if (result.compacted) {
             renderConversationState(sessionManager.getActiveConversation(userRootProject))
+
+        viewLifecycleOwner.lifecycleScope.launch {
+            sessionManager.activeConversationFlow.collect { activeConv ->
+                if (!isAdded || view == null) return@collect
+                if (activeConv.id != currentDisplayedSessionId) {
+                    renderConversationState(activeConv)
+                    refreshHeaderBar()
+                }
+            }
+        }
             refreshHeaderBar()
             val savedTokens = (result.estimatedTokensBefore - result.estimatedTokensAfter).coerceAtLeast(0)
             val notice = if (savedTokens > 0) {
@@ -3827,6 +4044,11 @@ $detail
 
         maybeRequestNotificationPermissionOnce()
 
+        val targetSessionId = currentDisplayedSessionId.ifBlank {
+            sessionManager.getActiveConversation(userRootProject).id
+        }
+        currentDisplayedSessionId = targetSessionId
+
         aiRequestHandler.execute(
 
             userRequest = visibleUserText,
@@ -3841,7 +4063,9 @@ $detail
 
             llmContextPrefix = llmContextPrefix,
 
-            attachedMentions = attachedMentions
+            attachedMentions = attachedMentions,
+
+            targetSessionId = targetSessionId
 
         )
 
@@ -4086,6 +4310,17 @@ $detail
 
 
     private fun renderConversationState(conversation: ChatConversation) {
+        val switchedSession = currentDisplayedSessionId != conversation.id
+        currentDisplayedSessionId = conversation.id
+        if (switchedSession) {
+            userScrolledUp = false
+            jumpToLatestBtn.visibility = View.GONE
+            pendingConversationUpdate = null
+            view?.removeCallbacks(conversationUpdateRunnable)
+        }
+        if (::aiRequestHandler.isInitialized) {
+            aiRequestHandler.setDisplayedSession(conversation.id)
+        }
         conversationTitleText.text = conversation.title.ifBlank { "New Conversation" }
 
         val hasMessages = conversation.messages.isNotEmpty()
@@ -4097,12 +4332,17 @@ $detail
             val providerId = agentsHelper.getProvider()
             val modelId = agentsHelper.getAgent()
             val caps = registryManager.getEffectiveModelCapabilities(providerId, modelId)
-            val estTokens = sessionManager.estimateActiveContextTokens(conversation)
+            val estTokens = sessionManager.getEffectiveContextTokens(conversation)
             val limit = caps.contextLength ?: com.tom.rv2ide.artificial.chat.ConversationCompactor.DEFAULT_CONSERVATIVE_CONTEXT_LIMIT
             val estStr = if (estTokens >= 1000) String.format(Locale.US, "%.1fk", estTokens / 1000.0) else "$estTokens"
             val limitStr = if (limit >= 1000) String.format(Locale.US, "%dk", limit / 1000) else "$limit"
             liveTokenBadge.text = "$estStr / $limitStr"
         }
+
+        if (::aiRequestHandler.isInitialized) {
+            applyComposerSendStopState(aiRequestHandler.isSessionGenerating(conversation.id))
+        }
+        updateAgentSwitcherPillUi(conversation.engineType)
 
         if (hasMessages && !userScrolledUp) {
             scrollToLatest(smooth = false)
@@ -4323,8 +4563,14 @@ $detail
                 })
                 return
             }
+            val runningSessionIds = if (::aiRequestHandler.isInitialized) {
+                aiRequestHandler.getActiveRunningSessionIds()
+            } else {
+                sessionManager.getRunningSessionIds()
+            }
             for (conv in filtered) {
                 val isActive = conv.id == activeId
+                val isRunning = conv.id in runningSessionIds
                 val lastModelMsg = conv.messages.findLast { !it.modelId.isNullOrBlank() }
                 val turns = conv.messages.count { it.role == com.tom.rv2ide.artificial.transport.ChatRole.USER }
                 val timeStr = dateFormat.format(Date(conv.updatedAt))
@@ -4370,9 +4616,13 @@ $detail
                     ellipsize = android.text.TextUtils.TruncateAt.END
                 })
                 col.addView(TextView(ctx).apply {
-                    text = "$turns turn${if (turns == 1) "" else "s"} • $timeStr"
+                    val runningPrefix = if (isRunning) "● Running · " else ""
+                    text = "$runningPrefix$turns turn${if (turns == 1) "" else "s"} • $timeStr"
                     textSize = 11f
-                    setTextColor(com.tom.rv2ide.artificial.dialogs.ObsidianDialogHelper.TEXT_MUTED)
+                    setTextColor(
+                        if (isRunning) Color.parseColor("#3FB950")
+                        else com.tom.rv2ide.artificial.dialogs.ObsidianDialogHelper.TEXT_MUTED
+                    )
                 })
                 row.addView(col)
 
@@ -4541,6 +4791,16 @@ $detail
                 if (newTitle.isNotEmpty()) {
                     sessionManager.renameConversation(conv.id, newTitle)
                     renderConversationState(sessionManager.getActiveConversation(userRootProject))
+
+        viewLifecycleOwner.lifecycleScope.launch {
+            sessionManager.activeConversationFlow.collect { activeConv ->
+                if (!isAdded || view == null) return@collect
+                if (activeConv.id != currentDisplayedSessionId) {
+                    renderConversationState(activeConv)
+                    refreshHeaderBar()
+                }
+            }
+        }
                 }
                 renameDlg?.dismiss()
             }
@@ -4552,6 +4812,16 @@ $detail
         addActionRow("Delete conversation", danger = true) {
             sessionManager.deleteConversation(conv.id, userRootProject)
             renderConversationState(sessionManager.getActiveConversation(userRootProject))
+
+        viewLifecycleOwner.lifecycleScope.launch {
+            sessionManager.activeConversationFlow.collect { activeConv ->
+                if (!isAdded || view == null) return@collect
+                if (activeConv.id != currentDisplayedSessionId) {
+                    renderConversationState(activeConv)
+                    refreshHeaderBar()
+                }
+            }
+        }
             showSnackbar("Deleted conversation")
         }
 
@@ -4624,7 +4894,7 @@ $detail
         updateModeSwitcherButton(mode)
 
         val activeConv = sessionManager.getActiveConversation(userRootProject)
-        val estTokens = sessionManager.estimateActiveContextTokens(activeConv)
+        val estTokens = sessionManager.getEffectiveContextTokens(activeConv)
         val limit = caps.contextLength ?: com.tom.rv2ide.artificial.chat.ConversationCompactor.DEFAULT_CONSERVATIVE_CONTEXT_LIMIT
         val estStr = if (estTokens >= 1000) String.format(Locale.US, "%.1fk", estTokens / 1000.0) else "$estTokens"
         val limitStr = if (limit >= 1000) String.format(Locale.US, "%dk", limit / 1000) else "$limit"
@@ -4908,28 +5178,36 @@ $detail
             "Agent Mode" to (execModeLabel to Color.parseColor("#E2E8F0"))
         )
         val projectRootForRules = userRootProject.takeIf { it.isNotBlank() }?.let { File(it) }
-        val rulesBundle = com.tom.rv2ide.artificial.rules.RulesManager.getInstance(ctx)
-            .buildCompositeRulesPrompt(projectRootForRules, listOfNotNull(activeFileName.takeIf { it != "None" }))
-        if (rulesBundle.activeSources.isNotEmpty()) {
-            val rulesChip = TextView(ctx).apply {
-                text = "✓ Rules: ${rulesBundle.activeSources.joinToString(" · ")}"
-                textSize = 10.5f
-                typeface = Typeface.MONOSPACE
-                setTextColor(Color.parseColor("#3FB950"))
-                setPadding(px(8), px(4), px(8), px(4))
-                background = android.graphics.drawable.GradientDrawable().apply {
-                    shape = android.graphics.drawable.GradientDrawable.RECTANGLE
-                    cornerRadius = px(6).toFloat()
-                    setColor(Color.parseColor("#112419"))
-                    setStroke(px(1), Color.parseColor("#234E2E"))
-                }
-                layoutParams = LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.WRAP_CONTENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT
-                ).apply { bottomMargin = px(4) }
-            }
-            scopeGrid.addView(rulesChip)
+        val activeRelForRules = getCurrentFile()?.let { f ->
+            projectRootForRules?.let { root ->
+                try { f.relativeTo(root).path.replace('\\', '/') } catch (_: Throwable) { f.name }
+            } ?: f.name
         }
+        val rulesBundle = com.tom.rv2ide.artificial.rules.RulesManager.getInstance(ctx)
+            .resolveActiveRules(projectRootForRules, listOfNotNull(activeRelForRules))
+        val hasActiveRules = rulesBundle.activeSources.isNotEmpty()
+        val rulesChip = TextView(ctx).apply {
+            text = if (hasActiveRules) {
+                "✓ Rules Active: ${rulesBundle.activeSources.joinToString(" · ")}"
+            } else {
+                "○ Rules: None active (tap Manage Rules to add)"
+            }
+            textSize = 10.5f
+            typeface = Typeface.MONOSPACE
+            setTextColor(Color.parseColor(if (hasActiveRules) "#3FB950" else "#9AA3B2"))
+            setPadding(px(8), px(4), px(8), px(4))
+            background = android.graphics.drawable.GradientDrawable().apply {
+                shape = android.graphics.drawable.GradientDrawable.RECTANGLE
+                cornerRadius = px(6).toFloat()
+                setColor(Color.parseColor(if (hasActiveRules) "#112419" else "#1D212A"))
+                setStroke(px(1), Color.parseColor(if (hasActiveRules) "#234E2E" else "#282E3A"))
+            }
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = px(4) }
+        }
+        scopeGrid.addView(rulesChip)
         root.addView(scopeGrid)
 
         // Action Buttons (6dp rounded square)
@@ -4945,7 +5223,7 @@ $detail
 
         fun updateInspectorStats() {
             val conv = sessionManager.getActiveConversation(userRootProject)
-            val estTokens = sessionManager.estimateActiveContextTokens(conv)
+            val estTokens = sessionManager.getEffectiveContextTokens(conv)
             val pctDouble = ((estTokens.toDouble() / limit.toDouble()) * 100.0).coerceIn(0.0, 100.0)
             val pctInt = pctDouble.toInt()
             val estStr = if (estTokens >= 1000) String.format(Locale.US, "%.1fk", estTokens / 1000.0) else "$estTokens"
@@ -5118,6 +5396,8 @@ $detail
 
         val remainingProgressBar = dialogView.findViewById<com.google.android.material.progressindicator.LinearProgressIndicator>(R.id.dialogRemainingBudgetProgress)
 
+        val standardQuotaRing = dialogView.findViewById<com.tom.rv2ide.artificial.quota.QuotaRingView>(R.id.dialogStandardQuotaRing)
+
         val btnRefreshQuota = dialogView.findViewById<View>(R.id.dialogBtnRefreshQuota)
 
         val chipTool = dialogView.findViewById<TextView>(R.id.chipToolCalling)
@@ -5151,6 +5431,17 @@ $detail
         val cumulativeText = dialogView.findViewById<TextView>(R.id.dialogCumulativeText)
 
         val accountQuotaView = dialogView.findViewById<TextView>(R.id.dialogAccountQuotaText)
+
+        val activeKeyRing = dialogView.findViewById<com.tom.rv2ide.artificial.quota.QuotaRingView>(R.id.dialogActiveKeyRing)
+        val activeKeyLabel = dialogView.findViewById<TextView>(R.id.dialogActiveKeyLabel)
+        val activeKeyPoolSummary = dialogView.findViewById<TextView>(R.id.dialogActiveKeyPoolSummary)
+        val btnSwitchCredential = dialogView.findViewById<TextView>(R.id.dialogBtnSwitchCredential)
+
+        val ctxWindowRowText = dialogView.findViewById<TextView>(R.id.dialogContextWindowRowText)
+        val reqSentRowText = dialogView.findViewById<TextView>(R.id.dialogRequestsSentRowText)
+        val inputTokRowText = dialogView.findViewById<TextView>(R.id.dialogInputTokensRowText)
+        val outputTokRowText = dialogView.findViewById<TextView>(R.id.dialogOutputTokensRowText)
+        val speedRowText = dialogView.findViewById<TextView>(R.id.dialogSpeedRowText)
 
         val compactBtn = dialogView.findViewById<com.google.android.material.button.MaterialButton>(R.id.dialogBtnCompactContext)
 
@@ -5232,7 +5523,7 @@ $detail
 
             val conv = sessionManager.getActiveConversation(userRootProject)
 
-            val estTokens = sessionManager.estimateActiveContextTokens(conv)
+            val estTokens = sessionManager.getEffectiveContextTokens(conv)
 
             val limit = caps.contextLength ?: com.tom.rv2ide.artificial.chat.ConversationCompactor.DEFAULT_CONSERVATIVE_CONTEXT_LIMIT
 
@@ -5243,6 +5534,126 @@ $detail
             meterText?.text = String.format(Locale.US, "%,d / %,d tk (%d%%)", estTokens, limit, pct)
 
             progressBar?.progress = pct
+
+            val ctxCtx = requireContext()
+            val oauthReg = com.tom.rv2ide.artificial.auth.OAuthAccountRegistry.getInstance(ctxCtx)
+            val keyPoolMgr = com.tom.rv2ide.artificial.providers.ProviderKeyPoolManager.getInstance(ctxCtx)
+            val oauthAccounts = oauthReg.getAccounts(providerId)
+            val activeOAuthAcc = oauthReg.getActiveAccount(providerId)
+            val poolKeys = keyPoolMgr.getKeys(providerId)
+            val activePoolKey = keyPoolMgr.getActiveEntry(providerId)
+
+            var activeKeyReqsToday = 0
+            if (oauthAccounts.isNotEmpty() && activeOAuthAcc != null) {
+                val accIndex = oauthAccounts.indexOfFirst { it.id == activeOAuthAcc.id }.let { if (it >= 0) it + 1 else 1 }
+                val masked = com.tom.rv2ide.artificial.auth.EmailMasker.formatEmailForDisplay(
+                    ctxCtx,
+                    activeOAuthAcc.email.ifBlank { activeOAuthAcc.plan.ifBlank { "Signed In" } }
+                )
+                activeKeyLabel?.text = "Active: Account $accIndex ($masked)"
+                val healthyCount = oauthAccounts.count {
+                    !it.isQuotaExhausted && it.status == com.tom.rv2ide.artificial.auth.OAuthAccountStatus.HEALTHY
+                }
+                activeKeyPoolSummary?.text = "$healthyCount of ${oauthAccounts.size} account${if (oauthAccounts.size == 1) "" else "s"} healthy"
+                activeKeyRing?.bindFromUsage(
+                    usedPercent = activeOAuthAcc.usedPercent,
+                    isExhausted = activeOAuthAcc.isQuotaExhausted || activeOAuthAcc.status == com.tom.rv2ide.artificial.auth.OAuthAccountStatus.EXHAUSTED,
+                    isRateLimited = activeOAuthAcc.status == com.tom.rv2ide.artificial.auth.OAuthAccountStatus.RATE_LIMITED,
+                    isHealthyUnknown = activeOAuthAcc.usedPercent == null
+                )
+                btnSwitchCredential?.visibility = View.VISIBLE
+                btnSwitchCredential?.text = if (oauthAccounts.size > 1) "Switch Account" else "Accounts"
+                btnSwitchCredential?.setOnClickListener {
+                    val labels = oauthAccounts.mapIndexed { idx, acc ->
+                        val mark = if (acc.id == activeOAuthAcc.id) "✓ " else ""
+                        val m = com.tom.rv2ide.artificial.auth.EmailMasker.formatEmailForDisplay(ctxCtx, acc.email.ifBlank { acc.plan })
+                        val st = if (acc.isQuotaExhausted) "Exhausted" else acc.status.name.lowercase()
+                        "${mark}Account ${idx + 1} ($m) · $st"
+                    }.toTypedArray()
+                    com.google.android.material.dialog.MaterialAlertDialogBuilder(ctxCtx)
+                        .setTitle("Switch Active $providerName Account")
+                        .setItems(labels) { _, which ->
+                            val picked = oauthAccounts[which]
+                            oauthReg.setActiveAccount(providerId, picked.id)
+                            com.tom.rv2ide.artificial.secrets.SecureKeyStore.putProviderApiKey(ctxCtx, providerId, picked.accessToken)
+                            aiAgent.reinitializeWithSelectedModel()
+                            updateTelemetryUi()
+                            showSnackbar("Switched to Account ${which + 1}")
+                        }
+                        .setNegativeButton("Cancel", null)
+                        .show()
+                }
+            } else if (poolKeys.isNotEmpty() && activePoolKey != null) {
+                val keyIdx = poolKeys.indexOfFirst { it.id == activePoolKey.id }.let { if (it >= 0) it + 1 else 1 }
+                activeKeyReqsToday = activePoolKey.requestsUsedToday
+                activeKeyLabel?.text = "Active: API Key $keyIdx (${activePoolKey.maskedPreview})"
+                val healthyCount = poolKeys.count { it.status == com.tom.rv2ide.artificial.providers.KeyEntryStatus.HEALTHY }
+                activeKeyPoolSummary?.text = "$healthyCount of ${poolKeys.size} key${if (poolKeys.size == 1) "" else "s"} healthy"
+                activeKeyRing?.bindFromUsage(
+                    usedPercent = activePoolKey.usedPercent,
+                    isExhausted = activePoolKey.status == com.tom.rv2ide.artificial.providers.KeyEntryStatus.EXHAUSTED ||
+                        activePoolKey.status == com.tom.rv2ide.artificial.providers.KeyEntryStatus.INVALID,
+                    isRateLimited = activePoolKey.status == com.tom.rv2ide.artificial.providers.KeyEntryStatus.RATE_LIMITED,
+                    isHealthyUnknown = activePoolKey.status == com.tom.rv2ide.artificial.providers.KeyEntryStatus.HEALTHY && activePoolKey.usedPercent == null
+                )
+                btnSwitchCredential?.visibility = View.VISIBLE
+                btnSwitchCredential?.text = if (poolKeys.size > 1) "Switch Key" else "Keys"
+                btnSwitchCredential?.setOnClickListener {
+                    val labels = poolKeys.mapIndexed { idx, entry ->
+                        val mark = if (entry.id == activePoolKey.id) "✓ " else ""
+                        val st = when (entry.status) {
+                            com.tom.rv2ide.artificial.providers.KeyEntryStatus.HEALTHY -> entry.quotaSummary ?: "Healthy"
+                            else -> entry.status.name.lowercase()
+                        }
+                        "${mark}API Key ${idx + 1} (${entry.maskedPreview}) · $st"
+                    }.toTypedArray()
+                    com.google.android.material.dialog.MaterialAlertDialogBuilder(ctxCtx)
+                        .setTitle("Switch Active $providerName Key")
+                        .setItems(labels) { _, which ->
+                            val picked = poolKeys[which]
+                            keyPoolMgr.setActiveKey(providerId, picked.id)
+                            aiAgent.reinitializeWithSelectedModel()
+                            updateTelemetryUi()
+                            showSnackbar("Switched to API Key ${which + 1}")
+                        }
+                        .setNegativeButton("Cancel", null)
+                        .show()
+                }
+            } else if (profile?.authStyle == com.tom.rv2ide.artificial.providers.AuthStyle.NONE) {
+                activeKeyLabel?.text = "Auth: None (Local / LAN)"
+                activeKeyPoolSummary?.text = profile.baseUrl
+                activeKeyRing?.setQuotaState(com.tom.rv2ide.artificial.quota.QuotaRingView.RingState.HEALTHY_UNLIMITED, 0f)
+                btnSwitchCredential?.visibility = View.GONE
+            } else {
+                val rawStored = com.tom.rv2ide.artificial.secrets.SecureKeyStore.getProviderApiKey(ctxCtx, providerId).orEmpty()
+                if (rawStored.isNotBlank()) {
+                    val preview = com.tom.rv2ide.artificial.providers.ProviderKeyPoolManager.buildMaskedPreview(rawStored)
+                    activeKeyLabel?.text = "Active: API Key 1 ($preview)"
+                    activeKeyPoolSummary?.text = "1 of 1 healthy"
+                    activeKeyRing?.setQuotaState(com.tom.rv2ide.artificial.quota.QuotaRingView.RingState.HEALTHY_UNLIMITED, 0f)
+                } else {
+                    activeKeyLabel?.text = "No API Key / Account Configured"
+                    activeKeyPoolSummary?.text = "Tap Configure below to add credentials"
+                    activeKeyRing?.setQuotaState(com.tom.rv2ide.artificial.quota.QuotaRingView.RingState.EXHAUSTED, 1f)
+                }
+                btnSwitchCredential?.visibility = View.GONE
+            }
+
+            val telemSummary = com.tom.rv2ide.artificial.stats.TokenTelemetryTracker.getInstance(ctxCtx).getSessionSummary()
+            val lastCtxTok = if (conv.lastPromptTokens > 0) conv.lastPromptTokens else estTokens
+            ctxWindowRowText?.text = String.format(Locale.US, "Context Window: %,d / %,d (%d%%)", lastCtxTok, limit, pct)
+            val sessReqs = conv.sessionRequests
+            val reqTodayStr = if (activeKeyReqsToday > 0) " · $activeKeyReqsToday today on key" else ""
+            reqSentRowText?.text = "Requests Sent: $sessReqs this chat$reqTodayStr"
+            val totalIn = if (conv.sessionPromptTokens > 0L) conv.sessionPromptTokens else telemSummary.promptTokens
+            val totalCached = if (conv.sessionPromptTokens > 0L) conv.sessionCachedTokens else telemSummary.cachedTokens
+            val totalFresh = (totalIn - totalCached).coerceAtLeast(0L)
+            val totalOut = if (conv.sessionCompletionTokens > 0L) conv.sessionCompletionTokens else telemSummary.completionTokens
+            inputTokRowText?.text = String.format(Locale.US, "Input Tokens: %,d (Cached: %,d · Fresh: %,d)", totalIn, totalCached, totalFresh)
+            outputTokRowText?.text = String.format(Locale.US, "Output Tokens: %,d", totalOut)
+            val avgSpeedStr = if (telemSummary.avgTokensPerSecond > 0.0) String.format(Locale.US, "%.1f tok/s", telemSummary.avgTokensPerSecond) else "-- tok/s"
+            val avgTtftStr = if (telemSummary.avgTtftSeconds > 0.0) String.format(Locale.US, "%.2fs", telemSummary.avgTtftSeconds) else "--"
+            speedRowText?.text = "Speed: $avgSpeedStr · Avg TTFT $avgTtftStr"
 
             // Dynamic Account Quota Remaining Logic & Live Refresh (Strictly keyed by providerId)
             fun updateQuotaTelemetry(manual: Boolean = false) {
@@ -5354,7 +5765,12 @@ $detail
                     standardQuotaContainer?.visibility = View.VISIBLE
                     antigravityQuotaContainer?.visibility = View.GONE
 
+                    val keyPool = context?.let { com.tom.rv2ide.artificial.providers.ProviderKeyPoolManager.getInstance(it) }
+                    val activePoolPair = keyPool?.getActiveHealthyKey(providerId)
+                        ?: keyPool?.getActiveEntry(providerId)?.let { e -> keyPool.getPlaintextKey(providerId, e.id)?.let { k -> Pair(e, k) } }
+
                     val tokenToUse = activeAccount?.accessToken?.takeIf { it.isNotBlank() }
+                        ?: activePoolPair?.second?.takeIf { it.isNotBlank() }
                         ?: context?.let { com.tom.rv2ide.artificial.secrets.SecureKeyStore.getProviderApiKey(it, providerId) }
 
                     if (tokenToUse.isNullOrBlank() && profile?.authStyle != com.tom.rv2ide.artificial.providers.AuthStyle.NONE) {
@@ -5363,12 +5779,14 @@ $detail
                         remainingMeterText?.setTextColor(android.graphics.Color.parseColor("#9E9E9E"))
                         remainingProgressBar?.progress = 0
                         remainingProgressBar?.setIndicatorColor(android.graphics.Color.parseColor("#555555"))
+                        standardQuotaRing?.setQuotaState(com.tom.rv2ide.artificial.quota.QuotaRingView.RingState.UNCHECKED)
                         accountQuotaView?.text = "Account Quota: $msg"
                         return
                     }
 
                     remainingMeterText?.text = "Fetching quota..."
                     remainingMeterText?.setTextColor(android.graphics.Color.parseColor("#9E9E9E"))
+                    standardQuotaRing?.setQuotaState(com.tom.rv2ide.artificial.quota.QuotaRingView.RingState.UNCHECKED)
 
                     viewLifecycleOwner.lifecycleScope.launch {
                         val snap = registryManager.fetchProviderQuota(
@@ -5379,35 +5797,58 @@ $detail
                         )
                         if (snap.isSupported) {
                             val pct = snap.remainingPercent
+                            val usedPct = snap.usedPercent ?: pct?.let { (100 - it).coerceIn(0, 100) / 100f }
                             remainingMeterText?.text = snap.headline
                             val col = when {
-                                snap.isExhausted || (pct != null && pct <= 10) -> "#EF4444"
-                                pct != null && pct <= 30 -> "#F59E0B"
-                                pct != null -> "#22C55E"
+                                snap.isExhausted || (pct != null && pct <= 10) -> "#F85149"
+                                pct != null && pct <= 30 -> "#D29922"
+                                pct != null -> "#3FB950"
                                 else -> "#6E8BFF"
                             }
                             remainingMeterText?.setTextColor(android.graphics.Color.parseColor(col))
                             remainingProgressBar?.progress = pct ?: 0
                             remainingProgressBar?.setIndicatorColor(android.graphics.Color.parseColor(col))
+                            standardQuotaRing?.bindFromUsage(
+                                usedPercent = usedPct,
+                                isExhausted = snap.isExhausted,
+                                isRateLimited = false,
+                                isHealthyUnknown = usedPct == null
+                            )
                             accountQuotaView?.text = snap.detailText
+                            if (activePoolPair != null) {
+                                keyPool?.updateKeyQuota(
+                                    providerId = providerId,
+                                    keyId = activePoolPair.first.id,
+                                    usedAmount = snap.usedAmount,
+                                    limitAmount = snap.limitAmount,
+                                    remainingAmount = snap.remainingAmount,
+                                    usedPercent = usedPct,
+                                    quotaSummary = snap.headline,
+                                    isExhausted = snap.isExhausted,
+                                    isInvalid = snap.isUnauthorized
+                                )
+                            }
                             if (activeAccount != null) {
-                                if (snap.isExhausted) {
-                                    oauthRegistry.markQuotaExhausted(activeAccount.id)
-                                } else if (activeAccount.isQuotaExhausted) {
-                                    oauthRegistry.unmarkQuotaExhausted(activeAccount.id)
-                                }
+                                oauthRegistry.updateAccountQuota(
+                                    accountId = activeAccount.id,
+                                    usedPercent = usedPct,
+                                    usageSummary = snap.headline,
+                                    isExhausted = snap.isExhausted
+                                )
                             }
                         } else if (snap.isError) {
                             remainingMeterText?.text = snap.headline
-                            remainingMeterText?.setTextColor(android.graphics.Color.parseColor("#EF4444"))
+                            remainingMeterText?.setTextColor(android.graphics.Color.parseColor("#F85149"))
                             remainingProgressBar?.progress = 0
-                            remainingProgressBar?.setIndicatorColor(android.graphics.Color.parseColor("#EF4444"))
+                            remainingProgressBar?.setIndicatorColor(android.graphics.Color.parseColor("#F85149"))
+                            standardQuotaRing?.setQuotaState(com.tom.rv2ide.artificial.quota.QuotaRingView.RingState.EXHAUSTED, 1f)
                             accountQuotaView?.text = snap.detailText
                         } else {
                             remainingMeterText?.text = snap.headline
                             remainingMeterText?.setTextColor(android.graphics.Color.parseColor("#9E9E9E"))
                             remainingProgressBar?.progress = 0
                             remainingProgressBar?.setIndicatorColor(android.graphics.Color.parseColor("#555555"))
+                            standardQuotaRing?.setQuotaState(com.tom.rv2ide.artificial.quota.QuotaRingView.RingState.UNCHECKED)
                             accountQuotaView?.text = "Account Quota: ${snap.detailText}"
                         }
                         if (manual) {
@@ -5882,6 +6323,8 @@ $detail
 
             val accountProviders = listOf(
                 AccountProviderMeta("antigravity", "Google Antigravity", "⚡", "gemini-3.8-flash-tiered"),
+                AccountProviderMeta("opencode", "OpenCode Zen", "⌘", "big-pickle"),
+                AccountProviderMeta("qwen", "Qwen", "🟣", "qwen3-coder-plus"),
                 AccountProviderMeta("openai", "ChatGPT", "✨", "gpt-4o"),
                 AccountProviderMeta("grok", "Grok", "⚡", "grok-2-latest"),
                 AccountProviderMeta("claude", "Claude", "🧠", "claude-3-7-sonnet-20250219"),
@@ -6940,6 +7383,16 @@ $detail
                 toolStatusBanner.visibility = View.GONE
 
                 renderConversationState(sessionManager.getActiveConversation(userRootProject))
+
+        viewLifecycleOwner.lifecycleScope.launch {
+            sessionManager.activeConversationFlow.collect { activeConv ->
+                if (!isAdded || view == null) return@collect
+                if (activeConv.id != currentDisplayedSessionId) {
+                    renderConversationState(activeConv)
+                    refreshHeaderBar()
+                }
+            }
+        }
                 refreshHeaderBar()
 
                 showSnackbar("Conversation cleared")

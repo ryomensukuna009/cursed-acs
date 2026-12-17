@@ -84,7 +84,7 @@ object ConversationCompactor {
     const val CHARS_PER_TOKEN = 4
 
     /** Maximum characters to retain for an older tool result before pruning. */
-    const val MAX_HISTORICAL_TOOL_RESULT_CHARS = 1_500
+    const val MAX_HISTORICAL_TOOL_RESULT_CHARS = 4_500
 
     /** Number of most recent tool results to preserve verbatim without pruning. */
     const val PRESERVE_RECENT_TOOL_RESULTS_COUNT = 3
@@ -249,15 +249,17 @@ object ConversationCompactor {
             com.tom.rv2ide.artificial.tools.HistoricalToolOutputStore.markPruned(toolCallId)
 
             val prunedContent = when (toolName) {
-                "read_project_file", "read_file" -> {
-                    "${PRUNED_MARKER_PREFIX}file read $PRUNED_MARKER_SUBSTRING $toolName (call ID: $toolCallId, original: $originalLength chars). To inspect sections without re-reading, use get_historical_tool_output(callId='$toolCallId', startLine, endLine) or search with query.]"
+                "read_project_file", "read_file", "read_file_range" -> {
+                    val lineCnt = content.lines().size
+                    "[Compacted earlier $toolName (callId='$toolCallId'): $lineCnt lines / $originalLength chars inspected; re-read or call get_historical_tool_output(callId='$toolCallId') only if needed.]"
                 }
                 "build_current_project", "build_project" -> {
                     val statusPreview = if (content.contains("BUILD SUCCESSFUL", ignoreCase = true)) "SUCCESS" else "FAILED"
-                    "${PRUNED_MARKER_PREFIX}build log $PRUNED_MARKER_SUBSTRING $toolName (call ID: $toolCallId, status: $statusPreview, original: $originalLength chars). To inspect lines, use get_historical_tool_output(callId='$toolCallId'). Active compiler errors are tracked in diagnostic delta.]"
+                    "[Compacted earlier build log ($statusPreview, $originalLength chars, callId='$toolCallId'); active compiler errors are tracked in diagnostic delta.]"
                 }
-                "list_project_files", "list_files" -> {
-                    "${PRUNED_MARKER_PREFIX}directory listing $PRUNED_MARKER_SUBSTRING $toolName (call ID: $toolCallId, original: $originalLength chars). To search, use get_historical_tool_output(callId='$toolCallId', query=...) or re-query with list_project_files.]"
+                "list_project_files", "list_files", "list_directory", "search_project" -> {
+                    val lineCnt = content.lines().size
+                    "[Compacted earlier $toolName (callId='$toolCallId'): $lineCnt lines / $originalLength chars; re-run or call get_historical_tool_output(callId='$toolCallId') only if needed.]"
                 }
                 "find_symbol_definition", "lookup_symbol" -> {
                     val compactLines = content.lines().filter { it.trim().startsWith("-") || it.contains("definition(s)") }.take(8).joinToString("\n")
@@ -276,7 +278,7 @@ object ConversationCompactor {
                     "${PRUNED_MARKER_PREFIX}type hierarchy preserved for context: $toolName (call ID: $toolCallId, original: $originalLength chars)]:\n$compactLines"
                 }
                 else -> {
-                    "${PRUNED_MARKER_PREFIX}tool output $PRUNED_MARKER_SUBSTRING $toolName (call ID: $toolCallId, original: $originalLength chars). Use get_historical_tool_output(callId='$toolCallId') to inspect.]"
+                    "[Compacted earlier $toolName (callId='$toolCallId'): $originalLength chars; call get_historical_tool_output(callId='$toolCallId') only if needed.]"
                 }
             }
 

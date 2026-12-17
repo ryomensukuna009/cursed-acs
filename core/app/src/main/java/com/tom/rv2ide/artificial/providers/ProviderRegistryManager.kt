@@ -90,6 +90,7 @@ class ProviderRegistryManager(
         private const val KEY_PROFILES_JSON = "roxum_ai_provider_profiles_v1"
         private const val KEY_MODEL_CACHE_PREFIX = "roxum_ai_models_cache_v1_"
         private const val KEY_MIGRATED_V1 = "roxum_ai_migrated_v1"
+        private const val KEY_FIX21_PROVIDERS_CLEANUP = "roxum_ai_fix21_providers_cleanup_v1"
         private const val LEGACY_PROVIDER_KEY = "ai_provider_name"
         private const val LEGACY_MODEL_KEY = "ai_agent_model_name"
         private const val LEGACY_LOCAL_URL_KEY = "local_llm_base_url"
@@ -152,17 +153,61 @@ class ProviderRegistryManager(
             saveProfilesInternal(defaults)
             store.putBoolean(KEY_MIGRATED_V1, true)
         } else {
-            // Merge any newly introduced preset templates (e.g. Antigravity) without overwriting existing profiles
+            // Merge any newly introduced preset templates without overwriting existing user profiles,
+            // and purge retired built-in clutter IDs cleanly once via Fix 21 migration.
             val current = getAllProfiles().toMutableList()
+            val retiredBuiltInIds = setOf(
+                "github", "github_oauth", "github_copilot",
+                "gemini_native", "together", "grok", "kimi",
+                "xkiro", "xkrio", "opencode", "opencode_zen",
+                "qwen", "qwen_oauth", "qwen-code", "dashscope",
+                "localllm"
+            )
+            val hadRetiredGeminiGrounding = current.firstOrNull { it.id.equals("gemini_native", ignoreCase = true) }?.enableGeminiNativeGrounding == true
+            val fix21Done = store.getBoolean(KEY_FIX21_PROVIDERS_CLEANUP, false)
+            val removedRetired = current.removeAll { prof ->
+                val lower = prof.id.lowercase()
+                lower in setOf("github", "github_oauth", "github_copilot") ||
+                    (!fix21Done && lower in retiredBuiltInIds)
+            }
             val existingIds = current.map { it.id.lowercase() }.toSet()
             val legacyLocalUrl = store.getString(LEGACY_LOCAL_URL_KEY, null)
             val legacyLocalModel = store.getString(LEGACY_LOCAL_MODEL_KEY, null)
-            var changed = false
+            var changed = removedRetired
             for (preset in ProviderTemplates.allDefaultProfiles(legacyLocalUrl, legacyLocalModel)) {
                 if (preset.id.lowercase() !in existingIds) {
                     current.add(preset)
                     changed = true
                 }
+            }
+
+            if (!fix21Done) {
+                val geminiIdx = current.indexOfFirst { it.id.equals("gemini", ignoreCase = true) }
+                if (geminiIdx >= 0) {
+                    val existingGemini = current[geminiIdx]
+                    if (existingGemini.baseUrl.contains("generativelanguage.googleapis.com", ignoreCase = true)) {
+                        current[geminiIdx] = ProviderTemplates.defaultGeminiOpenAI().copy(
+                            enabled = existingGemini.enabled,
+                            selectedModelId = existingGemini.selectedModelId.ifBlank { "gemini-2.5-flash" },
+                            enableGeminiNativeGrounding = existingGemini.enableGeminiNativeGrounding || hadRetiredGeminiGrounding
+                        )
+                        changed = true
+                    }
+                }
+                val ollamaIdx = current.indexOfFirst { it.id.equals("ollama", ignoreCase = true) }
+                if (ollamaIdx >= 0 && current[ollamaIdx].displayName.contains("LAN / Custom Host")) {
+                    current[ollamaIdx] = current[ollamaIdx].copy(displayName = "Ollama / Local OpenAI")
+                    changed = true
+                }
+                val activeId = store.getString(LEGACY_PROVIDER_KEY, "gemini")?.lowercase().orEmpty()
+                if (activeId in retiredBuiltInIds) {
+                    val nextActive = if (activeId == "gemini_native") "gemini" else (current.firstOrNull { it.id == "openrouter" }?.id ?: current.firstOrNull()?.id ?: "gemini")
+                    store.putString(LEGACY_PROVIDER_KEY, nextActive)
+                    current.firstOrNull { it.id == nextActive }?.getEffectiveModelId()?.takeIf { it.isNotBlank() }?.let {
+                        store.putString(LEGACY_MODEL_KEY, it)
+                    }
+                }
+                store.putBoolean(KEY_FIX21_PROVIDERS_CLEANUP, true)
             }
 
             // Upgrade legacy Antigravity profiles to daily CloudCode PA endpoint
@@ -180,20 +225,6 @@ class ProviderRegistryManager(
                     current[agyIdx] = freshAgy
                     changed = true
                 }
-            }
-            val xkrioIdx = current.indexOfFirst { it.id.equals("xkrio", ignoreCase = true) || it.id.equals("xkiro", ignoreCase = true) }
-            if (xkrioIdx >= 0) {
-                val existing = current[xkrioIdx]
-                val badModel = existing.selectedModelId.contains(":free") || existing.selectedModelId.isBlank() || existing.selectedModelId == "deepseek/deepseek-v4.1-flash:free"
-                val newModel = if (badModel) "deepseek/deepseek-chat" else existing.selectedModelId
-                val freshXkiro = existing.copy(
-                    id = "xkiro",
-                    displayName = "xKiro AI",
-                    baseUrl = if (existing.baseUrl.isBlank()) "https://api.xkiro.com/v1" else existing.baseUrl,
-                    selectedModelId = newModel
-                )
-                current[xkrioIdx] = freshXkiro
-                changed = true
             }
             if (changed) {
                 saveProfilesInternal(current)
@@ -244,6 +275,9 @@ class ProviderRegistryManager(
         val canonicalId = when (providerId.lowercase()) {
             "anthropic" -> "claude"
             "xkrio" -> "xkiro"
+            "openrouter_oauth", "openrouter-oauth" -> "openrouter"
+            "opencode_zen", "opencode-zen" -> "opencode"
+            "qwen_oauth", "qwen-code", "dashscope" -> "qwen"
             else -> providerId
         }
         return getAllProfiles().firstOrNull { it.id.equals(canonicalId, ignoreCase = true) }
@@ -353,9 +387,14 @@ class ProviderRegistryManager(
         val profile = getProfile(providerId) ?: return false
         if (!profile.enabled) return false
         if (profile.baseUrl.isBlank()) return false
+        val appCtx = context ?: try { com.tom.rv2ide.app.IDEApplication.instance.applicationContext } catch (_: Throwable) { null }
+        val poolHasKey = appCtx?.let { ProviderKeyPoolManager.getInstance(it).getKeys(profile.id).isNotEmpty() } == true
+        val oauthHasAccount = appCtx?.let {
+            com.tom.rv2ide.artificial.auth.OAuthAccountRegistry.getInstance(it).getAccounts(profile.id).isNotEmpty()
+        } == true
         return when (profile.authStyle) {
             AuthStyle.NONE -> true
-            else -> SecureKeyStore.hasProviderApiKey(profile.id)
+            else -> poolHasKey || oauthHasAccount || SecureKeyStore.hasProviderApiKey(profile.id)
         }
     }
 
@@ -611,6 +650,7 @@ class ProviderRegistryManager(
     fun hasValidCredentials(profile: ProviderProfile): Boolean {
         if (hasProviderApiKey(profile.id)) return true
         val ctx = context ?: try { com.tom.rv2ide.app.IDEApplication.instance.applicationContext } catch (_: Throwable) { null }
+        if (ctx != null && ProviderKeyPoolManager.getInstance(ctx).getKeys(profile.id).isNotEmpty()) return true
         val oauthReg = ctx?.let { com.tom.rv2ide.artificial.auth.OAuthAccountRegistry.getInstance(it) }
             ?: com.tom.rv2ide.artificial.auth.OAuthAccountRegistry.getInstance()
         if (oauthReg?.getAccounts(profile.id)?.isNotEmpty() == true) return true
@@ -692,6 +732,27 @@ class ProviderRegistryManager(
 
     fun deleteProfile(providerId: String): Boolean = removeProfile(providerId)
 
+    @Synchronized
+    fun getFailedCustomProfiles(): List<ProviderProfile> {
+        return getAllProfiles().filter { !it.isBuiltInPreset && getConnectionState(it) == ProviderConnectionStatus.TEST_FAILED }
+    }
+
+    @Synchronized
+    fun removeFailedCustomProfiles(): Int {
+        val failedIds = getFailedCustomProfiles().map { it.id }
+        if (failedIds.isEmpty()) return 0
+        val ctx = context ?: try { com.tom.rv2ide.app.IDEApplication.instance.applicationContext } catch (_: Throwable) { null }
+        var removedCount = 0
+        for (id in failedIds) {
+            if (ctx != null) {
+                runCatching { ProviderKeyPoolManager.getInstance(ctx).clearAllKeys(id) }
+            }
+            if (removeProfile(id)) removedCount++
+        }
+        if (removedCount > 0) notifyProviderOrModelChanged()
+        return removedCount
+    }
+
     fun cacheDiscoveredModels(providerId: String, models: List<DiscoveredModel>) =
         saveCachedModels(providerId, models)
 
@@ -724,6 +785,12 @@ class ProviderRegistryManager(
         val isSupported: Boolean = true,
         val isError: Boolean = false,
         val isExhausted: Boolean = false,
+        val isUnauthorized: Boolean = false,
+        val usedAmount: Double? = null,
+        val limitAmount: Double? = null,
+        val remainingAmount: Double? = null,
+        val usedPercent: Float? = null,
+        val resetAtMs: Long? = null,
         val fetchedAtMs: Long = System.currentTimeMillis()
     )
 
@@ -740,7 +807,8 @@ class ProviderRegistryManager(
         providerId: String,
         apiKeyOrToken: String? = null,
         modelId: String? = null,
-        force: Boolean = false
+        force: Boolean = false,
+        baseUrlOverride: String? = null
     ): ProviderQuotaSnapshot = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
         val canonical = when (providerId.trim().lowercase(java.util.Locale.ROOT)) {
             "anthropic" -> "claude"
@@ -749,44 +817,72 @@ class ProviderRegistryManager(
             else -> providerId.trim().lowercase(java.util.Locale.ROOT)
         }
         val profile = getProfile(canonical)
+        val appCtx = context ?: try { com.tom.rv2ide.app.IDEApplication.instance.applicationContext } catch (_: Throwable) { null }
+        if (appCtx != null) {
+            com.tom.rv2ide.artificial.transport.UnifiedTransportClient.attachAppContext(appCtx)
+        }
+        val poolKey = appCtx?.let {
+            ProviderKeyPoolManager.getInstance(it).getActiveHealthyKey(canonical)?.second
+                ?: ProviderKeyPoolManager.getInstance(it).let { pool ->
+                    pool.getActiveEntry(canonical)?.let { e -> pool.getPlaintextKey(canonical, e.id) }
+                }
+        }
         val rawKey = apiKeyOrToken?.trim()?.takeIf { it.isNotBlank() }
+            ?: poolKey?.trim()?.takeIf { it.isNotBlank() }
             ?: SecureKeyStore.getProviderApiKey(canonical).trim()
         val keyFingerprint = if (rawKey.isNotBlank()) rawKey.takeLast(8) else "none"
-        val cacheKey = "$canonical|$keyFingerprint|${modelId.orEmpty().lowercase(java.util.Locale.ROOT)}"
+        val effectiveBaseUrl = baseUrlOverride?.trim()?.trimEnd('/')?.takeIf { it.isNotBlank() }
+            ?: profile?.baseUrl?.trim()?.trimEnd('/').orEmpty()
+        val cacheKey = "$canonical|$effectiveBaseUrl|$keyFingerprint|${modelId.orEmpty().lowercase(java.util.Locale.ROOT)}"
 
         if (!force) {
             val cached = quotaSnapshotCache[cacheKey]
-            if (cached != null && (System.currentTimeMillis() - cached.fetchedAtMs) < 60_000L) {
+            if (cached != null && (System.currentTimeMillis() - cached.fetchedAtMs) < 45_000L) {
                 return@withContext cached
             }
         }
 
-        val baseUrl = profile?.baseUrl?.trim()?.trimEnd('/').orEmpty()
-        val isOpenRouter = canonical == "openrouter" ||
-            profile?.protocol == ApiProtocol.OPENROUTER ||
-            baseUrl.contains("openrouter.ai", ignoreCase = true)
-        val isDeepSeek = canonical == "deepseek" ||
-            baseUrl.contains("api.deepseek.com", ignoreCase = true)
         val isOpenAi = canonical == "openai" || canonical == "chatgpt"
+        val engineSnap = if (appCtx != null) {
+            com.tom.rv2ide.artificial.quota.ProviderQuotaEngine.fetchDynamicApiQuota(
+                context = appCtx,
+                profile = profile,
+                providerId = canonical,
+                apiKeyOrToken = rawKey,
+                modelId = modelId,
+                force = force,
+                baseUrlOverride = baseUrlOverride
+            )
+        } else null
 
         val result = when {
-            isOpenRouter -> fetchOpenRouterQuota(canonical, baseUrl, rawKey)
-            isDeepSeek -> fetchDeepSeekQuota(canonical, baseUrl, rawKey)
+            engineSnap != null -> engineSnap
             isOpenAi && (rawKey.startsWith("ey") || rawKey.length > 100) -> {
                 val gpt = com.tom.rv2ide.artificial.auth.ProviderOAuthManager.fetchChatGptQuota(rawKey)
                 if (gpt.remainingFraction != null) {
                     val pct = (gpt.remainingFraction * 100.0).toInt().coerceIn(0, 100)
+                    val usedPct = (1.0 - gpt.remainingFraction).toFloat().coerceIn(0f, 1f)
                     ProviderQuotaSnapshot(
                         providerId = canonical,
                         headline = gpt.label,
                         detailText = "Account Quota: ${gpt.label}",
                         remainingPercent = pct,
                         isSupported = true,
-                        isExhausted = gpt.isExhausted
+                        isExhausted = gpt.isExhausted,
+                        usedPercent = usedPct
+                    )
+                } else if (appCtx != null) {
+                    com.tom.rv2ide.artificial.quota.ProviderQuotaEngine.evaluateUniversalHeaderAndLocalQuota(
+                        appCtx, canonical, rawKey, modelId
                     )
                 } else {
-                    buildHeaderOrUnsupportedSnapshot(canonical, "Quota not exposed by provider (make a request for rate limits)")
+                    buildHeaderOrUnsupportedSnapshot(canonical, "Quota not exposed by provider")
                 }
+            }
+            appCtx != null -> {
+                com.tom.rv2ide.artificial.quota.ProviderQuotaEngine.evaluateUniversalHeaderAndLocalQuota(
+                    appCtx, canonical, rawKey, modelId
+                )
             }
             else -> buildHeaderOrUnsupportedSnapshot(canonical, "Quota not exposed by provider (make a request for rate limits)")
         }
@@ -823,10 +919,17 @@ class ProviderRegistryManager(
         )
     }
 
+    private fun optNullableDouble(obj: JSONObject, key: String): Double? {
+        if (!obj.has(key) || obj.isNull(key)) return null
+        val v = obj.optDouble(key, Double.NaN)
+        return if (v.isNaN() || v.isInfinite()) null else v
+    }
+
     private fun fetchOpenRouterQuota(
         providerId: String,
         baseUrl: String,
-        apiKey: String
+        apiKey: String,
+        appContext: Context? = null
     ): ProviderQuotaSnapshot {
         if (apiKey.isBlank()) {
             return ProviderQuotaSnapshot(
@@ -838,10 +941,69 @@ class ProviderRegistryManager(
             )
         }
         val apiRoot = when {
-            baseUrl.contains("/api/v1") -> baseUrl.substringBefore("/api/v1") + "/api/v1"
-            baseUrl.isNotBlank() && baseUrl.contains("openrouter.ai") -> "https://openrouter.ai/api/v1"
-            baseUrl.isNotBlank() -> baseUrl.removeSuffix("/chat/completions")
-            else -> "https://openrouter.ai/api/v1"
+            baseUrl.contains("openrouter.ai", ignoreCase = true) && baseUrl.contains("/api/v1", ignoreCase = true) ->
+                baseUrl.substringBefore("/api/v1") + "/api/v1"
+            baseUrl.isBlank() || baseUrl.contains("openrouter.ai", ignoreCase = true) ->
+                "https://openrouter.ai/api/v1"
+            baseUrl.contains("/api/v1", ignoreCase = true) ->
+                baseUrl.substringBefore("/api/v1") + "/api/v1"
+            else -> baseUrl.removeSuffix("/chat/completions").trimEnd('/')
+        }
+
+        var keyLimit: Double? = null
+        var keyRemaining: Double? = null
+        var keyUsage: Double? = null
+        var keyUsageDaily: Double? = null
+        var isFreeTier = false
+        var rateLimitInfo = ""
+        var keyHttpErr: Int? = null
+        var keyErrMsg: String? = null
+
+        fun queryKeyEndpoint(url: String): Boolean {
+            try {
+                val req = okhttp3.Request.Builder()
+                    .url(url)
+                    .header("Authorization", "Bearer $apiKey")
+                    .header("HTTP-Referer", "https://github.com/ryomensukuna009/cursed-acs")
+                    .header("X-Title", "CURSED ACS")
+                    .header("Accept", "application/json")
+                    .get()
+                    .build()
+                quotaHttpClient.newCall(req).execute().use { resp ->
+                    com.tom.rv2ide.artificial.transport.UnifiedTransportClient.captureRateLimitHeaders(providerId, resp)
+                    val body = resp.body?.string().orEmpty()
+                    if (resp.isSuccessful && body.isNotBlank()) {
+                        val data = JSONObject(body).optJSONObject("data")
+                        if (data != null) {
+                            keyLimit = optNullableDouble(data, "limit")
+                            keyRemaining = optNullableDouble(data, "limit_remaining")
+                            keyUsage = optNullableDouble(data, "usage")
+                            keyUsageDaily = optNullableDouble(data, "usage_daily")
+                            isFreeTier = data.optBoolean("is_free_tier", false)
+                            val rl = data.optJSONObject("rate_limit")
+                            if (rl != null && !data.isNull("rate_limit")) {
+                                val reqs = rl.optInt("requests", 0)
+                                val interval = rl.optString("interval", "")
+                                if (reqs > 0 && interval.isNotBlank()) {
+                                    rateLimitInfo = "$reqs req/$interval"
+                                }
+                            }
+                            return true
+                        }
+                    } else {
+                        keyHttpErr = resp.code
+                        keyErrMsg = resp.message
+                    }
+                }
+            } catch (e: Exception) {
+                keyErrMsg = e.message ?: "Network error"
+            }
+            return false
+        }
+
+        val keyOk = queryKeyEndpoint("$apiRoot/key")
+        if (!keyOk && keyHttpErr == 404) {
+            queryKeyEndpoint("$apiRoot/auth/key")
         }
 
         var totalCredits: Double? = null
@@ -849,136 +1011,120 @@ class ProviderRegistryManager(
         var creditsHttpErr: Int? = null
         var creditsErrMsg: String? = null
 
-        try {
-            val req = okhttp3.Request.Builder()
-                .url("$apiRoot/credits")
-                .header("Authorization", "Bearer $apiKey")
-                .header("Accept", "application/json")
-                .get()
-                .build()
-            quotaHttpClient.newCall(req).execute().use { resp ->
-                com.tom.rv2ide.artificial.transport.UnifiedTransportClient.captureRateLimitHeaders(providerId, resp)
-                val body = resp.body?.string().orEmpty()
-                if (resp.isSuccessful && body.isNotBlank()) {
-                    val data = JSONObject(body).optJSONObject("data")
-                    if (data != null) {
-                        if (data.has("total_credits") && !data.isNull("total_credits")) {
-                            totalCredits = data.optDouble("total_credits", Double.NaN).takeIf { !it.isNaN() }
+        if (keyLimit == null || keyLimit!! <= 0.0) {
+            try {
+                val req = okhttp3.Request.Builder()
+                    .url("$apiRoot/credits")
+                    .header("Authorization", "Bearer $apiKey")
+                    .header("HTTP-Referer", "https://github.com/ryomensukuna009/cursed-acs")
+                    .header("X-Title", "CURSED ACS")
+                    .header("Accept", "application/json")
+                    .get()
+                    .build()
+                quotaHttpClient.newCall(req).execute().use { resp ->
+                    com.tom.rv2ide.artificial.transport.UnifiedTransportClient.captureRateLimitHeaders(providerId, resp)
+                    val body = resp.body?.string().orEmpty()
+                    if (resp.isSuccessful && body.isNotBlank()) {
+                        val data = JSONObject(body).optJSONObject("data")
+                        if (data != null) {
+                            totalCredits = optNullableDouble(data, "total_credits")
+                            totalUsage = optNullableDouble(data, "total_usage")
                         }
-                        if (data.has("total_usage") && !data.isNull("total_usage")) {
-                            totalUsage = data.optDouble("total_usage", Double.NaN).takeIf { !it.isNaN() }
-                        }
+                    } else {
+                        creditsHttpErr = resp.code
+                        creditsErrMsg = resp.message
                     }
-                } else {
-                    creditsHttpErr = resp.code
-                    creditsErrMsg = resp.message
                 }
+            } catch (e: Exception) {
+                creditsErrMsg = e.message ?: "Network error"
             }
-        } catch (e: Exception) {
-            creditsErrMsg = e.message ?: "Network error"
-        }
-
-        var keyLimit: Double? = null
-        var keyRemaining: Double? = null
-        var keyUsage: Double? = null
-        var isFreeTier = false
-        var rateLimitInfo = ""
-        var keyHttpErr: Int? = null
-        var keyErrMsg: String? = null
-
-        try {
-            val req = okhttp3.Request.Builder()
-                .url("$apiRoot/auth/key")
-                .header("Authorization", "Bearer $apiKey")
-                .header("Accept", "application/json")
-                .get()
-                .build()
-            quotaHttpClient.newCall(req).execute().use { resp ->
-                com.tom.rv2ide.artificial.transport.UnifiedTransportClient.captureRateLimitHeaders(providerId, resp)
-                val body = resp.body?.string().orEmpty()
-                if (resp.isSuccessful && body.isNotBlank()) {
-                    val data = JSONObject(body).optJSONObject("data")
-                    if (data != null) {
-                        if (data.has("limit") && !data.isNull("limit")) {
-                            keyLimit = data.optDouble("limit", Double.NaN).takeIf { !it.isNaN() }
-                        }
-                        if (data.has("limit_remaining") && !data.isNull("limit_remaining")) {
-                            keyRemaining = data.optDouble("limit_remaining", Double.NaN).takeIf { !it.isNaN() }
-                        }
-                        if (data.has("usage") && !data.isNull("usage")) {
-                            keyUsage = data.optDouble("usage", Double.NaN).takeIf { !it.isNaN() }
-                        }
-                        isFreeTier = data.optBoolean("is_free_tier", false)
-                        val rl = data.optJSONObject("rate_limit")
-                        if (rl != null) {
-                            val reqs = rl.optInt("requests", 0)
-                            val interval = rl.optString("interval", "")
-                            if (reqs > 0 && interval.isNotBlank()) {
-                                rateLimitInfo = "$reqs req/$interval"
-                            }
-                        }
-                    }
-                } else {
-                    keyHttpErr = resp.code
-                    keyErrMsg = resp.message
-                }
-            }
-        } catch (e: Exception) {
-            keyErrMsg = e.message ?: "Network error"
         }
 
         val fmt = { v: Double -> String.format(java.util.Locale.US, "$%.2f", v) }
         val fmt4 = { v: Double -> String.format(java.util.Locale.US, "$%.4f", v) }
 
+        if (keyLimit != null && keyLimit!! > 0.0) {
+            val used = keyUsage ?: (keyRemaining?.let { (keyLimit!! - it).coerceAtLeast(0.0) } ?: 0.0)
+            val rem = keyRemaining ?: (keyLimit!! - used).coerceAtLeast(0.0)
+            val usedFrac = (used / keyLimit!!).toFloat().coerceIn(0f, 1f)
+            val remPct = ((1f - usedFrac) * 100f).toInt().coerceIn(0, 100)
+            val headline = "${fmt(rem)} / ${fmt(keyLimit!!)} left ($remPct%)"
+            return ProviderQuotaSnapshot(
+                providerId = providerId,
+                headline = headline,
+                detailText = "OpenRouter Key Limit: ${fmt4(rem)} remaining of ${fmt(keyLimit!!)} (used ${fmt4(used)})" +
+                    (if (rateLimitInfo.isNotBlank()) " · $rateLimitInfo" else ""),
+                remainingPercent = remPct,
+                isSupported = true,
+                isExhausted = rem <= 0.0,
+                usedAmount = used,
+                limitAmount = keyLimit,
+                remainingAmount = rem,
+                usedPercent = usedFrac
+            )
+        }
+
         if (totalCredits != null && totalCredits!! > 0.0) {
             val used = totalUsage ?: 0.0
             val rem = (totalCredits!! - used).coerceAtLeast(0.0)
-            val pct = ((rem / totalCredits!!) * 100.0).toInt().coerceIn(0, 100)
-            val keyPart = if (keyLimit != null && keyRemaining != null) {
-                " · Key rem: ${fmt(keyRemaining!!)}/${fmt(keyLimit!!)}"
-            } else if (rateLimitInfo.isNotBlank()) {
-                " · $rateLimitInfo"
-            } else ""
-            val headline = "${fmt(rem)} / ${fmt(totalCredits!!)} credits ($pct%)"
+            val usedFrac = (used / totalCredits!!).toFloat().coerceIn(0f, 1f)
+            val remPct = ((1f - usedFrac) * 100f).toInt().coerceIn(0, 100)
+            val keyPart = if (rateLimitInfo.isNotBlank()) " · $rateLimitInfo" else ""
+            val headline = "${fmt(rem)} / ${fmt(totalCredits!!)} credits ($remPct%)"
             return ProviderQuotaSnapshot(
                 providerId = providerId,
                 headline = headline,
                 detailText = "OpenRouter Credits: ${fmt4(rem)} remaining of ${fmt(totalCredits!!)} (used ${fmt4(used)})$keyPart",
-                remainingPercent = pct,
+                remainingPercent = remPct,
                 isSupported = true,
-                isExhausted = rem <= 0.0
+                isExhausted = rem <= 0.0,
+                usedAmount = used,
+                limitAmount = totalCredits,
+                remainingAmount = rem,
+                usedPercent = usedFrac
             )
         }
 
-        if (keyLimit != null && keyLimit!! > 0.0) {
-            val rem = keyRemaining ?: (keyLimit!! - (keyUsage ?: 0.0)).coerceAtLeast(0.0)
-            val pct = ((rem / keyLimit!!) * 100.0).toInt().coerceIn(0, 100)
-            val headline = "Key: ${fmt(rem)} / ${fmt(keyLimit!!)} ($pct%)"
-            return ProviderQuotaSnapshot(
-                providerId = providerId,
-                headline = headline,
-                detailText = "OpenRouter Key Limit: ${fmt4(rem)} remaining of ${fmt(keyLimit!!)}" +
-                    (if (rateLimitInfo.isNotBlank()) " · $rateLimitInfo" else ""),
-                remainingPercent = pct,
-                isSupported = true,
-                isExhausted = rem <= 0.0
-            )
-        }
-
-        if (keyUsage != null || isFreeTier || rateLimitInfo.isNotBlank()) {
-            val tierLabel = if (isFreeTier) "Free Tier" else "Pay-As-You-Go"
+        if (keyOk || keyUsage != null || isFreeTier || rateLimitInfo.isNotBlank()) {
+            val poolEntry = appContext?.let { ProviderKeyPoolManager.getInstance(it).findEntryByPlaintext(providerId, apiKey) }
+            val reqToday = poolEntry?.requestsUsedToday ?: 0
+            val dailyHit = poolEntry?.status == KeyEntryStatus.EXHAUSTED
+            if (isFreeTier) {
+                val usedFrac = if (dailyHit) 1.0f else (reqToday.toFloat() / ProviderKeyPoolManager.OPENROUTER_FREE_DAILY_LIMIT.toFloat()).coerceIn(0f, 1f)
+                val remPct = ((1f - usedFrac) * 100f).toInt().coerceIn(0, 100)
+                val headline = if (dailyHit) {
+                    "Free Tier · Daily limit reached"
+                } else {
+                    "Free Tier · $reqToday/${ProviderKeyPoolManager.OPENROUTER_FREE_DAILY_LIMIT} req today"
+                }
+                val dailyPart = keyUsageDaily?.let { " · Today ${fmt4(it)}" } ?: ""
+                return ProviderQuotaSnapshot(
+                    providerId = providerId,
+                    headline = headline,
+                    detailText = "OpenRouter $headline$dailyPart" + (if (rateLimitInfo.isNotBlank()) " · $rateLimitInfo" else ""),
+                    remainingPercent = remPct,
+                    isSupported = true,
+                    isExhausted = dailyHit,
+                    usedAmount = keyUsageDaily ?: keyUsage,
+                    usedPercent = usedFrac
+                )
+            }
             val usedStr = keyUsage?.let { "Used: ${fmt4(it)}" } ?: ""
+            val dailyStr = keyUsageDaily?.let { "Today: ${fmt4(it)}" } ?: ""
             val parts = listOfNotNull(
-                tierLabel,
+                "Pay-As-You-Go",
                 usedStr.takeIf { it.isNotBlank() },
+                dailyStr.takeIf { it.isNotBlank() },
                 rateLimitInfo.takeIf { it.isNotBlank() }
             ).joinToString(" · ")
             return ProviderQuotaSnapshot(
                 providerId = providerId,
                 headline = parts,
                 detailText = "OpenRouter Account: $parts",
-                remainingPercent = null,
-                isSupported = true
+                remainingPercent = 100,
+                isSupported = true,
+                usedAmount = keyUsage,
+                usedPercent = 0f
             )
         }
 
@@ -992,7 +1138,8 @@ class ProviderRegistryManager(
             headline = errDetail,
             detailText = "OpenRouter Quota Error: $errDetail",
             isSupported = false,
-            isError = true
+            isError = true,
+            isUnauthorized = errCode == 401 || errCode == 403
         )
     }
 

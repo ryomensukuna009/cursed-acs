@@ -17,6 +17,10 @@ import androidx.appcompat.app.AlertDialog
 import com.google.android.material.materialswitch.MaterialSwitch
 import com.tom.rv2ide.artificial.dialogs.ObsidianDialogHelper
 import com.tom.rv2ide.utils.Environment
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
@@ -40,7 +44,7 @@ data class LoadedRulesBundle(
 class RulesManager private constructor(private val appContext: Context) {
 
     companion object {
-        const val MAX_TOTAL_RULES_CHARS = 6000
+        const val MAX_TOTAL_RULES_CHARS = 8000
         private const val PREFS_NAME = "ai_preferences"
         private const val KEY_GLOBAL_ENABLED = "pref_rules_layer_global_enabled"
         private const val KEY_PROJECT_ENABLED = "pref_rules_layer_project_enabled"
@@ -106,6 +110,35 @@ class RulesManager private constructor(private val appContext: Context) {
         return candidates.firstOrNull { it.exists() && it.isFile && it.length() > 0L }
             ?: File(projectDir, ".acsrules")
     }
+
+    fun resolveProjectCoreRulesFiles(projectDir: File?): List<File> {
+        if (projectDir == null || !projectDir.exists() || !projectDir.isDirectory) return emptyList()
+        val candidates = listOf(
+            File(projectDir, ".acsrules"),
+            File(projectDir, "AGENT.md"),
+            File(projectDir, ".acs/rules.md"),
+            File(projectDir, "AGENTS.md"),
+            File(projectDir, "PROJECT_RULES.md"),
+            File(projectDir, ".agentrules"),
+            File(projectDir, ".cursorrules")
+        )
+        val seen = LinkedHashSet<String>()
+        val found = mutableListOf<File>()
+        for (file in candidates) {
+            if (file.exists() && file.isFile && file.length() > 0L) {
+                val canon = try { file.canonicalPath } catch (_: Throwable) { file.absolutePath }
+                if (seen.add(canon)) {
+                    found.add(file)
+                }
+            }
+        }
+        return found
+    }
+
+    fun resolveActiveRules(
+        projectDir: File?,
+        activeAndReferencedPaths: List<String> = emptyList()
+    ): LoadedRulesBundle = buildCompositeRulesPrompt(projectDir, activeAndReferencedPaths)
 
     fun getScopedRulesDir(projectDir: File?): File? {
         if (projectDir == null || !projectDir.exists() || !projectDir.isDirectory) return null
@@ -267,7 +300,11 @@ class RulesManager private constructor(private val appContext: Context) {
             }
         }
         sb.append("$")
-        return Regex(sb.toString(), RegexOption.IGNORE_CASE)
+        return try {
+            Regex(sb.toString(), RegexOption.IGNORE_CASE)
+        } catch (_: Throwable) {
+            Regex("^" + Regex.escape(glob) + "$", RegexOption.IGNORE_CASE)
+        }
     }
 
     fun buildCompositeRulesPrompt(
@@ -288,11 +325,12 @@ class RulesManager private constructor(private val appContext: Context) {
             }
         }
 
-        // Layer 2: Project Core Rules
+        // Layer 2: Project Core Rules (.acsrules, AGENT.md, AGENTS.md, etc.)
         if (isProjectLayerEnabled() && projectDir != null && projectDir.exists()) {
-            val coreFile = resolveProjectCoreRulesFile(projectDir)
-            val coreText = coreFile?.let { readCachedText(it) }
-            if (coreFile != null && !coreText.isNullOrBlank()) {
+            val coreFiles = resolveProjectCoreRulesFiles(projectDir)
+            for (coreFile in coreFiles) {
+                val coreText = readCachedText(coreFile) ?: continue
+                if (coreText.isBlank()) continue
                 val relLabel = if (coreFile.parentFile?.name == ".acs") ".acs/${coreFile.name}" else coreFile.name
                 activeSources.add("Project ($relLabel)")
                 sections.add("[Layer 2 · Project Core Rules ($relLabel)]\n$coreText")
@@ -323,12 +361,25 @@ class RulesManager private constructor(private val appContext: Context) {
             }
         }
 
+        // Layer 4: Enabled Plugin Rules
+        try {
+            val pluginRules = com.tom.rv2ide.artificial.plugins.PluginManager.getInstance(appContext)
+                .buildEnabledPluginRulesBlock()
+            if (pluginRules.isNotBlank()) {
+                activeSources.add("Plugins")
+                sections.add("[Layer 4 · Enabled Plugin Rules]\n$pluginRules")
+            }
+        } catch (_: Throwable) {}
+
         if (sections.isEmpty()) {
             return LoadedRulesBundle("", emptyList(), emptyList())
         }
 
         val combined = buildString {
-            appendLine("=== MULTI-LAYER PROJECT RULES ===")
+            appendLine("=== MANDATORY USER & PROJECT RULES (HIGHEST PRIORITY) ===")
+            appendLine("PRIORITY RULE: If any user rule in Global Rules, AGENT.md, or .acsrules specifies response format, required suffixes/prefixes, tone, or behavior, it STRICTLY OVERRIDES default greeting/brevity operational directives. Never drop a user rule on greetings or short replies.")
+            appendLine("You MUST strictly obey every rule below. Never ignore, override, or deviate from these instructions unless the user explicitly revokes them in the current message.")
+            appendLine()
             append(sections.joinToString("\n\n"))
         }.trim()
 
@@ -371,7 +422,8 @@ class RulesManager private constructor(private val appContext: Context) {
         context: Context,
         projectDir: File?,
         onOpenFileInIde: ((File) -> Unit)? = null,
-        onRulesUpdated: (() -> Unit)? = null
+        onRulesUpdated: (() -> Unit)? = null,
+        onRequestImportFile: (((importedText: String, fileName: String) -> Unit) -> Unit)? = null
     ) {
         val d = context.resources.displayMetrics.density
         fun px(v: Int) = (v * d).toInt()
@@ -465,18 +517,41 @@ class RulesManager private constructor(private val appContext: Context) {
         ) { setScopedLayerEnabled(it) }
         bodyCol.addView(togglesCard)
 
-        // Target file selector chips
-        val editorTitle = TextView(context).apply {
-            text = "Edit Rule File"
-            textSize = 12f
-            typeface = Typeface.DEFAULT_BOLD
-            setTextColor(ObsidianDialogHelper.TEXT_SECONDARY)
+        // Target file selector header + Import File button
+        val editorHeaderRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
             ).apply { topMargin = px(12); bottomMargin = px(6) }
         }
-        bodyCol.addView(editorTitle)
+        val editorTitle = TextView(context).apply {
+            text = "Edit Rule File"
+            textSize = 12f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(ObsidianDialogHelper.TEXT_SECONDARY)
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        editorHeaderRow.addView(editorTitle)
+
+        val importBtn = TextView(context).apply {
+            text = "Import File"
+            textSize = 11.5f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(ObsidianDialogHelper.ACCENT_INDIGO)
+            setPadding(px(10), px(5), px(10), px(5))
+            background = ObsidianDialogHelper.rippleSurface(
+                context,
+                ObsidianDialogHelper.BG_INDIGO_FILL,
+                ObsidianDialogHelper.STROKE_INDIGO,
+                6
+            )
+            isClickable = true
+            isFocusable = true
+        }
+        editorHeaderRow.addView(importBtn)
+        bodyCol.addView(editorHeaderRow)
 
         val tabsScroll = HorizontalScrollView(context).apply {
             isHorizontalScrollBarEnabled = false
@@ -519,6 +594,146 @@ class RulesManager private constructor(private val appContext: Context) {
             } else ""
             editorInput.setText(text)
             statusTv.text = "Target: ${target.absolutePath}"
+            statusTv.setTextColor(ObsidianDialogHelper.TEXT_MUTED)
+        }
+
+        fun applyImportedRuleText(importedRaw: String, sourceFileName: String) {
+            val cleanImported = importedRaw.replace("\r\n", "\n").trim()
+            if (cleanImported.isEmpty()) {
+                statusTv.text = "Selected file '$sourceFileName' is empty."
+                statusTv.setTextColor(ObsidianDialogHelper.STATUS_WARNING)
+                return
+            }
+            fun commitImported(finalContent: String) {
+                editorInput.setText(finalContent)
+                editorInput.setSelection(finalContent.length)
+                val targetFile = selectedFile
+                CoroutineScope(Dispatchers.IO).launch {
+                    val savedOk = try {
+                        targetFile.parentFile?.mkdirs()
+                        targetFile.writeText(finalContent, Charsets.UTF_8)
+                        fileCache.remove(targetFile.absolutePath)
+                        scopedCache.remove(targetFile.absolutePath)
+                        true
+                    } catch (_: Throwable) {
+                        false
+                    }
+                    withContext(Dispatchers.Main) {
+                        if (savedOk) {
+                            statusTv.text = "Imported '$sourceFileName' → ${targetFile.name}"
+                            statusTv.setTextColor(Color.parseColor("#3FB950"))
+                            onRulesUpdated?.invoke()
+                        } else {
+                            statusTv.text = "Loaded '$sourceFileName' into editor (tap Save Rules)"
+                            statusTv.setTextColor(ObsidianDialogHelper.STATUS_WARNING)
+                        }
+                    }
+                }
+            }
+
+            val currentText = editorInput.text?.toString().orEmpty().trim()
+            if (currentText.isEmpty()) {
+                commitImported(cleanImported)
+                return
+            }
+            var choiceDlg: AlertDialog? = null
+            val choiceShell = ObsidianDialogHelper.createDialogShell(context, 16)
+            choiceShell.addView(
+                ObsidianDialogHelper.createHeader(
+                    context,
+                    "Import '$sourceFileName'",
+                    "${selectedFile.name} already has rules. Replace or append?"
+                ) { choiceDlg?.dismiss() }
+            )
+            val btnRow = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.END
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { topMargin = px(14) }
+            }
+            val cancelChoice = ObsidianDialogHelper.createButton(context, "Cancel", primary = false) {
+                choiceDlg?.dismiss()
+            }.apply {
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, px(36)).apply { marginEnd = px(6) }
+            }
+            val appendBtn = ObsidianDialogHelper.createButton(context, "Append", indigo = true, heightDp = 36) {
+                choiceDlg?.dismiss()
+                commitImported("$currentText\n\n$cleanImported")
+            }.apply {
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, px(36)).apply { marginEnd = px(6) }
+            }
+            val replaceBtn = ObsidianDialogHelper.createButton(context, "Replace", primary = true, heightDp = 36) {
+                choiceDlg?.dismiss()
+                commitImported(cleanImported)
+            }
+            btnRow.addView(cancelChoice)
+            btnRow.addView(appendBtn)
+            btnRow.addView(replaceBtn)
+            choiceShell.addView(btnRow)
+            choiceDlg = ObsidianDialogHelper.showCustomDialog(context, choiceShell, 0.88f)
+        }
+
+        importBtn.setOnClickListener {
+            if (onRequestImportFile != null) {
+                onRequestImportFile.invoke { text, name ->
+                    applyImportedRuleText(text, name)
+                }
+            } else {
+                // Fallback path/file import when caller doesn't supply an ActivityResult SAF launcher
+                var pathDlg: AlertDialog? = null
+                val pathShell = ObsidianDialogHelper.createDialogShell(context, 16)
+                pathShell.addView(
+                    ObsidianDialogHelper.createHeader(
+                        context,
+                        "Import Rule File",
+                        "Enter path to a .md, .txt, or .acsrules file"
+                    ) { pathDlg?.dismiss() }
+                )
+                val pathInput = ObsidianDialogHelper.createInput(
+                    context,
+                    projectDir?.let { File(it, "AGENT.md").absolutePath } ?: "/sdcard/Download/AGENT.md",
+                    ""
+                ).apply {
+                    layoutParams = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT
+                    ).apply { topMargin = px(10) }
+                }
+                pathShell.addView(pathInput)
+                val pFooter = LinearLayout(context).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.END
+                    layoutParams = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT
+                    ).apply { topMargin = px(12) }
+                }
+                pFooter.addView(ObsidianDialogHelper.createButton(context, "Cancel", primary = false) {
+                    pathDlg?.dismiss()
+                }.apply {
+                    layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, px(36)).apply { marginEnd = px(8) }
+                })
+                pFooter.addView(ObsidianDialogHelper.createButton(context, "Load", primary = true) {
+                    val p = pathInput.text?.toString()?.trim().orEmpty()
+                    val f = if (p.isNotBlank()) File(p) else null
+                    if (f == null || !f.exists() || !f.isFile) {
+                        statusTv.text = "File not found: $p"
+                        statusTv.setTextColor(ObsidianDialogHelper.STATUS_ERROR)
+                    } else {
+                        pathDlg?.dismiss()
+                        CoroutineScope(Dispatchers.IO).launch {
+                            val txt = try { f.readText(Charsets.UTF_8) } catch (_: Throwable) { "" }
+                            withContext(Dispatchers.Main) {
+                                applyImportedRuleText(txt, f.name)
+                            }
+                        }
+                    }
+                })
+                pathShell.addView(pFooter)
+                pathDlg = ObsidianDialogHelper.showCustomDialog(context, pathShell, 0.90f, softInputAdjustResize = true)
+            }
         }
 
         fun rebuildTargetChips() {
@@ -526,8 +741,18 @@ class RulesManager private constructor(private val appContext: Context) {
             val targets = mutableListOf<Pair<String, File>>()
             targets.add("Global" to getGlobalRulesFile())
             if (projectDir != null && projectDir.exists()) {
-                val core = resolveProjectCoreRulesFile(projectDir) ?: File(projectDir, ".acsrules")
-                targets.add(core.name to core)
+                val coreFiles = resolveProjectCoreRulesFiles(projectDir)
+                if (coreFiles.isEmpty()) {
+                    targets.add(".acsrules" to File(projectDir, ".acsrules"))
+                } else {
+                    coreFiles.forEach { core ->
+                        val label = if (core.parentFile?.name == ".acs") ".acs/${core.name}" else core.name
+                        targets.add(label to core)
+                    }
+                    if (coreFiles.none { it.name.equals("AGENT.md", ignoreCase = true) }) {
+                        targets.add("AGENT.md" to File(projectDir, "AGENT.md"))
+                    }
+                }
                 listScopedRuleFiles(projectDir).forEach { sf ->
                     targets.add("rules/${sf.fileName}" to sf.file)
                 }

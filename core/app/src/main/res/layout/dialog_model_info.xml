@@ -82,6 +82,71 @@
 
     </LinearLayout>
 
+    <!-- Active Credential Row (6dp Obsidian Card) -->
+    <LinearLayout
+        android:id="@+id/dialogActiveCredentialCard"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="10dp"
+        android:background="@drawable/bg_ai_chip_6dp"
+        android:gravity="center_vertical"
+        android:orientation="horizontal"
+        android:paddingHorizontal="12dp"
+        android:paddingVertical="9dp">
+
+        <com.tom.rv2ide.artificial.quota.QuotaRingView
+            android:id="@+id/dialogActiveKeyRing"
+            android:layout_width="22dp"
+            android:layout_height="22dp"
+            android:layout_marginEnd="10dp" />
+
+        <LinearLayout
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:orientation="vertical">
+
+            <TextView
+                android:id="@+id/dialogActiveKeyLabel"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:ellipsize="middle"
+                android:singleLine="true"
+                android:text="Active: API Key 1"
+                android:textColor="@color/ai_text_primary"
+                android:textSize="12sp"
+                android:textStyle="bold" />
+
+            <TextView
+                android:id="@+id/dialogActiveKeyPoolSummary"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="1dp"
+                android:ellipsize="end"
+                android:singleLine="true"
+                android:text="1 of 1 healthy"
+                android:textColor="@color/ai_text_muted"
+                android:textSize="10.5sp" />
+
+        </LinearLayout>
+
+        <TextView
+            android:id="@+id/dialogBtnSwitchCredential"
+            android:layout_width="wrap_content"
+            android:layout_height="26dp"
+            android:layout_marginStart="8dp"
+            android:background="@drawable/bg_ai_chip_indigo_6dp"
+            android:clickable="true"
+            android:focusable="true"
+            android:gravity="center"
+            android:paddingHorizontal="10dp"
+            android:text="Switch Key"
+            android:textColor="@color/ai_accent_indigo"
+            android:textSize="11sp"
+            android:textStyle="bold" />
+
+    </LinearLayout>
+
     <!-- Specs Grid Card (8dp rounded square) -->
     <LinearLayout
         android:layout_width="match_parent"
@@ -256,6 +321,12 @@
                 android:layout_marginTop="6dp"
                 android:gravity="center_vertical"
                 android:orientation="horizontal">
+
+                <com.tom.rv2ide.artificial.quota.QuotaRingView
+                    android:id="@+id/dialogStandardQuotaRing"
+                    android:layout_width="20dp"
+                    android:layout_height="20dp"
+                    android:layout_marginEnd="6dp" />
 
                 <TextView
                     android:layout_width="wrap_content"
@@ -669,10 +740,73 @@
             </LinearLayout>
         </HorizontalScrollView>
 
+        <LinearLayout
+            android:id="@+id/dialogUsageBreakdownCard"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="6dp"
+            android:layout_marginBottom="4dp"
+            android:background="@drawable/bg_ai_chip_6dp"
+            android:orientation="vertical"
+            android:paddingHorizontal="10dp"
+            android:paddingVertical="8dp">
+
+            <TextView
+                android:id="@+id/dialogContextWindowRowText"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:fontFamily="monospace"
+                android:text="Context Window: 0 / 32,000"
+                android:textColor="@color/ai_text_primary"
+                android:textSize="11sp" />
+
+            <TextView
+                android:id="@+id/dialogRequestsSentRowText"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="3dp"
+                android:fontFamily="monospace"
+                android:text="Requests Sent: 0 this chat · 0 today"
+                android:textColor="@color/ai_text_secondary"
+                android:textSize="11sp" />
+
+            <TextView
+                android:id="@+id/dialogInputTokensRowText"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="3dp"
+                android:fontFamily="monospace"
+                android:text="Input Tokens: 0 (Cached: 0 · Fresh: 0)"
+                android:textColor="@color/ai_text_secondary"
+                android:textSize="11sp" />
+
+            <TextView
+                android:id="@+id/dialogOutputTokensRowText"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="3dp"
+                android:fontFamily="monospace"
+                android:text="Output Tokens: 0"
+                android:textColor="@color/ai_text_secondary"
+                android:textSize="11sp" />
+
+            <TextView
+                android:id="@+id/dialogSpeedRowText"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="3dp"
+                android:fontFamily="monospace"
+                android:text="Speed: -- tok/s · Avg TTFT --"
+                android:textColor="@color/ai_text_muted"
+                android:textSize="11sp" />
+
+        </LinearLayout>
+
         <TextView
             android:id="@+id/dialogTokenBreakdownText"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
+            android:layout_marginTop="4dp"
             android:text="Last Request: In: 0 • Out: 0 • Latency: --"
             android:textColor="@color/ai_text_secondary"
             android:textSize="11sp" />

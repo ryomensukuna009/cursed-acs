@@ -31,8 +31,11 @@ import com.tom.rv2ide.managers.CodeCompletionManager
 import com.google.android.material.tabs.TabLayout
 import com.tom.rv2ide.artificial.auth.OAuthAccountRegistry
 import com.tom.rv2ide.artificial.auth.OAuthAccount
+import com.tom.rv2ide.artificial.auth.OAuthAccountStatus
 import com.tom.rv2ide.artificial.auth.ProviderOAuthManager
 import com.tom.rv2ide.artificial.auth.EmailMasker
+import com.tom.rv2ide.artificial.providers.ProviderKeyPoolManager
+import com.tom.rv2ide.artificial.quota.QuotaRingView
 import android.widget.Toast
 import com.tom.rv2ide.artificial.mcp.McpClientManager
 import com.tom.rv2ide.artificial.mcp.McpServerConfig
@@ -112,6 +115,44 @@ class AIPreferencesFragment(
     private var completionStateMonitorJob: Job? = null
     private var isCompletionEnabled = true
     private var selectedSkillScope: SkillScope? = null
+    private var selectedSkillsSubTab: Int = 0 // 0 = Skills, 1 = Plugins
+    private var templatesExpanded: Boolean = false
+
+    private var pendingRuleImportCallback: ((String, String) -> Unit)? = null
+
+    private val openRuleDocumentLauncher = registerForActivityResult(
+        androidx.activity.result.contract.ActivityResultContracts.OpenDocument()
+    ) { uri: android.net.Uri? ->
+        val cb = pendingRuleImportCallback
+        pendingRuleImportCallback = null
+        if (uri == null || cb == null) return@registerForActivityResult
+        val ctx = context ?: return@registerForActivityResult
+        viewLifecycleOwner.lifecycleScope.launch(Dispatchers.IO) {
+            val result = try {
+                var displayName = "imported_rules.md"
+                ctx.contentResolver.query(uri, arrayOf(android.provider.OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+                    if (cursor.moveToFirst()) {
+                        val idx = cursor.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME)
+                        if (idx >= 0) {
+                            displayName = cursor.getString(idx)?.takeIf { it.isNotBlank() } ?: displayName
+                        }
+                    }
+                }
+                val text = ctx.contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
+                Pair(text, displayName)
+            } catch (_: Throwable) {
+                null
+            }
+            withContext(Dispatchers.Main) {
+                if (!isAdded) return@withContext
+                if (result == null) {
+                    showSnackbar("Failed to read selected rule file")
+                } else {
+                    cb.invoke(result.first, result.second)
+                }
+            }
+        }
+    }
 
     override fun onCreateView(
         inflater: LayoutInflater,
@@ -219,6 +260,45 @@ class AIPreferencesFragment(
         return "$cleanName • $badge"
     }
 
+    private var removeFailedCustomBtn: MaterialButton? = null
+
+    private fun updateRemoveFailedCustomButton() {
+        val ctx = context ?: return
+        val failed = registryManager.getFailedCustomProfiles()
+        if (failed.isEmpty()) {
+            removeFailedCustomBtn?.visibility = View.GONE
+            return
+        }
+        if (removeFailedCustomBtn == null) {
+            val d = resources.displayMetrics.density
+            val btn = com.tom.rv2ide.artificial.dialogs.ObsidianDialogHelper.createButton(
+                ctx,
+                "Remove Failed Custom (${failed.size})",
+                danger = true,
+                heightDp = 32
+            ) {
+                val count = registryManager.removeFailedCustomProfiles()
+                aiAgent.refreshRegisteredProfiles()
+                setupProviderDropdown()
+                updateModelDropdown()
+                updateCurrentStatus()
+                showSnackbar(if (count > 0) "Removed $count failed custom profile(s)" else "No failed custom profiles")
+            }.apply {
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    (32 * d).toInt()
+                ).apply {
+                    bottomMargin = (10 * d).toInt()
+                }
+            }
+            val insertIdx = if (containerApiProviders.childCount >= 2) 2 else containerApiProviders.childCount
+            containerApiProviders.addView(btn, insertIdx)
+            removeFailedCustomBtn = btn
+        }
+        removeFailedCustomBtn?.text = "Remove Failed Custom (${failed.size})"
+        removeFailedCustomBtn?.visibility = View.VISIBLE
+    }
+
     private fun setupProviderDropdown() {
         viewLifecycleOwner.lifecycleScope.launch(Dispatchers.IO) {
             val profiles = registryManager.getAllProfiles()
@@ -230,6 +310,7 @@ class AIPreferencesFragment(
                 providerDropdown.setAdapter(adapter)
                 providerDropdown.setDropDownBackgroundResource(R.drawable.bg_themed_popup_menu)
                 updateProviderDropdownSelection()
+                updateRemoveFailedCustomButton()
             }
 
             // Background auto-test for untested configured profiles
@@ -447,11 +528,14 @@ class AIPreferencesFragment(
         val streamLabel = if (profile?.streamingEnabled == true) "Stream: ✓" else "Stream: ✗"
         val groundingLabel = if (profile?.protocol == ApiProtocol.GEMINI_NATIVE && profile.enableGeminiNativeGrounding) "Grounding: ✓" else "Grounding: Off"
 
+        val keyPoolCount = ProviderKeyPoolManager.getInstance(requireContext()).getKeys(currentProvider).size
+        val keyPoolSuffix = if (keyPoolCount > 1) " • $keyPoolCount keys" else ""
+
         modelDiscoveryStatusText.setTextColor(
             androidx.core.content.ContextCompat.getColor(requireContext(), R.color.ai_text_secondary)
         )
         modelDiscoveryStatusText.text = buildString {
-            append("$connBadge • $toolsLabel • $streamLabel • $groundingLabel")
+            append("$connBadge$keyPoolSuffix • $toolsLabel • $streamLabel • $groundingLabel")
             if (cachedCount > 0) {
                 append(" • $cachedCount models cached")
             } else {
@@ -540,7 +624,16 @@ class AIPreferencesFragment(
                         act?.openFile(file)
                     } catch (_: Throwable) {}
                 },
-                onRulesUpdated = { updateRulesSummaryUi() }
+                onRulesUpdated = { updateRulesSummaryUi() },
+                onRequestImportFile = { onImported ->
+                    pendingRuleImportCallback = onImported
+                    try {
+                        openRuleDocumentLauncher.launch(arrayOf("text/*", "text/markdown", "*/*"))
+                    } catch (_: Throwable) {
+                        pendingRuleImportCallback = null
+                        showSnackbar("Unable to open system file picker")
+                    }
+                }
             )
         }
     }
@@ -977,6 +1070,50 @@ class AIPreferencesFragment(
         }
         privacyRow.addView(hubTitle)
 
+        val refreshAllBtn = com.tom.rv2ide.artificial.dialogs.ObsidianDialogHelper.createButton(
+            ctx,
+            "Refresh Quotas",
+            indigo = true,
+            heightDp = 32
+        ) {
+            viewLifecycleOwner.lifecycleScope.launch(Dispatchers.IO) {
+                val allAccs = registry.getAllAccounts()
+                registry.resetAntigravityAccountsToReady()
+                for (acc in allAccs) {
+                    val canon = OAuthAccountRegistry.canonicalProvider(acc.provider)
+                    if (canon == "openai") {
+                        try {
+                            val refreshedAcc = ProviderOAuthManager.refreshOAuthTokenIfNeeded(ctx, acc) ?: acc
+                            val gpt = ProviderOAuthManager.fetchChatGptQuota(refreshedAcc.accessToken)
+                            if (gpt.remainingFraction != null) {
+                                val usedFrac = (1.0 - gpt.remainingFraction).toFloat().coerceIn(0f, 1f)
+                                registry.updateAccountQuota(
+                                    accountId = refreshedAcc.id,
+                                    usedPercent = usedFrac,
+                                    usageSummary = gpt.label,
+                                    isExhausted = gpt.isExhausted,
+                                    clearRateLimitCooldown = true
+                                )
+                            } else if (refreshedAcc.usedPercent == null && !refreshedAcc.isQuotaExhausted) {
+                                registry.markQuotaUnknown(refreshedAcc.id, "Quota unavailable · Tap Refresh")
+                            }
+                        } catch (_: Throwable) {}
+                    }
+                }
+                withContext(Dispatchers.Main) {
+                    if (isAdded) {
+                        renderAccountCards()
+                        showSnackbar("Refreshed ${allAccs.size} account(s)")
+                    }
+                }
+            }
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, (32 * density).toInt()).apply {
+                marginEnd = (6 * density).toInt()
+            }
+        }
+        privacyRow.addView(refreshAllBtn)
+
         val privacyBtn = MaterialButton(ctx, null, com.google.android.material.R.attr.materialButtonOutlinedStyle).apply {
             text = if (isHidden) "🔒 Show Email" else "👁️ Hide Email"
             textSize = 11.5f
@@ -1006,11 +1143,8 @@ class AIPreferencesFragment(
 
         data class ProviderMeta(val id: String, val name: String, val icon: String, val subtitle: String)
         val providers = listOf(
-            ProviderMeta("antigravity", "Google Antigravity", "⚡", "Antigravity Session • Zero Quota Drain"),
-            ProviderMeta("openai", "ChatGPT", "🤖", "Codex Stream • Multiple Accounts"),
-            ProviderMeta("claude", "Claude", "🧠", "Anthropic Messages • PKCE"),
-            ProviderMeta("grok", "Grok", "⚡", "xAI Responses • Device Flow"),
-            ProviderMeta("kimi", "Kimi Code", "🌙", "Kimi AI • Coding API")
+            ProviderMeta("antigravity", "Google Antigravity", "⚡", "1-Tap Chrome OAuth • Multi-Account Pool"),
+            ProviderMeta("openai", "OpenAI / ChatGPT", "🤖", "1-Tap Chrome OAuth • Multi-Account Pool")
         )
 
         for (p in providers) {
@@ -1070,9 +1204,9 @@ class AIPreferencesFragment(
             headerRow.addView(titleCol)
 
             val addBtn = MaterialButton(ctx, null, com.google.android.material.R.attr.materialButtonOutlinedStyle).apply {
-                text = "+ Add"
+                text = if (accounts.isEmpty()) "+ Add" else "+ Add Account"
                 textSize = 11.5f
-                cornerRadius = (8 * density).toInt()
+                cornerRadius = (6 * density).toInt()
                 insetTop = 0
                 insetBottom = 0
                 setPadding((10 * density).toInt(), 0, (10 * density).toInt(), 0)
@@ -1122,12 +1256,38 @@ class AIPreferencesFragment(
                         setPadding((12 * density).toInt(), (10 * density).toInt(), (12 * density).toInt(), (10 * density).toInt())
                     }
 
-                    // Top Row: Email (takes 100% space), Plan Pill, and Remove '✕'
+                    // Top Row: Red/Green QuotaRingView, Email, Plan Pill
                     val topRow = LinearLayout(ctx).apply {
                         orientation = LinearLayout.HORIZONTAL
                         gravity = Gravity.CENTER_VERTICAL
                         layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
                     }
+
+                    val isAntigravityProvider = (p.id == "antigravity" || p.id == "agy")
+                    val nowMs = System.currentTimeMillis()
+                    val isActiveCooldown = acc.status == OAuthAccountStatus.RATE_LIMITED && acc.cooldownUntilMs > nowMs
+
+                    val ringView = QuotaRingView(ctx).apply {
+                        layoutParams = LinearLayout.LayoutParams((24 * density).toInt(), (24 * density).toInt()).apply {
+                            marginEnd = (10 * density).toInt()
+                        }
+                        if (isAntigravityProvider) {
+                            bindFromUsage(
+                                usedPercent = null,
+                                isExhausted = acc.status == OAuthAccountStatus.EXPIRED,
+                                isRateLimited = isActiveCooldown,
+                                isHealthyUnknown = !isActiveCooldown && acc.status != OAuthAccountStatus.EXPIRED
+                            )
+                        } else {
+                            bindFromUsage(
+                                usedPercent = acc.usedPercent,
+                                isExhausted = acc.isQuotaExhausted || acc.status == OAuthAccountStatus.EXHAUSTED || acc.status == OAuthAccountStatus.EXPIRED,
+                                isRateLimited = acc.status == OAuthAccountStatus.RATE_LIMITED,
+                                isHealthyUnknown = acc.usedPercent == null && !acc.isQuotaExhausted && acc.status == OAuthAccountStatus.HEALTHY
+                            )
+                        }
+                    }
+                    topRow.addView(ringView)
 
                     val accEmailTv = TextView(ctx).apply {
                         val rawEmail = acc.email.ifBlank { "Account ID: ${acc.id.take(8)}" }
@@ -1167,42 +1327,81 @@ class AIPreferencesFragment(
                     }
 
                     val statusTv = TextView(ctx).apply {
-                        text = when {
-                            acc.isQuotaExhausted -> "⚠️ Quota Exhausted"
-                            acc.isActive -> "● Active Session"
-                            else -> "○ Standby Account"
+                        if (isAntigravityProvider) {
+                            val remLabel = if (isActiveCooldown) {
+                                val remSec = ((acc.cooldownUntilMs - nowMs) / 1000L).coerceAtLeast(1L)
+                                when {
+                                    remSec >= 3600L -> "${remSec / 3600L}h ${(remSec % 3600L) / 60L}m"
+                                    remSec >= 60L -> "${remSec / 60L}m"
+                                    else -> "${remSec}s"
+                                }
+                            } else ""
+                            text = when {
+                                acc.status == OAuthAccountStatus.EXPIRED -> "⚠️ Session Expired"
+                                isActiveCooldown -> "⏳ Rate limited · Cooldown $remLabel"
+                                acc.isActive -> "● Active · ${OAuthAccountRegistry.ANTIGRAVITY_READY_SUMMARY}"
+                                else -> "○ Standby · ${OAuthAccountRegistry.ANTIGRAVITY_READY_SUMMARY}"
+                            }
+                            textSize = 11.5f
+                            setTextColor(when {
+                                acc.status == OAuthAccountStatus.EXPIRED -> android.graphics.Color.parseColor("#F85149")
+                                isActiveCooldown -> android.graphics.Color.parseColor("#F85149")
+                                acc.isActive -> android.graphics.Color.parseColor("#3FB950")
+                                else -> android.graphics.Color.parseColor("#3FB950")
+                            })
+                        } else {
+                            val quotaNote = acc.usageSummary.takeIf { it.isNotBlank() }
+                                ?: acc.usedPercent?.let { "${((1f - it) * 100f).toInt().coerceIn(0, 100)}% Remaining" }
+                            text = when {
+                                acc.status == OAuthAccountStatus.EXPIRED -> "⚠️ Session Expired"
+                                acc.isQuotaExhausted || acc.status == OAuthAccountStatus.EXHAUSTED ->
+                                    if (quotaNote != null) "⚠️ $quotaNote" else "⚠️ Quota Exhausted"
+                                acc.status == OAuthAccountStatus.RATE_LIMITED -> {
+                                    val remSec = ((acc.cooldownUntilMs - nowMs) / 1000L).coerceAtLeast(1L)
+                                    val remLabel = if (remSec >= 60L) "${remSec / 60L}m" else "${remSec}s"
+                                    "⏳ 429 Cooldown $remLabel"
+                                }
+                                acc.status == OAuthAccountStatus.UNKNOWN ->
+                                    quotaNote ?: "Quota unavailable · Tap Refresh"
+                                acc.isActive -> if (quotaNote != null) "● Active · $quotaNote" else "● Active Session"
+                                else -> if (quotaNote != null) "○ Standby · $quotaNote" else "○ Standby Account"
+                            }
+                            textSize = 11.5f
+                            setTextColor(when {
+                                acc.isQuotaExhausted || acc.status == OAuthAccountStatus.EXHAUSTED || acc.status == OAuthAccountStatus.EXPIRED ->
+                                    android.graphics.Color.parseColor("#F85149")
+                                acc.status == OAuthAccountStatus.RATE_LIMITED ->
+                                    android.graphics.Color.parseColor("#D29922")
+                                acc.status == OAuthAccountStatus.UNKNOWN ->
+                                    android.graphics.Color.parseColor("#9AA3B2")
+                                acc.isActive ->
+                                    android.graphics.Color.parseColor("#3FB950")
+                                else ->
+                                    android.graphics.Color.parseColor("#9AA3B2")
+                            })
                         }
-                        textSize = 11.5f
-                        setTextColor(if (acc.isQuotaExhausted) android.graphics.Color.parseColor("#EF4444") else if (acc.isActive) android.graphics.Color.parseColor("#10B981") else android.graphics.Color.GRAY)
                         layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
                     }
-                    if (acc.isQuotaExhausted && (p.id == "antigravity" || p.id == "agy")) {
+                    if (isAntigravityProvider && isActiveCooldown) {
                         statusTv.isClickable = true
                         statusTv.setOnClickListener {
-                            statusTv.text = "Checking..."
-                            viewLifecycleOwner.lifecycleScope.launch {
-                                val coordinator = com.tom.rv2ide.artificial.quota.AntigravityQuotaCoordinator.instance
-                                val projId = com.tom.rv2ide.artificial.auth.AntigravityManager.getOrResolveProjectIdSync(acc.accessToken)
-                                val ok = coordinator.refresh(
-                                    token = acc.accessToken,
-                                    projectId = projId,
-                                    force = true,
-                                    accountKey = acc.id
-                                )
-                                val snap = coordinator.getUiModelSnapshot()
-                                if (ok && (snap.gemini5h.progress > 0 || snap.geminiWeekly.progress > 0)) {
-                                    registry.unmarkQuotaExhausted(acc.id)
-                                    renderAccountCards()
-                                    showSnackbar("Quota restored: ${snap.gemini5h.valueText}")
-                                } else {
-                                    val errHint = snap.diagnosticHint?.takeIf { it.isNotBlank() }
-                                        ?: snap.gemini5h.freshnessText.takeIf { !ok && it.isNotBlank() }
-                                        ?: "No active quota"
-                                    statusTv.text = "⚠️ Quota Exhausted"
-                                    showSnackbar("Quota check: $errHint")
-                                }
-                            }
+                            registry.unmarkQuotaExhausted(acc.id)
+                            renderAccountCards()
+                            showSnackbar("Reset Antigravity account to Ready")
                         }
+                    }
+                    statusTv.setOnLongClickListener {
+                        val diagText = if (isAntigravityProvider) {
+                            "Provider: ${p.name}\nStatus: ${if (isActiveCooldown) "RATE_LIMITED" else "HEALTHY (Ready)"}\nMode: Request-driven (switches only on HTTP 429; zero remote quota polling)"
+                        } else {
+                            "Provider: ${p.name}\nStatus: ${acc.status.name}\nSummary: ${acc.usageSummary.ifBlank { "Not probed yet — tap Refresh Quotas" }}"
+                        }
+                        androidx.appcompat.app.AlertDialog.Builder(ctx)
+                            .setTitle("Account Status Diagnostics")
+                            .setMessage(diagText)
+                            .setPositiveButton("OK", null)
+                            .show()
+                        true
                     }
                     bottomRow.addView(statusTv)
 
@@ -1517,20 +1716,16 @@ class AIPreferencesFragment(
 
                 val testBtn = com.tom.rv2ide.artificial.dialogs.ObsidianDialogHelper.createButton(
                     ctx,
-                    if (state.status == com.tom.rv2ide.artificial.mcp.McpServerStatus.CONNECTED) "Reconnect" else "Test / Connect",
+                    "Test MCP",
                     indigo = true,
                     heightDp = 30
                 ) {
                     viewLifecycleOwner.lifecycleScope.launch {
-                        showSnackbar("Connecting to ${srv.name}...")
+                        showSnackbar("Running live MCP diagnostic on ${srv.name}...")
                         val res = mcpManager.testAndConnectServer(srv.id, projectRoot)
                         if (!isAdded) return@launch
                         renderMcpServers()
-                        if (res.success) {
-                            showSnackbar("✅ ${srv.name}: ${res.tools.size} tool(s) (${res.latencyMs}ms)")
-                        } else {
-                            showSnackbar("❌ ${srv.name}: ${res.errorMessage}")
-                        }
+                        showMcpDiagnosticDialog(srv, res, mcpManager.getServerState(srv.id))
                     }
                 }.apply {
                     layoutParams = LinearLayout.LayoutParams(
@@ -1617,54 +1812,74 @@ class AIPreferencesFragment(
 
         val recommended = listOf(
             RecommendedMcp(
-                "rec-filesystem",
-                "Filesystem MCP",
-                "Fast local directory scanning, reading, and line-level diff code edits.",
+                "rec-git-diff",
+                "Git & Diff",
+                "Workspace git status, diff, and recent commit history.",
                 McpTransportType.STDIO,
-                "mcp-server-filesystem",
+                "builtin://git-diff",
                 "",
-                "📁"
-            ),
-            RecommendedMcp(
-                "rec-android-tools",
-                "Android Tools & ADB",
-                "Execute ADB shell commands, capture logcat traces, inspect view hierarchy.",
-                McpTransportType.STDIO,
-                "android-tools-mcp",
-                "",
-                "🤖"
+                "🐙"
             ),
             RecommendedMcp(
                 "rec-web-fetch",
-                "Web Fetch & Search",
-                "Crawl web pages, fetch documentation markdown, and perform deep research.",
+                "Web Fetch & Docs",
+                "Fetch online docs & pages cleanly (use + Add Server for Context7).",
                 McpTransportType.SSE_HTTP,
                 "",
-                "http://127.0.0.1:3000/sse",
+                "builtin://web-fetch",
                 "🌐"
             ),
             RecommendedMcp(
-                "rec-sqlite",
-                "SQLite & Room Database",
-                "Direct database inspection, live SQL queries, and schema migration debug.",
+                "rec-memory",
+                "Persistent Memory",
+                "Cross-session project notes stored in ~/.acs/mcp_memory.json.",
                 McpTransportType.STDIO,
-                "sqlite-mcp",
+                "builtin://memory",
+                "",
+                "🧠"
+            ),
+            RecommendedMcp(
+                "rec-sqlite",
+                "SQLite Inspector",
+                "Read-only .db/.sqlite schema & SQL query inspector.",
+                McpTransportType.STDIO,
+                "builtin://sqlite",
                 "",
                 "🗄️"
             ),
             RecommendedMcp(
-                "rec-memory",
-                "Memory & Knowledge Base",
-                "Persistent cross-session knowledge graph for architecture and project notes.",
+                "rec-apk-inspector",
+                "APK & DEX Inspector",
+                "Inspect APKs, decode binary AndroidManifest.xml, and search DEX strings in pure Kotlin.",
                 McpTransportType.STDIO,
-                "memory-mcp",
+                "builtin://apk-inspector",
                 "",
-                "🧠"
+                "📦"
+            ),
+            RecommendedMcp(
+                "rec-elf-inspector",
+                "ELF & Native .so Inspector",
+                "Parse ELF32/ELF64 headers, DT_NEEDED, .dynsym exports, and strings in native .so binaries.",
+                McpTransportType.STDIO,
+                "builtin://elf-inspector",
+                "",
+                "⚙️"
+            ),
+            RecommendedMcp(
+                "rec-il2cpp-helper",
+                "IL2CPP & Offset Helper",
+                "Stream-search dump.cs / il2cpp.h offsets and compute ARM64/ARMv7 patch hex.",
+                McpTransportType.STDIO,
+                "builtin://il2cpp-helper",
+                "",
+                "🧬"
             )
         )
 
         for (rec in recommended) {
-            val isInstalled = servers.any { it.name.equals(rec.name, ignoreCase = true) || it.id == rec.id }
+            val installedCfg = servers.firstOrNull { it.name.equals(rec.name, ignoreCase = true) || it.id == rec.id }
+            val installedState = installedCfg?.let { mcpManager.getServerState(it.id) }
+            val hasError = installedState?.status == com.tom.rv2ide.artificial.mcp.McpServerStatus.ERROR
 
             val card = MaterialCardView(ctx).apply {
                 radius = 8 * density
@@ -1715,9 +1930,10 @@ class AIPreferencesFragment(
             infoCol.addView(descTv)
             cardContent.addView(infoCol)
 
-            if (isInstalled) {
+            if (installedCfg != null && !hasError) {
                 val installedBadge = TextView(ctx).apply {
-                    text = "✓ Installed"
+                    val tc = mcpManager.getServerState(installedCfg.id).toolCount
+                    text = if (tc > 0) "✓ Working ($tc)" else "✓ Ready"
                     textSize = 11.5f
                     typeface = android.graphics.Typeface.DEFAULT_BOLD
                     setTextColor(android.graphics.Color.parseColor("#10B981"))
@@ -1726,13 +1942,15 @@ class AIPreferencesFragment(
                 cardContent.addView(installedBadge)
             } else {
                 val installBtn = MaterialButton(ctx, null, com.google.android.material.R.attr.materialButtonTonalStyle).apply {
-                    text = "📥 Install"
+                    text = if (hasError) "🔧 Repair" else "📥 Install"
                     textSize = 11.5f
                     insetTop = 0
                     insetBottom = 0
                     cornerRadius = (8 * density).toInt()
                     setPadding((10 * density).toInt(), 0, (10 * density).toInt(), 0)
                     setOnClickListener {
+                        isEnabled = false
+                        text = "..."
                         val cfg = McpServerConfig(
                             id = rec.id,
                             name = rec.name,
@@ -1742,8 +1960,18 @@ class AIPreferencesFragment(
                             enabled = true
                         )
                         mcpManager.saveServer(cfg)
-                        renderMcpServers()
-                        showSnackbar("✅ Installed MCP server: ${rec.name}")
+                        viewLifecycleOwner.lifecycleScope.launch {
+                            val res = mcpManager.testAndConnectServer(cfg.id, projectRoot)
+                            if (!isAdded) return@launch
+                            if (!res.success) {
+                                mcpManager.deleteServer(cfg.id)
+                                renderMcpServers()
+                                showSnackbar("❌ ${rec.name} failed verification: ${res.errorMessage}")
+                            } else {
+                                renderMcpServers()
+                                showSnackbar("✅ ${rec.name}: Working · ${res.tools.size} tools verified (${res.latencyMs}ms)")
+                            }
+                        }
                     }
                 }
                 cardContent.addView(installBtn)
@@ -1752,6 +1980,88 @@ class AIPreferencesFragment(
             card.addView(cardContent)
             mcpServersListContainer.addView(card)
         }
+    }
+
+    private fun showMcpDiagnosticDialog(
+        server: McpServerConfig,
+        res: com.tom.rv2ide.artificial.mcp.McpConnectionTestResult,
+        state: com.tom.rv2ide.artificial.mcp.McpServerRuntimeState
+    ) {
+        val ctx = context ?: return
+        val density = resources.displayMetrics.density
+        val helper = com.tom.rv2ide.artificial.dialogs.ObsidianDialogHelper
+        val shell = helper.createDialogShell(ctx)
+        var dialogRef: androidx.appcompat.app.AlertDialog? = null
+
+        shell.addView(
+            helper.createHeader(
+                ctx = ctx,
+                title = "Test MCP · ${server.name}",
+                subtitle = if (res.success) "Working · ${res.tools.size} tool(s) verified · ${res.latencyMs}ms" else "Verification Failed · ${res.latencyMs}ms",
+                onClose = { dialogRef?.dismiss() }
+            )
+        )
+
+        val badge = TextView(ctx).apply {
+            text = if (res.success) {
+                "✅ Working · ${res.tools.size} tools verified in ${res.latencyMs}ms"
+            } else {
+                "❌ ${res.errorMessage ?: "Connection failed"}"
+            }
+            textSize = 13f
+            typeface = android.graphics.Typeface.DEFAULT_BOLD
+            setTextColor(
+                if (res.success) android.graphics.Color.parseColor("#10B981")
+                else helper.STATUS_ERROR
+            )
+            setPadding(0, (10 * density).toInt(), 0, (6 * density).toInt())
+        }
+        shell.addView(badge)
+
+        val meta = TextView(ctx).apply {
+            val info = state.serverNameInfo ?: server.command.ifBlank { server.endpointUrl }
+            val proto = state.protocolVersion ?: McpServerConfig.PROTOCOL_VERSION
+            text = "Target: $info\nProtocol: $proto" +
+                (if (!res.probeToolName.isNullOrBlank()) "\nSmoke Probe (${res.probeToolName}): ${res.probeSummary.orEmpty()}" else "")
+            textSize = 11.5f
+            setTextColor(helper.TEXT_SECONDARY)
+            setPadding(0, 0, 0, (10 * density).toInt())
+        }
+        shell.addView(meta)
+
+        if (res.tools.isNotEmpty() || res.stderrTail.isNotBlank()) {
+            val scroll = android.widget.ScrollView(ctx).apply {
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    (240 * density).toInt()
+                )
+            }
+            val listTv = TextView(ctx).apply {
+                text = if (res.tools.isNotEmpty()) {
+                    res.tools.joinToString("\n\n") { "• ${it.name}\n  ${it.description}" }
+                } else {
+                    res.stderrTail
+                }
+                textSize = 11.5f
+                setTextColor(if (res.tools.isNotEmpty()) helper.TEXT_PRIMARY else android.graphics.Color.parseColor("#FCA5A5"))
+                background = helper.roundedSurface(ctx, helper.BG_SURFACE, helper.STROKE_HAIRLINE, 6, 1)
+                setPadding((10 * density).toInt(), (8 * density).toInt(), (10 * density).toInt(), (8 * density).toInt())
+            }
+            scroll.addView(listTv)
+            shell.addView(scroll)
+        }
+
+        val footer = LinearLayout(ctx).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.END
+            setPadding(0, (12 * density).toInt(), 0, 0)
+        }
+        footer.addView(helper.createButton(ctx, "Close", primary = true, heightDp = 34) {
+            dialogRef?.dismiss()
+        })
+        shell.addView(footer)
+
+        dialogRef = helper.showCustomDialog(ctx, shell)
     }
 
     private fun showMcpServerToolsDrawer(
@@ -1925,6 +2235,7 @@ class AIPreferencesFragment(
     private fun showAddMcpServerDialog() {
         val ctx = context ?: return
         val options = arrayOf(
+            "📚 Context7 Docs MCP (https://mcp.context7.com/mcp)",
             "⚙️ Configure Manually (Remote HTTP/SSE or Local Stdio)",
             "📋 Import JSON (mcpServers format)",
             "📝 Edit Raw mcp_config.json"
@@ -1934,9 +2245,34 @@ class AIPreferencesFragment(
             .setTitle("Add MCP Tool Server")
             .setItems(options) { _, which ->
                 when (which) {
-                    0 -> showManualMcpServerDialog(existing = null)
-                    1 -> showImportMcpJsonDialog()
-                    2 -> showEditMcpConfigJsonDialog()
+                    0 -> {
+                        val mcpManager = McpClientManager.getInstance(ctx)
+                        val existing = mcpManager.getServers().firstOrNull {
+                            it.id == "rec-context7" || it.endpointUrl == "https://mcp.context7.com/mcp"
+                        }
+                        val cfg = existing?.copy(enabled = true) ?: McpServerConfig(
+                            id = "rec-context7",
+                            name = "Context7 Docs",
+                            transportType = McpTransportType.SSE_HTTP,
+                            endpointUrl = "https://mcp.context7.com/mcp",
+                            enabled = true
+                        )
+                        mcpManager.saveServer(cfg)
+                        val projectRoot = resolveActiveProjectRoot()
+                        viewLifecycleOwner.lifecycleScope.launch {
+                            val res = mcpManager.testAndConnectServer(cfg.id, projectRoot)
+                            if (!isAdded) return@launch
+                            renderMcpServers()
+                            if (res.success) {
+                                showSnackbar("✅ Context7 Docs: Working · ${res.tools.size} tools")
+                            } else {
+                                showSnackbar("Context7 Docs saved (${res.errorMessage ?: "check network"})")
+                            }
+                        }
+                    }
+                    1 -> showManualMcpServerDialog(existing = null)
+                    2 -> showImportMcpJsonDialog()
+                    3 -> showEditMcpConfigJsonDialog()
                 }
             }
             .setNegativeButton("Cancel", null)
@@ -2203,25 +2539,20 @@ class AIPreferencesFragment(
         val projectRoot = resolveActiveProjectRoot()
         val skillManager = SkillManager.getInstance(ctx)
         val allSkills = skillManager.discoverSkills(projectRoot)
-        val installedPlugins = skillManager.getInstalledPlugins()
-        val marketplaceItems = skillManager.getMarketplaceCatalog()
+        val pluginManager = com.tom.rv2ide.artificial.plugins.PluginManager.getInstance(ctx)
+        val pluginPacks = pluginManager.getAllPlugins()
 
-        val dirHintTv = TextView(ctx).apply {
-            text = "Global: ${skillManager.getGlobalSkillsDir().absolutePath}" +
-                (projectRoot?.let { "\nProject: ${java.io.File(it, ".acs/skills").absolutePath}" } ?: "")
-            textSize = 10.5f
-            typeface = android.graphics.Typeface.MONOSPACE
-            setTextColor(com.tom.rv2ide.artificial.dialogs.ObsidianDialogHelper.TEXT_MUTED)
-            setPadding(0, 0, 0, (8 * density).toInt())
-        }
-        skillsListContainer.addView(dirHintTv)
+        btnAddSkill.visibility = if (selectedSkillsSubTab == 0) View.VISIBLE else View.GONE
 
-        // -------------------------------------------------------------
-        // Header & Scope Filter Chips (All, Global, Workspace, Builtin)
-        // -------------------------------------------------------------
-        val filterScrollView = android.widget.HorizontalScrollView(ctx).apply {
-            isFillViewport = true
-            isHorizontalScrollBarEnabled = false
+        // Crisp 2-pill switcher: Skills | Plugins
+        val pillRow = LinearLayout(ctx).apply {
+            orientation = LinearLayout.HORIZONTAL
+            background = android.graphics.drawable.GradientDrawable().apply {
+                cornerRadius = 8 * density
+                setColor(android.graphics.Color.parseColor("#11141B"))
+                setStroke((1 * density).toInt(), android.graphics.Color.parseColor("#282E3A"))
+            }
+            setPadding((3 * density).toInt(), (3 * density).toInt(), (3 * density).toInt(), (3 * density).toInt())
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
@@ -2230,83 +2561,204 @@ class AIPreferencesFragment(
             }
         }
 
-        val filterRow = LinearLayout(ctx).apply {
-            orientation = LinearLayout.HORIZONTAL
-            setPadding(0, (2 * density).toInt(), 0, (4 * density).toInt())
-        }
-
-        val globalCount = allSkills.count { it.scope == SkillScope.GLOBAL }
-        val workspaceCount = allSkills.count { it.scope == SkillScope.WORKSPACE }
-        val builtinCount = allSkills.count { it.scope == SkillScope.BUILTIN }
-
-        val filterOptions = listOf(
-            Triple<SkillScope?, String, Int>(null, "All", allSkills.size),
-            Triple<SkillScope?, String, Int>(SkillScope.GLOBAL, "Global", globalCount),
-            Triple<SkillScope?, String, Int>(SkillScope.WORKSPACE, "Workspace", workspaceCount),
-            Triple<SkillScope?, String, Int>(SkillScope.BUILTIN, "Built-in", builtinCount)
+        val tabs = listOf(
+            0 to "Skills (${allSkills.count { it.enabled }}/${allSkills.size})",
+            1 to "Plugins (${pluginPacks.count { it.enabled }}/${pluginPacks.size})"
         )
-
-        for ((scope, label, count) in filterOptions) {
-            val isSelected = selectedSkillScope == scope
-            val chip = TextView(ctx).apply {
-                text = "$label ($count)"
-                textSize = 12f
-                typeface = if (isSelected) android.graphics.Typeface.DEFAULT_BOLD else android.graphics.Typeface.DEFAULT
-                setTextColor(if (isSelected) android.graphics.Color.WHITE else android.graphics.Color.parseColor("#94A3B8"))
-                val bgDrawable = android.graphics.drawable.GradientDrawable().apply {
-                    cornerRadius = 6 * density
-                    if (isSelected) {
-                        setColor(android.graphics.Color.parseColor("#1A2238"))
-                        setStroke((1 * density).toInt(), android.graphics.Color.parseColor("#3A4D8F"))
-                    } else {
-                        setColor(android.graphics.Color.parseColor("#1D212A"))
-                        setStroke((1 * density).toInt(), android.graphics.Color.parseColor("#282E3A"))
+        for ((idx, label) in tabs) {
+            val active = selectedSkillsSubTab == idx
+            pillRow.addView(
+                TextView(ctx).apply {
+                    text = label
+                    textSize = 12.5f
+                    gravity = Gravity.CENTER
+                    typeface = if (active) android.graphics.Typeface.DEFAULT_BOLD else android.graphics.Typeface.DEFAULT
+                    setTextColor(if (active) android.graphics.Color.WHITE else android.graphics.Color.parseColor("#94A3B8"))
+                    background = if (active) {
+                        android.graphics.drawable.GradientDrawable().apply {
+                            cornerRadius = 6 * density
+                            setColor(android.graphics.Color.parseColor("#1E293B"))
+                            setStroke((1 * density).toInt(), android.graphics.Color.parseColor("#3B82F6"))
+                        }
+                    } else null
+                    setPadding(0, (7 * density).toInt(), 0, (7 * density).toInt())
+                    layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                    setOnClickListener {
+                        if (selectedSkillsSubTab != idx) {
+                            selectedSkillsSubTab = idx
+                            renderSkills()
+                        }
                     }
                 }
-                background = bgDrawable
-                setPadding((12 * density).toInt(), (6 * density).toInt(), (12 * density).toInt(), (6 * density).toInt())
-                layoutParams = LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.WRAP_CONTENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT
-                ).apply {
-                    rightMargin = (8 * density).toInt()
+            )
+        }
+        skillsListContainer.addView(pillRow)
+
+        if (selectedSkillsSubTab == 1) {
+            // -------------------------------------------------------------
+            // PLUGINS VIEW: ONLY 3 clean, non-duplicate Plugin Packs (OFF by default)
+            // -------------------------------------------------------------
+            for (pack in pluginPacks) {
+                val card = MaterialCardView(ctx).apply {
+                    radius = 8 * density
+                    strokeWidth = (1 * density).toInt()
+                    strokeColor = android.graphics.Color.parseColor(if (pack.enabled) "#1F4A2E" else "#282E3A")
+                    setCardBackgroundColor(android.graphics.Color.parseColor(if (pack.enabled) "#112419" else "#16191F"))
+                    cardElevation = 0f
+                    layoutParams = LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT
+                    ).apply { bottomMargin = (8 * density).toInt() }
                 }
-                setOnClickListener {
-                    selectedSkillScope = scope
-                    renderSkills()
+                val col = LinearLayout(ctx).apply {
+                    orientation = LinearLayout.VERTICAL
+                    setPadding((12 * density).toInt(), (10 * density).toInt(), (12 * density).toInt(), (10 * density).toInt())
                 }
+                val top = LinearLayout(ctx).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                }
+                top.addView(TextView(ctx).apply {
+                    text = pack.icon
+                    textSize = 18f
+                    setPadding(0, 0, (8 * density).toInt(), 0)
+                })
+                val info = LinearLayout(ctx).apply {
+                    orientation = LinearLayout.VERTICAL
+                    layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                }
+                info.addView(TextView(ctx).apply {
+                    text = pack.displayName
+                    textSize = 13f
+                    typeface = android.graphics.Typeface.DEFAULT_BOLD
+                    setTextColor(android.graphics.Color.WHITE)
+                })
+                info.addView(TextView(ctx).apply {
+                    text = pack.description
+                    textSize = 11f
+                    maxLines = 2
+                    ellipsize = android.text.TextUtils.TruncateAt.END
+                    setTextColor(android.graphics.Color.parseColor("#CBD5E1"))
+                })
+                top.addView(info)
+                top.addView(com.google.android.material.materialswitch.MaterialSwitch(ctx).apply {
+                    isChecked = pack.enabled
+                    setOnCheckedChangeListener { _, checked ->
+                        pluginManager.setPluginEnabled(pack.id, checked)
+                        renderSkills()
+                        renderMcpServers()
+                        showSnackbar("Plugin '${pack.displayName}' ${if (checked) "enabled" else "disabled"}")
+                    }
+                })
+                col.addView(top)
+
+                val metaRow = LinearLayout(ctx).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    setPadding(0, (6 * density).toInt(), 0, 0)
+                }
+                metaRow.addView(TextView(ctx).apply {
+                    text = "Rules: ${if (pack.rulesMarkdown.isNotBlank()) "✓" else "–"} · Skills: ${pack.skills.size} · MCP: ${pack.mcpServerIds.size}"
+                    textSize = 10.5f
+                    setTextColor(android.graphics.Color.parseColor("#94A3B8"))
+                    layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                })
+                metaRow.addView(
+                    com.tom.rv2ide.artificial.dialogs.ObsidianDialogHelper.createButton(ctx, "Test Plugin", indigo = true, heightDp = 28) {
+                        val diag = pluginManager.testPlugin(pack.id, projectRoot)
+                        val helper = com.tom.rv2ide.artificial.dialogs.ObsidianDialogHelper
+                        val shell = helper.createDialogShell(ctx)
+                        var dRef: androidx.appcompat.app.AlertDialog? = null
+                        shell.addView(
+                            helper.createHeader(
+                                ctx = ctx,
+                                title = "Test Plugin · ${pack.displayName}",
+                                subtitle = if (diag.passed) "All Checks Passed" else "Diagnostic Issues Found",
+                                onClose = { dRef?.dismiss() }
+                            )
+                        )
+                        shell.addView(TextView(ctx).apply {
+                            text = (if (diag.passed) "✅ PASS\n\n" else "⚠️ ISSUES\n\n") + diag.summary
+                            textSize = 11.5f
+                            setTextColor(if (diag.passed) android.graphics.Color.parseColor("#10B981") else helper.STATUS_WARNING)
+                            setPadding(0, (10 * density).toInt(), 0, (12 * density).toInt())
+                        })
+                        shell.addView(helper.createButton(ctx, "Close", primary = true, heightDp = 34) { dRef?.dismiss() })
+                        dRef = helper.showCustomDialog(ctx, shell)
+                    }
+                )
+                col.addView(metaRow)
+                card.addView(col)
+                skillsListContainer.addView(card)
             }
-            filterRow.addView(chip)
-        }
-        filterScrollView.addView(filterRow)
-        skillsListContainer.addView(filterScrollView)
-
-        // -------------------------------------------------------------
-        // Section 1: Active Skills
-        // -------------------------------------------------------------
-        val filteredSkills = if (selectedSkillScope == null) {
-            allSkills
-        } else {
-            allSkills.filter { it.scope == selectedSkillScope }
+            return
         }
 
-        val sec1Header = TextView(ctx).apply {
-            text = "🛠️ Agent Skills (${filteredSkills.size})"
-            textSize = 13.5f
-            typeface = android.graphics.Typeface.DEFAULT_BOLD
-            setTextColor(resolveThemeColor(ctx, android.R.attr.colorPrimary, android.graphics.Color.WHITE))
-            setPadding(0, (4 * density).toInt(), 0, (8 * density).toInt())
+        // -------------------------------------------------------------
+        // SKILLS VIEW: Installed Skills + Collapsible Templates (5)
+        // -------------------------------------------------------------
+        if (allSkills.isNotEmpty()) {
+            val filterScrollView = android.widget.HorizontalScrollView(ctx).apply {
+                isFillViewport = true
+                isHorizontalScrollBarEnabled = false
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { bottomMargin = (8 * density).toInt() }
+            }
+            val filterRow = LinearLayout(ctx).apply {
+                orientation = LinearLayout.HORIZONTAL
+            }
+            val filterOptions = listOf(
+                Triple<SkillScope?, String, Int>(null, "All", allSkills.size),
+                Triple<SkillScope?, String, Int>(SkillScope.GLOBAL, "Global", allSkills.count { it.scope == SkillScope.GLOBAL }),
+                Triple<SkillScope?, String, Int>(SkillScope.WORKSPACE, "Workspace", allSkills.count { it.scope == SkillScope.WORKSPACE })
+            )
+            for ((scope, label, count) in filterOptions) {
+                val isSelected = selectedSkillScope == scope
+                filterRow.addView(
+                    TextView(ctx).apply {
+                        text = "$label ($count)"
+                        textSize = 11.5f
+                        typeface = if (isSelected) android.graphics.Typeface.DEFAULT_BOLD else android.graphics.Typeface.DEFAULT
+                        setTextColor(if (isSelected) android.graphics.Color.WHITE else android.graphics.Color.parseColor("#94A3B8"))
+                        background = android.graphics.drawable.GradientDrawable().apply {
+                            cornerRadius = 6 * density
+                            if (isSelected) {
+                                setColor(android.graphics.Color.parseColor("#1A2238"))
+                                setStroke((1 * density).toInt(), android.graphics.Color.parseColor("#3A4D8F"))
+                            } else {
+                                setColor(android.graphics.Color.parseColor("#1D212A"))
+                                setStroke((1 * density).toInt(), android.graphics.Color.parseColor("#282E3A"))
+                            }
+                        }
+                        setPadding((10 * density).toInt(), (5 * density).toInt(), (10 * density).toInt(), (5 * density).toInt())
+                        layoutParams = LinearLayout.LayoutParams(
+                            LinearLayout.LayoutParams.WRAP_CONTENT,
+                            LinearLayout.LayoutParams.WRAP_CONTENT
+                        ).apply { rightMargin = (8 * density).toInt() }
+                        setOnClickListener {
+                            selectedSkillScope = scope
+                            renderSkills()
+                        }
+                    }
+                )
+            }
+            filterScrollView.addView(filterRow)
+            skillsListContainer.addView(filterScrollView)
         }
-        skillsListContainer.addView(sec1Header)
+
+        val filteredSkills = if (selectedSkillScope == null) allSkills else allSkills.filter { it.scope == selectedSkillScope }
 
         if (filteredSkills.isEmpty()) {
-            val emptyTv = TextView(ctx).apply {
-                text = "No skills found under this scope. Install developer plugins below or tap '+ Add Skill'."
-                textSize = 12f
-                setTextColor(resolveThemeColor(ctx, com.google.android.material.R.attr.colorOnSurfaceVariant, android.graphics.Color.LTGRAY))
-                setPadding(0, 0, 0, (12 * density).toInt())
-            }
-            skillsListContainer.addView(emptyTv)
+            skillsListContainer.addView(
+                TextView(ctx).apply {
+                    text = "No skills installed yet. All skills stay OFF by default until you install or add one."
+                    textSize = 12f
+                    setTextColor(resolveThemeColor(ctx, com.google.android.material.R.attr.colorOnSurfaceVariant, android.graphics.Color.LTGRAY))
+                    setPadding(0, (2 * density).toInt(), 0, (10 * density).toInt())
+                }
+            )
         } else {
             for (sk in filteredSkills) {
                 val card = MaterialCardView(ctx).apply {
@@ -2318,9 +2770,7 @@ class AIPreferencesFragment(
                     layoutParams = LinearLayout.LayoutParams(
                         LinearLayout.LayoutParams.MATCH_PARENT,
                         LinearLayout.LayoutParams.WRAP_CONTENT
-                    ).apply {
-                        bottomMargin = (8 * density).toInt()
-                    }
+                    ).apply { bottomMargin = (8 * density).toInt() }
                 }
 
                 val cardContent = LinearLayout(ctx).apply {
@@ -2329,105 +2779,49 @@ class AIPreferencesFragment(
                     setPadding((12 * density).toInt(), (8 * density).toInt(), (10 * density).toInt(), (8 * density).toInt())
                 }
 
-                val iconTv = TextView(ctx).apply {
+                cardContent.addView(TextView(ctx).apply {
                     text = sk.icon
                     textSize = 17f
                     setPadding(0, 0, (8 * density).toInt(), 0)
-                }
-                cardContent.addView(iconTv)
+                })
 
                 val infoCol = LinearLayout(ctx).apply {
                     orientation = LinearLayout.VERTICAL
                     layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
                 }
 
-                val titleTv = TextView(ctx).apply {
-                    text = sk.name
+                infoCol.addView(TextView(ctx).apply {
+                    text = "/${sk.id} · ${sk.name}"
                     textSize = 13f
                     maxLines = 1
                     ellipsize = android.text.TextUtils.TruncateAt.END
                     typeface = android.graphics.Typeface.DEFAULT_BOLD
                     setTextColor(resolveThemeColor(ctx, com.google.android.material.R.attr.colorOnSurface, android.graphics.Color.WHITE))
-                }
-                infoCol.addView(titleTv)
+                })
 
-                // Scope & Plugin badge row
-                val badgeRow = LinearLayout(ctx).apply {
-                    orientation = LinearLayout.HORIZONTAL
-                    gravity = Gravity.CENTER_VERTICAL
-                    setPadding(0, (2 * density).toInt(), 0, (2 * density).toInt())
-                }
-
-                val (scopeText, scopeBg, scopeFg) = when (sk.scope) {
-                    SkillScope.BUILTIN -> Triple("⚡ BUILTIN", "#0369A1", "#BAE6FD")
-                    SkillScope.WORKSPACE -> Triple("📁 WORKSPACE", "#047857", "#A7F3D0")
-                    SkillScope.GLOBAL -> Triple("🌐 GLOBAL", "#4338CA", "#E0E7FF")
-                }
-                val scopeBadge = TextView(ctx).apply {
-                    text = scopeText
-                    textSize = 8.5f
-                    typeface = android.graphics.Typeface.DEFAULT_BOLD
-                    setTextColor(android.graphics.Color.parseColor(scopeFg))
-                    val bd = android.graphics.drawable.GradientDrawable().apply {
-                        cornerRadius = 4 * density
-                        setColor(android.graphics.Color.parseColor(scopeBg))
-                    }
-                    background = bd
-                    setPadding((5 * density).toInt(), (1 * density).toInt(), (5 * density).toInt(), (1 * density).toInt())
-                }
-                badgeRow.addView(scopeBadge)
-
-                if (!sk.pluginName.isNullOrBlank()) {
-                    val pBadge = TextView(ctx).apply {
-                        text = "📦 ${sk.pluginName}"
-                        textSize = 8.5f
-                        setTextColor(android.graphics.Color.parseColor("#CBD5E1"))
-                        val bd = android.graphics.drawable.GradientDrawable().apply {
-                            cornerRadius = 4 * density
-                            setColor(android.graphics.Color.parseColor("#334155"))
-                        }
-                        background = bd
-                        setPadding((5 * density).toInt(), (1 * density).toInt(), (5 * density).toInt(), (1 * density).toInt())
-                        layoutParams = LinearLayout.LayoutParams(
-                            LinearLayout.LayoutParams.WRAP_CONTENT,
-                            LinearLayout.LayoutParams.WRAP_CONTENT
-                        ).apply {
-                            leftMargin = (4 * density).toInt()
-                        }
-                    }
-                    badgeRow.addView(pBadge)
-                }
-                infoCol.addView(badgeRow)
-
-                val subTv = TextView(ctx).apply {
+                infoCol.addView(TextView(ctx).apply {
                     text = sk.description.ifBlank { "Custom Agent Workflow Skill" }
                     textSize = 11f
                     maxLines = 2
                     ellipsize = android.text.TextUtils.TruncateAt.END
                     setTextColor(resolveThemeColor(ctx, com.google.android.material.R.attr.colorOnSurfaceVariant, android.graphics.Color.LTGRAY))
-                    setPadding(0, (1 * density).toInt(), 0, 0)
-                }
-                infoCol.addView(subTv)
+                })
                 cardContent.addView(infoCol)
 
-                val toggle = com.google.android.material.materialswitch.MaterialSwitch(ctx).apply {
+                cardContent.addView(com.google.android.material.materialswitch.MaterialSwitch(ctx).apply {
                     isChecked = sk.enabled
                     layoutParams = LinearLayout.LayoutParams(
                         LinearLayout.LayoutParams.WRAP_CONTENT,
                         LinearLayout.LayoutParams.WRAP_CONTENT
-                    ).apply {
-                        leftMargin = (6 * density).toInt()
-                    }
+                    ).apply { leftMargin = (6 * density).toInt() }
                     setOnCheckedChangeListener { _, isChecked ->
                         skillManager.setSkillEnabled(sk.id, isChecked)
+                        renderSkills()
                         showSnackbar("Skill /${sk.id} ${if (isChecked) "enabled" else "disabled"}")
                     }
-                }
-                cardContent.addView(toggle)
+                })
 
-                val outerSkillCol = LinearLayout(ctx).apply {
-                    orientation = LinearLayout.VERTICAL
-                }
+                val outerSkillCol = LinearLayout(ctx).apply { orientation = LinearLayout.VERTICAL }
                 outerSkillCol.addView(cardContent)
 
                 val skillBtnRow = LinearLayout(ctx).apply {
@@ -2436,7 +2830,85 @@ class AIPreferencesFragment(
                     setPadding((12 * density).toInt(), 0, (12 * density).toInt(), (8 * density).toInt())
                 }
                 skillBtnRow.addView(
-                    com.tom.rv2ide.artificial.dialogs.ObsidianDialogHelper.createButton(ctx, "Edit SKILL.md", heightDp = 28) {
+                    com.tom.rv2ide.artificial.dialogs.ObsidianDialogHelper.createButton(ctx, "Test Skill", indigo = true, heightDp = 28) {
+                        val validation = try {
+                            skillManager.validateAndPreviewSkill(sk, projectRoot)
+                        } catch (t: Throwable) {
+                            SkillManager.SkillValidationResult(
+                                valid = false,
+                                checksSummary = "Validation error: ${t.message ?: t.javaClass.simpleName}",
+                                issues = listOf(t.message ?: t.javaClass.simpleName),
+                                renderedPromptPreview = "Unable to validate /${sk.id}: ${t.message ?: t.javaClass.simpleName}",
+                                liveTestChatPrompt = "/${sk.id}"
+                            )
+                        }
+                        val helper = com.tom.rv2ide.artificial.dialogs.ObsidianDialogHelper
+                        val shell = helper.createDialogShell(ctx)
+                        var testDialog: androidx.appcompat.app.AlertDialog? = null
+
+                        shell.addView(
+                            helper.createHeader(
+                                ctx = ctx,
+                                title = "Test Skill · /${sk.id}",
+                                subtitle = if (validation.valid) "Syntax Valid · Live Prompt Preview" else "Validation Issues Found",
+                                onClose = { testDialog?.dismiss() }
+                            )
+                        )
+                        shell.addView(TextView(ctx).apply {
+                            text = (if (validation.valid) "✅ Skill Valid\n" else "⚠️ Issues: ${validation.issues.joinToString("; ")}\n") +
+                                validation.checksSummary
+                            textSize = 12f
+                            setTextColor(
+                                if (validation.valid) android.graphics.Color.parseColor("#10B981")
+                                else helper.STATUS_WARNING
+                            )
+                            setPadding(0, (10 * density).toInt(), 0, (8 * density).toInt())
+                        })
+                        val scroll = android.widget.ScrollView(ctx).apply {
+                            layoutParams = LinearLayout.LayoutParams(
+                                LinearLayout.LayoutParams.MATCH_PARENT,
+                                (220 * density).toInt()
+                            )
+                        }
+                        scroll.addView(TextView(ctx).apply {
+                            text = validation.renderedPromptPreview
+                            textSize = 11f
+                            setTextColor(helper.TEXT_PRIMARY)
+                            background = helper.roundedSurface(ctx, helper.BG_SURFACE, helper.STROKE_HAIRLINE, 6, 1)
+                            setPadding((10 * density).toInt(), (8 * density).toInt(), (10 * density).toInt(), (8 * density).toInt())
+                        })
+                        shell.addView(scroll)
+                        val btnBar = LinearLayout(ctx).apply {
+                            orientation = LinearLayout.HORIZONTAL
+                            gravity = Gravity.END
+                            setPadding(0, (12 * density).toInt(), 0, 0)
+                        }
+                        btnBar.addView(helper.createButton(ctx, "Close", heightDp = 34) {
+                            testDialog?.dismiss()
+                        }.apply {
+                            layoutParams = LinearLayout.LayoutParams(
+                                LinearLayout.LayoutParams.WRAP_CONTENT,
+                                (34 * density).toInt()
+                            ).apply { marginEnd = (8 * density).toInt() }
+                        })
+                        btnBar.addView(helper.createButton(ctx, "Run Live Test in Chat", primary = true, heightDp = 34) {
+                            testDialog?.dismiss()
+                            val artFrag = (parentFragment as? ArtificialFragment)
+                                ?: (parentFragmentManager.fragments.firstOrNull { it is ArtificialFragment } as? ArtificialFragment)
+                            artFrag?.showMainContent()
+                            com.tom.rv2ide.fragments.ChatFragment.requestAiFix(validation.liveTestChatPrompt)
+                        })
+                        shell.addView(btnBar)
+                        testDialog = helper.showCustomDialog(ctx, shell)
+                    }.apply {
+                        layoutParams = LinearLayout.LayoutParams(
+                            LinearLayout.LayoutParams.WRAP_CONTENT,
+                            (28 * density).toInt()
+                        ).apply { marginEnd = (6 * density).toInt() }
+                    }
+                )
+                skillBtnRow.addView(
+                    com.tom.rv2ide.artificial.dialogs.ObsidianDialogHelper.createButton(ctx, "Edit", heightDp = 28) {
                         showSkillEditorDialog(existing = sk)
                     }.apply {
                         layoutParams = LinearLayout.LayoutParams(
@@ -2460,357 +2932,112 @@ class AIPreferencesFragment(
                     }
                 )
                 outerSkillCol.addView(skillBtnRow)
-
                 card.addView(outerSkillCol)
                 skillsListContainer.addView(card)
             }
         }
 
-        // -------------------------------------------------------------
-        // Section 2: Installed Plugins (ANTIGEM Architecture)
-        // -------------------------------------------------------------
-        val sec2Header = TextView(ctx).apply {
-            text = "📦 Installed Plugins (${installedPlugins.size})"
-            textSize = 13.5f
-            typeface = android.graphics.Typeface.DEFAULT_BOLD
-            setTextColor(resolveThemeColor(ctx, android.R.attr.colorPrimary, android.graphics.Color.WHITE))
-            setPadding(0, (14 * density).toInt(), 0, (8 * density).toInt())
-        }
-        skillsListContainer.addView(sec2Header)
-
-        if (installedPlugins.isEmpty()) {
-            val emptyPluginsTv = TextView(ctx).apply {
-                text = "No plugins installed yet. Explore and install developer plugins from the marketplace below."
-                textSize = 12f
-                setTextColor(resolveThemeColor(ctx, com.google.android.material.R.attr.colorOnSurfaceVariant, android.graphics.Color.LTGRAY))
-                setPadding(0, 0, 0, (12 * density).toInt())
+        // Collapsible Pre-Coded Skill Templates (5 focused coding skills)
+        val preCodedTemplates = skillManager.getPreCodedSkillTemplates()
+        val tplHeaderCard = MaterialCardView(ctx).apply {
+            radius = 8 * density
+            strokeWidth = (1 * density).toInt()
+            strokeColor = android.graphics.Color.parseColor("#282E3A")
+            setCardBackgroundColor(android.graphics.Color.parseColor("#13161C"))
+            cardElevation = 0f
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = (6 * density).toInt(); bottomMargin = (8 * density).toInt() }
+            setOnClickListener {
+                templatesExpanded = !templatesExpanded
+                renderSkills()
             }
-            skillsListContainer.addView(emptyPluginsTv)
-        } else {
-            for (plugin in installedPlugins) {
-                val card = MaterialCardView(ctx).apply {
+        }
+        val tplHeaderRow = LinearLayout(ctx).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding((12 * density).toInt(), (10 * density).toInt(), (12 * density).toInt(), (10 * density).toInt())
+        }
+        tplHeaderRow.addView(TextView(ctx).apply {
+            text = "${if (templatesExpanded) "▼" else "▶"} Templates (${preCodedTemplates.size})"
+            textSize = 13f
+            typeface = android.graphics.Typeface.DEFAULT_BOLD
+            setTextColor(android.graphics.Color.WHITE)
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        })
+        tplHeaderRow.addView(TextView(ctx).apply {
+            text = if (templatesExpanded) "Hide" else "Browse 5"
+            textSize = 11.5f
+            setTextColor(android.graphics.Color.parseColor("#94A3B8"))
+        })
+        tplHeaderCard.addView(tplHeaderRow)
+        skillsListContainer.addView(tplHeaderCard)
+
+        if (templatesExpanded) {
+            for (tpl in preCodedTemplates) {
+                val isTplInstalled = allSkills.any { it.id == tpl.id }
+                val tplCard = MaterialCardView(ctx).apply {
                     radius = 8 * density
                     strokeWidth = (1 * density).toInt()
-                    strokeColor = android.graphics.Color.parseColor("#282E3A")
-                    setCardBackgroundColor(android.graphics.Color.parseColor("#16191F"))
+                    strokeColor = android.graphics.Color.parseColor(if (isTplInstalled) "#1F4A2E" else "#282E3A")
+                    setCardBackgroundColor(android.graphics.Color.parseColor(if (isTplInstalled) "#112419" else "#16191F"))
                     cardElevation = 0f
                     layoutParams = LinearLayout.LayoutParams(
                         LinearLayout.LayoutParams.MATCH_PARENT,
                         LinearLayout.LayoutParams.WRAP_CONTENT
-                    ).apply {
-                        bottomMargin = (10 * density).toInt()
-                    }
+                    ).apply { bottomMargin = (8 * density).toInt() }
                 }
-
+                val row = LinearLayout(ctx).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    setPadding((12 * density).toInt(), (9 * density).toInt(), (10 * density).toInt(), (9 * density).toInt())
+                }
+                row.addView(TextView(ctx).apply {
+                    text = tpl.icon
+                    textSize = 17f
+                    setPadding(0, 0, (8 * density).toInt(), 0)
+                })
                 val col = LinearLayout(ctx).apply {
                     orientation = LinearLayout.VERTICAL
-                    setPadding((14 * density).toInt(), (12 * density).toInt(), (14 * density).toInt(), (12 * density).toInt())
-                }
-
-                val topRow = LinearLayout(ctx).apply {
-                    orientation = LinearLayout.HORIZONTAL
-                    gravity = Gravity.CENTER_VERTICAL
-                }
-
-                val iconTv = TextView(ctx).apply {
-                    text = plugin.icon
-                    textSize = 18f
-                    setPadding(0, 0, (8 * density).toInt(), 0)
-                }
-                topRow.addView(iconTv)
-
-                val nameCol = LinearLayout(ctx).apply {
-                    orientation = LinearLayout.VERTICAL
                     layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
                 }
-
-                val titleRow = LinearLayout(ctx).apply {
-                    orientation = LinearLayout.HORIZONTAL
-                    gravity = Gravity.CENTER_VERTICAL
-                }
-
-                val nameTv = TextView(ctx).apply {
-                    text = plugin.displayName
-                    textSize = 13.5f
+                col.addView(TextView(ctx).apply {
+                    text = "/${tpl.id} · ${tpl.name}"
+                    textSize = 12.5f
                     typeface = android.graphics.Typeface.DEFAULT_BOLD
                     setTextColor(android.graphics.Color.WHITE)
-                }
-                titleRow.addView(nameTv)
-
-                val verBadge = TextView(ctx).apply {
-                    text = "v${plugin.version}"
-                    textSize = 9.5f
-                    setTextColor(android.graphics.Color.parseColor("#94A3B8"))
-                    val bd = android.graphics.drawable.GradientDrawable().apply {
-                        cornerRadius = 4 * density
-                        setColor(android.graphics.Color.parseColor("#1E293B"))
-                    }
-                    background = bd
-                    setPadding((5 * density).toInt(), (2 * density).toInt(), (5 * density).toInt(), (2 * density).toInt())
-                    layoutParams = LinearLayout.LayoutParams(
-                        LinearLayout.LayoutParams.WRAP_CONTENT,
-                        LinearLayout.LayoutParams.WRAP_CONTENT
-                    ).apply {
-                        leftMargin = (6 * density).toInt()
-                    }
-                }
-                titleRow.addView(verBadge)
-                nameCol.addView(titleRow)
-
-                val authorTv = TextView(ctx).apply {
-                    text = "By ${plugin.author}"
-                    textSize = 10.5f
-                    setTextColor(android.graphics.Color.parseColor("#64748B"))
-                }
-                nameCol.addView(authorTv)
-
-                topRow.addView(nameCol)
-
-                val toggle = com.google.android.material.materialswitch.MaterialSwitch(ctx).apply {
-                    isChecked = plugin.enabled
-                    setOnCheckedChangeListener { _, isChecked ->
-                        skillManager.setPluginEnabled(plugin.id, isChecked)
-                        renderSkills()
-                        renderMcpServers()
-                        showSnackbar("Plugin ${plugin.displayName} ${if (isChecked) "enabled" else "disabled"}")
-                    }
-                }
-                topRow.addView(toggle)
-                col.addView(topRow)
-
-                val descTv = TextView(ctx).apply {
-                    text = plugin.description
-                    textSize = 11.5f
-                    setTextColor(android.graphics.Color.parseColor("#CBD5E1"))
-                    setPadding(0, (6 * density).toInt(), 0, (6 * density).toInt())
-                }
-                col.addView(descTv)
-
-                val bottomRow = LinearLayout(ctx).apply {
-                    orientation = LinearLayout.HORIZONTAL
-                    gravity = Gravity.CENTER_VERTICAL
-                }
-
-                val tagsCol = LinearLayout(ctx).apply {
-                    orientation = LinearLayout.HORIZONTAL
-                    layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-                }
-
-                val skillsTag = TextView(ctx).apply {
-                    text = "⚡ ${plugin.skills.size} Skill${if (plugin.skills.size != 1) "s" else ""}"
-                    textSize = 10f
-                    setTextColor(android.graphics.Color.parseColor("#818CF8"))
-                    setPadding(0, 0, (10 * density).toInt(), 0)
-                }
-                tagsCol.addView(skillsTag)
-
-                val mcpTag = TextView(ctx).apply {
-                    text = "🔌 ${plugin.mcpServers.size} MCP Server${if (plugin.mcpServers.size != 1) "s" else ""}"
-                    textSize = 10f
-                    setTextColor(android.graphics.Color.parseColor("#34D399"))
-                }
-                tagsCol.addView(mcpTag)
-
-                bottomRow.addView(tagsCol)
-
-                val uninstallBtn = TextView(ctx).apply {
-                    text = "🗑️ Uninstall"
+                })
+                col.addView(TextView(ctx).apply {
+                    text = tpl.description
                     textSize = 11f
-                    typeface = android.graphics.Typeface.DEFAULT_BOLD
-                    setTextColor(android.graphics.Color.parseColor("#F87171"))
-                    val bd = android.graphics.drawable.GradientDrawable().apply {
-                        cornerRadius = 6 * density
-                        setColor(android.graphics.Color.parseColor("#2D1515"))
-                        setStroke((1 * density).toInt(), android.graphics.Color.parseColor("#7F1D1D"))
-                    }
-                    background = bd
-                    setPadding((8 * density).toInt(), (4 * density).toInt(), (8 * density).toInt(), (4 * density).toInt())
-                    setOnClickListener {
-                        MaterialAlertDialogBuilder(ctx)
-                            .setTitle("Uninstall Plugin")
-                            .setMessage("Are you sure you want to uninstall '${plugin.displayName}' and its associated skills and MCP tools?")
-                            .setPositiveButton("Uninstall") { _, _ ->
-                                skillManager.uninstallPlugin(plugin.id)
-                                renderSkills()
-                                renderMcpServers()
-                                showSnackbar("🗑️ Uninstalled plugin: ${plugin.displayName}")
-                            }
-                            .setNegativeButton("Cancel", null)
-                            .show()
-                    }
-                }
-                bottomRow.addView(uninstallBtn)
-
-                col.addView(bottomRow)
-                card.addView(col)
-                skillsListContainer.addView(card)
-            }
-        }
-
-        // -------------------------------------------------------------
-        // Section 3: Curated Developer Marketplace Plugins & MCPs
-        // -------------------------------------------------------------
-        val sec3Header = TextView(ctx).apply {
-            text = "🛒 Explore Developer Plugins & MCPs (Marketplace)"
-            textSize = 13.5f
-            typeface = android.graphics.Typeface.DEFAULT_BOLD
-            setTextColor(resolveThemeColor(ctx, android.R.attr.colorPrimary, android.graphics.Color.WHITE))
-            setPadding(0, (14 * density).toInt(), 0, (8 * density).toInt())
-        }
-        skillsListContainer.addView(sec3Header)
-
-        for (item in marketplaceItems) {
-            val isInstalled = installedPlugins.any { it.id == item.id } ||
-                    allSkills.any { it.id == item.id || it.name.equals(item.defaultSkillName, ignoreCase = true) }
-
-            val card = MaterialCardView(ctx).apply {
-                radius = 8 * density
-                strokeWidth = (1 * density).toInt()
-                strokeColor = android.graphics.Color.parseColor(if (isInstalled) "#1F4A2E" else "#282E3A")
-                setCardBackgroundColor(android.graphics.Color.parseColor(if (isInstalled) "#112419" else "#16191F"))
-                cardElevation = 0f
-                layoutParams = LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT
-                ).apply {
-                    bottomMargin = (10 * density).toInt()
-                }
-            }
-
-            val col = LinearLayout(ctx).apply {
-                orientation = LinearLayout.VERTICAL
-                setPadding((14 * density).toInt(), (12 * density).toInt(), (14 * density).toInt(), (12 * density).toInt())
-            }
-
-            val topRow = LinearLayout(ctx).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-            }
-
-            val iconTv = TextView(ctx).apply {
-                text = item.icon
-                textSize = 20f
-                setPadding(0, 0, (10 * density).toInt(), 0)
-            }
-            topRow.addView(iconTv)
-
-            val titleCol = LinearLayout(ctx).apply {
-                orientation = LinearLayout.VERTICAL
-                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-            }
-
-            val titleLine = LinearLayout(ctx).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-            }
-
-            val nameTv = TextView(ctx).apply {
-                text = item.displayName
-                textSize = 13.5f
-                typeface = android.graphics.Typeface.DEFAULT_BOLD
-                setTextColor(android.graphics.Color.WHITE)
-            }
-            titleLine.addView(nameTv)
-
-            val trustBadge = TextView(ctx).apply {
-                text = "✓ ${item.trustLevel}"
-                textSize = 9.5f
-                typeface = android.graphics.Typeface.DEFAULT_BOLD
-                setTextColor(android.graphics.Color.parseColor("#34D399"))
-                val bd = android.graphics.drawable.GradientDrawable().apply {
-                    cornerRadius = 4 * density
-                    setColor(android.graphics.Color.parseColor("#064E3B"))
-                }
-                background = bd
-                setPadding((5 * density).toInt(), (2 * density).toInt(), (5 * density).toInt(), (2 * density).toInt())
-                layoutParams = LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.WRAP_CONTENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT
-                ).apply {
-                    leftMargin = (6 * density).toInt()
-                }
-            }
-            titleLine.addView(trustBadge)
-            titleCol.addView(titleLine)
-
-            val authorTv = TextView(ctx).apply {
-                text = "${item.category} • By ${item.author}"
-                textSize = 10.5f
-                setTextColor(android.graphics.Color.parseColor("#64748B"))
-            }
-            titleCol.addView(authorTv)
-
-            topRow.addView(titleCol)
-            col.addView(topRow)
-
-            val descTv = TextView(ctx).apply {
-                text = item.description
-                textSize = 11.5f
-                setTextColor(android.graphics.Color.parseColor("#94A3B8"))
-                setPadding(0, (6 * density).toInt(), 0, (8 * density).toInt())
-            }
-            col.addView(descTv)
-
-            val actionRow = LinearLayout(ctx).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-            }
-
-            val metaCol = LinearLayout(ctx).apply {
-                orientation = LinearLayout.VERTICAL
-                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-            }
-
-            val skillLabel = TextView(ctx).apply {
-                text = "⚡ Skill: ${item.defaultSkillName}"
-                textSize = 10.5f
-                setTextColor(android.graphics.Color.parseColor("#818CF8"))
-            }
-            val mcpLabel = TextView(ctx).apply {
-                text = "🔌 MCP: ${item.defaultMcpConfig?.name ?: "Tool Bridge"}"
-                textSize = 10.5f
-                setTextColor(android.graphics.Color.parseColor("#34D399"))
-            }
-            metaCol.addView(skillLabel)
-            metaCol.addView(mcpLabel)
-            actionRow.addView(metaCol)
-
-            if (isInstalled) {
-                val installedBadge = TextView(ctx).apply {
-                    text = "✓ Installed"
-                    textSize = 11.5f
-                    typeface = android.graphics.Typeface.DEFAULT_BOLD
-                    setTextColor(android.graphics.Color.parseColor("#10B981"))
-                    val bd = android.graphics.drawable.GradientDrawable().apply {
-                        cornerRadius = 6 * density
-                        setColor(android.graphics.Color.parseColor("#064E3B"))
-                        setStroke((1 * density).toInt(), android.graphics.Color.parseColor("#059669"))
-                    }
-                    background = bd
-                    setPadding((10 * density).toInt(), (6 * density).toInt(), (10 * density).toInt(), (6 * density).toInt())
-                }
-                actionRow.addView(installedBadge)
-            } else {
-                val installBtn = MaterialButton(ctx, null, com.google.android.material.R.attr.materialButtonTonalStyle).apply {
-                    text = "📥 Install Plugin"
-                    textSize = 11.5f
-                    insetTop = 0
-                    insetBottom = 0
-                    cornerRadius = (8 * density).toInt()
-                    setPadding((12 * density).toInt(), 0, (12 * density).toInt(), 0)
-                    setOnClickListener {
-                        skillManager.installMarketplacePlugin(item)
+                    maxLines = 2
+                    ellipsize = android.text.TextUtils.TruncateAt.END
+                    setTextColor(android.graphics.Color.parseColor("#94A3B8"))
+                })
+                row.addView(col)
+                row.addView(
+                    com.tom.rv2ide.artificial.dialogs.ObsidianDialogHelper.createButton(
+                        ctx,
+                        if (isTplInstalled) "✓ Added" else "Install",
+                        indigo = !isTplInstalled,
+                        heightDp = 30
+                    ) {
+                        skillManager.installPreCodedTemplate(tpl.id, projectRoot)
                         renderSkills()
-                        renderMcpServers()
-                        showSnackbar("✅ Installed plugin: ${item.displayName}")
+                        showSnackbar("✅ Installed skill /${tpl.id}")
+                    }.apply {
+                        isEnabled = !isTplInstalled
+                        alpha = if (isTplInstalled) 0.7f else 1f
+                        layoutParams = LinearLayout.LayoutParams(
+                            LinearLayout.LayoutParams.WRAP_CONTENT,
+                            (30 * density).toInt()
+                        ).apply { leftMargin = (6 * density).toInt() }
                     }
-                }
-                actionRow.addView(installBtn)
+                )
+                tplCard.addView(row)
+                skillsListContainer.addView(tplCard)
             }
-
-            col.addView(actionRow)
-            card.addView(col)
-            skillsListContainer.addView(card)
         }
     }
 
@@ -3185,6 +3412,7 @@ class AIPreferencesFragment(
     }
 
     override fun onDestroyView() {
+        removeFailedCustomBtn = null
         stopCompletionStateMonitoring()
         super.onDestroyView()
     }

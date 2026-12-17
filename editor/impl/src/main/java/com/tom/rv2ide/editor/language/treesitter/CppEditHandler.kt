@@ -12,6 +12,7 @@ import com.tom.rv2ide.lsp.edits.DefaultEditHandler
 import com.tom.rv2ide.lsp.models.CompletionItem
 import com.tom.rv2ide.lsp.models.InsertTextFormat.SNIPPET
 import com.tom.rv2ide.lsp.util.RewriteHelper
+import io.github.rosemoe.sora.lang.completion.snippet.parser.CodeSnippetParser
 import io.github.rosemoe.sora.text.Content
 import io.github.rosemoe.sora.widget.CodeEditor
 
@@ -99,23 +100,34 @@ class CppEditHandler(
             }
         }
 
+        val afterCursor = currentLine.subSequence(column.coerceIn(0, currentLine.length), currentLine.length).toString()
+
         // Delete whatever matched prefix or token was already on the line before cursor
         if (matchedPrefixLen > 0) {
             text.delete(line, column - matchedPrefixLen, line, column)
         }
 
-        if (item.insertTextFormat == SNIPPET) {
-            if (item.snippetDescription != null) {
+        val finalInsertText = trimDuplicateClosingDelimiters(textToInsert, afterCursor)
+
+        if (item.insertTextFormat == SNIPPET || finalInsertText.contains("\${")) {
+            val insertIndex = (index - matchedPrefixLen).coerceAtLeast(0)
+            val parsedSnippet = try {
+                CodeSnippetParser.parse(finalInsertText)
+            } catch (_: Throwable) {
+                null
+            }
+            if (parsedSnippet != null) {
                 try {
-                    insertSnippet(item, editor, text, line, column - matchedPrefixLen, index - matchedPrefixLen)
+                    editor.snippetController.startSnippet(insertIndex, parsedSnippet, "")
+                    executeCommand(editor, item.command)
                     return
                 } catch (_: Throwable) {}
             }
             // Safe fallback for snippets: strip snippet placeholders and insert cleanly
-            val cleanSnippet = stripSnippetSyntax(textToInsert)
+            val cleanSnippet = stripSnippetSyntax(finalInsertText)
             editor.commitText(cleanSnippet)
         } else {
-            editor.commitText(textToInsert)
+            editor.commitText(finalInsertText)
         }
 
         text.beginBatchEdit()
@@ -124,9 +136,25 @@ class CppEditHandler(
         } else if (!item.additionalTextEdits.isNullOrEmpty()) {
             RewriteHelper.performEdits(item.additionalTextEdits!!, editor)
         }
-        text.beginBatchEdit()
+        text.endBatchEdit()
 
         executeCommand(editor, item.command)
+    }
+
+    private fun trimDuplicateClosingDelimiters(insert: String, afterCursor: String): String {
+        val nextTrimmed = afterCursor.trimStart()
+        if (nextTrimmed.isEmpty()) return insert
+        var result = insert
+        if (nextTrimmed.startsWith(");") && result.endsWith(");")) {
+            result = result.dropLast(2)
+        } else if (nextTrimmed.startsWith(";") && result.endsWith(";") && !result.contains('\n')) {
+            result = result.dropLast(1)
+        } else if (nextTrimmed.startsWith(")") && result.endsWith(")") && !result.contains('\n')) {
+            result = result.dropLast(1)
+        } else if (nextTrimmed.startsWith("}") && result.endsWith("}")) {
+            result = result.dropLast(1)
+        }
+        return result
     }
 
     private fun stripSnippetSyntax(snippet: String): String {

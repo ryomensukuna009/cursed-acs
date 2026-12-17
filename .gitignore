@@ -34,6 +34,7 @@ mcp_config.json
 # Built application & native object files
 *.apk
 *.aar
+!core/app/src/main/assets/logger-runtime.aar
 *.ap_
 *.aab
 *.dex

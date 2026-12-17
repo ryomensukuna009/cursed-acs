@@ -17,6 +17,7 @@
 package com.tom.rv2ide.editor.adapters
 
 import android.content.res.Resources
+import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.util.TypedValue
@@ -75,9 +76,13 @@ class CompletionListAdapter : EditorCompletionAdapter() {
             ?: LayoutCompletionItemBinding.inflate(LayoutInflater.from(context), parent, false)
     val item = getItem(position) as LspCompletionItem
     val label = item.ideLabel
-    val desc = item.detail
+    val rawDesc = item.detail.orEmpty()
+    val tagMatch = Regex("""^\[(SNIP|IMGUI|JNI|HOOK|GL|NDK|FN|VAR|MAC)\]\s*(.*)$""").find(rawDesc)
+    val badgeTag = tagMatch?.groupValues?.get(1)
+    val desc = tagMatch?.groupValues?.get(2) ?: rawDesc
+
     var type: String? = item.completionKind.toString()
-    val header = if (type!!.isEmpty()) "O" else type[0].toString()
+    val header = badgeTag ?: if (type!!.isEmpty()) "O" else type[0].toString()
     if (item.overrideTypeText != null) {
       type = item.overrideTypeText
     }
@@ -89,43 +94,55 @@ class CompletionListAdapter : EditorCompletionAdapter() {
         customOrJBMono(EditorPreferences.useCustomFont),
         Typeface.BOLD,
     )
-    if (desc.isEmpty()) {
-      binding.completionDetail.visibility = View.GONE
-    }
+    binding.completionDetail.visibility = if (desc.isEmpty()) View.GONE else View.VISIBLE
 
     binding.completionApiInfo.visibility = View.GONE
 
-    applyColorScheme(binding, isCurrentCursorPosition)
+    applyColorScheme(binding, isCurrentCursorPosition, badgeTag)
     showApiInfoIfNeeded(item, binding.completionApiInfo)
     return binding.root
   }
 
-  private fun applyColorScheme(binding: LayoutCompletionItemBinding, isCurrent: Boolean) {
+  private fun applyColorScheme(
+      binding: LayoutCompletionItemBinding,
+      isCurrent: Boolean,
+      badgeTag: String? = null
+  ) {
     setItemBackground(binding, isCurrent)
-    var color = getThemeColor(COMPLETION_WND_TEXT_LABEL)
-    if (color != 0) {
-      binding.completionLabel.setTextColor(color)
-      binding.completionIconText.setTextColor(color)
-    }
+    binding.completionLabel.setTextColor(Color.parseColor("#F1F5F9"))
+    binding.completionDetail.setTextColor(Color.parseColor("#94A3B8"))
+    binding.completionApiInfo.setTextColor(Color.parseColor("#64748B"))
+    binding.completionType.setTextColor(Color.parseColor("#A5B4FC"))
+    binding.divider.setBackgroundColor(Color.parseColor("#222733"))
 
-    color = getThemeColor(COMPLETION_WND_TEXT_DETAIL)
-    if (color != 0) {
-      binding.completionDetail.setTextColor(color)
+    val accentColor = when (badgeTag) {
+      "SNIP" -> Color.parseColor("#10B981")
+      "IMGUI" -> Color.parseColor("#38BDF8")
+      "JNI" -> Color.parseColor("#F59E0B")
+      "HOOK" -> Color.parseColor("#F43F5E")
+      "GL" -> Color.parseColor("#A78BFA")
+      "NDK" -> Color.parseColor("#6E8BFF")
+      "MAC" -> Color.parseColor("#EC4899")
+      "FN" -> Color.parseColor("#22D3EE")
+      "VAR" -> Color.parseColor("#94A3B8")
+      else -> {
+        val fallback = getThemeColor(COMPLETION_WND_TEXT_LABEL)
+        if (fallback != 0) fallback else Color.parseColor("#6E8BFF")
+      }
     }
-
-    color = getThemeColor(COMPLETION_WND_TEXT_API)
-    if (color != 0) {
-      binding.completionApiInfo.setTextColor(color)
-    }
-
-    color = getThemeColor(COMPLETION_WND_TEXT_TYPE)
-    if (color != 0) {
-      binding.completionType.setTextColor(color)
+    if (badgeTag != null) {
+      val fillBg = Color.argb(36, Color.red(accentColor), Color.green(accentColor), Color.blue(accentColor))
+      binding.completionIconCard.setCardBackgroundColor(fillBg)
+      binding.completionIconText.setTextColor(accentColor)
+    } else {
+      binding.completionIconCard.setCardBackgroundColor(Color.parseColor("#212633"))
+      binding.completionIconText.setTextColor(Color.parseColor("#CBD5E1"))
     }
   }
 
   private fun setItemBackground(binding: LayoutCompletionItemBinding, isCurrent: Boolean) {
-    val color = if (isCurrent) getThemeColor(SchemeAndroidIDE.COMPLETION_WND_BG_CURRENT_ITEM) else 0
+    val color = if (isCurrent) Color.parseColor("#1D212A") else Color.TRANSPARENT
+    binding.completionActiveAccent.visibility = if (isCurrent) View.VISIBLE else View.INVISIBLE
 
     val cornerRadius =
         binding.root.context.resources

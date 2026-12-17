@@ -125,8 +125,11 @@ class ModelDiscoveryService(
                 cleanKey
             }
 
-            // Check if auth is required
-            if (profile.authStyle != AuthStyle.NONE && effectiveKey.isBlank()) {
+            val isOpenCodeProfile = profile.id.equals("opencode", ignoreCase = true) || profile.baseUrl.contains("opencode.ai")
+            val resolvedKey = if (isOpenCodeProfile && effectiveKey.isBlank()) "public" else effectiveKey
+
+            // Check if auth is required (OpenCode supports Bearer public for free models)
+            if (profile.authStyle != AuthStyle.NONE && resolvedKey.isBlank()) {
                 return@withContext ModelDiscoveryResult(
                     status = DiscoveryStatus.AUTH_ERROR,
                     httpStatusCode = 401,
@@ -140,6 +143,10 @@ class ModelDiscoveryService(
             val isGrok = profile.id.equals("grok", ignoreCase = true) || profile.baseUrl.contains("grok") || profile.baseUrl.contains("x.ai")
             val isGrokOAuth = isGrok && !cleanKey.startsWith("xai-")
             val isKimi = profile.id.equals("kimi", ignoreCase = true) || profile.baseUrl.contains("kimi") || profile.baseUrl.contains("moonshot")
+            val isOpenCode = profile.id.equals("opencode", ignoreCase = true) || profile.baseUrl.contains("opencode.ai")
+            val isQwen = profile.id.equals("qwen", ignoreCase = true) || profile.baseUrl.contains("qwen.ai") || profile.baseUrl.contains("dashscope")
+            val isGitHubCopilot = profile.id.equals("github", ignoreCase = true) || profile.baseUrl.contains("githubcopilot.com")
+            val isCerebras = profile.id.equals("cerebras", ignoreCase = true) || profile.baseUrl.contains("cerebras.ai")
 
             if (isAntigravity) {
                 val antigravityModels = com.tom.rv2ide.artificial.auth.AntigravityManager.fetchAvailableModels(effectiveKey, appCtx)
@@ -158,6 +165,12 @@ class ModelDiscoveryService(
                 isChatGptOAuth -> "https://chatgpt.com/backend-api/codex/models?client_version=0.159.0"
                 isGrokOAuth -> "https://cli-chat-proxy.grok.com/v1/models-v2"
                 isKimi -> "https://api.kimi.ai/coding/v1/models"
+                isOpenCode -> "${profile.baseUrl.ifBlank { "https://opencode.ai/zen/v1" }.trimEnd('/')}/models"
+                isGitHubCopilot -> "https://api.githubcopilot.com/models"
+                isQwen && cleanKey.startsWith("sk-") && profile.baseUrl.contains("portal.qwen.ai") ->
+                    "https://dashscope-intl.aliyuncs.com/compatible-mode/v1/models"
+                isQwen && !cleanKey.startsWith("sk-") && (profile.baseUrl.contains("dashscope") || profile.baseUrl.isBlank()) ->
+                    "https://portal.qwen.ai/v1/models"
                 else -> UrlNormalizer.resolveEndpoint(profile.baseUrl, profile.modelsEndpointPath)
             }
             EndpointSecurityValidator.validateEndpointUrl(baseDiscoveryUrl, profile.allowCleartextHttp)
@@ -181,7 +194,7 @@ class ModelDiscoveryService(
             while (nextUrl != null && pagesFetched < maxPages) {
                 pagesFetched++
                 val (statusCode, responseBody) = try {
-                    executeSafeGet(client, nextUrl, profile, cleanKey)
+                    executeSafeGet(client, nextUrl, profile, resolvedKey)
                 } catch (e: Exception) {
                     if (allModels.isNotEmpty()) {
                         break
@@ -213,7 +226,7 @@ class ModelDiscoveryService(
                     }
                     if (alternateUrl != null && alternateUrl != nextUrl) {
                         val (altCode, altBody) = try {
-                            executeSafeGet(client, alternateUrl, profile, cleanKey)
+                            executeSafeGet(client, alternateUrl, profile, resolvedKey)
                         } catch (_: Exception) { Pair(-1, "") }
                         if (altCode in 200..299) {
                             val pageParseResult = parseDiscoveryPage(
@@ -237,6 +250,10 @@ class ModelDiscoveryService(
                         isGrok -> getGrokDefaultModels(nowMs)
                         isKimi -> getKimiDefaultModels(nowMs)
                         isAntigravity -> getAntigravityDefaultModels(nowMs)
+                        isOpenCode -> getOpenCodeDefaultModels(nowMs)
+                        isQwen -> getQwenDefaultModels(nowMs)
+                        isGitHubCopilot -> getGitHubCopilotDefaultModels(nowMs)
+                        isCerebras -> getCerebrasDefaultModels(nowMs)
                         else -> emptyList()
                     }
                     if (fallbackModels.isNotEmpty()) {
@@ -261,6 +278,10 @@ class ModelDiscoveryService(
                         isGrok -> getGrokDefaultModels(nowMs)
                         isKimi -> getKimiDefaultModels(nowMs)
                         isAntigravity -> getAntigravityDefaultModels(nowMs)
+                        isOpenCode -> getOpenCodeDefaultModels(nowMs)
+                        isQwen -> getQwenDefaultModels(nowMs)
+                        isGitHubCopilot -> getGitHubCopilotDefaultModels(nowMs)
+                        isCerebras -> getCerebrasDefaultModels(nowMs)
                         else -> emptyList()
                     }
                     if (fallbackModels.isNotEmpty()) {
@@ -308,6 +329,10 @@ class ModelDiscoveryService(
                     isGrok -> getGrokDefaultModels(nowMs)
                     isKimi -> getKimiDefaultModels(nowMs)
                     isAntigravity -> getAntigravityDefaultModels(nowMs)
+                    isOpenCode -> getOpenCodeDefaultModels(nowMs)
+                    isQwen -> getQwenDefaultModels(nowMs)
+                    isGitHubCopilot -> getGitHubCopilotDefaultModels(nowMs)
+                    isCerebras -> getCerebrasDefaultModels(nowMs)
                     else -> emptyList()
                 }
                 if (fallbacks.isNotEmpty()) {
@@ -436,6 +461,12 @@ class ModelDiscoveryService(
             }
             if (profile.id.equals("antigravity", ignoreCase = true) || profile.id.equals("agy", ignoreCase = true)) {
                 reqBuilder.header("User-Agent", "AntigravityCLI/1.0")
+            }
+            if (profile.id.equals("github", ignoreCase = true) || profile.baseUrl.contains("githubcopilot.com")) {
+                reqBuilder.header("Copilot-Integration-Id", "vscode-chat")
+                reqBuilder.header("Editor-Version", "vscode/1.95.0")
+                reqBuilder.header("Editor-Plugin-Version", "copilot-chat/0.22.4")
+                reqBuilder.header("User-Agent", "GithubCopilot/1.155.0")
             }
 
             // Attach authentication only if we haven't redirected to a different origin
@@ -597,7 +628,17 @@ class ModelDiscoveryService(
 
                     // Parse real pricing & free tier flags from provider JSON
                     val pricingObj = item.optJSONObject("pricing")
-                    val isFreeFlag = item.optBoolean("is_free", false) || item.optBoolean("free", false) || item.optBoolean("free_tier", false)
+                    val lowerId = rawId.lowercase()
+                    val isKnownFreeModel = (providerId.equals("opencode", ignoreCase = true) &&
+                        (lowerId == "big-pickle" || lowerId == "gpt-5-nano" || lowerId.endsWith("-free"))) ||
+                        (providerId.equals("openai", ignoreCase = true) &&
+                            (lowerId == "gpt-4o-mini" || lowerId == "gpt-5-nano" || lowerId == "o4-mini")) ||
+                        providerId.equals("sambanova", ignoreCase = true) ||
+                        providerId.equals("nvidia", ignoreCase = true)
+                    val isFreeFlag = item.optBoolean("is_free", false) ||
+                        item.optBoolean("free", false) ||
+                        item.optBoolean("free_tier", false) ||
+                        isKnownFreeModel
                     val promptPrice = pricingObj?.optString("prompt")?.takeIf { it.isNotBlank() }
                         ?: if (isFreeFlag) "0" else null
                     val completionPrice = pricingObj?.optString("completion")?.takeIf { it.isNotBlank() }
@@ -958,12 +999,14 @@ class ModelDiscoveryService(
     }
 
     private fun getCodexDefaultModels(nowMs: Long): List<DiscoveredModel> {
+        val freeSet = setOf("gpt-4o-mini", "gpt-4o", "o4-mini", "gpt-5-nano")
         val defaults = listOf(
+            "gpt-4o-mini" to "GPT-4o Mini (Free / Included)",
             "gpt-4o" to "GPT-4o (Omni Multimodal & Vision)",
             "chatgpt-4o-latest" to "ChatGPT-4o Latest",
-            "o1" to "OpenAI o1 (Advanced Reasoning)",
+            "o4-mini" to "OpenAI o4-mini (Fast Reasoning)",
             "o3-mini" to "OpenAI o3-mini (High-Speed Reasoning)",
-            "gpt-4o-mini" to "GPT-4o Mini",
+            "o1" to "OpenAI o1 (Advanced Reasoning)",
             "gpt-4-turbo" to "GPT-4 Turbo"
         )
         return defaults.map { (id, name) ->
@@ -972,15 +1015,19 @@ class ModelDiscoveryService(
                     com.tom.rv2ide.app.IDEApplication.instance.applicationContext
                 ).inferCapabilities("openai", id)
             } catch (_: Exception) { null }
+            val base = inferred ?: ModelCapabilities(
+                supportsStreaming = TriStateCapability.SUPPORTED,
+                supportsToolCalling = TriStateCapability.SUPPORTED
+            )
+            val caps = if (id in freeSet) {
+                base.copy(pricingPromptPerToken = "0", pricingCompletionPerToken = "0")
+            } else base
 
             DiscoveredModel(
                 providerId = "openai",
                 id = id,
                 displayName = name,
-                capabilities = inferred ?: ModelCapabilities(
-                    supportsStreaming = TriStateCapability.SUPPORTED,
-                    supportsToolCalling = TriStateCapability.SUPPORTED
-                ),
+                capabilities = caps,
                 discoveredAtMs = nowMs
             )
         }
@@ -1066,11 +1113,104 @@ class ModelDiscoveryService(
                 ).inferCapabilities("antigravity", id)
             } catch (_: Exception) { null }
 
+            val base = inferred ?: ModelCapabilities(
+                supportsStreaming = TriStateCapability.SUPPORTED,
+                supportsToolCalling = TriStateCapability.SUPPORTED
+            )
             DiscoveredModel(
                 providerId = "antigravity",
                 id = id,
                 displayName = name,
-                capabilities = inferred ?: ModelCapabilities(
+                capabilities = base.copy(pricingPromptPerToken = "0", pricingCompletionPerToken = "0"),
+                discoveredAtMs = nowMs
+            )
+        }
+    }
+
+    private fun getOpenCodeDefaultModels(nowMs: Long): List<DiscoveredModel> {
+        val defaults = listOf(
+            Triple("big-pickle", "OpenCode Big Pickle (Free Coding)", true),
+            Triple("gpt-5-nano", "GPT-5 Nano (Free Tier)", true),
+            Triple("minimax-m2.5-free", "MiniMax M2.5 Free", true),
+            Triple("qwen3-coder", "Qwen 3 Coder (Zen)", false),
+            Triple("claude-sonnet-4-5", "Claude Sonnet 4.5 (Zen)", false),
+            Triple("gemini-2.5-pro", "Gemini 2.5 Pro (Zen)", false)
+        )
+        return defaults.map { (id, name, isFree) ->
+            DiscoveredModel(
+                providerId = "opencode",
+                id = id,
+                displayName = name,
+                capabilities = ModelCapabilities(
+                    supportsStreaming = TriStateCapability.SUPPORTED,
+                    supportsToolCalling = TriStateCapability.SUPPORTED,
+                    pricingPromptPerToken = if (isFree) "0" else null,
+                    pricingCompletionPerToken = if (isFree) "0" else null
+                ),
+                discoveredAtMs = nowMs
+            )
+        }
+    }
+
+    private fun getQwenDefaultModels(nowMs: Long): List<DiscoveredModel> {
+        val defaults = listOf(
+            "qwen3-coder-plus" to "Qwen 3 Coder Plus (Free OAuth)",
+            "qwen3-coder-flash" to "Qwen 3 Coder Flash",
+            "coder-model" to "Qwen Coder Model (OAuth)",
+            "vision-model" to "Qwen Vision Model (OAuth)",
+            "qwen-max" to "Qwen Max",
+            "qwen-plus" to "Qwen Plus"
+        )
+        return defaults.map { (id, name) ->
+            DiscoveredModel(
+                providerId = "qwen",
+                id = id,
+                displayName = name,
+                capabilities = ModelCapabilities(
+                    supportsStreaming = TriStateCapability.SUPPORTED,
+                    supportsToolCalling = TriStateCapability.SUPPORTED
+                ),
+                discoveredAtMs = nowMs
+            )
+        }
+    }
+
+    private fun getGitHubCopilotDefaultModels(nowMs: Long): List<DiscoveredModel> {
+        val defaults = listOf(
+            "gpt-4.1" to "GPT-4.1 (Copilot)",
+            "gpt-4o" to "GPT-4o (Copilot)",
+            "claude-sonnet-4" to "Claude Sonnet 4 (Copilot)",
+            "gemini-2.5-pro" to "Gemini 2.5 Pro (Copilot)",
+            "o4-mini" to "o4-mini (Copilot)",
+            "o3-mini" to "o3-mini (Copilot)"
+        )
+        return defaults.map { (id, name) ->
+            DiscoveredModel(
+                providerId = "github",
+                id = id,
+                displayName = name,
+                capabilities = ModelCapabilities(
+                    supportsStreaming = TriStateCapability.SUPPORTED,
+                    supportsToolCalling = TriStateCapability.SUPPORTED
+                ),
+                discoveredAtMs = nowMs
+            )
+        }
+    }
+
+    private fun getCerebrasDefaultModels(nowMs: Long): List<DiscoveredModel> {
+        val defaults = listOf(
+            "qwen-3-32b" to "Qwen 3 32B (Cerebras Ultra-Fast)",
+            "llama-3.3-70b" to "Llama 3.3 70B (Cerebras)",
+            "llama3.1-8b" to "Llama 3.1 8B (Cerebras)",
+            "gpt-oss-120b" to "GPT-OSS 120B (Cerebras)"
+        )
+        return defaults.map { (id, name) ->
+            DiscoveredModel(
+                providerId = "cerebras",
+                id = id,
+                displayName = name,
+                capabilities = ModelCapabilities(
                     supportsStreaming = TriStateCapability.SUPPORTED,
                     supportsToolCalling = TriStateCapability.SUPPORTED
                 ),

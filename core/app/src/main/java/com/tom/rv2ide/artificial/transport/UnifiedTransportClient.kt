@@ -13,6 +13,8 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import okhttp3.Call
 import okhttp3.MediaType.Companion.toMediaType
@@ -50,7 +52,8 @@ class TransportCancellationToken {
 }
 
 open class UnifiedTransportClient(
-    private val baseHttpClient: OkHttpClient = defaultHttpClient()
+    private val baseHttpClient: OkHttpClient = defaultHttpClient(),
+    private val callerTag: String = "CURSED"
 ) {
 
     private val adapters: List<ProtocolAdapter> = listOf(
@@ -70,26 +73,64 @@ open class UnifiedTransportClient(
         apiKey: String?,
         cancellationToken: TransportCancellationToken = TransportCancellationToken(),
         maxRetries: Int = 2,
+        allowAntigravity429Fallback: Boolean = true,
         onEvent: (StreamEvent) -> Unit = {}
+    ): UnifiedChatResponse = withContext(Dispatchers.IO) {
+        val isAntigravity = request.profile.id.equals("antigravity", ignoreCase = true) ||
+                request.profile.id.equals("agy", ignoreCase = true) ||
+                request.profile.baseUrl.contains("cloudcode-pa")
+
+        if (isAntigravity) {
+            return@withContext antigravityCallMutex.withLock {
+                val nowMs = System.currentTimeMillis()
+                val elapsed = nowMs - lastAntigravityCallEndMs
+                if (lastAntigravityCallEndMs > 0L && elapsed in 0L until 350L) {
+                    delay(350L - elapsed)
+                }
+                try {
+                    executeChatInternal(request, apiKey, cancellationToken, maxRetries, allowAntigravity429Fallback, onEvent)
+                } finally {
+                    lastAntigravityCallEndMs = System.currentTimeMillis()
+                }
+            }
+        }
+        return@withContext executeChatInternal(request, apiKey, cancellationToken, maxRetries, allowAntigravity429Fallback, onEvent)
+    }
+
+    private suspend fun executeChatInternal(
+        request: UnifiedChatRequest,
+        apiKey: String?,
+        cancellationToken: TransportCancellationToken,
+        maxRetries: Int,
+        allowAntigravity429Fallback: Boolean = true,
+        onEvent: (StreamEvent) -> Unit
     ): UnifiedChatResponse = withContext(Dispatchers.IO) {
         val adapter = adapterFor(request.profile.protocol)
         val isAntigravity = request.profile.id.equals("antigravity", ignoreCase = true) ||
                 request.profile.id.equals("agy", ignoreCase = true) ||
                 request.profile.baseUrl.contains("cloudcode-pa")
 
+        val normalizedRequest = if (isAntigravity) {
+            com.tom.rv2ide.artificial.auth.AntigravityManager.normalizeAntigravityChatRequest(request, appContext)
+        } else {
+            request
+        }
+
         var effectiveApiKey = apiKey
         if (isAntigravity) {
             try {
                 val registry = com.tom.rv2ide.artificial.auth.OAuthAccountRegistry.getInstance()
-                val acc = registry?.getActiveAccount("antigravity")
+                val acc = (if (!effectiveApiKey.isNullOrBlank()) {
+                    registry?.getAccounts("antigravity")?.firstOrNull { it.accessToken == effectiveApiKey }
+                } else null) ?: registry?.getActiveAccount("antigravity")
                 if (acc != null) {
-                    if (!acc.accessToken.isNullOrBlank()) {
+                    if (acc.accessToken.isNotBlank()) {
                         effectiveApiKey = acc.accessToken
                     }
-                    if (!acc.refreshToken.isNullOrBlank()) {
+                    if (acc.refreshToken.isNotBlank()) {
                         val now = System.currentTimeMillis()
-                        if (acc.expiresAt <= 0L || now >= (acc.expiresAt - 300_000L) || acc.isQuotaExhausted || effectiveApiKey.isNullOrBlank()) {
-                            val refreshed = com.tom.rv2ide.artificial.auth.ProviderOAuthManager.refreshAntigravityToken(acc.refreshToken!!)
+                        if (acc.expiresAt <= 0L || now >= (acc.expiresAt - 300_000L) || effectiveApiKey.isNullOrBlank()) {
+                            val refreshed = com.tom.rv2ide.artificial.auth.ProviderOAuthManager.refreshAntigravityToken(acc.refreshToken)
                             if (refreshed != null) {
                                 val newAccess = refreshed.first
                                 val expiresIn = refreshed.second
@@ -99,7 +140,7 @@ open class UnifiedTransportClient(
                                     isQuotaExhausted = false,
                                     quotaExhaustedAt = 0L
                                 )
-                                registry.saveAccount(updatedAcc)
+                                registry?.saveAccount(updatedAcc)
                                 try {
                                     val ctx = com.tom.rv2ide.app.IDEApplication.instance.applicationContext
                                     com.tom.rv2ide.artificial.secrets.SecureKeyStore.putProviderApiKey(ctx, "antigravity", newAccess)
@@ -111,20 +152,37 @@ open class UnifiedTransportClient(
                     }
                 }
                 if (!effectiveApiKey.isNullOrBlank()) {
-                    com.tom.rv2ide.artificial.auth.AntigravityManager.loadCodeAssist(effectiveApiKey)
+                    val existingProj = com.tom.rv2ide.artificial.auth.AntigravityManager.getOrResolveProjectIdSync(effectiveApiKey)
+                    if (existingProj == com.tom.rv2ide.artificial.auth.AntigravityManager.FALLBACK_PROJECT &&
+                        !com.tom.rv2ide.artificial.auth.AntigravityManager.hasCachedProject(effectiveApiKey)
+                    ) {
+                        com.tom.rv2ide.artificial.auth.AntigravityManager.loadCodeAssist(effectiveApiKey)
+                    }
                 }
             } catch (_: Exception) {}
+        } else {
+            try {
+                val ctx = com.tom.rv2ide.app.IDEApplication.instance.applicationContext
+                val registry = com.tom.rv2ide.artificial.auth.OAuthAccountRegistry.getInstance(ctx)
+                val acc = registry.getActiveAccount(request.profile.id)
+                if (acc != null && (effectiveApiKey.isNullOrBlank() || effectiveApiKey == acc.accessToken)) {
+                    val refreshed = com.tom.rv2ide.artificial.auth.ProviderOAuthManager.refreshOAuthTokenIfNeeded(ctx, acc)
+                    if (refreshed != null && refreshed.accessToken.isNotBlank()) {
+                        effectiveApiKey = refreshed.accessToken
+                    }
+                }
+            } catch (_: Throwable) {}
         }
 
-        var built = adapter.buildHttpRequest(request, effectiveApiKey)
+        var built = adapter.buildHttpRequest(normalizedRequest, effectiveApiKey)
         var secrets = listOfNotNull(effectiveApiKey?.takeIf { it.isNotBlank() })
 
         EndpointSecurityValidator.validateEndpointUrl(
             urlString = built.url,
-            allowCleartextHttp = request.profile.allowCleartextHttp
+            allowCleartextHttp = normalizedRequest.profile.allowCleartextHttp
         )
 
-        val timeoutSec = request.profile.timeoutSec.coerceIn(5, 600).toLong()
+        val timeoutSec = normalizedRequest.profile.timeoutSec.coerceIn(5, 600).toLong()
         val client = baseHttpClient.newBuilder()
             .connectTimeout(15, TimeUnit.SECONDS)
             .readTimeout(timeoutSec, TimeUnit.SECONDS)
@@ -147,8 +205,9 @@ open class UnifiedTransportClient(
                     client = client,
                     adapter = adapter,
                     built = built,
-                    request = request,
+                    request = normalizedRequest,
                     secrets = secrets,
+                    allowAntigravity429Fallback = allowAntigravity429Fallback,
                     cancellationToken = cancellationToken,
                     onEvent = onEvent
                 )
@@ -157,41 +216,13 @@ open class UnifiedTransportClient(
             } catch (e: RateLimitException) {
                 lastException = e
                 val waitSec = e.retryAfterSeconds
-                if (attempt < maxRetries && isAntigravity) {
-                    try {
-                        val registry = com.tom.rv2ide.artificial.auth.OAuthAccountRegistry.getInstance()
-                        val acc = registry?.getActiveAccount("antigravity")
-                        val rf = acc?.refreshToken
-                        if (!rf.isNullOrBlank()) {
-                            val refreshed = com.tom.rv2ide.artificial.auth.ProviderOAuthManager.refreshAntigravityToken(rf)
-                            if (refreshed != null) {
-                                val newAccess = refreshed.first
-                                val expiresIn = refreshed.second
-                                val discovered = com.tom.rv2ide.artificial.auth.AntigravityManager.loadCodeAssist(newAccess)
-                                val updatedAcc = acc.copy(
-                                    accessToken = newAccess,
-                                    expiresAt = System.currentTimeMillis() + (expiresIn * 1000L),
-                                    isQuotaExhausted = false,
-                                    projectId = discovered.first
-                                )
-                                registry.saveAccount(updatedAcc)
-                                try {
-                                    val ctx = com.tom.rv2ide.app.IDEApplication.instance.applicationContext
-                                    com.tom.rv2ide.artificial.secrets.SecureKeyStore.putProviderApiKey(ctx, "antigravity", newAccess)
-                                    com.tom.rv2ide.artificial.secrets.SecureKeyStore.putProviderApiKey(ctx, "google", newAccess)
-                                } catch (_: Throwable) {}
-                                effectiveApiKey = newAccess
-                                secrets = listOf(newAccess)
-                                built = adapter.buildHttpRequest(request, newAccess)
-                                attempt++
-                                delay(1000L)
-                                continue
-                            }
-                        }
-                    } catch (_: Exception) {}
-                    delay(1000L)
+                val effective429Max = if (isAntigravity) minOf(maxRetries, 1) else maxRetries
+                if (attempt < effective429Max && isAntigravity) {
+                    // Cap same-account 429 retry to 1 short retry (<= 2s); do not waste seconds refreshing OAuth/loadCodeAssist on 429
+                    val shortDelayMs = ((waitSec ?: 1L).coerceIn(1L, 2L)) * 1000L
+                    delay(shortDelayMs)
                     attempt++
-                } else if (attempt < maxRetries && waitSec != null && waitSec in 1..4) {
+                } else if (attempt < effective429Max && waitSec != null && waitSec in 1..4) {
                     delay(waitSec * 1000L)
                     attempt++
                 } else {
@@ -202,7 +233,9 @@ open class UnifiedTransportClient(
                 if (attempt < maxRetries && isAntigravity) {
                     try {
                         val registry = com.tom.rv2ide.artificial.auth.OAuthAccountRegistry.getInstance()
-                        val acc = registry?.getActiveAccount("antigravity")
+                        val acc = (if (!effectiveApiKey.isNullOrBlank()) {
+                            registry?.getAccounts("antigravity")?.firstOrNull { it.accessToken == effectiveApiKey }
+                        } else null) ?: registry?.getActiveAccount("antigravity")
 
                         // 1. First attempt: Refresh OAuth access token if refresh token is available
                         val rf = acc?.refreshToken
@@ -217,7 +250,7 @@ open class UnifiedTransportClient(
                                     expiresAt = System.currentTimeMillis() + (expiresIn * 1000L),
                                     projectId = discovered.first
                                 )
-                                registry.saveAccount(updatedAcc)
+                                registry?.saveAccount(updatedAcc)
                                 try {
                                     val ctx = com.tom.rv2ide.app.IDEApplication.instance.applicationContext
                                     com.tom.rv2ide.artificial.secrets.SecureKeyStore.putProviderApiKey(ctx, "antigravity", newAccess)
@@ -225,7 +258,7 @@ open class UnifiedTransportClient(
                                 } catch (_: Throwable) {}
                                 effectiveApiKey = newAccess
                                 secrets = listOf(newAccess)
-                                built = adapter.buildHttpRequest(request, newAccess)
+                                built = adapter.buildHttpRequest(normalizedRequest, newAccess)
                                 attempt++
                                 delay(1000L)
                                 continue
@@ -238,11 +271,11 @@ open class UnifiedTransportClient(
                             val discovered = com.tom.rv2ide.artificial.auth.AntigravityManager.loadCodeAssist(currentKey)
                             com.tom.rv2ide.artificial.auth.AntigravityManager.activeProjectId = discovered.first
                             acc?.let {
-                                registry.saveAccount(it.copy(projectId = discovered.first))
+                                registry?.saveAccount(it.copy(projectId = discovered.first))
                             }
                             effectiveApiKey = currentKey
                             secrets = listOf(currentKey)
-                            built = adapter.buildHttpRequest(request, currentKey)
+                            built = adapter.buildHttpRequest(normalizedRequest, currentKey)
                             attempt++
                             delay(1000L)
                             continue
@@ -281,6 +314,7 @@ open class UnifiedTransportClient(
         built: BuiltHttpRequest,
         request: UnifiedChatRequest,
         secrets: List<String>,
+        allowAntigravity429Fallback: Boolean = true,
         cancellationToken: TransportCancellationToken,
         onEvent: (StreamEvent) -> Unit
     ): UnifiedChatResponse {
@@ -305,8 +339,30 @@ open class UnifiedTransportClient(
         var lastErrCode = 0
         var lastRetryAfter: String? = null
         var lastRawErr = ""
+        var lastTraceId: String? = null
+        var lastTargetUrl = targetUrls.first()
+
+        if (isAntigravity) {
+            try {
+                val hdrList = built.headers.entries
+                    .filter { !it.key.equals("Authorization", ignoreCase = true) }
+                    .joinToString(", ") { "${it.key}=${it.value}" }
+                android.util.Log.d("AG_WIRE_DEBUG", "WIRE_HDR[$callerTag] tools=${request.tools.size} stream=${request.stream} hdrs=[$hdrList]")
+                val bodyStr = built.bodyJson
+                val chunkSize = 3200
+                var offset = 0
+                var part = 1
+                while (offset < bodyStr.length) {
+                    val end = minOf(offset + chunkSize, bodyStr.length)
+                    android.util.Log.d("AG_WIRE_DEBUG", "WIRE_BODY[$callerTag] len=${bodyStr.length} p$part=${bodyStr.substring(offset, end)}")
+                    offset = end
+                    part++
+                }
+            } catch (_: Throwable) {}
+        }
 
         for (targetUrl in targetUrls) {
+            lastTargetUrl = targetUrl
             val reqBuilder = Request.Builder()
                 .url(targetUrl)
                 .headers(ProtocolAdapterHelper.toOkHttpHeaders(built.headers))
@@ -321,24 +377,47 @@ open class UnifiedTransportClient(
             )
 
             if (resp.isSuccessful) {
-                captureRateLimitHeaders(request.profile.id, resp)
+                captureRateLimitHeaders(request.profile.id, resp, secrets.firstOrNull { it.isNotBlank() })
+                if (isAntigravity) {
+                    try {
+                        val respTrace = resp.header("x-cloudaicompanion-trace-id") ?: resp.header("x-request-id") ?: ""
+                        android.util.Log.d("AG_WIRE_DEBUG", "WIRE_RESP[$callerTag] host=${targetUrl.substringAfter("://").substringBefore("/")} code=${resp.code} traceId=$respTrace OK")
+                    } catch (_: Throwable) {}
+                    recordAntigravitySnapshot(targetUrl, built, request, resp.code, "", secrets)
+                }
                 response = resp
                 break
             } else {
-                captureRateLimitHeaders(request.profile.id, resp)
+                captureRateLimitHeaders(request.profile.id, resp, secrets.firstOrNull { it.isNotBlank() })
                 lastErrCode = resp.code
                 lastRetryAfter = resp.header("Retry-After")
+                lastTraceId = resp.header("x-cloudaicompanion-trace-id")?.takeIf { it.isNotBlank() }
+                    ?: resp.header("x-request-id")?.takeIf { it.isNotBlank() }
                 lastRawErr = try { resp.body?.string().orEmpty() } catch (_: Exception) { "" }
                 resp.close()
+                if (isAntigravity) {
+                    try {
+                        android.util.Log.d("AG_WIRE_DEBUG", "WIRE_RESP[$callerTag] host=${targetUrl.substringAfter("://").substringBefore("/")} code=$lastErrCode traceId=$lastTraceId retryAfter=$lastRetryAfter raw=${SecretRedactor.redact(lastRawErr, secrets).take(600)}")
+                    } catch (_: Throwable) {}
+                    recordAntigravitySnapshot(targetUrl, built, request, lastErrCode, lastRawErr, secrets)
+                }
                 try {
-                    val authLog = built.headers["Authorization"]?.take(35) ?: "NONE"
-                    android.util.Log.e("UnifiedTransportClient", "[DEBUG_AGY] URL=$targetUrl, Code=$lastErrCode, Auth=$authLog, Body=$lastRawErr, SentBody=${built.bodyJson}")
+                    val authLog = built.headers["Authorization"]?.take(20) ?: "NONE"
+                    android.util.Log.e("UnifiedTransportClient", "[DEBUG_AGY] URL=$targetUrl, Code=$lastErrCode, TraceId=$lastTraceId, PayloadChars=${built.bodyJson.length}, Tools=${request.tools.size}, Auth=${authLog}..., Body=$lastRawErr")
                 } catch (_: Throwable) {}
-                if (isAntigravity && targetUrl != targetUrls.last() && (lastErrCode == 429 || lastErrCode in 500..599)) {
+                val canFallbackHost = isAntigravity && targetUrl != targetUrls.last() && (
+                    lastErrCode == 404 ||
+                        lastErrCode in 500..599 ||
+                        (lastErrCode == 429 && allowAntigravity429Fallback)
+                    )
+                if (canFallbackHost) {
                     try {
                         android.util.Log.w("UnifiedTransportClient", "Antigravity call failed on $targetUrl ($lastErrCode: $lastRawErr). Falling back to next endpoint...")
                     } catch (_: Throwable) {
                         // Safe ignore in JVM test environment where android.util.Log is unmocked
+                    }
+                    if (lastErrCode == 429) {
+                        try { Thread.sleep(350L) } catch (_: InterruptedException) {}
                     }
                     continue
                 }
@@ -347,9 +426,8 @@ open class UnifiedTransportClient(
         }
 
         if (response == null || !response.isSuccessful) {
-            // Antigravity 429 / 404 / 503 Quota & Model Fallback:
-            // If primary model hits 429, 404, or 503, transparently attempt fallback to gemini-2.5-flash
-            if (isAntigravity && (lastErrCode == 429 || lastErrCode == 404 || lastErrCode == 503) && !built.bodyJson.contains("\"model\":\"gemini-2.5-flash\"")) {
+            // Antigravity 404 / 503 Model Fallback (skip on 429 so multi-account rotation / fast fail works immediately)
+            if (isAntigravity && (lastErrCode == 404 || lastErrCode == 503) && !built.bodyJson.contains("\"model\":\"gemini-2.5-flash\"")) {
                 try {
                     val fallbackReq = request.copy(
                         modelId = "gemini-2.5-flash",
@@ -369,10 +447,10 @@ open class UnifiedTransportClient(
                         cancellationToken = cancellationToken
                     )
                     if (fallbackResp.isSuccessful) {
-                        captureRateLimitHeaders(request.profile.id, fallbackResp)
+                        captureRateLimitHeaders(request.profile.id, fallbackResp, secrets.firstOrNull { it.isNotBlank() })
                         response = fallbackResp
                     } else {
-                        captureRateLimitHeaders(request.profile.id, fallbackResp)
+                        captureRateLimitHeaders(request.profile.id, fallbackResp, secrets.firstOrNull { it.isNotBlank() })
                         fallbackResp.close()
                     }
                 } catch (_: Throwable) {}
@@ -380,7 +458,28 @@ open class UnifiedTransportClient(
         }
 
         if (response == null || !response.isSuccessful) {
-            throw mapHttpError(lastErrCode, lastRetryAfter, lastRawErr, secrets)
+            val endpointHost = runCatching { java.net.URI(lastTargetUrl).host }.getOrNull()
+                ?.substringBefore(".googleapis.com")
+            val parsedInfo = extractErrorDetail(lastRawErr)
+            val wireDiffText = if (isAntigravity) {
+                com.tom.rv2ide.artificial.auth.AntigravityManager.buildWireDiff(callerTag, parsedInfo.detailsSummary)
+            } else null
+            throw mapHttpError(
+                statusCode = lastErrCode,
+                retryAfterHeader = lastRetryAfter,
+                rawErrorBody = lastRawErr,
+                secrets = secrets,
+                payloadChars = built.bodyJson.length,
+                toolCount = request.tools.size,
+                traceId = lastTraceId,
+                endpointHost = endpointHost,
+                streamMode = request.stream,
+                hasAgPrefix = isAntigravity && built.bodyJson.contains("You are Antigravity", ignoreCase = true),
+                wireDiff = wireDiffText,
+                rawSnippet = if (isAntigravity && lastRawErr.isNotBlank()) {
+                    SecretRedactor.redact(lastRawErr, secrets).replace(Regex("\\s+"), " ").take(350)
+                } else null
+            )
         }
 
         val rawResult: UnifiedChatResponse = response.use { resp ->
@@ -549,41 +648,142 @@ open class UnifiedTransportClient(
         }
     }
 
+    private fun recordAntigravitySnapshot(
+        targetUrl: String,
+        built: BuiltHttpRequest,
+        request: UnifiedChatRequest,
+        httpStatus: Int,
+        rawErrorBody: String,
+        secrets: List<String>
+    ) {
+        try {
+            val uri = runCatching { java.net.URI(targetUrl) }.getOrNull()
+            val urlHostPath = if (uri != null) {
+                "${uri.host.orEmpty()}${uri.rawPath.orEmpty()}${uri.rawQuery?.let { "?$it" }.orEmpty()}"
+            } else targetUrl
+            val root = runCatching { JSONObject(built.bodyJson) }.getOrDefault(JSONObject())
+            val reqObj = root.optJSONObject("request") ?: JSONObject()
+            val genCfg = reqObj.optJSONObject("generationConfig") ?: JSONObject()
+            val sysText = reqObj.optJSONObject("systemInstruction")?.optJSONArray("parts")
+                ?.optJSONObject(0)?.optString("text", "").orEmpty()
+            val contentsArr = reqObj.optJSONArray("contents")
+            val rolesSummary = if (contentsArr != null) {
+                (0 until contentsArr.length()).mapNotNull { idx ->
+                    contentsArr.optJSONObject(idx)?.optString("role", "")?.takeIf { it.isNotBlank() }
+                }.joinToString(",")
+            } else ""
+            val proj = root.optString("project", "")
+            val projMasked = if (proj.length > 6) "***${proj.takeLast(6)}" else proj
+            val topKeys = root.keys().asSequence().toList().sorted().joinToString(",")
+            val hdrKeys = built.headers.keys.sorted().joinToString(",")
+
+            val firstToolSample = request.tools.firstOrNull()?.let { t ->
+                val pKeys = runCatching {
+                    t.toGeminiSchemaObject().optJSONObject("properties")?.keys()?.asSequence()?.toList()?.take(4)?.joinToString(",")
+                }.getOrNull().orEmpty()
+                if (pKeys.isNotBlank()) "${t.name}($pKeys)" else t.name
+            } ?: "none"
+
+            com.tom.rv2ide.artificial.auth.AntigravityManager.recordWireSnapshot(
+                callerTag = callerTag,
+                snapshot = com.tom.rv2ide.artificial.auth.AntigravityManager.AntigravityWireSnapshot(
+                    callerTag = callerTag,
+                    urlHostPath = urlHostPath,
+                    headerKeys = hdrKeys,
+                    userAgent = built.headers["User-Agent"].orEmpty(),
+                    xGoogApiClient = built.headers["X-Goog-Api-Client"].orEmpty(),
+                    projectMasked = projMasked,
+                    topLevelKeys = topKeys,
+                    model = root.optString("model", ""),
+                    requestType = root.optString("requestType", ""),
+                    bodyUserAgent = root.optString("userAgent", ""),
+                    thinkingConfig = genCfg.optJSONObject("thinkingConfig")?.toString() ?: "none",
+                    temperature = if (genCfg.has("temperature")) genCfg.opt("temperature")?.toString().orEmpty() else "unset",
+                    maxOutputTokens = if (genCfg.has("maxOutputTokens")) genCfg.opt("maxOutputTokens")?.toString().orEmpty() else "unset",
+                    systemInstructionLen = sysText.length,
+                    contentsSummary = "count=${contentsArr?.length() ?: 0}[$rolesSummary]",
+                    toolsCount = request.tools.size,
+                    firstToolSample = firstToolSample,
+                    rawHttpStatus = httpStatus,
+                    rawErrorBodySnippet = SecretRedactor.redact(rawErrorBody, secrets).replace(Regex("\\s+"), " ").take(350)
+                )
+            )
+        } catch (_: Throwable) {}
+    }
+
     private data class ParsedErrorInfo(
         val message: String,
         val code: String? = null,
-        val type: String? = null
+        val type: String? = null,
+        val detailsSummary: String? = null,
+        val retryDelaySeconds: Long? = null
     )
 
     private fun mapHttpError(
         statusCode: Int,
         retryAfterHeader: String?,
         rawErrorBody: String,
-        secrets: List<String>
+        secrets: List<String>,
+        payloadChars: Int? = null,
+        toolCount: Int? = null,
+        traceId: String? = null,
+        endpointHost: String? = null,
+        streamMode: Boolean? = null,
+        hasAgPrefix: Boolean? = null,
+        wireDiff: String? = null,
+        rawSnippet: String? = null
     ): Exception {
         val errInfo = extractErrorDetail(rawErrorBody)
         val safeDetail = SecretRedactor.redact(errInfo.message, secrets)
+        val diagParts = buildList {
+            if (!wireDiff.isNullOrBlank()) add(wireDiff) else errInfo.detailsSummary?.takeIf { it.isNotBlank() }?.let { add(SecretRedactor.redact(it, secrets)) }
+            if (!endpointHost.isNullOrBlank()) add("host=$endpointHost")
+            if (streamMode != null) add("stream=$streamMode")
+            if (hasAgPrefix != null) add("hasAgPrefix=$hasAgPrefix")
+            if (payloadChars != null) add("payloadChars=$payloadChars")
+            if (toolCount != null) add("toolCount=$toolCount")
+            if (!traceId.isNullOrBlank()) add("traceId=$traceId")
+            if (!rawSnippet.isNullOrBlank()) add("raw=$rawSnippet")
+        }
+        val joinedDiag = diagParts.joinToString(", ")
+        val diagSuffix = if (joinedDiag.isNotEmpty()) {
+            " [${if (joinedDiag.length > 620) joinedDiag.take(617) + "..." else joinedDiag}]"
+        } else ""
 
         return when (statusCode) {
             401, 403 -> InvalidApiKeyException(
-                "Authentication failed (HTTP $statusCode): ${safeDetail.ifBlank { "Invalid or unauthorized API key" }}"
+                "Authentication failed (HTTP $statusCode): ${safeDetail.ifBlank { "Invalid or unauthorized API key" }}$diagSuffix"
             )
             404 -> UnsupportedEndpointException(
-                "Endpoint or model not found (HTTP 404): ${safeDetail.ifBlank { "Verify Base URL, protocol, and Model ID" }}"
+                "Endpoint or model not found (HTTP 404): ${safeDetail.ifBlank { "Verify Base URL, protocol, and Model ID" }}$diagSuffix"
             )
             429 -> {
-                val retrySec = retryAfterHeader?.trim()?.toLongOrNull()
+                val retrySec = retryAfterHeader?.trim()?.toLongOrNull() ?: errInfo.retryDelaySeconds
                 RateLimitException(
-                    message = "Rate limit exceeded (HTTP 429): ${safeDetail.ifBlank { "Too many requests or quota exhausted" }}",
+                    message = "Rate limit exceeded (HTTP 429): ${safeDetail.ifBlank { "Too many requests or quota exhausted" }}$diagSuffix",
                     retryAfterSeconds = retrySec
                 )
             }
             else -> ProviderRequestException(
                 statusCode = statusCode,
-                message = "Provider error (HTTP $statusCode): ${safeDetail.ifBlank { "Request failed" }}",
+                message = "Provider error (HTTP $statusCode): ${safeDetail.ifBlank { "Request failed" }}$diagSuffix",
                 errorCode = errInfo.code,
                 errorType = errInfo.type
             )
+        }
+    }
+
+    private fun parseRetryDelaySeconds(raw: String?): Long? {
+        val trimmed = raw?.trim()?.lowercase(java.util.Locale.ROOT) ?: return null
+        if (trimmed.isEmpty()) return null
+        return if (trimmed.endsWith("ms")) {
+            val ms = trimmed.removeSuffix("ms").toDoubleOrNull() ?: return null
+            kotlin.math.ceil(ms / 1000.0).toLong().coerceAtLeast(1L)
+        } else if (trimmed.endsWith("s")) {
+            val sec = trimmed.removeSuffix("s").toDoubleOrNull() ?: return null
+            kotlin.math.ceil(sec).toLong().coerceAtLeast(1L)
+        } else {
+            trimmed.toDoubleOrNull()?.let { kotlin.math.ceil(it).toLong().coerceAtLeast(1L) }
         }
     }
 
@@ -593,10 +793,38 @@ open class UnifiedTransportClient(
         return try {
             val obj = JSONObject(trimmed)
             val errAny = obj.opt("error")
+            val errObj = errAny as? JSONObject
+            val detailsArr = errObj?.optJSONArray("details") ?: obj.optJSONArray("details")
+            val detailTokens = mutableListOf<String>()
+            var parsedRetrySec: Long? = null
+            if (detailsArr != null) {
+                for (i in 0 until detailsArr.length()) {
+                    val d = detailsArr.optJSONObject(i) ?: continue
+                    val reason = d.optString("reason", "").trim()
+                    if (reason.isNotEmpty()) detailTokens.add("reason=$reason")
+                    val retryDelay = d.optString("retryDelay", "").trim()
+                    if (retryDelay.isNotEmpty()) {
+                        detailTokens.add("retryDelay=$retryDelay")
+                        if (parsedRetrySec == null) parsedRetrySec = parseRetryDelaySeconds(retryDelay)
+                    }
+                    val meta = d.optJSONObject("metadata")
+                    if (meta != null) {
+                        val keys = meta.keys()
+                        while (keys.hasNext()) {
+                            val mk = keys.next()
+                            val mv = meta.optString(mk, "").trim()
+                            if (mv.isNotEmpty()) detailTokens.add("$mk=$mv")
+                        }
+                    }
+                }
+            }
+            val detailsSummary = detailTokens.distinct().take(6).joinToString(", ").takeIf { it.isNotBlank() }
+
             when (errAny) {
                 is JSONObject -> {
                     val msg = errAny.optString("message", "")
                     val code = errAny.optString("code", "").takeIf { it.isNotBlank() }
+                        ?: errAny.optString("status", "").takeIf { it.isNotBlank() }
                         ?: obj.optString("code", "").takeIf { it.isNotBlank() }
                         ?: obj.optString("status", "").takeIf { it.isNotBlank() }
                     val type = errAny.optString("type", "").takeIf { it.isNotBlank() }
@@ -604,7 +832,9 @@ open class UnifiedTransportClient(
                     ParsedErrorInfo(
                         message = if (msg.isNotBlank()) msg else errAny.toString(),
                         code = code,
-                        type = type
+                        type = type,
+                        detailsSummary = detailsSummary,
+                        retryDelaySeconds = parsedRetrySec
                     )
                 }
                 is String -> {
@@ -612,7 +842,9 @@ open class UnifiedTransportClient(
                         message = errAny,
                         code = obj.optString("code", "").takeIf { it.isNotBlank() }
                             ?: obj.optString("status", "").takeIf { it.isNotBlank() },
-                        type = obj.optString("type", "").takeIf { it.isNotBlank() }
+                        type = obj.optString("type", "").takeIf { it.isNotBlank() },
+                        detailsSummary = detailsSummary,
+                        retryDelaySeconds = parsedRetrySec
                     )
                 }
                 else -> {
@@ -620,7 +852,13 @@ open class UnifiedTransportClient(
                     val code = obj.optString("code", "").takeIf { it.isNotBlank() }
                         ?: obj.optString("status", "").takeIf { it.isNotBlank() }
                     val type = obj.optString("type", "").takeIf { it.isNotBlank() }
-                    ParsedErrorInfo(message = msg, code = code, type = type)
+                    ParsedErrorInfo(
+                        message = msg,
+                        code = code,
+                        type = type,
+                        detailsSummary = detailsSummary,
+                        retryDelaySeconds = parsedRetrySec
+                    )
                 }
             }
         } catch (_: Exception) {
@@ -685,7 +923,20 @@ open class UnifiedTransportClient(
     }
 
     companion object {
+        @Volatile
+        private var appContext: android.content.Context? = null
+
+        private val antigravityCallMutex = Mutex()
+        @Volatile
+        private var lastAntigravityCallEndMs: Long = 0L
+
         private val rateLimitCache = java.util.concurrent.ConcurrentHashMap<String, RateLimitHeaderTelemetry>()
+
+        fun attachAppContext(context: android.content.Context) {
+            if (appContext == null) {
+                appContext = context.applicationContext
+            }
+        }
 
         fun canonicalProviderKey(providerId: String): String {
             return when (providerId.trim().lowercase(java.util.Locale.ROOT)) {
@@ -696,11 +947,20 @@ open class UnifiedTransportClient(
             }
         }
 
-        fun getRateLimitTelemetry(providerId: String): RateLimitHeaderTelemetry? {
-            return rateLimitCache[canonicalProviderKey(providerId)]
+        fun getRateLimitTelemetry(providerId: String, credentialKey: String? = null): RateLimitHeaderTelemetry? {
+            val canonical = canonicalProviderKey(providerId)
+            if (!credentialKey.isNullOrBlank()) {
+                rateLimitCache["$canonical:${credentialKey.hashCode()}"]?.let { return it }
+            }
+            return rateLimitCache[canonical]
         }
 
-        fun captureRateLimitHeaders(providerId: String, response: Response) {
+        fun captureRateLimitHeaders(
+            providerId: String,
+            response: Response,
+            credentialKey: String? = null,
+            context: android.content.Context? = null
+        ) {
             val key = canonicalProviderKey(providerId)
             val headers = response.headers
 
@@ -756,7 +1016,7 @@ open class UnifiedTransportClient(
             val retryAfter = firstLong("retry-after")
 
             if (remReq != null || limReq != null || remTok != null || limTok != null || retryAfter != null) {
-                rateLimitCache[key] = RateLimitHeaderTelemetry(
+                val telemetry = RateLimitHeaderTelemetry(
                     providerId = key,
                     remainingRequests = remReq,
                     limitRequests = limReq,
@@ -765,6 +1025,16 @@ open class UnifiedTransportClient(
                     limitTokens = limTok,
                     resetTokensRaw = resetTok,
                     retryAfterSeconds = retryAfter
+                )
+                rateLimitCache[key] = telemetry
+                if (!credentialKey.isNullOrBlank()) {
+                    rateLimitCache["$key:${credentialKey.hashCode()}"] = telemetry
+                }
+                com.tom.rv2ide.artificial.quota.ProviderQuotaEngine.onRateLimitHeadersCaptured(
+                    context = context ?: appContext,
+                    providerId = key,
+                    credentialKey = credentialKey,
+                    telemetry = telemetry
                 )
             }
         }

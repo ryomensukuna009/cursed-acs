@@ -120,6 +120,7 @@ import com.tom.rv2ide.artificial.chat.ActivityEventStatus
 import com.tom.rv2ide.artificial.chat.ActivityEventType
 import com.tom.rv2ide.artificial.chat.AgentActivityEvent
 import com.tom.rv2ide.artificial.chat.AgentCompletionReport
+import com.tom.rv2ide.artificial.chat.AssistantBlock
 import com.tom.rv2ide.artificial.chat.ChatFileModification
 
 
@@ -243,6 +244,9 @@ class ChatMessageAdapter(
     private val userExpandedBatchIds = mutableSetOf<String>()
     private val userCollapsedBatchIds = mutableSetOf<String>()
     private val userExpandedAllStepsMessageIds = mutableSetOf<String>()
+    private val userExpandedEarlierStepsGroupIds = mutableSetOf<String>()
+    private val userExpandedInterleavedGroupIds = mutableSetOf<String>()
+    private val userCollapsedInterleavedGroupIds = mutableSetOf<String>()
     private val renderedFileSpannableCache = LruCache<String, SpannedString>(256)
     private val revertibleUserMessageIds = HashSet<String>()
 
@@ -384,6 +388,7 @@ class ChatMessageAdapter(
         private const val PAYLOAD_STREAM_UPDATE = "stream_update"
         private const val PAYLOAD_STREAM_DELTA = "stream_delta"
         private const val PAYLOAD_TELEMETRY_TICK = "telemetry_tick"
+        private const val MAX_INLINE_VISIBLE_STEPS = 8
 
         private val THOUGHT_TAG_REGEX = Regex("""(?s)<(thought|think|reasoning|analysis|reflection|antThinking)>(.*?)(?:</\1>|$)""")
         private val THOUGHT_BRACKET_REGEX = Regex("""(?s)\[(thought|think|reasoning|analysis|reflection)\](.*?)\[/\1\]""")
@@ -553,6 +558,22 @@ class ChatMessageAdapter(
 
 
 
+    private fun isOnlyTailMarkdownDelta(prev: ChatMessageItem, next: ChatMessageItem): Boolean {
+        if (prev.activityTimeline != next.activityTimeline ||
+            prev.activeToolStatus != next.activeToolStatus ||
+            prev.citations != next.citations ||
+            prev.fileModifications != next.fileModifications
+        ) return false
+        if (prev.blocks.isEmpty() && next.blocks.isEmpty()) return true
+        if (prev.blocks.size != next.blocks.size) return false
+        val lastIdx = prev.blocks.lastIndex
+        for (i in 0 until lastIdx) {
+            if (prev.blocks[i] != next.blocks[i]) return false
+        }
+        return prev.blocks[lastIdx] is AssistantBlock.MarkdownSegment &&
+            next.blocks[lastIdx] is AssistantBlock.MarkdownSegment
+    }
+
     fun submitMessages(newItems: List<ChatMessageItem>) {
         if (items.isEmpty()) {
             if (newItems.isNotEmpty()) {
@@ -578,11 +599,7 @@ class ChatMessageAdapter(
                     val nextItem = newItems[lastIdx]
                     items[lastIdx] = nextItem
                     if (nextItem.isStreaming) {
-                        val activityChanged =
-                            prevItem.activityTimeline != nextItem.activityTimeline ||
-                            prevItem.activeToolStatus != nextItem.activeToolStatus ||
-                            prevItem.citations != nextItem.citations ||
-                            prevItem.fileModifications != nextItem.fileModifications
+                        val activityChanged = !isOnlyTailMarkdownDelta(prevItem, nextItem)
                         val telemetryOnlyChanged = !activityChanged &&
                             prevItem.content == nextItem.content &&
                             (prevItem.outputTokens != nextItem.outputTokens ||
@@ -659,11 +676,7 @@ class ChatMessageAdapter(
                 val oldItem = oldCopy[oldItemPosition]
                 val newItem = newItems[newItemPosition]
                 if (oldItem.role == newItem.role && oldItem.isStreaming && newItem.isStreaming) {
-                    val activityChanged =
-                        oldItem.activityTimeline != newItem.activityTimeline ||
-                        oldItem.activeToolStatus != newItem.activeToolStatus ||
-                        oldItem.citations != newItem.citations ||
-                        oldItem.fileModifications != newItem.fileModifications
+                    val activityChanged = !isOnlyTailMarkdownDelta(oldItem, newItem)
                     val telemetryOnlyChanged = !activityChanged &&
                         oldItem.content == newItem.content &&
                         (oldItem.outputTokens != newItem.outputTokens ||
@@ -696,15 +709,7 @@ class ChatMessageAdapter(
             items[idx] = updated
             val now = System.currentTimeMillis()
             if (updated.isStreaming) {
-                val prevLast = prev.activityTimeline.lastOrNull()
-                val nextLast = updated.activityTimeline.lastOrNull()
-                val activityOrStatusChanged =
-                    prev.activityTimeline.size != updated.activityTimeline.size ||
-                    prev.activeToolStatus != updated.activeToolStatus ||
-                    prevLast?.status != nextLast?.status ||
-                    prevLast?.title != nextLast?.title ||
-                    prevLast?.content != nextLast?.content ||
-                    prev.activityTimeline != updated.activityTimeline
+                val activityOrStatusChanged = !isOnlyTailMarkdownDelta(prev, updated)
                 if (activityOrStatusChanged) {
                     lastStreamNotifyMs = now
                     notifyItemChanged(idx, PAYLOAD_STREAM_UPDATE)
@@ -800,8 +805,8 @@ class ChatMessageAdapter(
         payloads: MutableList<Any>
     ) {
         when {
-            payloads.contains(PAYLOAD_STREAM_DELTA) -> holder.updateStreamingDelta(items[position])
             payloads.contains(PAYLOAD_STREAM_UPDATE) -> holder.updateStreamingContent(items[position])
+            payloads.contains(PAYLOAD_STREAM_DELTA) -> holder.updateStreamingDelta(items[position])
             payloads.contains(PAYLOAD_TELEMETRY_TICK) -> holder.updateStreamingTelemetry(items[position])
             else -> super.onBindViewHolder(holder, position, payloads)
         }
@@ -813,9 +818,11 @@ class ChatMessageAdapter(
             refreshSelectableTextViews(holder.itemView)
             holder.wasDetached = false
         }
+        holder.resumeLiveStatusTimerIfNeeded()
     }
 
     override fun onViewDetachedFromWindow(holder: MessageViewHolder) {
+        holder.stopLiveStatusTimer()
         clearSelectableTextSelection(holder.itemView)
         holder.wasDetached = true
         super.onViewDetachedFromWindow(holder)
@@ -841,6 +848,7 @@ class ChatMessageAdapter(
     }
 
     override fun onViewRecycled(holder: MessageViewHolder) {
+        holder.stopLiveStatusTimer()
         clearSelectableTextSelection(holder.itemView)
         clearPendingImageLoads(holder.itemView)
         holder.wasDetached = false
@@ -1139,6 +1147,138 @@ class ChatMessageAdapter(
         private var lastRenderedEventFingerprint = 0
         private var lastRenderedStatusText: String? = null
         private val thinkingContentViewsById = mutableMapOf<String, Pair<TextView, BoundedNestedScrollView>>()
+        private val thinkingWrappersById = mutableMapOf<String, LinearLayout>()
+        private var liveStatusRow: LinearLayout? = null
+        private var liveStatusDot: View? = null
+        private var liveStatusLabel: TextView? = null
+        private var liveDotAnimator: android.animation.ObjectAnimator? = null
+        private var activeThinkingTitleTv: TextView? = null
+        private var boundIsStreaming: Boolean = false
+        private var boundStartMs: Long = 0L
+        private var currentBoundItem: ChatMessageItem? = null
+        private var liveTimerScheduled: Boolean = false
+
+        private val liveTimerRunnable = object : Runnable {
+            override fun run() {
+                liveTimerScheduled = false
+                if (!boundIsStreaming || !root.isAttachedToWindow) {
+                    stopLiveStatusTimer()
+                    return
+                }
+                val item = currentBoundItem
+                if (item == null || !item.isStreaming) {
+                    stopLiveStatusTimer()
+                    return
+                }
+                val elapsedMs = (System.currentTimeMillis() - boundStartMs).coerceAtLeast(0L)
+                val secStr = String.format(Locale.US, "%.1fs", elapsedMs / 1000.0)
+                if (liveStatusRow?.visibility == View.VISIBLE) {
+                    liveStatusLabel?.text = resolveLiveStatusLabel(item, secStr)
+                }
+                activeThinkingTitleTv?.text = "Thinking · $secStr"
+                liveTimerScheduled = true
+                root.postDelayed(this, 450L)
+            }
+        }
+
+        private fun resolveLiveStatusLabel(item: ChatMessageItem, secStr: String): String {
+            val activeTool = item.activityTimeline.lastOrNull {
+                it.eventType != ActivityEventType.THINKING && it.status == ActivityEventStatus.RUNNING
+            }
+            if (activeTool != null) {
+                val step = conciseStepTitle(activeTool)
+                return "$step · $secStr"
+            }
+            val rawToolStatus = item.activeToolStatus?.trim().orEmpty()
+            val isGenericStatus = rawToolStatus.isBlank() ||
+                rawToolStatus.equals("Analyzing your request...", ignoreCase = true) ||
+                rawToolStatus.equals("Thinking...", ignoreCase = true) ||
+                rawToolStatus.equals("Thinking…", ignoreCase = true)
+            if (!isGenericStatus) {
+                return "$rawToolStatus · $secStr"
+            }
+            return "Thinking · $secStr"
+        }
+
+        private fun startLiveStatusTimerIfNeeded() {
+            if (!boundIsStreaming) return
+            val needsTick = liveStatusRow?.visibility == View.VISIBLE || activeThinkingTitleTv != null
+            if (!needsTick) return
+            if (liveDotAnimator == null && liveStatusDot != null && liveStatusRow?.visibility == View.VISIBLE) {
+                liveDotAnimator = android.animation.ObjectAnimator.ofFloat(liveStatusDot, View.ALPHA, 1f, 0.30f).apply {
+                    duration = 700L
+                    repeatMode = android.animation.ValueAnimator.REVERSE
+                    repeatCount = android.animation.ValueAnimator.INFINITE
+                    start()
+                }
+            }
+            if (!liveTimerScheduled && root.isAttachedToWindow) {
+                liveTimerScheduled = true
+                root.postDelayed(liveTimerRunnable, 450L)
+            }
+        }
+
+        fun resumeLiveStatusTimerIfNeeded() {
+            if (boundIsStreaming) {
+                startLiveStatusTimerIfNeeded()
+            }
+        }
+
+        fun stopLiveStatusTimer() {
+            liveTimerScheduled = false
+            root.removeCallbacks(liveTimerRunnable)
+            liveDotAnimator?.cancel()
+            liveDotAnimator = null
+            liveStatusDot?.alpha = 1f
+        }
+
+        private fun refreshLiveStatusRow(item: ChatMessageItem, visibleStreamText: String) {
+            currentBoundItem = item
+            val row = liveStatusRow ?: return
+            if (!item.isStreaming) {
+                row.visibility = View.GONE
+                stopLiveStatusTimer()
+                return
+            }
+            val ctx = root.context
+            val tlTheme = currentBoundTheme ?: resolveTimelineTheme(ctx).also { currentBoundTheme = it }
+            val isTimelineHidden = com.tom.rv2ide.artificial.preferences.AIAgentPreferences.isTimelineHidden(ctx)
+            val activeTool = item.activityTimeline.lastOrNull {
+                it.eventType != ActivityEventType.THINKING && it.status == ActivityEventStatus.RUNNING
+            }
+            val lastBlk = item.blocks.lastOrNull()
+            val hasVisibleThinkingBlock = !isTimelineHidden &&
+                lastBlk is AssistantBlock.ThinkingSegment &&
+                lastBlk.text.isNotBlank()
+            val hasVisibleRunningGroup = !isTimelineHidden &&
+                lastBlk is AssistantBlock.TimelineGroup &&
+                lastBlk.steps.any { it.status == ActivityEventStatus.RUNNING }
+            val hasProseStreaming = visibleStreamText.isNotBlank()
+
+            val shouldShowLiveRow = (activeTool != null && !hasVisibleRunningGroup) ||
+                (!hasProseStreaming && !hasVisibleThinkingBlock && !hasVisibleRunningGroup)
+
+            if (shouldShowLiveRow) {
+                val dotColor = if (activeTool != null) tlTheme.runningColor else Color.parseColor("#6E8BFF")
+                (liveStatusDot?.background as? GradientDrawable)?.setColor(dotColor)
+                val elapsedMs = (System.currentTimeMillis() - boundStartMs).coerceAtLeast(0L)
+                val secStr = String.format(Locale.US, "%.1fs", elapsedMs / 1000.0)
+                liveStatusLabel?.text = resolveLiveStatusLabel(item, secStr)
+                if (row.visibility != View.VISIBLE) {
+                    row.visibility = View.VISIBLE
+                }
+                startLiveStatusTimerIfNeeded()
+            } else {
+                if (row.visibility != View.GONE) {
+                    row.visibility = View.GONE
+                }
+                if (activeThinkingTitleTv == null) {
+                    stopLiveStatusTimer()
+                } else {
+                    startLiveStatusTimerIfNeeded()
+                }
+            }
+        }
 
         private fun computeEventsFingerprint(events: List<AgentActivityEvent>): Int {
             var hash = events.size
@@ -1644,14 +1784,57 @@ class ChatMessageAdapter(
             container: LinearLayout,
             rawEvents: List<AgentActivityEvent>,
             tlTheme: TimelineTheme,
-            isMessageStreaming: Boolean
+            isMessageStreaming: Boolean,
+            capScopeId: String = "default"
         ) {
-            val events = rawEvents.filter { it.metadata["planStepsJson"].isNullOrBlank() }
-            if (events.isEmpty()) {
+            val allEvents = rawEvents.filter { it.metadata["planStepsJson"].isNullOrBlank() }
+            if (allEvents.isEmpty()) {
                 if (container.visibility != View.GONE) container.visibility = View.GONE
                 return
             }
             if (container.visibility != View.VISIBLE) container.visibility = View.VISIBLE
+
+            val showAll = userExpandedEarlierStepsGroupIds.contains(capScopeId)
+            val hiddenCount = if (!showAll && allEvents.size > MAX_INLINE_VISIBLE_STEPS) {
+                allEvents.size - MAX_INLINE_VISIBLE_STEPS
+            } else 0
+            val events = if (hiddenCount > 0) allEvents.takeLast(MAX_INLINE_VISIBLE_STEPS) else allEvents
+
+            if (hiddenCount > 0) {
+                container.removeAllViews()
+                thinkingContentViewsById.clear()
+                val expandEarlierChip = TextView(ctx).apply {
+                    text = "Show $hiddenCount earlier step${if (hiddenCount == 1) "" else "s"}"
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+                    typeface = Typeface.DEFAULT_BOLD
+                    setTextColor(Color.parseColor("#6E8BFF"))
+                    setPadding(dp(ctx, 8), dp(ctx, 5), dp(ctx, 8), dp(ctx, 5))
+                    background = GradientDrawable().apply {
+                        shape = GradientDrawable.RECTANGLE
+                        cornerRadius = dp(ctx, 6).toFloat()
+                        setColor(Color.parseColor("#161D2F"))
+                        setStroke(dp(ctx, 1), Color.parseColor("#2B3B66"))
+                    }
+                    layoutParams = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT
+                    ).apply {
+                        bottomMargin = dp(ctx, 6)
+                    }
+                    setOnClickListener {
+                        userExpandedEarlierStepsGroupIds.add(capScopeId)
+                        updateInlineStepRowsInPlace(ctx, container, rawEvents, tlTheme, isMessageStreaming, capScopeId)
+                    }
+                }
+                container.addView(expandEarlierChip)
+                for (ev in events) {
+                    val wrapper = createActivityEventWrapper(ctx, ev, tlTheme, isMessageStreaming)
+                    wrapper.setTag(R.id.tag_activity_event_id, ev.id)
+                    wrapper.setTag(R.id.tag_activity_event_fp, singleEventFingerprint(ev))
+                    container.addView(wrapper)
+                }
+                return
+            }
 
             // Rebuild cleanly only if event IDs/order changed, otherwise update existing wrapper views in-place
             // so expanded drawers & O(1) thinking TextViews stay completely intact!
@@ -1823,6 +2006,7 @@ class ChatMessageAdapter(
             wrapper.addView(bodyBox)
 
             thinkingContentViewsById[ev.id] = contentTv to scrollView
+            thinkingWrappersById[ev.id] = wrapper
 
             headerRow.setOnClickListener {
                 val curEv = wrapper.getTag(R.id.tag_activity_event_obj) as? AgentActivityEvent ?: ev
@@ -1865,9 +2049,18 @@ class ChatMessageAdapter(
 
             val durStr = formatDurationIfSignificant(ev.durationMs)
             val displayTitle = when {
-                isRunning -> "Thinking..."
+                isRunning -> {
+                    val elapsedMs = (System.currentTimeMillis() - boundStartMs).coerceAtLeast(ev.durationMs)
+                    val secStr = String.format(Locale.US, "%.1fs", elapsedMs / 1000.0)
+                    "Thinking · $secStr"
+                }
                 durStr != null -> "Thought for $durStr"
                 else -> "Thought"
+            }
+            if (isRunning) {
+                activeThinkingTitleTv = titleTv
+            } else if (activeThinkingTitleTv === titleTv) {
+                activeThinkingTitleTv = null
             }
             if (titleTv.text?.toString() != displayTitle) titleTv.text = displayTitle
 
@@ -2513,9 +2706,12 @@ class ChatMessageAdapter(
                     }
                 }
             }
-            if (clean.isNotEmpty()) {
-                applyStreamTextDelta(tv, clean)
+            val lastMdTail = (item.blocks.lastOrNull() as? AssistantBlock.MarkdownSegment)?.text?.trimStart('\n')
+            val effectiveStreamBody = lastMdTail ?: clean
+            if (effectiveStreamBody.isNotEmpty()) {
+                applyStreamTextDelta(tv, effectiveStreamBody)
             }
+            refreshLiveStatusRow(item, effectiveStreamBody)
             updateStreamingTelemetry(item)
         }
 
@@ -2538,6 +2734,79 @@ class ChatMessageAdapter(
         fun updateStreamingContent(item: ChatMessageItem) {
             if (boundMessageId != item.id || !item.isStreaming) {
                 bind(item)
+                return
+            }
+            val useInterleavedBlocks = item.blocks.isNotEmpty() &&
+                !com.tom.rv2ide.artificial.preferences.AIAgentPreferences.isTimelineHidden(root.context) &&
+                item.blocks.any { it is AssistantBlock.TimelineGroup || it is AssistantBlock.ThinkingSegment }
+            if (useInterleavedBlocks) {
+                val blockShapeSig = item.blocks.joinToString("|") { blk ->
+                    when (blk) {
+                        is AssistantBlock.TimelineGroup -> "G:${blk.id}"
+                        is AssistantBlock.ThinkingSegment -> "T:${blk.id}"
+                        is AssistantBlock.MarkdownSegment -> "M:${blk.id}"
+                    }
+                }
+                val activeShapeSig = root.getTag(R.id.tag_activity_event_id) as? String
+                if (activeShapeSig != blockShapeSig) {
+                    bind(item)
+                    return
+                }
+                val lastBlock = item.blocks.lastOrNull()
+                if (lastBlock is AssistantBlock.TimelineGroup) {
+                    val ctx = root.context
+                    val tlTheme = currentBoundTheme ?: resolveTimelineTheme(ctx).also { currentBoundTheme = it }
+                    val summaryTv = activityBarStatusView
+                    val summaryText = lastBlock.summaryLabel.ifBlank { "Working..." }
+                    if (summaryTv != null && lastRenderedStatusText != summaryText) {
+                        lastRenderedStatusText = summaryText
+                        summaryTv.text = summaryText
+                    }
+                    val stepsContainer = activityStepsContainer
+                    if (stepsContainer != null && stepsContainer.visibility == View.VISIBLE) {
+                        val fp = computeEventsFingerprint(lastBlock.steps)
+                        if (stepsPopulatedFingerprint != fp) {
+                            updateInlineStepRowsInPlace(ctx, stepsContainer, lastBlock.steps, tlTheme, isMessageStreaming = true, capScopeId = lastBlock.id)
+                            stepsPopulatedFingerprint = fp
+                        }
+                    }
+                } else if (lastBlock is AssistantBlock.MarkdownSegment) {
+                    val tv = streamingTextView
+                    val tail = lastBlock.text.trimStart('\n')
+                    if (tv != null && tail.isNotEmpty()) {
+                        applyStreamTextDelta(tv, tail)
+                    } else if (tail.isNotEmpty()) {
+                        bind(item)
+                        return
+                    }
+                } else if (lastBlock is AssistantBlock.ThinkingSegment) {
+                    val wrap = thinkingWrappersById[lastBlock.id]
+                    if (wrap != null) {
+                        val thinkEv = AgentActivityEvent(
+                            id = lastBlock.id,
+                            eventType = ActivityEventType.THINKING,
+                            title = "Thinking...",
+                            content = lastBlock.text,
+                            status = ActivityEventStatus.RUNNING,
+                            durationMs = lastBlock.durationMs
+                        )
+                        updateThinkingWrapper(root.context, wrap, thinkEv, isMessageStreaming = true)
+                    } else {
+                        thinkingContentViewsById[lastBlock.id]?.let { (thinkTv, _) ->
+                            val prev = thinkTv.text?.toString().orEmpty()
+                            if (prev != lastBlock.text) {
+                                if (prev.isNotEmpty() && lastBlock.text.startsWith(prev) && thinkTv.text.length == prev.length) {
+                                    thinkTv.append(lastBlock.text, prev.length, lastBlock.text.length)
+                                } else {
+                                    thinkTv.setText(lastBlock.text, TextView.BufferType.EDITABLE)
+                                }
+                            }
+                        }
+                    }
+                }
+                val tailMd = (lastBlock as? AssistantBlock.MarkdownSegment)?.text?.trimStart('\n').orEmpty()
+                refreshLiveStatusRow(item, tailMd)
+                updateStreamingTelemetry(item)
                 return
             }
 
@@ -2633,6 +2902,7 @@ class ChatMessageAdapter(
                 bind(item)
                 return
             }
+            refreshLiveStatusRow(item, clean)
             updateStreamingTelemetry(item)
         }
 
@@ -2658,6 +2928,7 @@ class ChatMessageAdapter(
 
         fun bind(item: ChatMessageItem) {
             wasDetached = false
+            stopLiveStatusTimer()
             clearPendingImageLoads(root)
             root.removeAllViews()
             (root.layoutParams as? RecyclerView.LayoutParams)?.let {
@@ -3083,6 +3354,9 @@ class ChatMessageAdapter(
             val isInlineStyle = com.tom.rv2ide.artificial.preferences.AIAgentPreferences.isInlineActivityStyle(ctx)
             boundMessageId = item.id
             boundIsInlineStyle = isInlineStyle
+            boundIsStreaming = item.isStreaming
+            boundStartMs = item.requestStartMs.takeIf { it > 0L } ?: item.timestamp
+            currentBoundItem = item
             streamingTextView = null
             streamingTelemetryView = null
             lastTelemetryUiUpdateMs = 0L
@@ -3106,6 +3380,11 @@ class ChatMessageAdapter(
             lastRenderedEventFingerprint = 0
             lastRenderedStatusText = null
             thinkingContentViewsById.clear()
+            thinkingWrappersById.clear()
+            liveStatusRow = null
+            liveStatusDot = null
+            liveStatusLabel = null
+            activeThinkingTitleTv = null
 
             val contentBody = item.content.trim()
             val (thoughtText, cleanBody) = extractThoughtContent(contentBody)
@@ -3116,8 +3395,192 @@ class ChatMessageAdapter(
             var chronologicalActivityView: View? = null
             val isTimelineHidden = com.tom.rv2ide.artificial.preferences.AIAgentPreferences.isTimelineHidden(ctx)
             val hasActivityContent = events.isNotEmpty() || !combinedThought.isNullOrBlank()
+            val useInterleavedBlocks = !isTimelineHidden && item.blocks.isNotEmpty() &&
+                item.blocks.any { it is AssistantBlock.TimelineGroup || it is AssistantBlock.ThinkingSegment }
 
-            if (!isTimelineHidden && (hasActivityContent || item.isStreaming)) {
+            var streamTvRef: TextView? = null
+
+            if (useInterleavedBlocks) {
+                val blockShapeSig = item.blocks.joinToString("|") { blk ->
+                    when (blk) {
+                        is AssistantBlock.TimelineGroup -> "G:${blk.id}"
+                        is AssistantBlock.ThinkingSegment -> "T:${blk.id}"
+                        is AssistantBlock.MarkdownSegment -> "M:${blk.id}"
+                    }
+                }
+                root.setTag(R.id.tag_activity_event_id, blockShapeSig)
+                val lastBlockIdx = item.blocks.lastIndex
+                var renderedInterleavedChars = 0
+                item.blocks.forEachIndexed { bIdx, blk ->
+                    val isLastBlock = bIdx == lastBlockIdx
+                    when (blk) {
+                        is AssistantBlock.ThinkingSegment -> {
+                            val thinkEv = AgentActivityEvent(
+                                id = blk.id,
+                                eventType = ActivityEventType.THINKING,
+                                title = if (item.isStreaming && isLastBlock) "Thinking..." else {
+                                    if (blk.durationMs >= 200L) String.format(Locale.US, "Thought for %.1fs", blk.durationMs / 1000.0) else "Thought"
+                                },
+                                content = blk.text,
+                                status = if (item.isStreaming && isLastBlock) ActivityEventStatus.RUNNING else ActivityEventStatus.COMPLETED,
+                                durationMs = blk.durationMs
+                            )
+                            val wrap = createThinkingPhaseWrapper(ctx, thinkEv, isMessageStreaming = item.isStreaming && isLastBlock)
+                            inner.addView(wrap)
+                        }
+                        is AssistantBlock.TimelineGroup -> {
+                            val groupKey = "${item.id}_${blk.id}"
+                            val isActiveGroup = item.isStreaming && isLastBlock
+                            val isExpanded = if (isActiveGroup && isInlineStyle) {
+                                !userCollapsedInterleavedGroupIds.contains(groupKey)
+                            } else {
+                                userExpandedInterleavedGroupIds.contains(groupKey)
+                            }
+
+                            val groupContainer = LinearLayout(ctx).apply {
+                                orientation = LinearLayout.VERTICAL
+                                layoutParams = LinearLayout.LayoutParams(
+                                    ViewGroup.LayoutParams.MATCH_PARENT,
+                                    ViewGroup.LayoutParams.WRAP_CONTENT
+                                ).apply {
+                                    topMargin = dp(ctx, 5)
+                                    bottomMargin = dp(ctx, 3)
+                                }
+                                if (!isInlineStyle) {
+                                    background = GradientDrawable().apply {
+                                        shape = GradientDrawable.RECTANGLE
+                                        cornerRadius = dp(ctx, 6).toFloat()
+                                        setColor(tlTheme.cardBg)
+                                        setStroke(dp(ctx, 1), tlTheme.cardStroke)
+                                    }
+                                }
+                            }
+
+                            val headerRowClick = LinearLayout(ctx).apply {
+                                orientation = LinearLayout.HORIZONTAL
+                                gravity = Gravity.CENTER_VERTICAL
+                                minimumHeight = dp(ctx, 32)
+                                isClickable = true
+                                isFocusable = true
+                                setBackgroundResource(R.drawable.bg_ai_icon_flat_6dp)
+                                if (isInlineStyle) {
+                                    setPadding(0, dp(ctx, 3), dp(ctx, 4), dp(ctx, 3))
+                                } else {
+                                    setPadding(dp(ctx, 10), dp(ctx, 5), dp(ctx, 10), dp(ctx, 5))
+                                }
+                            }
+                            val hasGroupFail = blk.steps.any { it.status == ActivityEventStatus.FAILED }
+                            val dotColor = when {
+                                isActiveGroup -> tlTheme.runningColor
+                                hasGroupFail -> tlTheme.errorColor
+                                else -> tlTheme.successColor
+                            }
+                            headerRowClick.addView(View(ctx).apply {
+                                val s = dp(ctx, 6)
+                                layoutParams = LinearLayout.LayoutParams(s, s).apply { marginEnd = dp(ctx, 7) }
+                                background = GradientDrawable().apply {
+                                    shape = GradientDrawable.OVAL
+                                    setColor(dotColor)
+                                }
+                            })
+                            val groupLabel = blk.summaryLabel.ifBlank { "${blk.steps.size} step(s)" }
+                            val labelTv = TextView(ctx).apply {
+                                text = groupLabel
+                                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+                                setTextColor(tlTheme.secondaryText)
+                                maxLines = 1
+                                ellipsize = android.text.TextUtils.TruncateAt.END
+                                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                                    marginEnd = dp(ctx, 5)
+                                }
+                            }
+                            headerRowClick.addView(labelTv)
+                            val chevTv = TextView(ctx).apply {
+                                text = if (isExpanded) "⌄" else "›"
+                                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+                                setTextColor(Color.parseColor("#8B949E"))
+                            }
+                            headerRowClick.addView(chevTv)
+                            groupContainer.addView(headerRowClick)
+
+                            val stepsBox = LinearLayout(ctx).apply {
+                                orientation = LinearLayout.VERTICAL
+                                visibility = if (isExpanded) View.VISIBLE else View.GONE
+                                val leftPad = if (isInlineStyle) dp(ctx, 14) else dp(ctx, 10)
+                                setPadding(leftPad, dp(ctx, 4), dp(ctx, 8), dp(ctx, 4))
+                            }
+                            if (isExpanded) {
+                                updateInlineStepRowsInPlace(ctx, stepsBox, blk.steps, tlTheme, isMessageStreaming = isActiveGroup, capScopeId = blk.id)
+                            }
+                            groupContainer.addView(stepsBox)
+
+                            if (isActiveGroup) {
+                                activityBarStatusView = labelTv
+                                lastRenderedStatusText = groupLabel
+                                activityStepsContainer = stepsBox
+                                stepsPopulatedFingerprint = computeEventsFingerprint(blk.steps)
+                            }
+
+                            headerRowClick.setOnClickListener {
+                                val willExpand = stepsBox.visibility != View.VISIBLE
+                                if (willExpand) {
+                                    if (isActiveGroup && isInlineStyle) {
+                                        userCollapsedInterleavedGroupIds.remove(groupKey)
+                                    } else {
+                                        userExpandedInterleavedGroupIds.add(groupKey)
+                                    }
+                                    if (stepsBox.childCount == 0) {
+                                        updateInlineStepRowsInPlace(ctx, stepsBox, blk.steps, tlTheme, isMessageStreaming = isActiveGroup, capScopeId = blk.id)
+                                    }
+                                    stepsBox.visibility = View.VISIBLE
+                                    chevTv.text = "⌄"
+                                } else {
+                                    if (isActiveGroup && isInlineStyle) {
+                                        userCollapsedInterleavedGroupIds.add(groupKey)
+                                    } else {
+                                        userExpandedInterleavedGroupIds.remove(groupKey)
+                                    }
+                                    stepsBox.visibility = View.GONE
+                                    chevTv.text = "›"
+                                }
+                            }
+                            inner.addView(groupContainer)
+                        }
+                        is AssistantBlock.MarkdownSegment -> {
+                            val segText = blk.text.trimStart('\n')
+                            if (segText.isBlank()) return@forEachIndexed
+                            renderedInterleavedChars += segText.length
+                            if (item.isStreaming && isLastBlock) {
+                                val streamTv = TextView(ctx).apply {
+                                    setText(segText, TextView.BufferType.EDITABLE)
+                                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f)
+                                    setTextColor(onSurfaceColor)
+                                    setLineSpacing(0f, 1.32f)
+                                    setTextIsSelectable(false)
+                                    layoutParams = LinearLayout.LayoutParams(
+                                        ViewGroup.LayoutParams.MATCH_PARENT,
+                                        ViewGroup.LayoutParams.WRAP_CONTENT
+                                    ).apply {
+                                        topMargin = dp(ctx, 5)
+                                    }
+                                }
+                                inner.addView(streamTv)
+                                streamTvRef = streamTv
+                                lastRenderedStreamText = segText
+                            } else {
+                                renderMarkdownBodyInto(ctx, inner, segText.trim(), item.id, tlTheme, onSurfaceColor)
+                            }
+                        }
+                    }
+                }
+                if (!item.isStreaming && renderedInterleavedChars == 0 && cleanBody.isNotBlank()) {
+                    renderMarkdownBodyInto(ctx, inner, cleanBody, item.id, tlTheme, onSurfaceColor)
+                }
+            } else {
+                root.setTag(R.id.tag_activity_event_id, null)
+            }
+
+            if (!useInterleavedBlocks && !isTimelineHidden && (hasActivityContent || item.isStreaming)) {
                 currentBoundEvents = events
                 currentBoundThoughtText = combinedThought
                 val fingerprint = computeEventsFingerprint(events)
@@ -3501,45 +3964,67 @@ class ChatMessageAdapter(
                 }
             }
 
-            var streamTvRef: TextView? = null
             if (item.isStreaming) {
-                val streamTv = TextView(ctx).apply {
-                    setText(cleanBody, TextView.BufferType.EDITABLE)
-                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f)
-                    setTextColor(onSurfaceColor)
-                    setLineSpacing(0f, 1.32f)
-                    setTextIsSelectable(false)
-                    visibility = if (cleanBody.isNotEmpty()) View.VISIBLE else View.GONE
+                val statusRow = LinearLayout(ctx).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
                     layoutParams = LinearLayout.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT,
                         ViewGroup.LayoutParams.WRAP_CONTENT
                     ).apply {
                         topMargin = dp(ctx, 6)
+                        bottomMargin = dp(ctx, 2)
                     }
                 }
-                inner.addView(streamTv)
-                streamTvRef = streamTv
-                lastRenderedStreamText = cleanBody
+                val dotView = View(ctx).apply {
+                    val dotSz = dp(ctx, 6)
+                    layoutParams = LinearLayout.LayoutParams(dotSz, dotSz).apply {
+                        marginEnd = dp(ctx, 8)
+                    }
+                    background = GradientDrawable().apply {
+                        shape = GradientDrawable.OVAL
+                        setColor(Color.parseColor("#6E8BFF"))
+                    }
+                }
+                val statusLabelTv = TextView(ctx).apply {
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+                    setTextColor(Color.parseColor("#9AA3B2"))
+                    maxLines = 1
+                    ellipsize = android.text.TextUtils.TruncateAt.END
+                }
+                statusRow.addView(dotView)
+                statusRow.addView(statusLabelTv)
+                inner.addView(statusRow)
+                liveStatusRow = statusRow
+                liveStatusDot = dotView
+                liveStatusLabel = statusLabelTv
 
-                val thinkingTv = TextView(ctx).apply {
-                    text = "Thinking…"
-                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-                    setTextColor(mutedColor)
-                    setTypeface(typeface, Typeface.ITALIC)
-                    visibility = if (cleanBody.isEmpty() && events.isEmpty() && item.activeToolStatus.isNullOrBlank() && combinedThought.isNullOrBlank()) {
-                        View.VISIBLE
-                    } else {
-                        View.GONE
-                    }
-                    layoutParams = LinearLayout.LayoutParams(
-                        ViewGroup.LayoutParams.WRAP_CONTENT,
-                        ViewGroup.LayoutParams.WRAP_CONTENT
-                    ).apply {
-                        topMargin = dp(ctx, 6)
-                    }
+                val streamBodyInit = if (useInterleavedBlocks) {
+                    (item.blocks.lastOrNull() as? AssistantBlock.MarkdownSegment)?.text?.trimStart('\n').orEmpty()
+                } else {
+                    cleanBody
                 }
-                inner.addView(thinkingTv)
-                thinkingPlaceholderView = thinkingTv
+                if (streamTvRef == null) {
+                    val streamTv = TextView(ctx).apply {
+                        setText(streamBodyInit, TextView.BufferType.EDITABLE)
+                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f)
+                        setTextColor(onSurfaceColor)
+                        setLineSpacing(0f, 1.32f)
+                        setTextIsSelectable(false)
+                        visibility = if (streamBodyInit.isNotEmpty()) View.VISIBLE else View.GONE
+                        layoutParams = LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.WRAP_CONTENT
+                        ).apply {
+                            topMargin = dp(ctx, 6)
+                        }
+                    }
+                    inner.addView(streamTv)
+                    streamTvRef = streamTv
+                    lastRenderedStreamText = streamBodyInit
+                }
+
+                refreshLiveStatusRow(item, streamBodyInit)
 
                 val telemTv = TextView(ctx).apply {
                     setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
@@ -3563,75 +4048,8 @@ class ChatMessageAdapter(
                 lastTelemetryUiUpdateMs = System.currentTimeMillis()
             } else if (item.isError && item.completionReport == null) {
                 inner.addView(createSubtleErrorBanner(ctx, cleanBody, tlTheme, onSurfaceColor))
-            } else if (cleanBody.isNotEmpty()) {
-                val blocks = getCachedMarkdownBlocks(cleanBody)
-                for (block in blocks) {
-                    when (block) {
-                        is MarkdownBlock.TextBlock -> {
-                            val textContent = block.text
-                            val isEditDirective = textContent.contains("/edit", ignoreCase = true) &&
-                                (textContent.contains("reply with", ignoreCase = true) ||
-                                 textContent.contains("To apply", ignoreCase = true) ||
-                                 textContent.contains("apply these", ignoreCase = true))
-
-                            if (isEditDirective) {
-                                val highlightCard = MaterialCardView(ctx).apply {
-                                    layoutParams = LinearLayout.LayoutParams(
-                                        ViewGroup.LayoutParams.MATCH_PARENT,
-                                        ViewGroup.LayoutParams.WRAP_CONTENT
-                                    ).apply {
-                                        topMargin = dp(ctx, 8)
-                                        bottomMargin = dp(ctx, 4)
-                                    }
-                                    radius = dp(ctx, 8).toFloat()
-                                    cardElevation = 0f
-                                    setCardBackgroundColor(Color.parseColor("#1A2238"))
-                                    strokeColor = Color.parseColor("#3A4D8F")
-                                    strokeWidth = dp(ctx, 1)
-                                }
-
-                                val tv = TextView(ctx).apply {
-                                    text = getCachedRenderedSpannable(ctx, textContent, item.id)
-                                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
-                                    setTextColor(onSurfaceColor)
-                                    applySelectableText(this, handleLinks = true)
-                                    setPadding(dp(ctx, 12), dp(ctx, 10), dp(ctx, 12), dp(ctx, 10))
-                                    setTypeface(typeface, Typeface.BOLD)
-                                    setLineSpacing(0f, 1.28f)
-                                }
-
-                                highlightCard.addView(tv)
-                                inner.addView(highlightCard)
-                            } else {
-                                if (textContent.isBlank()) continue
-                                val tv = TextView(ctx).apply {
-                                    text = getCachedRenderedSpannable(ctx, textContent, item.id)
-                                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f)
-                                    setTextColor(onSurfaceColor)
-                                    applySelectableText(this, handleLinks = true)
-                                    setLineSpacing(0f, 1.32f)
-                                    layoutParams = LinearLayout.LayoutParams(
-                                        ViewGroup.LayoutParams.MATCH_PARENT,
-                                        ViewGroup.LayoutParams.WRAP_CONTENT
-                                    ).apply {
-                                        topMargin = dp(ctx, 6)
-                                    }
-                                }
-                                inner.addView(tv)
-                            }
-                        }
-
-                        is MarkdownBlock.CodeBlock -> {
-                            inner.addView(createCodeBlockView(ctx, block, tlTheme))
-                        }
-                        is MarkdownBlock.TableBlock -> {
-                            inner.addView(createTableBlockView(ctx, block, tlTheme))
-                        }
-                        is MarkdownBlock.HorizontalRuleBlock -> {
-                            inner.addView(createHorizontalRuleView(ctx, tlTheme))
-                        }
-                    }
-                }
+            } else if (!useInterleavedBlocks && cleanBody.isNotEmpty()) {
+                renderMarkdownBodyInto(ctx, inner, cleanBody, item.id, tlTheme, onSurfaceColor)
             }
 
             // 5. Sleek 8dp Inline Status Bar (Build passed / Build failed / Reverted)
@@ -3735,6 +4153,76 @@ class ChatMessageAdapter(
                     )
                 }
                 root.addView(footerRow)
+            }
+        }
+
+        private fun renderMarkdownBodyInto(
+            ctx: Context,
+            container: LinearLayout,
+            cleanBody: String,
+            messageId: String,
+            tlTheme: TimelineTheme,
+            onSurfaceColor: Int
+        ) {
+            if (cleanBody.isBlank()) return
+            val blocks = getCachedMarkdownBlocks(cleanBody)
+            for (block in blocks) {
+                when (block) {
+                    is MarkdownBlock.TextBlock -> {
+                        val textContent = block.text
+                        val isEditDirective = textContent.contains("/edit", ignoreCase = true) &&
+                            (textContent.contains("reply with", ignoreCase = true) ||
+                             textContent.contains("To apply", ignoreCase = true) ||
+                             textContent.contains("apply these", ignoreCase = true))
+
+                        if (isEditDirective) {
+                            val highlightCard = MaterialCardView(ctx).apply {
+                                layoutParams = LinearLayout.LayoutParams(
+                                    ViewGroup.LayoutParams.MATCH_PARENT,
+                                    ViewGroup.LayoutParams.WRAP_CONTENT
+                                ).apply {
+                                    topMargin = dp(ctx, 8)
+                                    bottomMargin = dp(ctx, 4)
+                                }
+                                radius = dp(ctx, 8).toFloat()
+                                cardElevation = 0f
+                                setCardBackgroundColor(Color.parseColor("#1A2238"))
+                                strokeColor = Color.parseColor("#3A4D8F")
+                                strokeWidth = dp(ctx, 1)
+                            }
+                            val tv = TextView(ctx).apply {
+                                text = getCachedRenderedSpannable(ctx, textContent, messageId)
+                                setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+                                setTextColor(onSurfaceColor)
+                                applySelectableText(this, handleLinks = true)
+                                setPadding(dp(ctx, 12), dp(ctx, 10), dp(ctx, 12), dp(ctx, 10))
+                                setTypeface(typeface, Typeface.BOLD)
+                                setLineSpacing(0f, 1.28f)
+                            }
+                            highlightCard.addView(tv)
+                            container.addView(highlightCard)
+                        } else {
+                            if (textContent.isBlank()) continue
+                            val tv = TextView(ctx).apply {
+                                text = getCachedRenderedSpannable(ctx, textContent, messageId)
+                                setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f)
+                                setTextColor(onSurfaceColor)
+                                applySelectableText(this, handleLinks = true)
+                                setLineSpacing(0f, 1.32f)
+                                layoutParams = LinearLayout.LayoutParams(
+                                    ViewGroup.LayoutParams.MATCH_PARENT,
+                                    ViewGroup.LayoutParams.WRAP_CONTENT
+                                ).apply {
+                                    topMargin = dp(ctx, 6)
+                                }
+                            }
+                            container.addView(tv)
+                        }
+                    }
+                    is MarkdownBlock.CodeBlock -> container.addView(createCodeBlockView(ctx, block, tlTheme))
+                    is MarkdownBlock.TableBlock -> container.addView(createTableBlockView(ctx, block, tlTheme))
+                    is MarkdownBlock.HorizontalRuleBlock -> container.addView(createHorizontalRuleView(ctx, tlTheme))
+                }
             }
         }
 

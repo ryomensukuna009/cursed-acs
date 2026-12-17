@@ -267,6 +267,30 @@ class McpClientManager private constructor(context: Context) {
             val tools = listToolsForServer(server, projectRoot)
             discoveredToolsByServer[server.id] = tools
             syncToolsToRegistry()
+
+            var probeTool: String? = null
+            var probePreview: String? = null
+            if (BuiltInMcpServerBridge.isBuiltInServer(server)) {
+                BuiltInMcpServerBridge.runSmokeProbe(appContext, server, projectRoot)?.let { (tName, prev) ->
+                    probeTool = tName
+                    probePreview = prev
+                }
+            } else {
+                val safeTool = tools.firstOrNull { tool ->
+                    tool.readOnlyHint && runCatching {
+                        val reqArr = org.json.JSONObject(tool.inputSchemaJson).optJSONArray("required")
+                        reqArr == null || reqArr.length() == 0
+                    }.getOrDefault(false)
+                }
+                if (safeTool != null) {
+                    val out = runCatching { callTool(server, safeTool.name, JSONObject()) }.getOrNull()
+                    if (!out.isNullOrBlank()) {
+                        probeTool = safeTool.name
+                        probePreview = out.lineSequence().firstOrNull { it.isNotBlank() }?.take(120)
+                    }
+                }
+            }
+
             val prev = runtimeStates[server.id]
             runtimeStates[server.id] = McpServerRuntimeState(
                 serverId = server.id,
@@ -284,7 +308,9 @@ class McpClientManager private constructor(context: Context) {
                 success = true,
                 tools = tools,
                 stderrTail = stdioSessions[server.id]?.getStderrTail().orEmpty(),
-                latencyMs = System.currentTimeMillis() - startMs
+                latencyMs = System.currentTimeMillis() - startMs,
+                probeToolName = probeTool,
+                probeSummary = probePreview
             )
         } catch (e: Exception) {
             val stderrTail = stdioSessions[server.id]?.getStderrTail().orEmpty()
@@ -385,6 +411,17 @@ class McpClientManager private constructor(context: Context) {
     }
 
     private fun ensureInitialized(server: McpServerConfig, projectRoot: File? = activeProjectRoot) {
+        val builtInKind = BuiltInMcpServerBridge.resolveBuiltInKind(server)
+        if (builtInKind != null) {
+            val prev = runtimeStates[server.id]
+            runtimeStates[server.id] = (prev ?: McpServerRuntimeState(server.id, McpServerStatus.CONNECTING)).copy(
+                protocolVersion = McpServerConfig.PROTOCOL_VERSION,
+                serverNameInfo = "${builtInKind.serverName} v${builtInKind.serverVersion}"
+            )
+            initializedServers.add(server.id)
+            return
+        }
+
         if (initializedServers.contains(server.id)) {
             if (server.transportType == McpTransportType.STDIO) {
                 val sess = stdioSessions[server.id]
@@ -447,6 +484,9 @@ class McpClientManager private constructor(context: Context) {
 
     private fun listToolsForServer(server: McpServerConfig, projectRoot: File? = activeProjectRoot): List<McpDiscoveredTool> {
         ensureInitialized(server, projectRoot)
+        if (BuiltInMcpServerBridge.isBuiltInServer(server)) {
+            return BuiltInMcpServerBridge.listTools(server)
+        }
 
         val list = mutableListOf<McpDiscoveredTool>()
         var cursor: String? = null
@@ -509,6 +549,15 @@ class McpClientManager private constructor(context: Context) {
         arguments: JSONObject
     ): String = withContext(Dispatchers.IO) {
         ensureInitialized(server, activeProjectRoot)
+        if (BuiltInMcpServerBridge.isBuiltInServer(server)) {
+            return@withContext BuiltInMcpServerBridge.callTool(
+                context = appContext,
+                server = server,
+                toolName = toolName,
+                arguments = arguments,
+                projectRoot = activeProjectRoot
+            )
+        }
 
         val reqObj = JSONObject().apply {
             put("jsonrpc", "2.0")
@@ -1116,7 +1165,9 @@ class McpClientManager private constructor(context: Context) {
         if (trimmed.contains('/')) return trimmed
         val binDir = try { Environment.BIN_DIR } catch (_: Throwable) { null }
         val prefix = try { Environment.PREFIX } catch (_: Throwable) { null }
+        val home = try { Environment.HOME } catch (_: Throwable) { null }
         val candidates = listOfNotNull(
+            home?.let { File(it, ".acs/mcp/bin/$trimmed") },
             binDir?.let { File(it, trimmed) },
             prefix?.let { File(it, "bin/$trimmed") }
         )
@@ -1148,15 +1199,22 @@ class McpClientManager private constructor(context: Context) {
             val env = pb.environment()
 
             try {
-                if (Environment.HOME != null && Environment.PREFIX != null) {
+                val homeDir = try { Environment.HOME } catch (_: Throwable) { null }
+                val prefixDir = try { Environment.PREFIX } catch (_: Throwable) { null }
+                if (homeDir != null && prefixDir != null) {
                     Environment.putEnvironment(env, false)
-                    env["PREFIX"] = Environment.PREFIX.absolutePath
+                    env["PREFIX"] = prefixDir.absolutePath
                     val pathParts = mutableListOf<String>()
+                    pathParts.add("${homeDir.absolutePath}/.acs/mcp/bin")
                     Environment.BIN_DIR?.absolutePath?.let { pathParts.add(it) }
-                    pathParts.add("${Environment.PREFIX.absolutePath}/bin")
+                    pathParts.add("${prefixDir.absolutePath}/bin")
                     Environment.JAVA_HOME?.let { pathParts.add("${it.absolutePath}/bin") }
                     System.getenv("PATH")?.takeIf { it.isNotBlank() }?.let { pathParts.add(it) }
                     env["PATH"] = pathParts.distinct().joinToString(":")
+
+                    val prefixLib = "${prefixDir.absolutePath}/lib"
+                    val existingLd = env["LD_LIBRARY_PATH"].orEmpty()
+                    env["LD_LIBRARY_PATH"] = if (existingLd.isBlank()) prefixLib else "$prefixLib:$existingLd"
                 }
             } catch (t: Throwable) {
                 Log.w(TAG, "Environment.putEnvironment fallback for MCP stdio", t)
@@ -1173,7 +1231,19 @@ class McpClientManager private constructor(context: Context) {
             pb.directory(workDir)
             pb.redirectErrorStream(false)
 
-            val proc = pb.start()
+            val proc = try {
+                pb.start()
+            } catch (e: IOException) {
+                val msg = e.message.orEmpty()
+                if (msg.contains("error=2", ignoreCase = true) || msg.contains("No such file", ignoreCase = true)) {
+                    throw IOException(
+                        "Cannot run '${server.command}': binary not found in Termux (\$PREFIX/bin) or \$HOME/.acs/mcp/bin. " +
+                            "Install the required runtime in Termux (e.g. 'pkg install nodejs' or 'pkg install python') or enter its full path.",
+                        e
+                    )
+                }
+                throw e
+            }
             val writer = BufferedWriter(OutputStreamWriter(proc.outputStream, Charsets.UTF_8))
             val stdoutReader = BufferedReader(InputStreamReader(proc.inputStream, Charsets.UTF_8))
             val stderrReader = BufferedReader(InputStreamReader(proc.errorStream, Charsets.UTF_8))
@@ -1211,13 +1281,37 @@ class McpClientManager private constructor(context: Context) {
 
     private fun loadFromDisk() {
         try {
+            val prefs = appContext.getSharedPreferences("agent_mcp_prefs", Context.MODE_PRIVATE)
+            val needsCleanup = !prefs.getBoolean("fix20_mcp_cleanup_v1", false)
+            val legacyJunkIds = setOf(
+                "rec-filesystem",
+                "rec-android-tools",
+                "mcp-agy-cloudcode",
+                "mcp-rea",
+                "mcp-android-cli",
+                "mcp-chrome-devtools",
+                "mcp-postgres-inspector",
+                "mcp-git-tools",
+                "mcp-web-search",
+                "mcp-memory-graph",
+                "mcp-modern-web"
+            )
+
             val cfgFile = getMcpConfigFile()
             if (cfgFile.exists() && cfgFile.isFile) {
                 val str = cfgFile.readText()
                 if (str.isNotBlank()) {
-                    val parsed = McpConfigImporter.parseMcpConfig(str, isProjectScoped = false)
-                    servers.clear()
-                    servers.addAll(parsed)
+                    val parsed = McpConfigImporter.parseMcpConfig(str, isProjectScoped = false).toMutableList()
+                    if (needsCleanup) {
+                        val removed = parsed.removeAll { it.id in legacyJunkIds }
+                        prefs.edit().putBoolean("fix20_mcp_cleanup_v1", true).apply()
+                        servers.clear()
+                        servers.addAll(parsed)
+                        if (removed) saveToDisk()
+                    } else {
+                        servers.clear()
+                        servers.addAll(parsed)
+                    }
                     for (srv in servers) {
                         runtimeStates[srv.id] = McpServerRuntimeState(
                             serverId = srv.id,
@@ -1228,11 +1322,16 @@ class McpClientManager private constructor(context: Context) {
                 }
             }
 
+            if (needsCleanup) {
+                prefs.edit().putBoolean("fix20_mcp_cleanup_v1", true).apply()
+            }
+
             // Migrate legacy filesDir/mcp/servers.json if present
             if (legacyMcpConfigFile.exists() && legacyMcpConfigFile.isFile) {
                 val str = legacyMcpConfigFile.readText()
                 if (str.isNotBlank()) {
                     val parsed = McpConfigImporter.parseMcpConfig(str, isProjectScoped = false)
+                        .filterNot { it.id in legacyJunkIds }
                     servers.clear()
                     servers.addAll(parsed)
                     saveToDisk()

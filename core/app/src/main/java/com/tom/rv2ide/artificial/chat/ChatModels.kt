@@ -465,6 +465,87 @@ data class AttachedMentionRef(
     }
 }
 
+sealed class AssistantBlock {
+    data class TimelineGroup(
+        val id: String = UUID.randomUUID().toString(),
+        val steps: List<AgentActivityEvent>,
+        val summaryLabel: String = "",
+        val isExpanded: Boolean = false
+    ) : AssistantBlock()
+
+    data class MarkdownSegment(
+        val id: String = UUID.randomUUID().toString(),
+        val text: String
+    ) : AssistantBlock()
+
+    data class ThinkingSegment(
+        val id: String = UUID.randomUUID().toString(),
+        val text: String,
+        val durationMs: Long = 0L,
+        val isExpanded: Boolean = false
+    ) : AssistantBlock()
+
+    fun toJson(): JSONObject = JSONObject().apply {
+        when (this@AssistantBlock) {
+            is TimelineGroup -> {
+                put("type", "timeline_group")
+                put("id", id)
+                put("summaryLabel", summaryLabel)
+                put("isExpanded", isExpanded)
+                val arr = JSONArray()
+                steps.forEach { arr.put(it.toJson()) }
+                put("steps", arr)
+            }
+            is MarkdownSegment -> {
+                put("type", "markdown")
+                put("id", id)
+                put("text", text)
+            }
+            is ThinkingSegment -> {
+                put("type", "thinking")
+                put("id", id)
+                put("text", text)
+                put("durationMs", durationMs)
+                put("isExpanded", isExpanded)
+            }
+        }
+    }
+
+    companion object {
+        fun fromJson(obj: JSONObject): AssistantBlock? {
+            val id = obj.optString("id", UUID.randomUUID().toString()).ifBlank { UUID.randomUUID().toString() }
+            return when (obj.optString("type", "").lowercase()) {
+                "timeline_group" -> {
+                    val stepsArr = obj.optJSONArray("steps") ?: JSONArray()
+                    val steps = (0 until stepsArr.length()).mapNotNull { idx ->
+                        stepsArr.optJSONObject(idx)?.let { AgentActivityEvent.fromJson(it) }
+                    }
+                    TimelineGroup(
+                        id = id,
+                        steps = steps,
+                        summaryLabel = obj.optString("summaryLabel", ""),
+                        isExpanded = obj.optBoolean("isExpanded", false)
+                    )
+                }
+                "markdown" -> {
+                    val text = obj.optString("text", "")
+                    if (text.isEmpty()) null else MarkdownSegment(id = id, text = text)
+                }
+                "thinking" -> {
+                    val text = obj.optString("text", "")
+                    if (text.isEmpty()) null else ThinkingSegment(
+                        id = id,
+                        text = text,
+                        durationMs = obj.optLong("durationMs", 0L),
+                        isExpanded = obj.optBoolean("isExpanded", false)
+                    )
+                }
+                else -> null
+            }
+        }
+    }
+}
+
 data class ChatMessageItem(
 
     val id: String = UUID.randomUUID().toString(),
@@ -527,7 +608,9 @@ data class ChatMessageItem(
 
     val tokensPerSecond: Double = 0.0,
 
-    val attachedMentions: List<AttachedMentionRef> = emptyList()
+    val attachedMentions: List<AttachedMentionRef> = emptyList(),
+
+    val blocks: List<AssistantBlock> = emptyList()
 ) {
 
     fun toJson(): JSONObject = JSONObject().apply {
@@ -598,6 +681,11 @@ data class ChatMessageItem(
             val mArr = JSONArray()
             attachedMentions.forEach { mArr.put(it.toJson()) }
             put("attachedMentions", mArr)
+        }
+        if (blocks.isNotEmpty()) {
+            val bArr = JSONArray()
+            blocks.forEach { bArr.put(it.toJson()) }
+            put("blocks", bArr)
         }
 
         if (toolCalls.isNotEmpty()) {
@@ -870,6 +958,13 @@ data class ChatMessageItem(
                 }
             } else emptyList()
 
+            val blocksArr = obj.optJSONArray("blocks")
+            val parsedBlocks = if (blocksArr != null) {
+                (0 until blocksArr.length()).mapNotNull { idx ->
+                    blocksArr.optJSONObject(idx)?.let { AssistantBlock.fromJson(it) }
+                }
+            } else emptyList()
+
             return ChatMessageItem(
 
                 id = obj.optString("id", UUID.randomUUID().toString()),
@@ -932,7 +1027,9 @@ data class ChatMessageItem(
 
                 tokensPerSecond = obj.optDouble("tokensPerSecond", 0.0).let { if (it.isNaN() || it.isInfinite()) 0.0 else it },
 
-                attachedMentions = parsedMentions
+                attachedMentions = parsedMentions,
+
+                blocks = parsedBlocks
 
             )
 
@@ -943,6 +1040,11 @@ data class ChatMessageItem(
 }
 
 
+
+enum class AgentEngineType {
+    CURSED,
+    HERMES
+}
 
 data class ChatConversation(
 
@@ -964,7 +1066,19 @@ data class ChatConversation(
 
     val compactedBaseTokens: Int? = null,
 
-    val compactedAtMessageCount: Int = 0
+    val compactedAtMessageCount: Int = 0,
+
+    val sessionRequests: Int = 0,
+
+    val sessionPromptTokens: Long = 0L,
+
+    val sessionCachedTokens: Long = 0L,
+
+    val sessionCompletionTokens: Long = 0L,
+
+    val lastPromptTokens: Int = 0,
+
+    val engineType: AgentEngineType = AgentEngineType.CURSED
 
 ) {
 
@@ -988,6 +1102,13 @@ data class ChatConversation(
             put("compactedBaseTokens", compactedBaseTokens)
             put("compactedAtMessageCount", compactedAtMessageCount)
         }
+
+        if (sessionRequests > 0) put("sessionRequests", sessionRequests)
+        if (sessionPromptTokens > 0L) put("sessionPromptTokens", sessionPromptTokens)
+        if (sessionCachedTokens > 0L) put("sessionCachedTokens", sessionCachedTokens)
+        if (sessionCompletionTokens > 0L) put("sessionCompletionTokens", sessionCompletionTokens)
+        if (lastPromptTokens > 0) put("lastPromptTokens", lastPromptTokens)
+        if (engineType != AgentEngineType.CURSED) put("engineType", engineType.name)
 
         val msgArr = JSONArray()
 
@@ -1037,7 +1158,21 @@ data class ChatConversation(
 
                 compactedBaseTokens = compBase,
 
-                compactedAtMessageCount = compAt
+                compactedAtMessageCount = compAt,
+
+                sessionRequests = obj.optInt("sessionRequests", 0),
+
+                sessionPromptTokens = obj.optLong("sessionPromptTokens", 0L),
+
+                sessionCachedTokens = obj.optLong("sessionCachedTokens", 0L),
+
+                sessionCompletionTokens = obj.optLong("sessionCompletionTokens", 0L),
+
+                lastPromptTokens = obj.optInt("lastPromptTokens", 0),
+
+                engineType = runCatching {
+                    AgentEngineType.valueOf(obj.optString("engineType", AgentEngineType.CURSED.name))
+                }.getOrDefault(AgentEngineType.CURSED)
 
             )
 

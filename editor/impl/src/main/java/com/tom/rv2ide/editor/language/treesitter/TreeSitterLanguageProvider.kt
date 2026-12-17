@@ -27,8 +27,16 @@ import java.io.File
  */
 object TreeSitterLanguageProvider {
 
+  private fun mapExtension(ext: String): String {
+    return when (ext.lowercase()) {
+      "cc", "cxx" -> "cpp"
+      "hh" -> "hpp"
+      else -> ext
+    }
+  }
+
   fun hasTsLanguage(file: File): Boolean {
-    return TSLanguageRegistry.instance.hasLanguage(file.extension)
+    return TSLanguageRegistry.instance.hasLanguage(mapExtension(file.extension))
   }
 
   fun forFile(file: File, context: Context): TreeSitterLanguage? {
@@ -36,7 +44,7 @@ object TreeSitterLanguageProvider {
       return null
     }
 
-    return forType(file.extension, context)
+    return forType(mapExtension(file.extension), context)
   }
 
   fun forType(type: String, context: Context): TreeSitterLanguage? {

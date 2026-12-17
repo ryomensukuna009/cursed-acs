@@ -17,6 +17,7 @@
 
 package com.tom.rv2ide.editor.ui
 
+import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
 import android.view.ViewGroup
 import android.view.ViewGroup.MarginLayoutParams
@@ -44,8 +45,8 @@ class EditorCompletionLayout : DefaultCompletionLayout() {
     (completionList.parent as? ViewGroup?)?.background =
         GradientDrawable().apply {
           setCornerRadius(cornerRadius)
-          setStroke(strokeWidth, colorScheme.getColor(EditorColorScheme.COMPLETION_WND_CORNER))
-          setColor(colorScheme.getColor(EditorColorScheme.COMPLETION_WND_BACKGROUND))
+          setStroke(strokeWidth, Color.parseColor("#282E3A"))
+          setColor(Color.parseColor("#16191F"))
         }
 
     if (completionList.layoutParams is MarginLayoutParams) {

@@ -51,6 +51,10 @@ open class CppLang(context: Context) :
   override val languageServer: ILanguageServer?
     get() = ILanguageServerRegistry.getDefault().getServer(ClangLanguageServer.SERVER_ID)
 
+  override fun checkIsCompletionChar(c: Char): Boolean {
+    return MyCharacter.isJavaIdentifierPart(c) || c == '.' || c == ':' || c == '>' || c == '#' || c == '_'
+  }
+
   @Throws(CompletionCancelledException::class)
   override fun requireAutoComplete(
       content: ContentReference,

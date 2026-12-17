@@ -18,13 +18,19 @@
 package com.tom.rv2ide.editor.language.treesitter
 
 import android.content.Context
+import android.os.Bundle
 import com.tom.rv2ide.editor.language.treesitter.TreeSitterLanguage.Factory
+import com.tom.rv2ide.editor.ui.IDECompletionPublisher
 import com.tom.rv2ide.lsp.api.ILanguageServer
 import com.tom.rv2ide.lsp.api.ILanguageServerRegistry
 import com.tom.rv2ide.lsp.kotlin.KotlinLanguageServer
 import com.tom.rv2ide.treesitter.kotlin.TSLanguageKotlin
 import io.github.rosemoe.sora.lang.Language.INTERRUPTION_LEVEL_STRONG
 import io.github.rosemoe.sora.lang.Language.INTERRUPTION_LEVEL_NONE
+import io.github.rosemoe.sora.lang.completion.CompletionCancelledException
+import io.github.rosemoe.sora.lang.completion.CompletionPublisher
+import io.github.rosemoe.sora.text.CharPosition
+import io.github.rosemoe.sora.text.ContentReference
 import io.github.rosemoe.sora.util.MyCharacter
 
 /**
@@ -44,6 +50,20 @@ open class KotlinLanguage(context: Context) :
 
   override val languageServer: ILanguageServer?
     get() = ILanguageServerRegistry.getDefault().getServer(KotlinLanguageServer.SERVER_ID)
+
+  @Throws(CompletionCancelledException::class)
+  override fun requireAutoComplete(
+      content: ContentReference,
+      position: CharPosition,
+      publisher: CompletionPublisher,
+      extraArguments: Bundle,
+  ) {
+    super.requireAutoComplete(content, position, publisher, extraArguments)
+    val bridgeItems = NativeModderCompletionProvider.completeJvmOverlayBridge(true, content, position)
+    if (bridgeItems.isNotEmpty()) {
+      (publisher as? IDECompletionPublisher)?.addLSPItems(bridgeItems) ?: publisher.addItems(bridgeItems)
+    }
+  }
 
   override fun checkIsCompletionChar(c: Char): Boolean {
     return MyCharacter.isJavaIdentifierPart(c) || c == '.'

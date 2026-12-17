@@ -12,6 +12,7 @@ src/x86_64/assets/data/arm64-v8a/aapt2
 # Built application files
 *.apk
 *.aar
+!src/main/assets/logger-runtime.aar
 *.ap_
 *.aab
 

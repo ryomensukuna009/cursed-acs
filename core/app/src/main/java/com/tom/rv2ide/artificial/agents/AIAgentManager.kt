@@ -198,11 +198,29 @@ class AIAgentManager(private val context: Context) {
         currentAgent?.clearConversation()
     }
 
+    fun createIsolatedAgent(providerId: String): AIAgent? {
+        if (!AIAgentRegistry.hasProvider(providerId) && registryManager.getProfile(providerId) != null) {
+            UniversalProviderAgent.registerForProfile(context, providerId)
+        }
+        val factory = AIAgentRegistry.getFactory(providerId) ?: return null
+        val isolated = factory.create(context)
+        if (factory.hasValidApiKey()) {
+            val apiKey = factory.getApiKey() ?: ""
+            isolated.initialize(apiKey, context)
+        }
+        isolated.setContext(context)
+        cachedProjectTreeResult?.let { isolated.setProjectData(it) }
+        return isolated
+    }
+
     suspend fun executeRequest(
         userRequest: String,
         callback: AIAgentCallback,
         explicitWebSearch: Boolean = false,
-        attachmentContext: String? = null
+        attachmentContext: String? = null,
+        sessionId: String? = null,
+        isolatedAgent: AIAgent? = null,
+        overrideModelId: String? = null
     ) {
         var success = false
         var providerSwitched = false
@@ -214,27 +232,26 @@ class AIAgentManager(private val context: Context) {
         com.tom.rv2ide.artificial.rules.WritingRules.isEditCommandActive = isEditCommand
 
         // Ensure current provider is synced with Agents preference
-        val selectedProviderId = Agents(context).getProvider()
-        if (selectedProviderId != currentProviderId || currentAgent == null || currentAgent?.isInitialized() != true) {
+        val selectedProviderId = isolatedAgent?.providerId ?: Agents(context).getProvider()
+        if (isolatedAgent == null && (selectedProviderId != currentProviderId || currentAgent == null || currentAgent?.isInitialized() != true)) {
             setProvider(selectedProviderId)
         }
 
-        currentAgent?.resetAttemptCount()
+        val activeRunAgent = isolatedAgent ?: currentAgent
+        activeRunAgent?.resetAttemptCount()
         callback.onProcessing("Analyzing your request...")
 
         var lastAttemptError: Throwable? = null
-        while (!success && (currentAgent?.canRetry() == true)) {
+        while (!success && (activeRunAgent?.canRetry() == true)) {
             try {
-                val currentAttempt = currentAgent?.getCurrentAttemptCount() ?: 0
+                val currentAttempt = activeRunAgent.getCurrentAttemptCount()
 
                 if (currentAttempt > 0 && !providerSwitched) {
                     callback.onRetry(currentAttempt, "Thinking differently...")
                     delay(1000)
                 }
 
-                val agent = currentAgent ?: UniversalProviderAgent(currentProviderId, context).also {
-                    currentAgent = it
-                }
+                val agent = activeRunAgent
                 val previousFileStates = if (agent is StreamingToolCapableAgent) {
                     emptyMap()
                 } else {
@@ -250,7 +267,9 @@ class AIAgentManager(private val context: Context) {
                         context = attachmentContext,
                         language = "kotlin",
                         projectStructure = null,
-                        explicitWebSearch = explicitWebSearch
+                        explicitWebSearch = explicitWebSearch,
+                        sessionId = sessionId,
+                        overrideModelId = overrideModelId
                     ) { event ->
                         when (event) {
                             is StreamEvent.ActivityEventEmitted -> {
@@ -504,7 +523,7 @@ class AIAgentManager(private val context: Context) {
                                         success = true
                                     } else {
                                         callback.onProcessing("No files were modified. Retrying...")
-                                        currentAgent?.incrementAttemptCount()
+                                        activeRunAgent.incrementAttemptCount()
                                         delay(1000)
                                     }
                                 }
@@ -559,7 +578,7 @@ class AIAgentManager(private val context: Context) {
 
                                     if (setProvider(alternativeProvider)) {
                                         providerSwitched = true
-                                        currentAgent?.resetAttemptCount()
+                                        activeRunAgent.resetAttemptCount()
 
                                         val newProviderName = getCurrentProviderName()
                                         callback.onProcessing("✅ Switched to $newProviderName")
@@ -578,14 +597,14 @@ class AIAgentManager(private val context: Context) {
                                 callback.onError("PROVIDER_SWITCH_REQUIRED::$errorDisplay")
                                 success = true
                             }
-                        } else if ((currentAgent?.canRetry() == true) && !providerSwitched) {
+                        } else if (activeRunAgent.canRetry() && !providerSwitched) {
                             lastAttemptError = error
                             val safeMsg = SecretRedactor.redact(error.message?.take(80) ?: "Unknown error")
                             callback.onRetry(
-                                currentAgent?.getCurrentAttemptCount() ?: 0,
+                                activeRunAgent.getCurrentAttemptCount(),
                                 "Error: $safeMsg. Retrying..."
                             )
-                            currentAgent?.incrementAttemptCount()
+                            activeRunAgent.incrementAttemptCount()
                             delay(1500)
                         } else {
                             val errorDisplay = formatErrorMessage(error)
@@ -598,14 +617,14 @@ class AIAgentManager(private val context: Context) {
                 callback.onProcessing("⏹️ Generation stopped by user.")
                 success = true
             } catch (e: Exception) {
-                if (currentAgent?.canRetry() == true) {
+                if (activeRunAgent?.canRetry() == true) {
                     lastAttemptError = e
                     val safeMsg = SecretRedactor.redact(e.message?.take(80) ?: "Unknown")
                     callback.onRetry(
-                        currentAgent?.getCurrentAttemptCount() ?: 0,
+                        activeRunAgent.getCurrentAttemptCount(),
                         "Exception: $safeMsg. Trying again..."
                     )
-                    currentAgent?.incrementAttemptCount()
+                    activeRunAgent.incrementAttemptCount()
                     delay(1500)
                 } else {
                     val errorDisplay = formatErrorMessage(e)
@@ -616,7 +635,7 @@ class AIAgentManager(private val context: Context) {
         }
 
         if (!success) {
-            val attemptCount = currentAgent?.getCurrentAttemptCount() ?: 0
+            val attemptCount = activeRunAgent?.getCurrentAttemptCount() ?: 0
             val agentName = getCurrentProviderName()
             val detail = lastAttemptError?.let { formatErrorMessage(it) } ?: "Please check your API key and endpoint settings."
             callback.onError("Failed after $attemptCount attempts with $agentName:\n$detail")

@@ -422,7 +422,9 @@ data class UnifiedChatResponse(
     val rollbackSessionId: String? = null,
     val usage: TokenUsage? = null,
     val completionReport: AgentCompletionReport? = null,
-    val thoughtSignature: String? = null
+    val thoughtSignature: String? = null,
+    val lastContextPromptTokens: Int = 0,
+    val apiRequestsCount: Int = 1
 )
 
 sealed class StreamEvent {

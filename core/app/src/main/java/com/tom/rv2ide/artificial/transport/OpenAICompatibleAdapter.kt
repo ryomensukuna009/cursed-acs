@@ -44,6 +44,16 @@ class OpenAICompatibleAdapter : ProtocolAdapter {
                 request.profile.id.equals("agy", ignoreCase = true) ||
                 request.profile.baseUrl.contains("cloudcode-pa")
 
+        val isOpenCode = request.profile.id.equals("opencode", ignoreCase = true) ||
+                request.profile.baseUrl.contains("opencode.ai")
+
+        val isQwen = request.profile.id.equals("qwen", ignoreCase = true) ||
+                request.profile.baseUrl.contains("qwen.ai") ||
+                request.profile.baseUrl.contains("dashscope")
+
+        val isGitHubCopilot = request.profile.id.equals("github", ignoreCase = true) ||
+                request.profile.baseUrl.contains("githubcopilot.com")
+
         val url = when {
             isChatGptOAuth -> "https://chatgpt.com/backend-api/codex/responses"
             isGrokOAuth -> "https://cli-chat-proxy.grok.com/v1/chat/completions"
@@ -55,6 +65,20 @@ class OpenAICompatibleAdapter : ProtocolAdapter {
                     "https://api.kimi.ai/v1/chat/completions"
                 }
             }
+            isOpenCode -> {
+                val base = request.profile.baseUrl.ifBlank { "https://opencode.ai/zen/v1" }.trimEnd('/')
+                "$base/chat/completions"
+            }
+            isQwen -> {
+                if (cleanKey.startsWith("sk-") && request.profile.baseUrl.contains("portal.qwen.ai")) {
+                    "https://dashscope-intl.aliyuncs.com/compatible-mode/v1/chat/completions"
+                } else if (!cleanKey.startsWith("sk-") && (request.profile.baseUrl.contains("dashscope") || request.profile.baseUrl.isBlank())) {
+                    "https://portal.qwen.ai/v1/chat/completions"
+                } else {
+                    "${request.profile.baseUrl.trimEnd('/')}/chat/completions"
+                }
+            }
+            isGitHubCopilot -> "https://api.githubcopilot.com/chat/completions"
             else -> {
                 val rawUrl = UrlNormalizer.resolveChatEndpoint(
                     baseUrl = request.profile.baseUrl,
@@ -69,9 +93,16 @@ class OpenAICompatibleAdapter : ProtocolAdapter {
 
         val headers = ProtocolAdapterHelper.buildCommonHeaders(
             profile = request.profile,
-            apiKey = apiKey,
+            apiKey = if (isOpenCode && cleanKey.isBlank()) "public" else apiKey,
             acceptSse = request.stream
         )
+        if (isGitHubCopilot) {
+            headers["Copilot-Integration-Id"] = "vscode-chat"
+            headers["Editor-Version"] = "vscode/1.95.0"
+            headers["Editor-Plugin-Version"] = "copilot-chat/0.22.4"
+            headers["Openai-Intent"] = "conversation-panel"
+            headers["User-Agent"] = "GithubCopilot/1.155.0"
+        }
         if (isChatGptOAuth) {
             headers["x-codex-routing-hint"] = "model=${request.modelId}"
         }
@@ -97,8 +128,7 @@ class OpenAICompatibleAdapter : ProtocolAdapter {
         }
 
         val messagesArray = JSONArray()
-        val hasSystemMessage = request.messages.any { it.role == ChatRole.SYSTEM }
-        if (!hasSystemMessage && !request.systemPrompt.isNullOrBlank()) {
+        if (!request.systemPrompt.isNullOrBlank()) {
             messagesArray.put(
                 JSONObject().apply {
                     put("role", "system")
@@ -291,7 +321,11 @@ class OpenAICompatibleAdapter : ProtocolAdapter {
                 headers["session_id"]?.let { sessId ->
                     put("prompt_cache_key", sessId)
                 }
-                put("include", JSONArray().apply { put("reasoning.encrypted_content") })
+                val mLower = request.modelId.lowercase()
+                if (mLower.contains("o1") || mLower.contains("o3") || mLower.contains("o4") ||
+                    mLower.contains("gpt-5") || mLower.contains("codex") || mLower.contains("terra") || mLower.contains("reason")) {
+                    put("include", JSONArray().apply { put("reasoning.encrypted_content") })
+                }
 
                 if (request.tools.isNotEmpty()) {
                     val toolsArr = JSONArray()
@@ -312,7 +346,7 @@ class OpenAICompatibleAdapter : ProtocolAdapter {
             val resolvedProject = if (rawProject.isBlank() || rawProject == "rising-fact-p41fc") "aicode-consumers" else rawProject
             val baseSysInstruction = "You are Antigravity, a powerful agentic AI assistant designed by the Google Deepmind team working on Advanced Agentic Coding. You are pair programming with a USER to solve their task. Respond in beautifully formatted markdown with clear code blocks."
             val rawSys = if (!request.systemPrompt.isNullOrBlank()) {
-                "$baseSysInstruction\n\n${request.systemPrompt}"
+                "${request.systemPrompt}\n\n$baseSysInstruction"
             } else {
                 baseSysInstruction
             }
@@ -551,7 +585,14 @@ class OpenAICompatibleAdapter : ProtocolAdapter {
                 if (request.stream) {
                     put("stream_options", JSONObject().apply { put("include_usage", true) })
                 }
-                request.temperature?.let { put("temperature", it) }
+                val lowerModel = request.modelId.lowercase()
+                val omitTemperature = lowerModel.startsWith("o1") ||
+                    lowerModel.startsWith("o3") ||
+                    lowerModel.startsWith("o4") ||
+                    lowerModel.contains("gpt-5-nano")
+                if (!omitTemperature) {
+                    request.temperature?.let { put("temperature", it) }
+                }
                 request.maxTokens?.let { put("max_tokens", it) }
                 request.reasoningEffort?.let { effort ->
                     if (effort != com.tom.rv2ide.artificial.models.ReasoningEffort.OFF &&
@@ -648,22 +689,10 @@ class OpenAICompatibleAdapter : ProtocolAdapter {
                 if (content.isBlank() && message.has("text") && !message.isNull("text")) {
                     content = message.optString("text", "")
                 }
-                val reasoning = when {
-                    message.has("reasoning_content") && !message.isNull("reasoning_content") ->
-                        message.optString("reasoning_content", "")
-                    message.has("reasoning") && !message.isNull("reasoning") ->
-                        message.optString("reasoning", "")
-                    message.has("reasoning_text") && !message.isNull("reasoning_text") ->
-                        message.optString("reasoning_text", "")
-                    message.has("summary_text") && !message.isNull("summary_text") ->
-                        message.optString("summary_text", "")
-                    message.has("thought") && !message.isNull("thought") ->
-                        message.optString("thought", "")
-                    else -> ""
-                }.takeIf { it.isNotBlank() }
+                val reasoning = extractReasoningFromJson(message).takeIf { it.isNotBlank() }
                 val explicitToolCalls = parseToolCallsArray(message.optJSONArray("tool_calls"))
                 val toolCalls = explicitToolCalls.ifEmpty { extractInlineToolCalls(content) }
-                val finalContent = if (toolCalls.isNotEmpty()) stripToolCallMarkup(content) else content
+                val finalContent = stripToolCallMarkup(content)
                 return UnifiedChatResponse(
                     text = finalContent,
                     reasoningText = reasoning,
@@ -1038,19 +1067,7 @@ class OpenAICompatibleAdapter : ProtocolAdapter {
 
                 val delta = choice0.optJSONObject("delta")
                 if (delta != null) {
-                    val reasoningChunk = when {
-                        delta.has("reasoning_content") && !delta.isNull("reasoning_content") ->
-                            delta.optString("reasoning_content", "")
-                        delta.has("reasoning") && !delta.isNull("reasoning") ->
-                            delta.optString("reasoning", "")
-                        delta.has("reasoning_text") && !delta.isNull("reasoning_text") ->
-                            delta.optString("reasoning_text", "")
-                        delta.has("summary_text") && !delta.isNull("summary_text") ->
-                            delta.optString("summary_text", "")
-                        delta.has("thought") && !delta.isNull("thought") ->
-                            delta.optString("thought", "")
-                        else -> ""
-                    }
+                    val reasoningChunk = extractReasoningFromJson(delta)
                     if (reasoningChunk.isNotEmpty()) {
                         fullReasoning.append(reasoningChunk)
                         onEvent(StreamEvent.ThinkingDelta(reasoningChunk))
@@ -1162,17 +1179,7 @@ class OpenAICompatibleAdapter : ProtocolAdapter {
                     // Server returned a full non-streaming JSON object on a stream request
                     val msg = choice0.optJSONObject("message")
                     if (msg != null) {
-                        val reasoningMsg = when {
-                            msg.has("reasoning_content") && !msg.isNull("reasoning_content") ->
-                                msg.optString("reasoning_content", "")
-                            msg.has("reasoning") && !msg.isNull("reasoning") ->
-                                msg.optString("reasoning", "")
-                            msg.has("reasoning_text") && !msg.isNull("reasoning_text") ->
-                                msg.optString("reasoning_text", "")
-                            msg.has("thought") && !msg.isNull("thought") ->
-                                msg.optString("thought", "")
-                            else -> ""
-                        }
+                        val reasoningMsg = extractReasoningFromJson(msg)
                         if (reasoningMsg.isNotEmpty()) {
                             fullReasoning.append(reasoningMsg)
                             onEvent(StreamEvent.ThinkingDelta(reasoningMsg))
@@ -1327,11 +1334,7 @@ class OpenAICompatibleAdapter : ProtocolAdapter {
             inline
         }
 
-        val cleanedFullText = if (effectiveToolCalls.isNotEmpty()) {
-            stripToolCallMarkup(fullText.toString())
-        } else {
-            fullText.toString()
-        }
+        val cleanedFullText = stripToolCallMarkup(fullText.toString())
 
         if (cleanedFullText.isBlank() && effectiveToolCalls.isEmpty()) {
             try {
@@ -1354,6 +1357,32 @@ class OpenAICompatibleAdapter : ProtocolAdapter {
         )
         onEvent(StreamEvent.Completed(response))
         return response
+    }
+
+    private fun extractReasoningFromJson(obj: JSONObject): String {
+        val stringKeys = listOf("reasoning_content", "reasoning", "reasoning_text", "summary_text", "thought")
+        for (key in stringKeys) {
+            if (obj.has(key) && !obj.isNull(key)) {
+                val raw = obj.opt(key)
+                if (raw is String && raw.isNotEmpty()) return raw
+            }
+        }
+        val details = obj.optJSONArray("reasoning_details")
+        if (details != null && details.length() > 0) {
+            val sb = StringBuilder()
+            for (i in 0 until details.length()) {
+                val item = details.optJSONObject(i) ?: continue
+                val txt = when {
+                    item.has("text") && !item.isNull("text") -> item.optString("text", "")
+                    item.has("summary") && !item.isNull("summary") -> item.optString("summary", "")
+                    item.has("content") && !item.isNull("content") -> item.optString("content", "")
+                    else -> ""
+                }
+                if (txt.isNotEmpty()) sb.append(txt)
+            }
+            if (sb.isNotEmpty()) return sb.toString()
+        }
+        return ""
     }
 
     private fun parseOpenAiUsage(obj: JSONObject?): TokenUsage? {
@@ -1463,10 +1492,10 @@ class OpenAICompatibleAdapter : ProtocolAdapter {
         fun stripToolCallMarkup(text: String): String {
             if (text.isBlank()) return text
             var cleaned = text
-            cleaned = cleaned.replace(Regex("""(?s)<tool_calls(?::[a-zA-Z0-9_\-]+)?>[\s\S]*?</tool_calls(?::[a-zA-Z0-9_\-]+)?>"""), "")
-            cleaned = cleaned.replace(Regex("""(?s)<tool_call(?::[a-zA-Z0-9_\-]+)?>[\s\S]*?</tool_call(?::[a-zA-Z0-9_\-]+)?>"""), "")
-            cleaned = cleaned.replace(Regex("""(?s)<\|tool_call\|>[\s\S]*?<\|/tool_call\|>"""), "")
-            cleaned = cleaned.replace(Regex("""(?s)\[TOOL_CALLS\][\s\S]*?\[/TOOL_CALLS\]"""), "")
+            cleaned = cleaned.replace(Regex("""(?s)<tool_calls(?::[a-zA-Z0-9_\-]+)?>[\s\S]*?(?:</tool_calls(?::[a-zA-Z0-9_\-]+)?>|$)"""), "")
+            cleaned = cleaned.replace(Regex("""(?s)<tool_call(?::[a-zA-Z0-9_\-]+)?>[\s\S]*?(?:</tool_call(?::[a-zA-Z0-9_\-]+)?>|$)"""), "")
+            cleaned = cleaned.replace(Regex("""(?s)<\|tool_call\|>[\s\S]*?(?:<\|/tool_call\|>|$)"""), "")
+            cleaned = cleaned.replace(Regex("""(?s)\[TOOL_CALLS\][\s\S]*?(?:\[/TOOL_CALLS\]|$)"""), "")
             cleaned = cleaned.replace(Regex("""</?tool_calls(?::[a-zA-Z0-9_\-]+)?>"""), "")
             cleaned = cleaned.replace(Regex("""</?tool_call(?::[a-zA-Z0-9_\-]+)?>"""), "")
             cleaned = cleaned.replace(Regex("""</?\|tool_call\|>"""), "")

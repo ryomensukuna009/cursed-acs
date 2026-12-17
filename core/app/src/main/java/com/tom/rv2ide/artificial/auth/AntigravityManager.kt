@@ -30,7 +30,7 @@ object AntigravityManager {
         timeZone = TimeZone.getTimeZone("UTC")
     }
 
-    const val DEFAULT_CLIENT_VERSION = "2.6.0"
+    const val DEFAULT_CLIENT_VERSION = "2.24.0"
     const val PREF_KEY_CLIENT_VERSION = "key_antigravity_client_version"
 
     fun getClientVersion(context: Context? = null): String {
@@ -46,7 +46,7 @@ object AntigravityManager {
 
     fun getUserAgent(context: Context? = null): String {
         val version = getClientVersion(context)
-        return "antigravity/$version windows/amd64"
+        return "antigravity/hub/$version (aidev_client; os_type=android; arch=arm64)"
     }
 
     val USER_AGENT: String
@@ -258,20 +258,180 @@ object AntigravityManager {
         Pair(projectCache[token] ?: projectCache[effectiveToken] ?: activeProjectId ?: FALLBACK_PROJECT, "free-tier")
     }
 
+    const val ANTIGRAVITY_MANDATORY_PREFIX =
+        "You are Antigravity, a powerful agentic AI assistant designed by the Google Deepmind team working on Advanced Agentic Coding."
+
+    data class AntigravityWireSnapshot(
+        val callerTag: String,
+        val urlHostPath: String,
+        val headerKeys: String,
+        val userAgent: String,
+        val xGoogApiClient: String,
+        val projectMasked: String,
+        val topLevelKeys: String,
+        val model: String,
+        val requestType: String,
+        val bodyUserAgent: String,
+        val thinkingConfig: String,
+        val temperature: String,
+        val maxOutputTokens: String,
+        val systemInstructionLen: Int,
+        val contentsSummary: String,
+        val toolsCount: Int,
+        val firstToolSample: String = "none",
+        val rawHttpStatus: Int,
+        val rawErrorBodySnippet: String,
+        val timestampMs: Long = System.currentTimeMillis()
+    )
+
+    private val wireSnapshotsByCaller = ConcurrentHashMap<String, AntigravityWireSnapshot>()
+
+    fun recordWireSnapshot(callerTag: String, snapshot: AntigravityWireSnapshot) {
+        wireSnapshotsByCaller[callerTag.uppercase(Locale.ROOT)] = snapshot
+    }
+
+    fun getLastWireSnapshot(callerTag: String): AntigravityWireSnapshot? =
+        wireSnapshotsByCaller[callerTag.uppercase(Locale.ROOT)]
+
+    private fun shortHostTag(urlHostPath: String): String = when {
+        urlHostPath.contains("sandbox") -> "sandbox"
+        urlHostPath.contains("daily-cloudcode-pa") -> "daily"
+        urlHostPath.contains("cloudcode-pa") -> "prod"
+        else -> urlHostPath.substringBefore('/').ifBlank { "unknown" }
+    }
+
+    fun buildWireDiff(callerTag: String, googleReason: String? = null): String {
+        val cur = wireSnapshotsByCaller[callerTag.uppercase(Locale.ROOT)] ?: return ""
+        val ref = wireSnapshotsByCaller["CURSED"]
+        val curHost = shortHostTag(cur.urlHostPath)
+        val reasonPart = googleReason?.takeIf { it.isNotBlank() }?.let { " googleReason=$it" }.orEmpty()
+        if (ref == null || callerTag.equals("CURSED", ignoreCase = true)) {
+            return "wire(host=$curHost model=${cur.model} tools=${cur.toolsCount} firstTool=${cur.firstToolSample} sysLen=${cur.systemInstructionLen} thinking=${cur.thinkingConfig}$reasonPart)"
+        }
+        val refHost = shortHostTag(ref.urlHostPath)
+        val diffs = mutableListOf<String>()
+        if (curHost != refHost) diffs.add("host:$refHost->$curHost")
+        if (cur.model != ref.model) diffs.add("model:${ref.model}->${cur.model}")
+        if (cur.toolsCount != ref.toolsCount) diffs.add("tools:${ref.toolsCount}->${cur.toolsCount}")
+        if (cur.firstToolSample != ref.firstToolSample) diffs.add("firstTool=${cur.firstToolSample}")
+        if (cur.thinkingConfig != ref.thinkingConfig) diffs.add("thinking=${cur.thinkingConfig}")
+        if (cur.temperature != ref.temperature) diffs.add("temp=${cur.temperature}")
+        if (cur.maxOutputTokens != ref.maxOutputTokens) diffs.add("maxTok=${cur.maxOutputTokens}")
+        if (cur.contentsSummary != ref.contentsSummary) diffs.add("contents=${cur.contentsSummary}")
+        diffs.add("sysLen=${cur.systemInstructionLen}")
+        if (!googleReason.isNullOrBlank()) diffs.add("googleReason=$googleReason")
+        return "wireDiff(${diffs.joinToString(", ")})"
+    }
+
+    fun hasCachedProject(token: String): Boolean =
+        token.isNotBlank() && projectCache.containsKey(token)
+
     fun getOrResolveProjectIdSync(token: String): String {
         if (token.isBlank()) return activeProjectId ?: FALLBACK_PROJECT
         projectCache[token]?.takeIf { it != "rising-fact-p41fc" }?.let { return it }
-        activeProjectId?.takeIf { it != "rising-fact-p41fc" }?.let { return it }
 
         val registry = OAuthAccountRegistry.getInstance()
-        val acc = registry?.getAllAccounts()?.firstOrNull { it.accessToken == token }
-            ?: registry?.getActiveAccount("antigravity")
-        if (acc != null && !acc.projectId.isNullOrBlank() && acc.projectId != "rising-fact-p41fc") {
-            projectCache[token] = acc.projectId!!
-            activeProjectId = acc.projectId
-            return acc.projectId!!
+        val matchedAcc = registry?.getAllAccounts()?.firstOrNull { it.accessToken == token }
+        if (matchedAcc != null && !matchedAcc.projectId.isNullOrBlank() && matchedAcc.projectId != "rising-fact-p41fc") {
+            projectCache[token] = matchedAcc.projectId!!
+            activeProjectId = matchedAcc.projectId
+            return matchedAcc.projectId!!
         }
+
+        // Never leak another account's activeProjectId onto a different non-blank token;
+        // returning FALLBACK_PROJECT ensures UnifiedTransportClient calls loadCodeAssist(token).
         return FALLBACK_PROJECT
+    }
+
+    /**
+     * Single shared Antigravity request normalizer used by UnifiedTransportClient & LocalAgentLlmProxy
+     * so CURSED and Hermes always send the exact same systemInstruction prefix, normalized contents,
+     * and CloudCode-compatible generationConfig.
+     */
+    fun normalizeAntigravityChatRequest(
+        request: com.tom.rv2ide.artificial.transport.UnifiedChatRequest,
+        context: Context? = null
+    ): com.tom.rv2ide.artificial.transport.UnifiedChatRequest {
+        val sysParts = mutableListOf<String>()
+        request.systemPrompt?.trim()?.takeIf { it.isNotEmpty() }?.let { sysParts.add(it) }
+
+        val normalizedMsgs = mutableListOf<com.tom.rv2ide.artificial.transport.UnifiedChatMessage>()
+        for (m in request.messages) {
+            when (m.role) {
+                com.tom.rv2ide.artificial.transport.ChatRole.SYSTEM -> {
+                    m.content.trim().takeIf { it.isNotEmpty() }?.let { sysParts.add(it) }
+                }
+                com.tom.rv2ide.artificial.transport.ChatRole.USER -> {
+                    if (m.content.isBlank() && m.imageBase64.isNullOrBlank()) continue
+                    val prev = normalizedMsgs.lastOrNull()
+                    if (prev != null &&
+                        prev.role == com.tom.rv2ide.artificial.transport.ChatRole.USER &&
+                        prev.imageBase64.isNullOrBlank() &&
+                        m.imageBase64.isNullOrBlank()
+                    ) {
+                        val merged = listOf(prev.content.trim(), m.content.trim())
+                            .filter { it.isNotEmpty() }
+                            .joinToString("\n\n")
+                        normalizedMsgs[normalizedMsgs.lastIndex] = prev.copy(content = merged)
+                    } else {
+                        normalizedMsgs.add(m)
+                    }
+                }
+                com.tom.rv2ide.artificial.transport.ChatRole.ASSISTANT -> {
+                    if (m.content.isBlank() && m.toolCalls.isEmpty() && m.reasoningText.isNullOrBlank()) continue
+                    normalizedMsgs.add(m)
+                }
+                com.tom.rv2ide.artificial.transport.ChatRole.TOOL -> {
+                    normalizedMsgs.add(m)
+                }
+            }
+        }
+
+        if (normalizedMsgs.isEmpty()) {
+            normalizedMsgs.add(
+                com.tom.rv2ide.artificial.transport.UnifiedChatMessage(
+                    role = com.tom.rv2ide.artificial.transport.ChatRole.USER,
+                    content = "Hello"
+                )
+            )
+        } else if (normalizedMsgs.first().role != com.tom.rv2ide.artificial.transport.ChatRole.USER) {
+            normalizedMsgs.add(
+                0,
+                com.tom.rv2ide.artificial.transport.UnifiedChatMessage(
+                    role = com.tom.rv2ide.artificial.transport.ChatRole.USER,
+                    content = "Continue"
+                )
+            )
+        }
+
+        val combinedBody = sysParts.joinToString("\n\n").trim()
+        val withPrefix = when {
+            combinedBody.isEmpty() -> ANTIGRAVITY_MANDATORY_PREFIX
+            combinedBody.startsWith("You are Antigravity", ignoreCase = true) -> combinedBody
+            else -> "$ANTIGRAVITY_MANDATORY_PREFIX\n\n$combinedBody"
+        }
+        val cappedSys = if (withPrefix.length > 4800) {
+            withPrefix.take(4770).trimEnd() + "\n\n[Trimmed]"
+        } else {
+            withPrefix
+        }
+
+        val resolvedEffort = request.reasoningEffort ?: runCatching {
+            com.tom.rv2ide.artificial.preferences.AIAgentPreferences.getEffectiveReasoningEffort(context, request.modelId)
+        }.getOrDefault(com.tom.rv2ide.artificial.models.ReasoningEffort.AUTO)
+
+        val safeTemp = request.temperature?.takeIf { !it.isNaN() && !it.isInfinite() && it in 0.0..2.0 } ?: 0.7
+        val safeMaxTokens = request.maxTokens?.takeIf { it > 0 }?.coerceIn(256, 65536) ?: 4096
+
+        return request.copy(
+            messages = normalizedMsgs,
+            systemPrompt = cappedSys,
+            enableGeminiNativeGrounding = false,
+            stream = true,
+            temperature = safeTemp,
+            maxTokens = safeMaxTokens,
+            reasoningEffort = resolvedEffort
+        )
     }
 
     data class AntigravityQuotaBucket(
@@ -300,6 +460,52 @@ object AntigravityManager {
         val modelQuotas: Map<String, Double> = emptyMap(),
         val fullQuota: AntigravityFullQuota? = null
     )
+
+    data class AntigravityQuotaProbeDiagnostic(
+        val accountKey: String,
+        val endpoint: String,
+        val httpStatus: Int?,
+        val bucketsParsed: Int,
+        val geminiFraction: Double?,
+        val thirdPartyFraction: Double?,
+        val headlineFraction: Double?,
+        val resetCountdown: String,
+        val summaryText: String,
+        val errorMessage: String? = null,
+        val timestampMs: Long = System.currentTimeMillis()
+    )
+
+    data class AntigravityAccountQuotaResult(
+        val isAvailable: Boolean,
+        val remainingFraction: Double?,
+        val usedFraction: Float?,
+        val isExhausted: Boolean,
+        val resetAtMs: Long?,
+        val summaryText: String,
+        val fullQuota: AntigravityFullQuota,
+        val probe: AntigravityQuotaProbeDiagnostic
+    )
+
+    private val lastQuotaProbes = ConcurrentHashMap<String, AntigravityQuotaProbeDiagnostic>()
+
+    fun getProbeDiagnostic(accountKey: String): AntigravityQuotaProbeDiagnostic? =
+        lastQuotaProbes[accountKey]
+
+    fun getRecentQuotaProbes(): List<AntigravityQuotaProbeDiagnostic> =
+        lastQuotaProbes.values.sortedByDescending { it.timestampMs }
+
+    private fun parseIsoUtcMs(isoString: String?): Long? {
+        if (isoString.isNullOrBlank()) return null
+        return try {
+            val cleanIso = if (isoString.length > 19) isoString.substring(0, 19) else isoString
+            val sdf = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss", Locale.US).apply {
+                timeZone = TimeZone.getTimeZone("UTC")
+            }
+            sdf.parse(cleanIso)?.time
+        } catch (_: Throwable) {
+            null
+        }
+    }
 
     fun formatQuotaResetCountdown(isoString: String?): String {
         if (isoString.isNullOrBlank()) return ""
@@ -369,371 +575,128 @@ object AntigravityManager {
         ))
     }
 
+    suspend fun fetchAntigravityAccountQuota(
+        token: String,
+        projectIdHint: String? = null,
+        accountKey: String? = null,
+        targetModelId: String? = null,
+        context: Context? = null
+    ): AntigravityAccountQuotaResult = withContext(Dispatchers.IO) {
+        val probeKey = accountKey?.takeIf { it.isNotBlank() } ?: "active"
+        val effectiveToken = token.trim()
+        if (effectiveToken.isBlank()) {
+            val emptyFull = AntigravityFullQuota(null, null, null, null, emptyMap(), null, null, false)
+            val probe = AntigravityQuotaProbeDiagnostic(
+                accountKey = probeKey,
+                endpoint = "request-driven",
+                httpStatus = 401,
+                bucketsParsed = 0,
+                geminiFraction = null,
+                thirdPartyFraction = null,
+                headlineFraction = null,
+                resetCountdown = "",
+                summaryText = "Sign in to Antigravity",
+                errorMessage = "Missing access token"
+            )
+            lastQuotaProbes[probeKey] = probe
+            return@withContext AntigravityAccountQuotaResult(
+                isAvailable = false,
+                remainingFraction = null,
+                usedFraction = null,
+                isExhausted = false,
+                resetAtMs = null,
+                summaryText = probe.summaryText,
+                fullQuota = emptyFull,
+                probe = probe
+            )
+        }
+
+        // Request-driven status only: zero remote retrieveUserQuotaSummary / fetchAvailableModels quota polling.
+        val registry = context?.let { OAuthAccountRegistry.getInstance(it) } ?: OAuthAccountRegistry.getInstance()
+        val acc = registry?.getAccounts("antigravity")?.let { list ->
+            list.firstOrNull { !accountKey.isNullOrBlank() && it.id == accountKey }
+                ?: list.firstOrNull { it.accessToken == effectiveToken }
+                ?: list.firstOrNull { it.isActive }
+        }
+        val nowMs = System.currentTimeMillis()
+        val isRateLimited = acc != null && acc.status == OAuthAccountStatus.RATE_LIMITED && acc.cooldownUntilMs > nowMs
+        val remainingSec = if (isRateLimited) ((acc!!.cooldownUntilMs - nowMs) / 1000L).coerceAtLeast(1L) else 0L
+        val cooldownLabel = when {
+            remainingSec >= 3600L -> "${remainingSec / 3600L}h ${(remainingSec % 3600L) / 60L}m"
+            remainingSec >= 60L -> "${remainingSec / 60L}m"
+            else -> "${remainingSec}s"
+        }
+        val summaryText = if (isRateLimited) {
+            "Rate limited · Cooldown $cooldownLabel"
+        } else {
+            "Ready · Switches only on HTTP 429"
+        }
+        val frac = if (isRateLimited) 0.0 else 1.0
+        val cdText = if (isRateLimited) "Cooldown $cooldownLabel" else "Ready"
+
+        val finalG5h = AntigravityQuotaBucket("5h", "Gemini 5-Hour Limit", frac, null, cdText, "gemini")
+        val finalGWeekly = AntigravityQuotaBucket("weekly", "Gemini Weekly (7-Day)", frac, null, cdText, "gemini")
+        val finalC5h = AntigravityQuotaBucket("5h", "Claude 5-Hour Limit", frac, null, cdText, "claude")
+        val finalCWeekly = AntigravityQuotaBucket("weekly", "Claude Weekly (7-Day)", frac, null, cdText, "claude")
+
+        val fullQuota = AntigravityFullQuota(
+            gemini5h = finalG5h,
+            geminiWeekly = finalGWeekly,
+            claude5h = finalC5h,
+            claudeWeekly = finalCWeekly,
+            modelQuotas = emptyMap(),
+            activeModelSessionFraction = frac,
+            activeModelWeeklyFraction = frac,
+            rawLoaded = true
+        )
+
+        val probe = AntigravityQuotaProbeDiagnostic(
+            accountKey = probeKey,
+            endpoint = "request-driven",
+            httpStatus = if (isRateLimited) 429 else 200,
+            bucketsParsed = 0,
+            geminiFraction = frac,
+            thirdPartyFraction = frac,
+            headlineFraction = frac,
+            resetCountdown = cdText,
+            summaryText = summaryText,
+            errorMessage = null
+        )
+        lastQuotaProbes[probeKey] = probe
+
+        AntigravityAccountQuotaResult(
+            isAvailable = !isRateLimited,
+            remainingFraction = frac,
+            usedFraction = if (isRateLimited) 1f else 0f,
+            isExhausted = false,
+            resetAtMs = if (isRateLimited) acc?.cooldownUntilMs else null,
+            summaryText = summaryText,
+            fullQuota = fullQuota,
+            probe = probe
+        )
+    }
+
     suspend fun fetchAntigravityFullQuota(
         token: String,
         targetModelId: String? = null,
         context: Context? = null
     ): AntigravityFullQuota = withContext(Dispatchers.IO) {
-        val effectiveToken = resolveValidTokenSync(token, context)
-        if (effectiveToken.isBlank()) {
-            return@withContext AntigravityFullQuota(null, null, null, null, emptyMap(), null, null, false)
-        }
-
-        val (proj, _) = loadCodeAssist(effectiveToken, context)
-        val endpoints = listOf(ENDPOINT_PROD, ENDPOINT_DAILY, ENDPOINT_SANDBOX)
-
-        var g5h: AntigravityQuotaBucket? = null
-        var gWeekly: AntigravityQuotaBucket? = null
-        var c5h: AntigravityQuotaBucket? = null
-        var cWeekly: AntigravityQuotaBucket? = null
-        val perModelQuotas = mutableMapOf<String, Double>()
-        var foundAny = false
-
-        val payloads = if (proj.isNotBlank()) listOf("""{"project":"$proj"}""", "{}") else listOf("{}")
-
-        // 1. Fetch available models first: verified Google Cloud Code PA endpoint returning models and quotaInfo
-        for (endpoint in endpoints) {
-            for (bodyContent in payloads) {
-                try {
-                    logD(TAG, "[API] Calling fetchAvailableModels on $endpoint (body: $bodyContent)")
-                    val body = bodyContent.toRequestBody("application/json".toMediaType())
-
-                    val builder = Request.Builder()
-                        .url("$endpoint/v1internal:fetchAvailableModels")
-                        .post(body)
-
-                    getBaseHeaders(effectiveToken).forEach { (k, v) -> builder.header(k, v) }
-
-                    val response = httpClient.newCall(builder.build()).execute()
-                    val text = response.body?.string().orEmpty()
-                    logD(TAG, "[API] fetchAvailableModels response code: ${response.code}")
-
-                    if (response.isSuccessful && text.isNotBlank()) {
-                        val root = JSONObject(text)
-                        val parseModelEntry = { mId: String, mObj: JSONObject ->
-                            val qInfo = mObj.optJSONObject("quotaInfo") ?: mObj.optJSONObject("quota") ?: mObj
-                            val rTime = parseResetTime(qInfo) ?: parseResetTime(mObj)
-                            val remFrac = com.tom.rv2ide.artificial.quota.AntigravityQuotaParserUtils.extractRemainingFraction(qInfo)
-                                ?: com.tom.rv2ide.artificial.quota.AntigravityQuotaParserUtils.extractRemainingFraction(mObj)
-                            if (remFrac != null) {
-                                perModelQuotas[mId] = remFrac
-                                val cd = formatQuotaResetCountdown(rTime)
-
-                                val isClaudeModel = com.tom.rv2ide.artificial.quota.AntigravityQuotaParserUtils.isThirdPartyModelId(mId, mObj)
-                                if (isClaudeModel) {
-                                    if (c5h == null) c5h = AntigravityQuotaBucket("5h", "Claude 5-Hour Limit", remFrac, rTime, cd, "claude")
-                                } else {
-                                    if (g5h == null) g5h = AntigravityQuotaBucket("5h", "Gemini 5-Hour Limit", remFrac, rTime, cd, "gemini")
-                                }
-                            }
-
-                            val isClaudeModel = com.tom.rv2ide.artificial.quota.AntigravityQuotaParserUtils.isThirdPartyModelId(mId, mObj)
-                            val weeklyObj = qInfo.optJSONObject("weeklyQuota") ?: qInfo.optJSONObject("weekly_quota")
-                                ?: mObj.optJSONObject("weeklyQuota") ?: mObj.optJSONObject("weekly_quota")
-                                ?: qInfo.optJSONObject("weekly") ?: mObj.optJSONObject("weekly")
-                            val weeklyResetTime = if (weeklyObj != null) {
-                                parseResetTime(weeklyObj, listOf("resetTime", "reset_time", "resetsAt", "reset_at", "weeklyResetTime", "weekly_reset_time"))
-                            } else {
-                                parseWeeklyResetTime(qInfo)
-                            }
-                            val weeklyFrac = (weeklyObj?.let {
-                                com.tom.rv2ide.artificial.quota.AntigravityQuotaParserUtils.extractRemainingFraction(it)
-                            }) ?: when {
-                                qInfo.has("weeklyRemainingFraction") && !qInfo.isNull("weeklyRemainingFraction") ->
-                                    qInfo.optDouble("weeklyRemainingFraction", Double.NaN).takeIf { !it.isNaN() }
-                                qInfo.has("weekly_remaining_fraction") && !qInfo.isNull("weekly_remaining_fraction") ->
-                                    qInfo.optDouble("weekly_remaining_fraction", Double.NaN).takeIf { !it.isNaN() }
-                                qInfo.has("weeklyQuotaRemainingFraction") && !qInfo.isNull("weeklyQuotaRemainingFraction") ->
-                                    qInfo.optDouble("weeklyQuotaRemainingFraction", Double.NaN).takeIf { !it.isNaN() }
-                                qInfo.has("weeklyRemainingPercent") && !qInfo.isNull("weeklyRemainingPercent") ->
-                                    qInfo.optDouble("weeklyRemainingPercent", Double.NaN).takeIf { !it.isNaN() }?.div(100.0)
-                                else -> null
-                            }
-                            if (weeklyFrac != null) {
-                                val validW = weeklyFrac.coerceIn(0.0, 1.0)
-                                val weeklyCd = formatQuotaResetCountdown(weeklyResetTime)
-                                if (isClaudeModel && cWeekly == null) {
-                                    cWeekly = AntigravityQuotaBucket("weekly", "Claude Weekly (7-Day)", validW, weeklyResetTime, weeklyCd, "claude")
-                                } else if (!isClaudeModel && gWeekly == null) {
-                                    gWeekly = AntigravityQuotaBucket("weekly", "Gemini Weekly (7-Day)", validW, weeklyResetTime, weeklyCd, "gemini")
-                                }
-                            }
-                        }
-
-                        val modelsObj = root.optJSONObject("models")
-                        if (modelsObj != null) {
-                            val keys = modelsObj.keys()
-                            while (keys.hasNext()) {
-                                val mId = keys.next()
-                                val mObj = modelsObj.optJSONObject(mId) ?: continue
-                                parseModelEntry(mId, mObj)
-                            }
-                        } else {
-                            val modelsArr = root.optJSONArray("models")
-                            if (modelsArr != null) {
-                                for (idx in 0 until modelsArr.length()) {
-                                    val mObj = modelsArr.optJSONObject(idx) ?: continue
-                                    val mId = mObj.optString("name", mObj.optString("model", mObj.optString("id", "")))
-                                    if (mId.isNotBlank()) {
-                                        parseModelEntry(mId, mObj)
-                                    }
-                                }
-                            }
-                        }
-
-                        // Check root-level account quotas if present
-                        val rootQuota = root.optJSONObject("accountQuota") ?: root.optJSONObject("quotaInfo")
-                        if (rootQuota != null) {
-                            val rootWeekly = rootQuota.optJSONObject("weeklyQuota") ?: rootQuota.optJSONObject("weekly_quota")
-                            val rootFrac = rootWeekly?.let {
-                                when {
-                                    it.has("remainingFraction") -> it.optDouble("remainingFraction", 1.0)
-                                    it.has("remaining_fraction") -> it.optDouble("remaining_fraction", 1.0)
-                                    else -> 1.0
-                                }
-                            } ?: when {
-                                rootQuota.has("weeklyRemainingFraction") -> rootQuota.optDouble("weeklyRemainingFraction", 1.0)
-                                rootQuota.has("weekly_remaining_fraction") -> rootQuota.optDouble("weekly_remaining_fraction", 1.0)
-                                else -> null
-                            }
-                            if (rootFrac != null) {
-                                val rootReset = if (rootWeekly != null) {
-                                    parseResetTime(rootWeekly, listOf("resetTime", "reset_time", "resetsAt", "reset_at", "weeklyResetTime", "weekly_reset_time"))
-                                } else {
-                                    parseWeeklyResetTime(rootQuota)
-                                }
-                                val rootCd = formatQuotaResetCountdown(rootReset)
-                                if (gWeekly == null) gWeekly = AntigravityQuotaBucket("weekly", "Gemini Weekly (7-Day)", rootFrac, rootReset, rootCd, "gemini")
-                                if (cWeekly == null) cWeekly = AntigravityQuotaBucket("weekly", "Claude Weekly (7-Day)", rootFrac, rootReset, rootCd, "claude")
-                            }
-                        }
-
-                        foundAny = true
-                        break
-                    }
-                } catch (e: Exception) {
-                    logE(TAG, "[API] fetchAvailableModels quota parse error: ${e.message}")
-                }
-                if (foundAny) break
-            }
-            if (foundAny && gWeekly != null && cWeekly != null && g5h != null && c5h != null) break
-        }
-
-        // 2. Fetch or enrich quota buckets from retrieveUserQuotaSummary / retrieveUserQuota on real endpoints
-        if (gWeekly == null || cWeekly == null || g5h == null || c5h == null) {
-            val quotaEndpoints = listOf(
-                Pair(ENDPOINT_PROD, "v1internal:retrieveUserQuota"),
-                Pair(ENDPOINT_DAILY, "v1internal:retrieveUserQuota"),
-                Pair(ENDPOINT_PROD, "v1internal:retrieveUserQuotaSummary"),
-                Pair(ENDPOINT_DAILY, "v1internal:retrieveUserQuotaSummary"),
-                Pair(ENDPOINT_SANDBOX, "v1internal:retrieveUserQuota")
-            )
-            val summaryPayloads = buildList {
-                if (proj.isNotBlank()) {
-                    add("""{"project":"$proj","metadata":{"ideType":"ANTIGRAVITY","ideName":"antigravity","extensionName":"antigravity","platform":"PLATFORM_UNSPECIFIED","pluginType":"GEMINI"}}""")
-                    add("""{"project":"$proj","metadata":{"ideType":"IDE_UNSPECIFIED","platform":"PLATFORM_UNSPECIFIED","pluginType":"GEMINI"}}""")
-                    add("""{"project":"$proj"}""")
-                }
-                add("""{"metadata":{"ideType":"ANTIGRAVITY","ideName":"antigravity","extensionName":"antigravity","platform":"PLATFORM_UNSPECIFIED","pluginType":"GEMINI"}}""")
-                add("""{"metadata":{"ideType":"IDE_UNSPECIFIED","platform":"PLATFORM_UNSPECIFIED","pluginType":"GEMINI"}}""")
-                add("{}")
-            }
-
-            for ((endpoint, method) in quotaEndpoints) {
-                for (bodyContent in summaryPayloads) {
-                    try {
-                        logD(TAG, "[API] Calling $method on $endpoint (body: $bodyContent)")
-                        val body = bodyContent.toRequestBody("application/json".toMediaType())
-
-                        val builder = Request.Builder()
-                            .url("$endpoint/$method")
-                            .post(body)
-
-                        getBaseHeaders(effectiveToken).forEach { (k, v) -> builder.header(k, v) }
-
-                        val response = httpClient.newCall(builder.build()).execute()
-                        val text = response.body?.string().orEmpty()
-                        logD(TAG, "[API] $method code: ${response.code}")
-
-                        if (response.isSuccessful && text.isNotBlank()) {
-                            val root = JSONObject(text)
-                            val respObj = root.optJSONObject("response") ?: root.optJSONObject("userQuota") ?: root.optJSONObject("quotaSummary") ?: root
-
-                            fun parseBucketDetails(b: JSONObject): Triple<Double?, String?, String> {
-                                val remainingObj = b.optJSONObject("remaining")
-                                val rTime = parseResetTime(b) ?: remainingObj?.let { parseResetTime(it) }
-                                val remFrac = com.tom.rv2ide.artificial.quota.AntigravityQuotaParserUtils.extractRemainingFraction(b)
-                                val cd = formatQuotaResetCountdown(rTime)
-                                return Triple(remFrac, rTime, cd)
-                            }
-
-                            fun isWeeklyBucket(b: JSONObject, w: String, bName: String, bId: String, bDesc: String, diffHours: Long?, durationSec: Long?): Boolean {
-                                return (durationSec != null && durationSec >= 172800L) ||
-                                        (diffHours != null && diffHours > 24) ||
-                                        w.contains("week") || w.contains("7d") || w == "604800s" || w == "604800" ||
-                                        bName.contains("week") || bName.contains("7d") || bName.contains("7-day") || bName.contains("weekly") ||
-                                        bId.contains("week") || bId.contains("7d") || bId.contains("weekly") ||
-                                        bDesc.contains("week") || bDesc.contains("7-day") || bDesc.contains("weekly")
-                            }
-
-                            fun is5hBucket(b: JSONObject, w: String, bName: String, bId: String, bDesc: String, diffHours: Long?, durationSec: Long?): Boolean {
-                                return (durationSec != null && durationSec in 3600L..86400L) ||
-                                        (diffHours != null && diffHours in 0..24) ||
-                                        w.contains("5h") || w.contains("hour") || w == "18000s" || w == "18000" ||
-                                        bName.contains("5h") || bName.contains("5-hour") || bName.contains("5 hour") || bName.contains("session") ||
-                                        bId.contains("5h") || bId.contains("hour") || bId.contains("session") ||
-                                        bDesc.contains("5h") || bDesc.contains("5-hour") || bDesc.contains("5 hour") || bDesc.contains("session")
-                            }
-
-                            val groupsArr = respObj.optJSONArray("groups")
-                            if (groupsArr != null && groupsArr.length() > 0) {
-                                for (i in 0 until groupsArr.length()) {
-                                    val grp = groupsArr.optJSONObject(i) ?: continue
-                                    val dName = grp.optString("displayName", grp.optString("display_name", grp.optString("groupName", grp.optString("group_name", ""))))
-                                    val gId = grp.optString("groupId", grp.optString("group_id", grp.optString("id", "")))
-                                    val isClaude = dName.contains("claude", ignoreCase = true) || dName.contains("gpt", ignoreCase = true) ||
-                                                   dName.contains("anthropic", ignoreCase = true) || dName.contains("3p", ignoreCase = true) ||
-                                                   dName.contains("third_party", ignoreCase = true) ||
-                                                   gId.contains("claude", ignoreCase = true) || gId.contains("gpt", ignoreCase = true) ||
-                                                   gId.contains("anthropic", ignoreCase = true) || gId.contains("3p", ignoreCase = true) ||
-                                                   gId.contains("third_party", ignoreCase = true)
-
-                                    val buckets = grp.optJSONArray("buckets")
-                                    if (buckets != null) {
-                                        for (j in 0 until buckets.length()) {
-                                            val b = buckets.optJSONObject(j) ?: continue
-                                            val w = b.optString("window", b.optString("windowDuration", b.optString("window_duration", b.optString("duration", "")))).lowercase()
-                                            val bName = b.optString("displayName", b.optString("display_name", "")).lowercase()
-                                            val bId = b.optString("bucketId", b.optString("bucket_id", "")).lowercase()
-                                            val bDesc = b.optString("description", "").lowercase()
-
-                                            val durationSec = try {
-                                                if (w.endsWith("s")) w.removeSuffix("s").toDoubleOrNull()?.toLong()
-                                                else w.toLongOrNull()
-                                            } catch (_: Exception) { null } ?: b.optLong("durationSeconds", b.optLong("duration_seconds", b.optLong("windowSeconds", b.optLong("window_seconds", 0L))))
-
-                                            val (remFrac, rTime, cd) = parseBucketDetails(b)
-                                            val targetResetMs = rTime?.let {
-                                                try {
-                                                    val cleanIso = if (it.length > 19) it.substring(0, 19) else it
-                                                    val sdf = java.text.SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss", java.util.Locale.US).apply {
-                                                        timeZone = java.util.TimeZone.getTimeZone("UTC")
-                                                    }
-                                                    sdf.parse(cleanIso)?.time
-                                                } catch (_: Exception) { null }
-                                            }
-                                            val diffHours = targetResetMs?.let { (it - System.currentTimeMillis()) / (1000 * 3600) }
-
-                                            val weeklyMatch = isWeeklyBucket(b, w, bName, bId, bDesc, diffHours, durationSec)
-                                            val sessionMatch = !weeklyMatch && is5hBucket(b, w, bName, bId, bDesc, diffHours, durationSec)
-
-                                            // Fallback if 2 buckets exist in group: first is 5h, second is weekly
-                                            val finalWeekly = weeklyMatch || (!sessionMatch && buckets.length() == 2 && j == 1)
-                                            val final5h = sessionMatch || (!weeklyMatch && buckets.length() == 2 && j == 0)
-
-                                            if (remFrac != null && finalWeekly) {
-                                                val bucket = AntigravityQuotaBucket("weekly", if (isClaude) "Claude Weekly (7-Day)" else "Gemini Weekly (7-Day)", remFrac, rTime, cd, if (isClaude) "claude" else "gemini")
-                                                if (isClaude) { if (cWeekly == null) cWeekly = bucket } else { if (gWeekly == null) gWeekly = bucket }
-                                            } else if (remFrac != null && final5h) {
-                                                val bucket = AntigravityQuotaBucket("5h", if (isClaude) "Claude 5-Hour Limit" else "Gemini 5-Hour Limit", remFrac, rTime, cd, if (isClaude) "claude" else "gemini")
-                                                if (isClaude) { if (c5h == null) c5h = bucket } else { if (g5h == null) g5h = bucket }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-
-                            val rootBuckets = respObj.optJSONArray("buckets")
-                            if (rootBuckets != null && rootBuckets.length() > 0) {
-                                for (i in 0 until rootBuckets.length()) {
-                                    val b = rootBuckets.optJSONObject(i) ?: continue
-                                    val bName = b.optString("displayName", b.optString("display_name", "")).lowercase()
-                                    val bId = b.optString("bucketId", b.optString("bucket_id", "")).lowercase()
-                                    val bDesc = b.optString("description", "").lowercase()
-                                    val w = b.optString("window", b.optString("windowDuration", b.optString("window_duration", b.optString("duration", "")))).lowercase()
-
-                                    val isClaude = bName.contains("claude") || bName.contains("gpt") || bName.contains("anthropic") ||
-                                                   bName.contains("3p") || bName.contains("third_party") ||
-                                                   bId.contains("claude") || bId.contains("gpt") || bId.contains("anthropic") ||
-                                                   bId.contains("3p") || bId.contains("third_party") ||
-                                                   bDesc.contains("claude") || bDesc.contains("anthropic") || bDesc.contains("3p")
-
-                                    val durationSec = try {
-                                        if (w.endsWith("s")) w.removeSuffix("s").toDoubleOrNull()?.toLong()
-                                        else w.toLongOrNull()
-                                    } catch (_: Exception) { null } ?: b.optLong("durationSeconds", b.optLong("duration_seconds", b.optLong("windowSeconds", b.optLong("window_seconds", 0L))))
-
-                                    val (remFrac, rTime, cd) = parseBucketDetails(b)
-                                    val targetResetMs = rTime?.let {
-                                        try {
-                                            val cleanIso = if (it.length > 19) it.substring(0, 19) else it
-                                            val sdf = java.text.SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss", java.util.Locale.US).apply {
-                                                timeZone = java.util.TimeZone.getTimeZone("UTC")
-                                            }
-                                            sdf.parse(cleanIso)?.time
-                                        } catch (_: Exception) { null }
-                                    }
-                                    val diffHours = targetResetMs?.let { (it - System.currentTimeMillis()) / (1000 * 3600) }
-
-                                    val weeklyMatch = isWeeklyBucket(b, w, bName, bId, bDesc, diffHours, durationSec)
-                                    val sessionMatch = !weeklyMatch && is5hBucket(b, w, bName, bId, bDesc, diffHours, durationSec)
-                                    val finalWeekly = weeklyMatch || (!sessionMatch && rootBuckets.length() == 2 && i == 1)
-                                    val final5h = sessionMatch || (!weeklyMatch && rootBuckets.length() == 2 && i == 0)
-
-                                    if (remFrac != null && finalWeekly) {
-                                        val bucket = AntigravityQuotaBucket("weekly", if (isClaude) "Claude Weekly (7-Day)" else "Gemini Weekly (7-Day)", remFrac, rTime, cd, if (isClaude) "claude" else "gemini")
-                                        if (isClaude) { if (cWeekly == null) cWeekly = bucket } else { if (gWeekly == null) gWeekly = bucket }
-                                    } else if (remFrac != null && final5h) {
-                                        val bucket = AntigravityQuotaBucket("5h", if (isClaude) "Claude 5-Hour Limit" else "Gemini 5-Hour Limit", remFrac, rTime, cd, if (isClaude) "claude" else "gemini")
-                                        if (isClaude) { if (c5h == null) c5h = bucket } else { if (g5h == null) g5h = bucket }
-                                    }
-                                }
-                            }
-
-                            if (g5h != null || gWeekly != null || c5h != null || cWeekly != null) {
-                                foundAny = true
-                                break
-                            }
-                        }
-                    } catch (e: Exception) {
-                        logW(TAG, "[API] $method error on $endpoint: ${e.message}")
-                    }
-                }
-                if (foundAny && gWeekly != null && cWeekly != null) break
-            }
-        }
-
-        // Do not fabricate fake 100% quotas if the server does not return telemetry
-        if (g5h == null) g5h = AntigravityQuotaBucket("5h", "Gemini 5-Hour Limit", -1.0, null, "Not Reported", "gemini")
-        if (gWeekly == null) gWeekly = AntigravityQuotaBucket("weekly", "Gemini Weekly (7-Day)", -1.0, null, "Not Reported", "gemini")
-        if (c5h == null) c5h = AntigravityQuotaBucket("5h", "Claude 5-Hour Limit", -1.0, null, "Not Reported", "claude")
-        if (cWeekly == null) cWeekly = AntigravityQuotaBucket("weekly", "Claude Weekly (7-Day)", -1.0, null, "Not Reported", "claude")
-
-        val isTargetClaude = targetModelId?.let {
-            com.tom.rv2ide.artificial.quota.AntigravityQuotaParserUtils.isThirdPartyModelId(it)
-        } == true
-        val activeSessionFrac = (if (isTargetClaude) c5h.remainingFraction else g5h.remainingFraction).takeIf { it >= 0.0 }
-        val activeWeeklyFrac = (if (isTargetClaude) cWeekly.remainingFraction else gWeekly.remainingFraction).takeIf { it >= 0.0 }
-
-        if ((activeSessionFrac ?: 0.0) > 0.0) {
+        val res = fetchAntigravityAccountQuota(
+            token = token,
+            projectIdHint = null,
+            accountKey = null,
+            targetModelId = targetModelId,
+            context = context
+        )
+        if ((res.remainingFraction ?: 0.0) > 0.01) {
             val registry = context?.let { OAuthAccountRegistry.getInstance(it) } ?: OAuthAccountRegistry.getInstance()
-            registry?.getAccounts("antigravity")?.forEach { acc ->
+            registry?.getAccounts("antigravity")?.firstOrNull { it.accessToken == token }?.let { acc ->
                 if (acc.isQuotaExhausted) {
                     registry.unmarkQuotaExhausted(acc.id)
                 }
             }
         }
-
-        AntigravityFullQuota(
-            gemini5h = g5h,
-            geminiWeekly = gWeekly,
-            claude5h = c5h,
-            claudeWeekly = cWeekly,
-            modelQuotas = perModelQuotas,
-            activeModelSessionFraction = activeSessionFrac,
-            activeModelWeeklyFraction = activeWeeklyFrac,
-            rawLoaded = foundAny
-        )
+        res.fullQuota
     }
 
     suspend fun fetchAntigravityDualQuota(

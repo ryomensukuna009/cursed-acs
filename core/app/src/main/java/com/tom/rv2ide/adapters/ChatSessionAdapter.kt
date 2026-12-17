@@ -113,6 +113,9 @@ class ChatSessionAdapter(
         fun bind(item: ChatConversation) {
             val context = itemView.context
             val isActive = item.id == activeConversationId
+            val isRunning = try {
+                com.tom.rv2ide.artificial.chat.ConversationSessionManager.getInstance(context).isSessionRunning(item.id)
+            } catch (_: Throwable) { false }
             val isSelected = selectedConversationIds.contains(item.id)
 
             titleText.text = item.title.ifBlank { "Untitled Conversation" }
@@ -129,8 +132,16 @@ class ChatSessionAdapter(
             } else {
                 checkbox?.visibility = View.GONE
                 menuBtn.visibility = View.VISIBLE
-                if (isActive) {
+                if (isRunning) {
                     activeBadge.visibility = View.VISIBLE
+                    activeBadge.text = "● Running"
+                    activeBadge.setTextColor(Color.parseColor("#3FB950"))
+                    card.strokeColor = Color.parseColor(if (isActive) "#3A4D8F" else "#234E2E")
+                    card.setCardBackgroundColor(Color.parseColor(if (isActive) "#1A2238" else "#121C16"))
+                } else if (isActive) {
+                    activeBadge.visibility = View.VISIBLE
+                    activeBadge.text = "Active"
+                    activeBadge.setTextColor(Color.parseColor("#6E8BFF"))
                     card.strokeColor = Color.parseColor("#3A4D8F")
                     card.setCardBackgroundColor(Color.parseColor("#1A2238"))
                 } else {

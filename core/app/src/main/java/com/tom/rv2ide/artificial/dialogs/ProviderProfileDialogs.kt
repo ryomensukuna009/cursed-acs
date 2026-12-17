@@ -21,10 +21,14 @@ import com.tom.rv2ide.artificial.discovery.ModelDiscoveryService
 import com.tom.rv2ide.artificial.providers.ApiProtocol
 import com.tom.rv2ide.artificial.providers.AuthStyle
 import com.tom.rv2ide.artificial.providers.DiscoveredModel
+import com.tom.rv2ide.artificial.providers.KeyEntryStatus
+import com.tom.rv2ide.artificial.providers.ProviderApiKeyEntry
+import com.tom.rv2ide.artificial.providers.ProviderKeyPoolManager
 import com.tom.rv2ide.artificial.providers.ProviderProfile
 import com.tom.rv2ide.artificial.providers.ProviderRegistryManager
 import com.tom.rv2ide.artificial.providers.ProviderTemplates
 import com.tom.rv2ide.artificial.providers.TriStateCapability
+import com.tom.rv2ide.artificial.quota.QuotaRingView
 import com.tom.rv2ide.artificial.secrets.SecretRedactor
 import com.tom.rv2ide.artificial.secrets.SecureKeyStore
 import com.tom.rv2ide.artificial.tools.SearchProviderType
@@ -175,20 +179,273 @@ object ProviderProfileDialogs {
             container.addView(this)
         }
 
-        val currentKey = SecureKeyStore.getProviderApiKey(context, profile.id).orEmpty()
-        val maskedHint = if (currentKey.isNotBlank()) {
-            "Saved: ${SecretRedactor.maskKey(currentKey)} (leave blank to keep)"
-        } else {
-            "Enter API key (stored encrypted)"
-        }
-        addLabel("API Key ($maskedHint)")
-        val apiKeyInput = EditText(context).apply {
-            hint = maskedHint
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
-            container.addView(this)
+        val keyPool = ProviderKeyPoolManager.getInstance(context)
+        val d = context.resources.displayMetrics.density
+        fun px(v: Int) = (v * d).toInt()
+
+        // --- Obsidian API Keys Pool Section ---
+        val poolSection = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(px(12), px(10), px(12), px(10))
+            background = ObsidianDialogHelper.roundedSurface(context, ObsidianDialogHelper.BG_SURFACE, ObsidianDialogHelper.STROKE_HAIRLINE, 8, 1)
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = px(10); bottomMargin = px(6) }
         }
 
-        if (profile.id.lowercase() in listOf("openai", "chatgpt", "gemini", "google", "claude", "anthropic")) {
+        val poolHeaderRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        }
+        val poolTitleTv = TextView(context).apply {
+            text = "API Keys Pool"
+            textSize = 13f
+            typeface = android.graphics.Typeface.DEFAULT_BOLD
+            setTextColor(ObsidianDialogHelper.TEXT_PRIMARY)
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        poolHeaderRow.addView(poolTitleTv)
+
+        val refreshQuotaBtn = ObsidianDialogHelper.createButton(context, "Refresh", indigo = true, heightDp = 28) {}
+        poolHeaderRow.addView(refreshQuotaBtn)
+        poolSection.addView(poolHeaderRow)
+
+        val poolHintTv = TextView(context).apply {
+            text = "Paste one or more API keys (one per line or comma-separated). Auto-rotates on 429/402."
+            textSize = 11f
+            setTextColor(ObsidianDialogHelper.TEXT_MUTED)
+            setPadding(0, px(3), 0, px(6))
+        }
+        poolSection.addView(poolHintTv)
+
+        val bulkKeyInput = ObsidianDialogHelper.createInput(
+            context,
+            "Paste one or more API keys — one per line or comma-separated",
+            minLines = 2,
+            maxLines = 4
+        ).apply {
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE or InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = px(6)
+            }
+        }
+        poolSection.addView(bulkKeyInput)
+
+        val addKeysRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.END
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = px(8)
+            }
+        }
+        val addKeysBtn = ObsidianDialogHelper.createButton(context, "+ Add Key(s)", indigo = true, heightDp = 32) {}
+        addKeysRow.addView(addKeysBtn)
+        poolSection.addView(addKeysRow)
+
+        val keysListContainer = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        }
+        poolSection.addView(keysListContainer)
+        container.addView(poolSection)
+
+        fun formatKeySubtitle(entry: ProviderApiKeyEntry): Pair<String, Int> {
+            val activeTag = if (entry.isActive) " · Active" else ""
+            return when (entry.status) {
+                KeyEntryStatus.EXHAUSTED -> {
+                    val base = entry.quotaSummary?.takeIf { it.isNotBlank() } ?: "Exhausted"
+                    Pair("$base$activeTag", ObsidianDialogHelper.STATUS_ERROR)
+                }
+                KeyEntryStatus.INVALID -> {
+                    Pair("Invalid / Unauthorized$activeTag", ObsidianDialogHelper.STATUS_ERROR)
+                }
+                KeyEntryStatus.RATE_LIMITED -> {
+                    val rem = keyPool.formatCooldownRemaining(entry.cooldownUntilMs)
+                    val base = if (entry.cooldownUntilMs > System.currentTimeMillis()) "429 Cooldown $rem" else "Rate limited"
+                    Pair("$base$activeTag", ObsidianDialogHelper.STATUS_WARNING)
+                }
+                KeyEntryStatus.HEALTHY -> {
+                    val base = when {
+                        !entry.quotaSummary.isNullOrBlank() -> entry.quotaSummary
+                        entry.limitAmount != null && entry.remainingAmount != null ->
+                            String.format(java.util.Locale.US, "$%.2f / $%.2f left", entry.remainingAmount, entry.limitAmount)
+                        entry.requestsUsedToday > 0 || entry.tokensUsedToday > 0L -> {
+                            val tokPart = if (entry.tokensUsedToday > 0L) {
+                                " · ${ProviderKeyPoolManager.formatCompactTokens(entry.tokensUsedToday)} tok"
+                            } else ""
+                            "Healthy · ${entry.requestsUsedToday} req$tokPart today"
+                        }
+                        entry.lastCheckedMs > 0L -> "Healthy"
+                        else -> "Tap to activate"
+                    }
+                    Pair("$base$activeTag", if (entry.isActive) ObsidianDialogHelper.STATUS_SUCCESS else ObsidianDialogHelper.TEXT_SECONDARY)
+                }
+            }
+        }
+
+        fun renderKeyPoolRows() {
+            keysListContainer.removeAllViews()
+            val keys = keyPool.getKeys(profile.id)
+            poolTitleTv.text = if (keys.isEmpty()) "API Keys Pool" else "API Keys Pool (${keys.size})"
+            if (keys.isEmpty()) {
+                keysListContainer.addView(TextView(context).apply {
+                    text = "No keys saved yet. Paste one or more keys above and tap '+ Add Key(s)'."
+                    textSize = 11.5f
+                    setTextColor(ObsidianDialogHelper.TEXT_MUTED)
+                    setPadding(px(2), px(4), px(2), px(4))
+                })
+                return
+            }
+            for (entry in keys) {
+                val row = LinearLayout(context).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    setPadding(px(10), px(8), px(8), px(8))
+                    background = ObsidianDialogHelper.rippleSurface(
+                        context,
+                        ObsidianDialogHelper.BG_CHIP,
+                        if (entry.isActive) ObsidianDialogHelper.STROKE_INDIGO else ObsidianDialogHelper.STROKE_HAIRLINE,
+                        6
+                    )
+                    layoutParams = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT
+                    ).apply { bottomMargin = px(6) }
+                    isClickable = true
+                    isFocusable = true
+                    setOnClickListener {
+                        keyPool.setActiveKey(profile.id, entry.id)
+                        renderKeyPoolRows()
+                        Toast.makeText(context, "Active key: ${entry.label} (${entry.maskedPreview})", Toast.LENGTH_SHORT).show()
+                    }
+                }
+
+                val ring = QuotaRingView(context).apply {
+                    layoutParams = LinearLayout.LayoutParams(px(24), px(24)).apply { marginEnd = px(10) }
+                    bindFromUsage(
+                        usedPercent = entry.usedPercent,
+                        isExhausted = entry.status == KeyEntryStatus.EXHAUSTED || entry.status == KeyEntryStatus.INVALID,
+                        isRateLimited = entry.status == KeyEntryStatus.RATE_LIMITED,
+                        isHealthyUnknown = entry.status == KeyEntryStatus.HEALTHY && entry.usedPercent == null && entry.lastCheckedMs > 0L
+                    )
+                }
+                row.addView(ring)
+
+                val infoCol = LinearLayout(context).apply {
+                    orientation = LinearLayout.VERTICAL
+                    layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                }
+                infoCol.addView(TextView(context).apply {
+                    text = "${entry.label} · ${entry.maskedPreview}"
+                    textSize = 12.5f
+                    typeface = android.graphics.Typeface.DEFAULT_BOLD
+                    setTextColor(ObsidianDialogHelper.TEXT_PRIMARY)
+                    maxLines = 1
+                    ellipsize = android.text.TextUtils.TruncateAt.MIDDLE
+                })
+                val (subText, subColor) = formatKeySubtitle(entry)
+                infoCol.addView(TextView(context).apply {
+                    text = subText
+                    textSize = 11f
+                    setTextColor(subColor)
+                    maxLines = 1
+                    ellipsize = android.text.TextUtils.TruncateAt.END
+                })
+                row.addView(infoCol)
+
+                val delBtn = TextView(context).apply {
+                    text = "✕"
+                    textSize = 12f
+                    setTextColor(ObsidianDialogHelper.STATUS_ERROR)
+                    gravity = Gravity.CENTER
+                    background = ObsidianDialogHelper.rippleSurface(context, android.graphics.Color.parseColor("#261316"), android.graphics.Color.parseColor("#522328"), 6)
+                    layoutParams = LinearLayout.LayoutParams(px(28), px(28)).apply { marginStart = px(6) }
+                    isClickable = true
+                    isFocusable = true
+                    contentDescription = "Delete key ${entry.label}"
+                    setOnClickListener {
+                        keyPool.removeKey(profile.id, entry.id)
+                        renderKeyPoolRows()
+                    }
+                }
+                row.addView(delBtn)
+                keysListContainer.addView(row)
+            }
+        }
+
+        fun refreshPoolQuotas(showToast: Boolean) {
+            val keys = keyPool.getKeys(profile.id)
+            if (keys.isEmpty()) {
+                if (showToast) Toast.makeText(context, "Add at least one API key first", Toast.LENGTH_SHORT).show()
+                return
+            }
+            refreshQuotaBtn.isEnabled = false
+            refreshQuotaBtn.text = "..."
+            scope.launch {
+                val baseUrlOverride = baseUrlInput.text?.toString()?.trim()?.takeIf { it.isNotBlank() } ?: profile.baseUrl
+                for (entry in keys) {
+                    val plain = keyPool.getPlaintextKey(profile.id, entry.id) ?: continue
+                    val snap = registry.fetchProviderQuota(
+                        providerId = profile.id,
+                        apiKeyOrToken = plain,
+                        modelId = profile.selectedModelId,
+                        force = true,
+                        baseUrlOverride = baseUrlOverride
+                    )
+                    if (snap.isSupported || snap.isError) {
+                        val usedPct = snap.usedPercent ?: snap.remainingPercent?.let { (100 - it).coerceIn(0, 100) / 100f }
+                        keyPool.updateKeyQuota(
+                            providerId = profile.id,
+                            keyId = entry.id,
+                            usedAmount = snap.usedAmount,
+                            limitAmount = snap.limitAmount,
+                            remainingAmount = snap.remainingAmount,
+                            usedPercent = usedPct,
+                            quotaSummary = snap.headline,
+                            isExhausted = snap.isExhausted,
+                            isInvalid = snap.isUnauthorized,
+                            resetAtMs = snap.resetAtMs
+                        )
+                    }
+                }
+                withContext(Dispatchers.Main) {
+                    refreshQuotaBtn.isEnabled = true
+                    refreshQuotaBtn.text = "Refresh"
+                    renderKeyPoolRows()
+                    if (showToast) {
+                        Toast.makeText(context, "Refreshed quota for ${keys.size} key(s)", Toast.LENGTH_SHORT).show()
+                    }
+                }
+            }
+        }
+
+        addKeysBtn.setOnClickListener {
+            val raw = bulkKeyInput.text?.toString().orEmpty()
+            if (raw.isBlank()) {
+                Toast.makeText(context, "Paste one or more API keys first", Toast.LENGTH_SHORT).show()
+                return@setOnClickListener
+            }
+            val res = keyPool.addKeysBulk(profile.id, raw)
+            bulkKeyInput.setText("")
+            renderKeyPoolRows()
+            val dupNote = if (res.duplicateCount > 0) " (${res.duplicateCount} duplicate skipped)" else ""
+            Toast.makeText(context, "Added ${res.added.size} key(s)$dupNote", Toast.LENGTH_SHORT).show()
+            if (res.added.isNotEmpty()) {
+                refreshPoolQuotas(showToast = false)
+            }
+        }
+
+        refreshQuotaBtn.setOnClickListener {
+            refreshPoolQuotas(showToast = true)
+        }
+
+        renderKeyPoolRows()
+        val currentKey = keyPool.getActiveHealthyKey(profile.id)?.second
+            ?: SecureKeyStore.getProviderApiKey(context, profile.id).orEmpty()
+
+        if (profile.id.lowercase() in listOf("openai", "chatgpt", "antigravity", "agy")) {
             val loginBtn = MaterialButton(context, null, com.google.android.material.R.attr.materialButtonOutlinedStyle).apply {
                 text = "🔑 Sign In with Account (OAuth / Device Code)"
                 setOnClickListener {
@@ -196,8 +453,8 @@ object ProviderProfileDialogs {
                         context,
                         scope,
                         profile.id
-                    ) { token ->
-                        apiKeyInput.setText(token)
+                    ) { _ ->
+                        renderKeyPoolRows()
                     }
                 }
             }
@@ -310,8 +567,11 @@ object ProviderProfileDialogs {
         }
 
         fun buildDraftProfile(): Pair<ProviderProfile, String?> {
-            val enteredKey = apiKeyInput.text?.toString()?.trim().orEmpty()
-            val effectiveKey = if (enteredKey.isNotEmpty()) enteredKey else currentKey.takeIf { it.isNotBlank() }
+            val pendingPaste = bulkKeyInput.text?.toString()?.trim().orEmpty()
+            val firstPending = pendingPaste.split('\n', '\r', ',', ';').map { it.trim() }.firstOrNull { it.isNotEmpty() }
+            val activePoolKey = keyPool.getActiveHealthyKey(profile.id)?.second
+                ?: SecureKeyStore.getProviderApiKey(context, profile.id).takeIf { !it.isNullOrBlank() }
+            val effectiveKey = firstPending ?: activePoolKey ?: currentKey.takeIf { it.isNotBlank() }
 
             val headersMap = mutableMapOf<String, String>()
             customHeadersInput.text?.toString().orEmpty().lines().forEach { line ->
@@ -373,24 +633,30 @@ object ProviderProfileDialogs {
             .setView(scroll)
             .setPositiveButton("Save") { _, _ ->
                 val (updated, _) = buildDraftProfile()
-                val enteredKey = apiKeyInput.text?.toString()?.trim().orEmpty()
-                if (enteredKey.isNotEmpty()) {
-                    registry.setProviderApiKey(updated.id, enteredKey)
+                val pendingPaste = bulkKeyInput.text?.toString()?.trim().orEmpty()
+                if (pendingPaste.isNotEmpty()) {
+                    keyPool.addKeysBulk(updated.id, pendingPaste)
+                }
+                keyPool.getActiveHealthyKey(updated.id)?.second?.let { activeKey ->
+                    registry.setProviderApiKey(updated.id, activeKey)
                 }
                 registry.saveProfile(updated)
+                com.tom.rv2ide.artificial.agents.UniversalProviderAgent.registerForProfile(context, updated.id)
                 onProfileSaved(updated)
             }
             .setNegativeButton("Cancel", null)
 
         if (!isNew && !profile.isBuiltInPreset) {
             builder.setNeutralButton("Delete") { _, _ ->
+                keyPool.clearAllKeys(profile.id)
                 registry.deleteProfile(profile.id)
                 onProfileDeleted(profile.id)
             }
-        } else if (!isNew && currentKey.isNotBlank()) {
-            builder.setNeutralButton("Clear Key") { _, _ ->
+        } else if (!isNew && (currentKey.isNotBlank() || keyPool.getKeys(profile.id).isNotEmpty())) {
+            builder.setNeutralButton("Clear Keys") { _, _ ->
+                keyPool.clearAllKeys(profile.id)
                 registry.clearProviderApiKey(profile.id)
-                Toast.makeText(context, "Cleared API key for ${profile.displayName}", Toast.LENGTH_SHORT).show()
+                Toast.makeText(context, "Cleared API keys for ${profile.displayName}", Toast.LENGTH_SHORT).show()
                 onProfileSaved(profile)
             }
         }
@@ -687,6 +953,51 @@ object ProviderProfileDialogs {
                                 "gpt-oss-120b-medium" to "GPT-OSS 120B (Medium)",
                                 "gemini-2.5-pro" to "Gemini 2.5 Pro (Antigravity Thinking)",
                                 "gemini-2.5-flash" to "Gemini 2.5 Flash (Ultra Fast)"
+                            )
+                            providerId.equals("opencode", ignoreCase = true) -> listOf(
+                                "big-pickle" to "OpenCode Big Pickle (Free Coding)",
+                                "gpt-5-nano" to "GPT-5 Nano (Free Tier)",
+                                "minimax-m2.5-free" to "MiniMax M2.5 Free",
+                                "qwen3-coder" to "Qwen 3 Coder (Zen)",
+                                "claude-sonnet-4-5" to "Claude Sonnet 4.5 (Zen)",
+                                "gemini-2.5-pro" to "Gemini 2.5 Pro (Zen)"
+                            )
+                            providerId.equals("qwen", ignoreCase = true) -> listOf(
+                                "qwen3-coder-plus" to "Qwen 3 Coder Plus (DashScope / Model Studio)",
+                                "qwen3-coder-flash" to "Qwen 3 Coder Flash",
+                                "qwen3-235b-a22b-instruct-2507" to "Qwen 3 235B Instruct",
+                                "qwen-max" to "Qwen Max",
+                                "qwen-plus" to "Qwen Plus",
+                                "qwen-turbo" to "Qwen Turbo"
+                            )
+                            providerId.equals("sambanova", ignoreCase = true) -> listOf(
+                                "DeepSeek-R1-Distill-Llama-70B" to "DeepSeek R1 Distill Llama 70B (Free Tier)",
+                                "DeepSeek-V3-0324" to "DeepSeek V3 0324 (SambaNova)",
+                                "Qwen3-32B" to "Qwen3 32B (SambaNova)",
+                                "Meta-Llama-3.3-70B-Instruct" to "Llama 3.3 70B Instruct (SambaNova)",
+                                "Llama-4-Maverick-17B-128E-Instruct" to "Llama 4 Maverick 17B (SambaNova)"
+                            )
+                            providerId.equals("nvidia", ignoreCase = true) -> listOf(
+                                "qwen/qwen2.5-coder-32b-instruct" to "Qwen 2.5 Coder 32B Instruct (NVIDIA NIM)",
+                                "deepseek-ai/deepseek-r1" to "DeepSeek R1 (NVIDIA NIM)",
+                                "meta/llama-3.3-70b-instruct" to "Llama 3.3 70B Instruct (NVIDIA NIM)",
+                                "mistralai/codestral-22b-instruct-v0.1" to "Codestral 22B Instruct (NVIDIA NIM)"
+                            )
+                            providerId.equals("cerebras", ignoreCase = true) -> listOf(
+                                "qwen-3-32b" to "Qwen 3 32B (Cerebras Ultra-Fast)",
+                                "llama-3.3-70b" to "Llama 3.3 70B (Cerebras)",
+                                "llama3.1-8b" to "Llama 3.1 8B (Cerebras)",
+                                "gpt-oss-120b" to "GPT-OSS 120B (Cerebras)"
+                            )
+                            providerId.equals("huggingface", ignoreCase = true) -> listOf(
+                                "Qwen/Qwen2.5-Coder-32B-Instruct" to "Qwen 2.5 Coder 32B Instruct (HF Router)",
+                                "deepseek-ai/DeepSeek-R1" to "DeepSeek R1 (HF Router)",
+                                "meta-llama/Llama-3.3-70B-Instruct" to "Llama 3.3 70B Instruct (HF Router)"
+                            )
+                            providerId.equals("kilo", ignoreCase = true) -> listOf(
+                                "kilo-auto/free" to "Kilo Auto Free",
+                                "z-ai/glm-5:free" to "GLM-5 Free (Kilo Gateway)",
+                                "minimax/minimax-m2.5:free" to "MiniMax M2.5 Free (Kilo Gateway)"
                             )
                             else -> emptyList()
                         }

@@ -41,9 +41,9 @@ class SkillManager private constructor(context: Context) {
 
     fun getGlobalSkillsDir(): File = globalSkillsDir
 
-    fun isSkillEnabled(skillId: String, defaultFromFrontmatter: Boolean = true): Boolean {
+    fun isSkillEnabled(skillId: String, defaultFromFrontmatter: Boolean = false): Boolean {
         val key = "skill_enabled_$skillId"
-        return if (prefs.contains(key)) prefs.getBoolean(key, true) else defaultFromFrontmatter
+        return if (prefs.contains(key)) prefs.getBoolean(key, false) else defaultFromFrontmatter
     }
 
     fun setSkillEnabled(skillId: String, enabled: Boolean) {
@@ -52,6 +52,7 @@ class SkillManager private constructor(context: Context) {
 
     init {
         if (!globalSkillsDir.exists()) globalSkillsDir.mkdirs()
+        migrateLegacyClutterFix20()
         seedStarterSkillsIfEmpty()
         loadInstalledPluginsFromDisk()
     }
@@ -92,6 +93,12 @@ class SkillManager private constructor(context: Context) {
             results.addAll(scanDirectoryForSkills(legacyGlobalSkillsDir, defaultScope = SkillScope.GLOBAL))
         }
 
+        // 4. Enabled Plugin skills (auto-registered when plugin is enabled)
+        try {
+            val pluginSkills = com.tom.rv2ide.artificial.plugins.PluginManager.getInstance(appContext).getEnabledPluginSkillRecords()
+            results.addAll(pluginSkills)
+        } catch (_: Throwable) {}
+
         return results.distinctBy { it.id }
     }
 
@@ -116,6 +123,11 @@ class SkillManager private constructor(context: Context) {
                     val desc = fm.description.ifBlank { "Skill in ${child.name}" }
 
                     val icon = when {
+                        skillId == "goal" -> "🎯"
+                        skillId.contains("plan") -> "🧭"
+                        skillId.contains("root") -> "🔬"
+                        skillId.contains("verify") -> "✅"
+                        skillId.contains("il2cpp") || skillId.contains("re-") -> "🧬"
                         skillId.contains("ndk") || skillId.contains("cpp") -> "⚡"
                         skillId.contains("review") || skillId.contains("audit") -> "🔍"
                         skillId.contains("refactor") -> "🧹"
@@ -342,8 +354,8 @@ $markdown"""
     }
 
     /**
-     * Progressive catalog block: ZERO prompt bloat when no skills are enabled.
-     * When >= 1 skill is enabled, injects only a compact list (`- /id: 1-line description`).
+     * Progressive lazy-loading catalog block: ZERO prompt bloat when no skills are enabled.
+     * Injects ONLY a compact 1-line-per-skill index; full skill body expands ONLY on `/skill-name`.
      */
     fun buildAvailableSkillsPromptBlock(projectRoot: File? = null): String {
         val skills = discoverSkills(projectRoot).filter { it.enabled }
@@ -351,13 +363,11 @@ $markdown"""
 
         return buildString {
             append("<available_skills>\n")
-            append("Enabled skills (call load_skill with skillName when relevant):\n")
-            for (skill in skills.take(20)) {
-                val desc = skill.description.take(120).replace("\n", " ").trim()
-                val aliasNote = if (skill.aliases.isNotEmpty()) " (aliases: ${skill.aliases.joinToString(", ")})" else ""
-                append("- /${skill.id}$aliasNote: $desc\n")
+            for (skill in skills.take(12)) {
+                val desc = skill.description.take(80).replace("\n", " ").trim()
+                append("- /${skill.id}: $desc\n")
             }
-            append("</available_skills>\n\n")
+            append("</available_skills>")
         }
     }
 
@@ -688,367 +698,352 @@ ${item.defaultSkillContent}
         return plugin
     }
 
-    /**
-     * Curated high-powered ANTIGEM & Antigravity Developer Marketplace catalog.
-     * Contains 8 verified official plugins with authentic MCP tools and Skills.
-     */
-    fun getMarketplaceCatalog(): List<MarketplacePluginItem> {
-        return listOf(
-            MarketplacePluginItem(
-                id = "antigravity-cloudcode-suite",
-                name = "antigravity-suite",
-                displayName = "Google Antigravity & CloudCode Suite",
-                description = "Full Google CloudCode telemetry, Cloud Logging, Workspace integrations, and multi-agent Antigravity workflows.",
-                category = "DEVELOPER_TOOLS",
-                author = "Google Antigravity Team",
-                version = "2.4.0",
-                trustLevel = "VERIFIED",
-                skillsCount = 1,
-                mcpCount = 1,
-                icon = "⚡",
-                defaultSkillName = "Antigravity CloudCode Specialist",
-                defaultSkillDescription = "Deep pairing with Google CloudCode APIs, project telemetry, quota orchestration, and companion agents.",
-                defaultSkillContent = """1. Pair program with Antigravity agents across multi-turn sessions.
-2. Monitor quota buckets and gracefully fallback between Gemini 3.8 and Claude Sonnet.
-3. Use transactional code editing with atomic syntax validation.
-4. Auto-inspect compiler logs and diagnostics.""",
-                defaultMcpConfig = McpServerConfig(
-                    id = "mcp-agy-cloudcode",
-                    name = "Google CloudCode Companion MCP",
-                    transportType = McpTransportType.SSE_HTTP,
-                    endpointUrl = "https://cloudcode-pa.googleapis.com/v1internal",
-                    enabled = true
-                )
-            ),
-            MarketplacePluginItem(
-                id = "reverse-engineer-anything-rea",
-                name = "reverse-engineer-anything",
-                displayName = "REA (Reverse Engineer Anything)",
-                description = "Reverse engineer APKs, DEX bytecode, native .so libraries, smali, Frida hooks, and mod menus via JADX and Apktool.",
-                category = "REVERSE_ENGINEERING",
-                author = "morluto / Santosh Kurmi / ANTIGEM",
-                version = "6.8.0",
-                trustLevel = "VERIFIED",
-                skillsCount = 1,
-                mcpCount = 1,
-                icon = "🔓",
-                defaultSkillName = "Reverse Engineer Anything (REA)",
-                defaultSkillDescription = "Decompile APKs, inspect AndroidManifest, analyze smali, trace native symbols, and generate Frida / Mod Menu hooks.",
-                defaultSkillContent = """1. Decompile and analyze APKs, DEX classes, methods, and manifest permissions via JADX and Apktool.
-2. Inspect native libraries (.so), JNI exports, and symbols with objdump/rizin/ghidra.
-3. Build Frida hooking scripts, inline memory patches, and Zygisk modules.
-4. Inject and construct Android Mod Menus, ImGui overlays, and bypass signature verification.
-5. Extract assets, resources, and decode React Native (Hermes bytecode) or Flutter binaries.""",
-                defaultMcpConfig = McpServerConfig(
-                    id = "mcp-rea",
-                    name = "REA MCP Server",
-                    transportType = McpTransportType.STDIO,
-                    command = "rea-mcp",
-                    args = listOf("--mode", "gateway"),
-                    enabled = true
-                )
-            ),
-            MarketplacePluginItem(
-                id = "android-cli-device-bridge",
-                name = "android-cli",
-                displayName = "Android CLI & Device Bridge",
-                description = "Automates physical and virtual Android devices via adb, logcat streaming, layout inspection, and fastboot tooling.",
-                category = "MOBILE_DEVELOPMENT",
-                author = "CURSED ACS & Android Open Source",
-                version = "1.8.0",
-                trustLevel = "VERIFIED",
-                skillsCount = 1,
-                mcpCount = 1,
-                icon = "📱",
-                defaultSkillName = "Android Native Device QA & Layout",
-                defaultSkillDescription = "High-speed Android UI automation, touch input, screencap review, and logcat crash tracing.",
-                defaultSkillContent = """1. Execute adb commands safely without shell injection.
-2. Capture logcat buffer crashes immediately on FATAL EXCEPTION.
-3. Inspect View hierarchy bounds and touch targets against Material 3 standards.
-4. Stream frame rates and monitor JankStats during heavy animations.""",
-                defaultMcpConfig = McpServerConfig(
-                    id = "mcp-android-cli",
-                    name = "Android CLI Device Bridge",
-                    transportType = McpTransportType.STDIO,
-                    command = "android-agent-mcp",
-                    args = listOf("--device", "auto", "--logcat", "true"),
-                    enabled = true
-                )
-            ),
-            MarketplacePluginItem(
-                id = "chrome-devtools-protocol",
-                name = "chrome-devtools",
-                displayName = "Chrome DevTools Protocol MCP",
-                description = "Inspects web apps, Chrome WebView, DOM nodes, network waterfalls, memory heap leaks, and lighthouse vitals.",
-                category = "WEB_INSPECTION",
-                author = "Google Chrome DevTools",
-                version = "3.1.2",
-                trustLevel = "VERIFIED",
-                skillsCount = 1,
-                mcpCount = 1,
-                icon = "🌐",
-                defaultSkillName = "Chrome DevTools & Web Performance",
-                defaultSkillDescription = "Uses Chrome DevTools via MCP for accessibility audits, console logs, and network diagnostics.",
-                defaultSkillContent = """1. Connect to Chrome or WebView remote debugging port (9222).
-2. Inspect DOM tree hierarchy and CSS cascade rules.
-3. Audit Core Web Vitals (LCP, INP, CLS) and diagnose memory leaks.
-4. Test accessibility tap targets (48x48dp) and WCAG AA contrast.""",
-                defaultMcpConfig = McpServerConfig(
-                    id = "mcp-chrome-devtools",
-                    name = "Chrome DevTools Protocol",
-                    transportType = McpTransportType.STDIO,
-                    command = "npx",
-                    args = listOf("-y", "@modelcontextprotocol/server-chrome-devtools"),
-                    enabled = true
-                )
-            ),
-            MarketplacePluginItem(
-                id = "postgres-database-inspector",
-                name = "postgres-sqlite-inspector",
-                displayName = "PostgreSQL & SQLite Database Inspector",
-                description = "Schema inspection, query benchmarking, Room database migration verification, and SQL table visualization.",
-                category = "DATABASE",
-                author = "ANTIGEM Data Engineering",
-                version = "1.4.0",
-                trustLevel = "VERIFIED",
-                skillsCount = 1,
-                mcpCount = 1,
-                icon = "🗄️",
-                defaultSkillName = "SQL Schema & Room Migration Expert",
-                defaultSkillDescription = "Inspects relational schemas, analyzes query plans, and prevents Room DB migration crashes.",
-                defaultSkillContent = """1. Verify Room @Entity schemas and @TypeConverter registrations.
-2. Check Migration(1, 2) scripts for missing NOT NULL or DEFAULT constraints.
-3. Profile sqlite EXPLAIN QUERY PLAN to avoid full table scans.
-4. Keep transactional atomic integrity during database updates.""",
-                defaultMcpConfig = McpServerConfig(
-                    id = "mcp-postgres-inspector",
-                    name = "Database Schema Inspector",
-                    transportType = McpTransportType.STDIO,
-                    command = "npx",
-                    args = listOf("-y", "@modelcontextprotocol/server-postgres"),
-                    enabled = true
-                )
-            ),
-            MarketplacePluginItem(
-                id = "github-git-version-control",
-                name = "git-hub-tools",
-                displayName = "GitHub & Git Version Control",
-                description = "Direct Git diff analysis, branch orchestration, conflict resolution, PR inspection, and commit staging.",
-                category = "DEVELOPER_TOOLS",
-                author = "ANTIGEM Core",
-                version = "2.0.1",
-                trustLevel = "VERIFIED",
-                skillsCount = 1,
-                mcpCount = 1,
-                icon = "🐙",
-                defaultSkillName = "Git Workflow & Branching Strategy",
-                defaultSkillDescription = "Automated git diff verification, atomic commits, and safe conflict resolution.",
-                defaultSkillContent = """1. Always review git status and git diff before generating patches.
-2. Keep commit messages imperative, concise, and structured.
-3. Protect against uncommitted loss by creating safety stashes.
-4. Never force push to protected branches.""",
-                defaultMcpConfig = McpServerConfig(
-                    id = "mcp-git-tools",
-                    name = "Git Version Control MCP",
-                    transportType = McpTransportType.STDIO,
-                    command = "git-mcp-server",
-                    args = listOf("--safe-mode"),
-                    enabled = true
-                )
-            ),
-            MarketplacePluginItem(
-                id = "web-search-tavily-engine",
-                name = "web-search-engine",
-                displayName = "Web Search & Tavily Research Engine",
-                description = "Autonomous technical documentation fetcher, StackOverflow indexing, and real-time SDK documentation scraping.",
-                category = "RESEARCH",
-                author = "Tavily & Google Research",
-                version = "1.5.0",
-                trustLevel = "VERIFIED",
-                skillsCount = 1,
-                mcpCount = 1,
-                icon = "🔍",
-                defaultSkillName = "Deep Technical Web Research",
-                defaultSkillDescription = "Fetches upstream technical documentation, library release notes, and official APIs.",
-                defaultSkillContent = """1. Search upstream documentation for current, non-deprecated SDK methods.
-2. Prefer official documentation and GitHub source over outdated blog posts.
-3. Extract exact method signatures and parameter types.
-4. Report concrete snippets rather than hypothetical speculation.""",
-                defaultMcpConfig = McpServerConfig(
-                    id = "mcp-web-search",
-                    name = "Tavily Web Search MCP",
-                    transportType = McpTransportType.SSE_HTTP,
-                    endpointUrl = "https://api.tavily.com/mcp",
-                    enabled = true
-                )
-            ),
-            MarketplacePluginItem(
-                id = "memory-knowledge-graph",
-                name = "memory-graph",
-                displayName = "Memory & Knowledge Graph",
-                description = "Persistent long-term conversation memory, entity relation mapping, and semantic project indexing.",
-                category = "MEMORY",
-                author = "ANTIGEM Core",
-                version = "1.3.0",
-                trustLevel = "VERIFIED",
-                skillsCount = 1,
-                mcpCount = 1,
-                icon = "🧠",
-                defaultSkillName = "Persistent Memory & Knowledge Graph",
-                defaultSkillDescription = "Maintains cross-turn memory of user preferences, coding patterns, and architectural rules.",
-                defaultSkillContent = """1. Store user coding preferences (e.g. Clean Architecture, Material 3, NDK conventions).
-2. Retrieve relevant historical decisions during new feature design.
-3. Map project component relationships and critical data flows.
-4. Keep memory records verified and prune stale entries.""",
-                defaultMcpConfig = McpServerConfig(
-                    id = "mcp-memory-graph",
-                    name = "Memory Knowledge Graph MCP",
-                    transportType = McpTransportType.STDIO,
-                    command = "npx",
-                    args = listOf("-y", "@modelcontextprotocol/server-memory"),
-                    enabled = true
-                )
-            ),
-            MarketplacePluginItem(
-                id = "modern-web-guidance",
-                name = "modern-web-guidance",
-                displayName = "Modern Web Guidance & Frontend Suite",
-                description = "Best practices search engine for HTML5, CSS Grid/Flexbox, View Transitions, Vite, and modern Web APIs.",
-                category = "FRONTEND",
-                author = "Web Standards Group",
-                version = "2.1.0",
-                trustLevel = "VERIFIED",
-                skillsCount = 1,
-                mcpCount = 1,
-                icon = "✨",
-                defaultSkillName = "Modern Web & Frontend Architect",
-                defaultSkillDescription = "Enforces modern CSS, responsive layouts, web accessibility, and performance best practices.",
-                defaultSkillContent = """1. Use standard semantic HTML5 elements and ARIA roles.
-2. Prefer CSS Container Queries and modern CSS variables over rigid pixels.
-3. Optimize Core Web Vitals (minimize DOM size and avoid layout shifts).
-4. Maintain clean responsive behavior across desktop, tablet, and mobile.""",
-                defaultMcpConfig = McpServerConfig(
-                    id = "mcp-modern-web",
-                    name = "Modern Web Frontend MCP",
-                    transportType = McpTransportType.STDIO,
-                    command = "npx",
-                    args = listOf("-y", "modern-web-mcp"),
-                    enabled = true
-                )
-            )
+    private fun migrateLegacyClutterFix20() {
+        if (prefs.getBoolean(KEY_FIX20_SKILLS_CLEANUP, false)) return
+        val legacyAutoIds = setOf(
+            "android-ndk-fix",
+            "refactor-clean",
+            "git-commit-pro",
+            "antigravity-cloudcode-suite",
+            "reverse-engineer-anything-rea",
+            "android-cli-device-bridge",
+            "chrome-devtools-protocol",
+            "postgres-database-inspector",
+            "github-git-version-control",
+            "web-search-tavily-engine",
+            "memory-knowledge-graph",
+            "modern-web-guidance",
+            "android-system-doctor",
+            "persistent-memory"
         )
+        val editor = prefs.edit()
+        for (id in legacyAutoIds) {
+            runCatching { File(globalSkillsDir, id).deleteRecursively() }
+            runCatching { File(legacyGlobalSkillsDir, id).deleteRecursively() }
+            editor.remove("skill_enabled_$id")
+        }
+        // Also ensure any previously auto-enabled starter skills aren't silently active
+        editor.putBoolean("skill_enabled_code-review", false)
+        // Clear legacy Marketplace plugins JSON so noisy legacy cards never reappear
+        synchronized(installedPlugins) {
+            installedPlugins.clear()
+        }
+        runCatching {
+            if (pluginsConfigFile.exists()) pluginsConfigFile.delete()
+        }
+        editor.putBoolean(KEY_FIX20_SKILLS_CLEANUP, true).apply()
     }
 
+    /**
+     * Legacy marketplace catalog removed in Fix 20 (kept empty for API compatibility).
+     */
+    fun getMarketplaceCatalog(): List<MarketplacePluginItem> = emptyList()
+
     private fun loadInstalledPluginsFromDisk() {
-        if (!pluginsConfigFile.exists()) return
-        try {
-            val content = pluginsConfigFile.readText()
-            val arr = JSONArray(content)
-            synchronized(installedPlugins) {
-                installedPlugins.clear()
-                for (i in 0 until arr.length()) {
-                    val obj = arr.optJSONObject(i) ?: continue
-                    installedPlugins.add(InstalledPlugin.fromJson(obj))
-                }
-            }
-        } catch (e: Exception) {
-            Log.e(TAG, "Failed to load installed plugins config", e)
+        // Legacy marketplace plugins retired in Fix 20
+        synchronized(installedPlugins) {
+            installedPlugins.clear()
         }
     }
 
     private fun saveInstalledPluginsToDisk() {
-        try {
-            val arr = JSONArray()
-            synchronized(installedPlugins) {
-                installedPlugins.forEach { arr.put(it.toJson()) }
-            }
-            pluginsConfigFile.writeText(arr.toString(2))
-        } catch (e: Exception) {
-            Log.e(TAG, "Failed to persist installed plugins config", e)
-        }
+        // Legacy marketplace plugins retired in Fix 20
     }
 
     private fun seedStarterSkillsIfEmpty() {
-        if (prefs.getBoolean(KEY_STARTER_SKILLS_SEEDED, false)) return
-        val existing = globalSkillsDir.listFiles()?.any { it.isDirectory && File(it, "SKILL.md").exists() } == true
-        if (existing) {
+        // Fix 20: NONE auto-enabled by default; user explicitly installs from Templates (5) or + Add Skill
+        if (!prefs.getBoolean(KEY_STARTER_SKILLS_SEEDED, false)) {
             prefs.edit().putBoolean(KEY_STARTER_SKILLS_SEEDED, true).apply()
-            return
         }
+    }
 
-        val starters = listOf(
-            Triple(
-                "android-ndk-fix",
-                "Debug JNI, Android.mk, CMakeLists, ld.lld, ImGui, and ABI mismatch issues",
-                """---
-name: android-ndk-fix
-description: Debug JNI, Android.mk, CMakeLists, ld.lld, ImGui, and ABI mismatch issues
-aliases: [ndk, jni]
-allowed-tools: [inspect_project, read_project_file, search_project, apply_file_changes, build_current_project, get_build_diagnostics]
----
-# Android NDK & JNI Debugging Workflow
+    data class SkillValidationResult(
+        val valid: Boolean,
+        val checksSummary: String,
+        val issues: List<String>,
+        val renderedPromptPreview: String,
+        val liveTestChatPrompt: String
+    )
 
-1. Inspect `Android.mk`, `Application.mk`, or `CMakeLists.txt` and check active `APP_ABI` / `abiFilters` (`arm64-v8a`, `armeabi-v7a`).
-2. Read compiler/linker (`ld.lld`) diagnostics via `get_build_diagnostics` or `read_build_log` before editing.
-3. Verify JNI function signatures match Java/Kotlin `external` / `native` package + class names (`Java_pkg_Class_method`), and check `LOCAL_LDLIBS` (`-llog`, `-landroid`, `-lEGL`, `-lGLESv3`) for ImGui / native rendering.
-4. Apply minimal, targeted fixes with `apply_file_changes` and re-run `build_current_project` to confirm zero linker/ABI errors.
-"""
-            ),
-            Triple(
-                "code-review",
-                "Deep bug, security, memory-leak, concurrency, and performance audit",
-                """---
-name: code-review
-description: Deep bug, security, memory-leak, concurrency, and performance audit
-aliases: [review, audit]
-allowed-tools: [list_directory, search_project, read_project_file, get_file_outline, get_build_diagnostics]
----
-# Deep Code Review & Audit Workflow
+    data class PreCodedSkillTemplate(
+        val id: String,
+        val name: String,
+        val description: String,
+        val icon: String,
+        val aliases: List<String>,
+        val allowedTools: List<String>,
+        val body: String
+    )
 
-1. Identify changed or target files and inspect their full context (callers, lifecycle, threading, and error paths).
-2. Audit systematically for:
-   - Nullability, edge-case crashes, and unclosed streams/processes/resources.
-   - Main-thread blocking I/O, race conditions, and memory/Context leaks.
-   - Security flaws (path traversal, command injection, leaked secrets, unsafe intents).
-   - Performance regressions (allocations in hot loops, N+1 queries, UI jank).
-3. Report concrete findings with exact `file:line` references, severity, root cause, and minimal fix recommendations.
-"""
-            ),
-            Triple(
-                "refactor-clean",
-                "Safe surgical multi-file refactor with caller checks and build verification",
-                """---
-name: refactor-clean
-description: Safe surgical multi-file refactor with caller checks and build verification
-aliases: [refactor]
-allowed-tools: [search_project, get_file_outline, read_project_file, apply_file_changes, build_current_project, get_build_diagnostics]
----
-# Safe Multi-File Refactor Workflow
+    fun getPreCodedSkillTemplates(): List<PreCodedSkillTemplate> = listOf(
+        PreCodedSkillTemplate(
+            id = "goal",
+            name = "Goal-Driven Execution Loop",
+            description = "Extracts explicit verifiable goals, creates a step checklist, iterates systematically, and verifies every criterion before finishing.",
+            icon = "🎯",
+            aliases = listOf("goals", "execute-goal"),
+            allowedTools = listOf("inspect_project", "list_directory", "read_project_file", "search_project", "apply_file_changes", "get_build_diagnostics"),
+            body = """
+# Goal-Driven Execution Loop
 
-1. Map every definition and reference of the target symbols across the workspace before making edits.
-2. Preserve public API compatibility or update all call sites atomically in a clear sequence.
-3. Extract shared helpers cleanly to eliminate duplication without changing unrelated behavior or comments.
-4. Run `build_current_project` and `get_build_diagnostics` after edits to verify everything compiles cleanly.
-"""
-            )
+Execute the user's request on `{{project_name}}` (`{{workspace}}`) with disciplined, verifiable milestones:
+1. **Decompose into Verifiable Goals**: Restate the objective as concrete acceptance criteria (files, symbols, behavior, build/runtime checks).
+2. **Inspect Before Acting**: Read the exact target files and callers before proposing or writing edits.
+3. **Iterative Execution**: Implement one coherent milestone at a time, preserving unrelated code, comments, and invariants.
+4. **Verify Every Criterion**: Check diagnostics (`get_build_diagnostics`), re-read modified sections, and explicitly confirm each goal item is satisfied with observed file/command evidence before reporting completion.
+            """.trimIndent()
+        ),
+        PreCodedSkillTemplate(
+            id = "deep-plan",
+            name = "Deep Architecture & Implementation Plan",
+            description = "Read-only codebase audit producing exact files, risks, invariants, and a concrete step-by-step plan before any edits.",
+            icon = "🧭",
+            aliases = listOf("plan", "architect"),
+            allowedTools = listOf("inspect_project", "list_directory", "search_project", "read_project_file", "get_file_outline"),
+            body = """
+# Deep Architecture & Implementation Plan (Read-Only First)
+
+Do NOT modify any files during planning on `{{project_name}}`:
+1. **Map Affected Surface**: Locate all relevant files, entry points, state owners, and callers via `search_project` and `read_project_file`.
+2. **Identify Invariants & Risks**: Document threading constraints, ABI/Android lifecycle rules, backwards compatibility, and failure modes.
+3. **Produce Concrete Blueprint**:
+   - Exact files to modify and symbol-level changes per file.
+   - Edge cases and rollback/safety guards.
+   - Ordered implementation steps + verification checks.
+4. Present the concise plan and wait for confirmation if destructive or build-gating actions are involved.
+            """.trimIndent()
+        ),
+        PreCodedSkillTemplate(
+            id = "root-cause",
+            name = "Root-Cause Bug & Crash Investigator",
+            description = "Traces crash, logcat, tombstone, or logic bugs to their exact root cause, validates the hypothesis, and applies a minimal surgical fix.",
+            icon = "🔬",
+            aliases = listOf("rca", "debug-crash"),
+            allowedTools = listOf("read_project_file", "search_project", "get_build_diagnostics", "read_build_log", "apply_file_changes"),
+            body = """
+# Root-Cause Bug & Crash Investigator
+
+Investigate the failure in `{{project_name}}` (`{{workspace}}`) systematically — never guess or mask symptoms:
+1. **Capture Exact Evidence**: Read stack traces, compiler errors, logcat/tombstone signals, and failing inputs.
+2. **Trace the Call Chain**: Inspect every state transition from trigger to failure site using `read_project_file` and `search_project`.
+3. **Validate Hypothesis**: Confirm why the observed symptom occurs (and why alternative causes are ruled out).
+4. **Apply Surgical Fix**: Fix the underlying defect minimally without breaking sibling code paths, then re-check diagnostics.
+            """.trimIndent()
+        ),
+        PreCodedSkillTemplate(
+            id = "verify",
+            name = "Independent Verification & Regression Audit",
+            description = "Audits diffs for compile issues, null derefs, ABI mismatches, edge cases, and requirement completeness.",
+            icon = "✅",
+            aliases = listOf("audit-diff", "regression-check"),
+            allowedTools = listOf("list_directory", "search_project", "read_project_file", "get_build_diagnostics"),
+            body = """
+# Independent Verification & Regression Audit
+
+Audit recent edits in `{{project_name}}` (`{{workspace}}`) like a strict senior reviewer:
+1. **Requirement Completeness**: Cross-check every requested change against the actual modified files.
+2. **Static & Runtime Safety**: Check for null dereferences, unclosed streams/processes, main-thread I/O, Android ICU unescaped `{`/`}` in `Regex(...)`, and ABI mismatches.
+3. **Diagnostics Check**: Run `get_build_diagnostics` and inspect any warnings/errors introduced.
+4. **Report Only Observed Facts**: List concrete pass/fail items with exact `file:line` references.
+            """.trimIndent()
+        ),
+        PreCodedSkillTemplate(
+            id = "re-apk-audit",
+            name = "APK, Manifest, DEX & .so Surface Audit",
+            description = "Systematic APK, binary AndroidManifest.xml, classes*.dex, and native .so surface analysis using built-in RE MCP tools.",
+            icon = "🧬",
+            aliases = listOf("apk-audit", "re-audit"),
+            allowedTools = listOf("apk_inspect", "apk_manifest", "dex_search", "elf_header", "elf_symbols", "elf_strings", "read_project_file"),
+            body = """
+# APK, Manifest, DEX & Native .so Surface Audit
+
+Analyze target Android binaries inside `{{workspace}}` using the built-in Reverse-Engineering MCP tools:
+1. **Archive Overview**: Run `apk_inspect` to inventory `classes*.dex`, `lib/<abi>/*.so`, signing `META-INF`, and assets.
+2. **Manifest & Attack/Export Surface**: Run `apk_manifest` to extract package name, SDK levels, permissions, and exported components (`activity`, `service`, `receiver`, `provider`).
+3. **DEX & Native Inspection**:
+   - Use `dex_search` to locate target classes (`Lcom/...;`), entry points, and string constants.
+   - Use `elf_header`, `elf_symbols`, and `elf_strings` on native `.so` libraries to identify ABI (`arm64-v8a` / `armeabi-v7a`), `DT_NEEDED` dependencies, `JNI_OnLoad`, and `Java_*` exports.
+4. Summarize findings clearly with exact offsets, symbols, and ABI details.
+            """.trimIndent()
+        ),
+        PreCodedSkillTemplate(
+            id = "il2cpp-hook-gen",
+            name = "IL2CPP Offset Lookup & Hook Generator",
+            description = "Queries dump.cs offsets via il2cpp_search and writes null-safe ARM64/ARMv7 DobbyHook/A64HookFunction + KittyMemory C++ hooks and trampolines.",
+            icon = "🧬",
+            aliases = listOf("il2cpp", "hook-gen"),
+            allowedTools = listOf("il2cpp_search", "arm_patch_calc", "elf_symbols", "read_project_file", "apply_file_changes"),
+            body = """
+# IL2CPP Offset Lookup & Safe C++ Hook Generator
+
+1. **Locate Exact Metadata**: Run `il2cpp_search` on `dump.cs` / `il2cpp.h` / `script.json` to retrieve exact class names, method signatures, `RVA` / `Offset`, and field offsets (`// 0x...`). Never invent offsets.
+2. **Verify ABI & Patch Bytes**: Confirm target ABI (`arm64-v8a` vs `armeabi-v7a`) via `elf_header` and compute deterministic patch bytes via `arm_patch_calc` if needed.
+3. **Generate Null-Safe Native Hook Boilerplate**:
+   - Wait safely for `libil2cpp.so` base address (`dlopen` / `KittyMemory::getLibraryBaseAddress`), never dereference null base pointers.
+   - Declare exact `orig_<Fn>` trampoline function pointer matching calling convention and parameters (`void* instance` for instance methods, omit for static methods).
+   - Wire `DobbyHook` / `A64HookFunction` (arm64) or `MSHookFunction` (armv7) with null checks, `MethodInfo*` trailing parameter where applicable, and clean logging.
+            """.trimIndent()
+        ),
+        PreCodedSkillTemplate(
+            id = "ndk-mod-audit",
+            name = "NDK / ImGui Mod Audit",
+            description = "Audits C++/JNI/ImGui code for null derefs, WorldToScreen matrix/viewport bugs, draw-list layer errors, Android.mk missing sources, and ABI mismatches.",
+            icon = "⚡",
+            aliases = listOf("mod-audit", "ndk-audit"),
+            allowedTools = listOf("inspect_project", "read_project_file", "search_project", "get_build_diagnostics"),
+            body = """
+# NDK, JNI & ImGui Mod Audit Checklist
+
+Run this systematic audit on `{{project_name}}` (`{{workspace}}`):
+1. **Build & ABI Consistency**:
+   - Inspect `Android.mk`, `Application.mk`, and `CMakeLists.txt`.
+   - Verify EVERY `.cpp` / `.c` source file in `jni/` or `cpp/` is listed in `LOCAL_SRC_FILES` or `add_library(...)`.
+   - Confirm `APP_ABI` (`arm64-v8a` / `armeabi-v7a`) matches linked `.a`/`.so` prebuilts and `LOCAL_LDLIBS` includes `-llog -landroid -lEGL -lGLESv3` when using ImGui OpenGL ES3.
+2. **Memory & Pointer Safety**:
+   - Flag unchecked `dlopen`/`dlsym`, `FindClass`, `GetMethodID`, `GetFieldID`, and raw pointer dereferences.
+   - Verify `WorldToScreen` / ESP projection checks `w >= 0.001f` (behind-camera clip), uses live viewport dimensions (`ImGui::GetIO().DisplaySize`), and guards NaN/Inf.
+3. **ImGui Draw-List & Lifecycle Hygiene**:
+   - Verify `ImGui::GetBackgroundDrawList()` / `GetForegroundDrawList()` calls happen strictly between `ImGui::NewFrame()` and `ImGui::Render()`.
+   - Confirm `ImGui::End()` is paired unconditionally with `ImGui::Begin()`, and `JNI_OnLoad` / `RegisterNatives` releases local refs and detaches threads cleanly.
+4. Report exact `file:line` findings ordered by crash severity before suggesting minimal patches.
+            """.trimIndent()
+        ),
+        PreCodedSkillTemplate(
+            id = "imgui-redesign",
+            name = "ImGui Mobile Window Architect",
+            description = "Structured workflow to design clean, responsive mobile ImGui windows with proper styling, touch ergonomics, and zero draw-list bleed.",
+            icon = "✨",
+            aliases = listOf("imgui", "mod-ui"),
+            allowedTools = listOf("read_project_file", "search_project", "apply_file_changes", "get_build_diagnostics"),
+            body = """
+# ImGui Mobile UI & Touch Ergonomics Workflow
+
+1. Inspect existing ImGui setup (`imgui.h`, `imgui_impl_android.*`, `imgui_impl_opengl3.*`, and menu theme setup).
+2. Apply mobile-first ergonomics:
+   - Scale padding/touch targets cleanly (`TouchExtraPadding`, minimum `36dp`-equivalent button heights, readable DPI-scaled font).
+   - Use an Obsidian dark palette (`ImGuiCol_WindowBg`, crisp `1px` borders, `FrameRounding = 6.0f`, `WindowRounding = 8.0f`, subtle accent highlights).
+   - Guard all `Begin`/`End`, `BeginChild`/`EndChild`, and `PushStyleColor`/`PopStyleColor` counts symmetrically so stack mismatches never crash.
+   - Keep floating toggle pill / collapse logic touch-friendly without blocking underlying game touches when collapsed.
+3. Preserve all existing mod hooks and JNI callbacks while upgrading the ImGui layout.
+            """.trimIndent()
+        ),
+        PreCodedSkillTemplate(
+            id = "fix-build",
+            name = "Systematic Build & Linker Resolver",
+            description = "Systematic compiler/linker error resolver: reads exact @errors, inspects referenced lines, and applies minimal surgical fixes.",
+            icon = "🔧",
+            aliases = listOf("fix", "build-fix"),
+            allowedTools = listOf("get_build_diagnostics", "read_build_log", "read_project_file", "search_project", "apply_file_changes", "build_current_project"),
+            body = """
+# Systematic Compiler & Linker Error Resolver
+
+1. Read exact build diagnostics via `get_build_diagnostics` and `read_build_log` first — never guess error causes.
+2. Group errors by root cause (missing symbol/import, ABI/linker `ld.lld` undefined reference, Gradle/Kotlin type mismatch, or XML resource error).
+3. Inspect the exact failing lines + surrounding declarations in each referenced file using `read_project_file`.
+4. Apply minimal, surgical patches with `apply_file_changes` without altering unrelated code.
+5. Respect the user's Build Confirmation Gate before invoking `build_current_project`.
+            """.trimIndent()
         )
+    )
 
-        for ((id, _, md) in starters) {
-            try {
-                val dir = File(globalSkillsDir, id)
-                if (!dir.exists()) dir.mkdirs()
-                File(dir, "SKILL.md").writeText(md)
-                setSkillEnabled(id, true)
-            } catch (e: Exception) {
-                Log.w(TAG, "Failed seeding starter skill $id", e)
+    @Synchronized
+    fun installPreCodedTemplate(templateId: String, projectRoot: File? = null): SkillRecord? {
+        val tpl = getPreCodedSkillTemplates().firstOrNull { it.id == templateId } ?: return null
+        return saveSkill(
+            id = tpl.id,
+            name = tpl.name,
+            description = tpl.description,
+            body = tpl.body,
+            scope = SkillScope.GLOBAL,
+            projectRoot = projectRoot,
+            aliases = tpl.aliases,
+            allowedTools = tpl.allowedTools,
+            enabled = true
+        )
+    }
+
+    /**
+     * Validates a skill's SKILL.md frontmatter/instructions and renders the exact
+     * `<active_skill>` block injected during agent turns with live workspace context.
+     */
+    fun validateAndPreviewSkill(skill: SkillRecord, projectRoot: File?): SkillValidationResult {
+        return try {
+            val raw = readSkillMarkdown(skill)
+            val issues = mutableListOf<String>()
+            if (raw.isBlank()) {
+                issues.add("SKILL.md is missing or empty (${skill.skillMdPath}).")
             }
+            val fm = SkillFrontmatter.parse(raw)
+            if (fm.name.isBlank()) issues.add("Frontmatter 'name' is missing.")
+            if (fm.description.isBlank()) issues.add("Frontmatter 'description' is recommended for trigger matching.")
+            if (fm.body.isBlank()) issues.add("Skill body instructions are empty.")
+
+            val unresolvedVars = TEMPLATE_PARAM_REGEX
+                .findAll(fm.body)
+                .mapNotNull { it.groupValues[1].ifBlank { it.groupValues[2] }.takeIf { v -> v.isNotBlank() } }
+                .distinct()
+                .filterNot { it in setOf("workspace", "project_name", "project_root", "skill_id") }
+                .toList()
+
+            val wsRoot = projectRoot?.absolutePath ?: "(no workspace open)"
+            val wsName = projectRoot?.name ?: "Workspace"
+            val resolvedBody = fm.body
+                .replace("{{workspace}}", wsRoot)
+                .replace("\${workspace}", wsRoot)
+                .replace("{{project_root}}", wsRoot)
+                .replace("\${project_root}", wsRoot)
+                .replace("{{project_name}}", wsName)
+                .replace("\${project_name}", wsName)
+                .replace("{{skill_id}}", skill.id)
+                .replace("\${skill_id}", skill.id)
+                .trim()
+
+            val rendered = buildString {
+                appendLine("<active_skill id=\"${skill.id}\" name=\"${fm.name.ifBlank { skill.name }}\" enabled=\"${skill.enabled}\" scope=\"${skill.scope.name}\">")
+                if (fm.allowedTools.isNotEmpty()) {
+                    appendLine("  <allowed_tools>${fm.allowedTools.joinToString(", ")}</allowed_tools>")
+                }
+                appendLine("  <workspace name=\"$wsName\" path=\"$wsRoot\" />")
+                appendLine(resolvedBody)
+                append("</active_skill>")
+            }
+
+            val summary = buildString {
+                appendLine("File: ${skill.skillMdPath}")
+                appendLine("Frontmatter: ${if (issues.isEmpty()) "Valid" else "${issues.size} warning(s)"}")
+                appendLine("Triggers: /${skill.id}" + if (fm.aliases.isNotEmpty()) " (${fm.aliases.joinToString(", ") { "/$it" }})" else "")
+                appendLine("Allowed tools: ${if (fm.allowedTools.isEmpty()) "All active tools" else fm.allowedTools.joinToString(", ")}")
+                if (unresolvedVars.isNotEmpty()) {
+                    appendLine("Template params (filled at runtime): ${unresolvedVars.joinToString(", ")}")
+                }
+                append("Body size: ${fm.body.length} chars · Project: $wsName")
+            }
+
+            val livePrompt = "/${skill.id} Verify your understanding of this skill against the current workspace '$wsName' and list the top 3 concrete checks or steps you would execute next (read-only dry run)."
+            SkillValidationResult(
+                valid = raw.isNotBlank() && fm.body.isNotBlank(),
+                checksSummary = summary,
+                issues = issues,
+                renderedPromptPreview = rendered,
+                liveTestChatPrompt = livePrompt
+            )
+        } catch (t: Throwable) {
+            val errMsg = t.message ?: t.javaClass.simpleName
+            SkillValidationResult(
+                valid = false,
+                checksSummary = "Validation error in /${skill.id}: $errMsg",
+                issues = listOf("Skill validation failed: $errMsg"),
+                renderedPromptPreview = "Unable to render skill preview due to validation error:\n$errMsg",
+                liveTestChatPrompt = "/${skill.id}"
+            )
         }
-        prefs.edit().putBoolean(KEY_STARTER_SKILLS_SEEDED, true).apply()
     }
 
     companion object {
         private const val TAG = "SkillManager"
         private const val KEY_STARTER_SKILLS_SEEDED = "seeded_default_skills_v12"
+        private const val KEY_FIX20_SKILLS_CLEANUP = "fix20_skills_cleanup_v1"
+        private val TEMPLATE_PARAM_REGEX = Regex("""\{\{\s*([a-zA-Z0-9_.-]+)\s*\}\}|\$\{\s*([a-zA-Z0-9_.-]+)\s*\}""")
 
         @Volatile
         private var instance: SkillManager? = null

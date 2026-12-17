@@ -697,10 +697,17 @@ constructor(
 
     // 3 -> Check if we have ANTLR4 lexer-based languages for this file,
     //      return the language if we do, otherwise return an empty language
+    val ext = FileUtils.getFileExtension(file).lowercase()
+    val fileNameLower = file.name.lowercase()
     val lang =
-        when (FileUtils.getFileExtension(file)) {
-          "gradle" -> GroovyLanguage()
-          // "c", "h", "cc", "cpp", "cxx" -> CppLanguage()
+        when {
+          ext == "gradle" -> GroovyLanguage()
+          fileNameLower == "android.mk" ||
+              fileNameLower == "application.mk" ||
+              fileNameLower == "cmakelists.txt" ||
+              ext == "mk" ||
+              ext == "cmake" ->
+              com.tom.rv2ide.editor.language.treesitter.NdkBuildLanguage(file.name)
           else -> EmptyLanguage()
         }
 
@@ -745,6 +752,30 @@ constructor(
 
       checkForSmartDedent(event)
       markModified()
+
+      if (event.action == ContentChangeEvent.ACTION_INSERT &&
+          (editorLanguage is com.tom.rv2ide.editor.language.treesitter.CppLang ||
+           editorLanguage is com.tom.rv2ide.editor.language.treesitter.NdkBuildLanguage)
+      ) {
+        val inserted = event.changedText?.toString().orEmpty()
+        if (inserted == "." || inserted == ">" || inserted == ":" || inserted == "#") {
+          val lineNum = event.changeEnd.line
+          val col = event.changeEnd.column
+          val linePrefix = text.getLine(lineNum).subSequence(0, col.coerceAtMost(text.getLine(lineNum).length)).toString()
+          if (linePrefix.endsWith(".") ||
+              linePrefix.endsWith("->") ||
+              linePrefix.endsWith("::") ||
+              linePrefix.trimStart().startsWith("#")
+          ) {
+            post {
+              if (!isReleased) {
+                getComponent(EditorAutoCompletion::class.java).requireCompletion()
+              }
+            }
+          }
+        }
+      }
+
       file ?: return@subscribeEvent
 
       editorScope.launch {

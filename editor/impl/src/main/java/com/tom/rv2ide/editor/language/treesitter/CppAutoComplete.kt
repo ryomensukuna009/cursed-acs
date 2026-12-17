@@ -948,11 +948,20 @@ if (ImGui::Begin("ROXUM Mod Menu", nullptr, ImGuiWindowFlags_NoCollapse)) {
     val currentLine = content.getLine(position.line)
     val lineToCursor = currentLine.subSequence(0, position.column).toString()
 
+    val filePath = extraArguments.getString("file", null)
+    val modderItems = NativeModderCompletionProvider.completeCpp(content, position, filePath)
+    val seenLabels = HashSet<String>(128)
+    for (mItem in modderItems) {
+      if (seenLabels.add(mItem.ideLabel)) {
+        publisher.addItem(mItem)
+      }
+    }
+
     val prefix = CompletionHelper.computePrefix(content, position) { c ->
       c.isLetterOrDigit() || c == '_' || c == ':' || c == '#' || c == '<' || c == '>' || c == '~' || c == '.'
     }
 
-    if (prefix.isBlank() && !lineToCursor.endsWith("->") && !lineToCursor.endsWith("::") && !lineToCursor.endsWith(".")) {
+    if (prefix.isBlank() && !lineToCursor.endsWith("->") && !lineToCursor.endsWith("::") && !lineToCursor.endsWith(".") && !lineToCursor.trimStart().startsWith("#")) {
       return
     }
 
@@ -964,6 +973,7 @@ if (ImGui::Begin("ROXUM Mod Menu", nullptr, ImGuiWindowFlags_NoCollapse)) {
     val matchedItems = mutableListOf<CompletionItem>()
 
     for (candidate in ALL_CATALOGS) {
+      if (candidate.label in seenLabels) continue
       val lowerLabel = candidate.label.lowercase(Locale.ROOT)
       val lowerInsert = candidate.insertText.lowercase(Locale.ROOT)
       val lastPart = candidate.label.substringAfterLast("::").substringAfterLast(".").lowercase(Locale.ROOT)
@@ -1003,11 +1013,21 @@ if (ImGui::Begin("ROXUM Mod Menu", nullptr, ImGuiWindowFlags_NoCollapse)) {
       }
 
       if (matches) {
+        val badgeTag = when (candidate.category.uppercase(Locale.ROOT)) {
+          "IMGUI", "DRAWLIST" -> "IMGUI"
+          "JNI" -> "JNI"
+          "HOOK", "KITTY", "FRIDA", "MOD" -> "HOOK"
+          "EGL", "GL", "OPENGL", "VULKAN" -> "GL"
+          "NDK" -> "NDK"
+          "MACRO" -> "MAC"
+          else -> if (candidate.kind == CompletionItemKind.SNIPPET) "SNIP" else "FN"
+        }
         val item = CompletionItem().apply {
           ideLabel = candidate.label
-          detail = "[${candidate.category}] ${candidate.detail}"
+          detail = "[$badgeTag] ${candidate.detail}"
+          overrideTypeText = candidate.category
           insertText = candidate.insertText
-          ideSortText = "${priority}_${candidate.label}"
+          ideSortText = "1_${priority}_${candidate.label}"
           insertTextFormat = if (candidate.kind == CompletionItemKind.SNIPPET) InsertTextFormat.SNIPPET else InsertTextFormat.PLAIN_TEXT
           completionKind = candidate.kind
           matchLevel = if (priority == 0) CompletionItem.matchLevel(candidate.label, prefix) else com.tom.rv2ide.lsp.models.MatchLevel.PARTIAL_MATCH
@@ -1020,23 +1040,26 @@ if (ImGui::Begin("ROXUM Mod Menu", nullptr, ImGuiWindowFlags_NoCollapse)) {
     // Sort by priority and match level
     matchedItems.sortBy { it.ideSortText }
 
-    for (item in matchedItems.take(80)) {
-      publisher.addItem(item)
+    for (item in matchedItems.take(50)) {
+      if (seenLabels.add(item.ideLabel)) {
+        publisher.addItem(item)
+      }
     }
 
     // If LSP Language Server (clangd) is active, query semantic completions
     if (languageServer != null) {
       try {
-        val path = extraArguments.getString("file", null)
-        if (path != null) {
+        if (filePath != null) {
           val cancelChecker = CompletionCancelChecker(publisher)
           val lspProvider = CommonCompletionProvider(languageServer, cancelChecker)
-          val lspItems = lspProvider.complete(content, Paths.get(path), position) { c ->
-            c.isLetterOrDigit() || c == '_' || c == ':' || c == '#'
+          val lspItems = lspProvider.complete(content, Paths.get(filePath), position) { c ->
+            c.isLetterOrDigit() || c == '_' || c == ':' || c == '#' || c == '.' || c == '>'
           }
           for (lspItem in lspItems) {
-            lspItem.editHandler = CppEditHandler(lspItem.ideLabel, lspItem.insertText)
-            publisher.addItem(lspItem)
+            if (seenLabels.add(lspItem.ideLabel)) {
+              lspItem.editHandler = CppEditHandler(lspItem.ideLabel, lspItem.insertText)
+              publisher.addItem(lspItem)
+            }
           }
         }
       } catch (_: Throwable) {}

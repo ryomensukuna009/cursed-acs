@@ -971,6 +971,24 @@ object MultiVersionToolchainManager {
     )
   }
 
+  fun installAptUtility(
+      pkg: String,
+      displayName: String,
+      binaryName: String,
+      versionArgs: List<String> = listOf("--version"),
+      cancelSignal: AtomicBoolean = AtomicBoolean(false),
+      onProgress: (DownloadProgress) -> Unit = {},
+  ): ToolchainActionResult {
+    return installTerminalUtilityViaApt(
+        pkg = pkg,
+        displayName = displayName,
+        binaryName = binaryName,
+        versionArgs = versionArgs,
+        cancelSignal = cancelSignal,
+        onProgress = onProgress,
+    )
+  }
+
   private fun installTerminalUtilityViaApt(
       pkg: String,
       displayName: String,

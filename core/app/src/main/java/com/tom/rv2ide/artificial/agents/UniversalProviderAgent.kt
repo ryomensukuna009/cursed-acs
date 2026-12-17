@@ -33,6 +33,8 @@ interface StreamingToolCapableAgent : AIAgent {
         language: String = "kotlin",
         projectStructure: String? = null,
         explicitWebSearch: Boolean = false,
+        sessionId: String? = null,
+        overrideModelId: String? = null,
         onEvent: (StreamEvent) -> Unit = {}
     ): Result<UnifiedChatResponse>
 
@@ -205,13 +207,26 @@ class UniversalProviderAgent(
         return writer.writeFile(filePath, content, createBackup = true)
     }
 
+    private fun resolveEffectiveCredentialKey(): String? {
+        val oauthAcc = com.tom.rv2ide.artificial.auth.OAuthAccountRegistry.getInstance(appContext)
+            .getActiveAccount(providerId)
+        val oauthToken = oauthAcc?.accessToken?.takeIf { it.isNotBlank() }
+        val keyPool = com.tom.rv2ide.artificial.providers.ProviderKeyPoolManager.getInstance(appContext)
+        val poolKey = keyPool.getActiveHealthyKey(providerId)?.second
+            ?: keyPool.getActiveEntry(providerId)?.let { e -> keyPool.getPlaintextKey(providerId, e.id) }
+        return if (providerId.equals("antigravity", ignoreCase = true) || providerId.equals("agy", ignoreCase = true) || providerId.equals("google", ignoreCase = true)) {
+            oauthToken ?: poolKey ?: SecureKeyStore.getProviderApiKey(appContext, providerId) ?: apiKey?.takeIf { it.isNotBlank() }
+        } else {
+            oauthToken ?: poolKey ?: apiKey?.takeIf { it.isNotBlank() } ?: SecureKeyStore.getProviderApiKey(appContext, providerId)
+        }
+    }
+
     override fun isInitialized(): Boolean {
         val profile = registryManager.getProfile(providerId) ?: return !apiKey.isNullOrBlank()
         if (profile.authStyle == AuthStyle.NONE) {
             return profile.baseUrl.isNotBlank()
         }
-        val effectiveKey = apiKey?.takeIf { it.isNotBlank() }
-            ?: SecureKeyStore.getProviderApiKey(appContext, providerId)
+        val effectiveKey = resolveEffectiveCredentialKey()
         return !effectiveKey.isNullOrBlank()
     }
 
@@ -265,6 +280,8 @@ class UniversalProviderAgent(
         language: String,
         projectStructure: String?,
         explicitWebSearch: Boolean,
+        sessionId: String?,
+        overrideModelId: String?,
         onEvent: (StreamEvent) -> Unit
     ): Result<UnifiedChatResponse> = withContext(Dispatchers.IO) {
         val token = TransportCancellationToken()
@@ -277,12 +294,7 @@ class UniversalProviderAgent(
                     IllegalStateException("Provider profile '$providerId' not found")
                 )
 
-            val oauthToken = com.tom.rv2ide.artificial.auth.OAuthAccountRegistry.getInstance(appContext).getActiveAccount(providerId)?.accessToken?.takeIf { it.isNotBlank() }
-            val effectiveKey = if (providerId.equals("antigravity", ignoreCase = true) || providerId.equals("agy", ignoreCase = true) || providerId.equals("google", ignoreCase = true)) {
-                oauthToken ?: SecureKeyStore.getProviderApiKey(appContext, providerId) ?: apiKey?.takeIf { it.isNotBlank() }
-            } else {
-                apiKey?.takeIf { it.isNotBlank() } ?: oauthToken ?: SecureKeyStore.getProviderApiKey(appContext, providerId)
-            }
+            val effectiveKey = resolveEffectiveCredentialKey()
 
             if (profile.authStyle != AuthStyle.NONE && effectiveKey.isNullOrBlank()) {
                 return@withContext Result.failure(
@@ -293,7 +305,7 @@ class UniversalProviderAgent(
             }
 
             val agents = Agents(appContext)
-            val modelId = resolveModelId(profile, agents)
+            val modelId = overrideModelId?.takeIf { it.isNotBlank() } ?: resolveModelId(profile, agents)
             val capabilities = registryManager.getEffectiveModelCapabilities(providerId, modelId)
 
             val currentProjectDir = resolveLiveProjectRoot()
@@ -302,17 +314,43 @@ class UniversalProviderAgent(
             val slashSkillResolution = skillManager.resolveSlashSkillInvocation(prompt, currentProjectDir)
             val effectiveUserPrompt = slashSkillResolution?.cleanedUserPrompt ?: prompt
 
-            val fullUserPrompt = buildFullProjectAwarePrompt(effectiveUserPrompt, context)
+            val sessionMgr = try {
+                com.tom.rv2ide.artificial.chat.ConversationSessionManager.getInstance(appContext)
+            } catch (_: Exception) {
+                null
+            }
+            val isFastConversational = slashSkillResolution == null &&
+                context.isNullOrBlank() &&
+                !explicitWebSearch &&
+                isSimpleGreeting(effectiveUserPrompt)
+
+            val handoffBlock = if (isFastConversational) {
+                ""
+            } else if (isContinuationFollowUp(effectiveUserPrompt)) {
+                sessionMgr?.getTaskHandoffState(conversationId = sessionId)?.formatCompactBlock().orEmpty()
+            } else {
+                sessionMgr?.updateTaskHandoffState(conversationId = sessionId, originalGoal = effectiveUserPrompt.take(400))
+                ""
+            }
+            val fullUserPrompt = if (isFastConversational) {
+                effectiveUserPrompt.trim()
+            } else {
+                val baseFullUserPrompt = buildFullProjectAwarePrompt(effectiveUserPrompt, context)
+                if (handoffBlock.isNotBlank()) {
+                    "$handoffBlock\n\n$baseFullUserPrompt"
+                } else {
+                    baseFullUserPrompt
+                }
+            }
 
             // Use persistent multi-turn conversation history from ConversationSessionManager
             val sessionMessages = try {
-                val sessionMgr = com.tom.rv2ide.artificial.chat.ConversationSessionManager.getInstance(appContext)
-                sessionMgr.buildModelRequestMessages(
-                    conversationId = null,
+                sessionMgr?.buildModelRequestMessages(
+                    conversationId = sessionId,
                     latestUserPromptWithProjectContext = fullUserPrompt,
                     latestRawUserText = prompt,
                     maxContextTokens = capabilities.contextLength
-                )
+                ) ?: emptyList()
             } catch (_: Exception) {
                 emptyList()
             }
@@ -329,72 +367,88 @@ class UniversalProviderAgent(
             val shouldUseWebSearch = explicitWebSearch
             val currentMode = com.tom.rv2ide.artificial.policy.AgentExecutionMode.getSavedMode(appContext)
 
-            val memoryBlock = capPromptText(
-                com.tom.rv2ide.artificial.memory.AIMemoryManager.getInstance(appContext)
-                    .buildMemoryPromptBlock(currentProjectKey),
-                1500,
-                "memory"
-            )
-            val worldBookBlock = capPromptText(
-                com.tom.rv2ide.artificial.worldbook.WorldBookManager.getInstance(appContext)
-                    .buildWorldBookInjection(effectiveUserPrompt, conversationHistory.map { it.content }),
-                1500,
-                "world_book"
-            )
-            val activeSkillDirective = slashSkillResolution?.systemDirective.orEmpty()
-            val skillsBlock = if (activeSkillDirective.isNotBlank()) {
-                ""
+            val activeAndReferenced = if (isFastConversational) {
+                emptyList()
             } else {
-                capPromptText(
-                    skillManager.buildAvailableSkillsPromptBlock(currentProjectDir),
-                    1200,
-                    "skills"
-                )
+                buildList {
+                    val activeEditorFile = try {
+                        com.tom.rv2ide.problems.ProjectProblemRegistry.getInstance().getActiveEditorFile()
+                    } catch (_: Throwable) { null }
+                    if (activeEditorFile != null && currentProjectDir != null) {
+                        activeEditorFile.relativeToOrNull(currentProjectDir)?.path?.replace('\\', '/')?.let { add(it) }
+                    }
+                    val combinedText = "$effectiveUserPrompt\n${context.orEmpty()}"
+                    Regex("""[A-Za-z0-9_./-]+\.[A-Za-z0-9]{1,8}""").findAll(combinedText).forEach { m ->
+                        add(m.value)
+                    }
+                    lastInspectedFiles.forEach { add(it) }
+                }.distinct()
             }
-
-            val activeAndReferenced = buildList {
-                val activeEditorFile = try {
-                    com.tom.rv2ide.problems.ProjectProblemRegistry.getInstance().getActiveEditorFile()
-                } catch (_: Throwable) { null }
-                if (activeEditorFile != null && currentProjectDir != null) {
-                    activeEditorFile.relativeToOrNull(currentProjectDir)?.path?.replace('\\', '/')?.let { add(it) }
-                }
-                val combinedText = "$effectiveUserPrompt\n${context.orEmpty()}"
-                Regex("""[A-Za-z0-9_./-]+\.[A-Za-z0-9]{1,8}""").findAll(combinedText).forEach { m ->
-                    add(m.value)
-                }
-                lastInspectedFiles.forEach { add(it) }
-            }.distinct()
 
             val rulesBundle = com.tom.rv2ide.artificial.rules.RulesManager.getInstance(appContext)
-                .buildCompositeRulesPrompt(currentProjectDir, activeAndReferenced)
+                .resolveActiveRules(currentProjectDir, activeAndReferenced)
             val projectRulesBlock = rulesBundle.promptBlock
 
-            val modeInstructionPrompt = when (currentMode) {
-                com.tom.rv2ide.artificial.policy.AgentExecutionMode.PLAN_MODE ->
-                    "\n[PLAN MODE ENFORCED]\nYou are operating in read-only PLAN MODE. Inspect the project using read-only tools and provide a thorough, step-by-step implementation plan. DO NOT write, modify, delete files, run builds, or execute terminal commands."
-                com.tom.rv2ide.artificial.policy.AgentExecutionMode.SIDE_AGENT ->
-                    "\n[APPROVE MODE ENFORCED]\nYou are operating in APPROVE MODE. Every file edit, delete, build, and terminal command requires explicit user confirmation before execution."
-                com.tom.rv2ide.artificial.policy.AgentExecutionMode.AUTONOMOUS ->
-                    "\n[TURBO MODE ENFORCED]\nYou are operating in autonomous TURBO MODE inside the project workspace with automatic rollback snapshots for user-initiated Undo. Work multi-step end-to-end: inspect, edit, and diagnose compiler errors. Note: project builds always ask the user once per turn via the Build Confirmation Gate — if the user taps 'Build & Fix Errors', fix compiler/linker errors and rebuild autonomously until the build succeeds; if the user taps 'Skip Build', stop calling build_current_project in this turn and summarize your changes cleanly. NEVER call rollback_agent_batch automatically after edits or builds — preserve all modified files on disk unless the user explicitly asks to revert or undo."
+            val maxStepsForMode = if (isFastConversational) {
+                1
+            } else {
+                when (currentMode) {
+                    com.tom.rv2ide.artificial.policy.AgentExecutionMode.AUTONOMOUS -> ToolOrchestrator.MAX_TURBO_STEPS
+                    com.tom.rv2ide.artificial.policy.AgentExecutionMode.SIDE_AGENT -> ToolOrchestrator.MAX_APPROVE_STEPS
+                    com.tom.rv2ide.artificial.policy.AgentExecutionMode.PLAN_MODE -> ToolOrchestrator.MAX_PLAN_STEPS
+                }
             }
 
-            val maxStepsForMode = when (currentMode) {
-                com.tom.rv2ide.artificial.policy.AgentExecutionMode.AUTONOMOUS -> ToolOrchestrator.MAX_TURBO_STEPS
-                com.tom.rv2ide.artificial.policy.AgentExecutionMode.SIDE_AGENT -> ToolOrchestrator.MAX_APPROVE_STEPS
-                com.tom.rv2ide.artificial.policy.AgentExecutionMode.PLAN_MODE -> ToolOrchestrator.MAX_PLAN_STEPS
+            val compositeSystemPrompt = if (isFastConversational) {
+                buildString {
+                    append(writingRules.useFastConversational())
+                    if (projectRulesBlock.isNotBlank()) {
+                        append("\n\n").append(projectRulesBlock)
+                    }
+                }.trim()
+            } else {
+                val memoryBlock = capPromptText(
+                    com.tom.rv2ide.artificial.memory.AIMemoryManager.getInstance(appContext)
+                        .buildMemoryPromptBlock(currentProjectKey),
+                    1200,
+                    "memory"
+                )
+                val worldBookBlock = capPromptText(
+                    com.tom.rv2ide.artificial.worldbook.WorldBookManager.getInstance(appContext)
+                        .buildWorldBookInjection(effectiveUserPrompt, conversationHistory.map { it.content }),
+                    1000,
+                    "world_book"
+                )
+                val activeSkillDirective = slashSkillResolution?.systemDirective.orEmpty()
+                val skillsBlock = if (activeSkillDirective.isNotBlank()) {
+                    ""
+                } else {
+                    capPromptText(
+                        skillManager.buildAvailableSkillsPromptBlock(currentProjectDir),
+                        600,
+                        "skills"
+                    )
+                }
+                val modeInstructionPrompt = when (currentMode) {
+                    com.tom.rv2ide.artificial.policy.AgentExecutionMode.PLAN_MODE ->
+                        "[PLAN MODE]: Read-only inspection; provide a step-by-step plan. Do NOT edit files, run builds, or run commands."
+                    com.tom.rv2ide.artificial.policy.AgentExecutionMode.SIDE_AGENT ->
+                        "[APPROVE MODE]: File edits, deletes, builds, and terminal commands require user confirmation."
+                    com.tom.rv2ide.artificial.policy.AgentExecutionMode.AUTONOMOUS ->
+                        "[TURBO MODE]: Act end-to-end with automatic rollback snapshots. Always keep verified edits on disk unless user asks to undo; builds still use the Build Confirmation Gate."
+                }
+                buildString {
+                    append(writingRules.useThis()).append("\n\n")
+                    append(modeInstructionPrompt).append("\n\n")
+                    if (memoryBlock.isNotBlank()) append(memoryBlock).append("\n\n")
+                    if (worldBookBlock.isNotBlank()) append(worldBookBlock).append("\n\n")
+                    if (activeSkillDirective.isNotBlank()) append(activeSkillDirective).append("\n\n")
+                    if (skillsBlock.isNotBlank()) append(skillsBlock).append("\n\n")
+                    if (projectRulesBlock.isNotBlank()) append(projectRulesBlock)
+                }.trim()
             }
 
-            val compositeSystemPrompt = buildString {
-                append(writingRules.useThis()).append("\n\n")
-                if (projectRulesBlock.isNotBlank()) append(projectRulesBlock).append("\n\n")
-                if (modeInstructionPrompt.isNotBlank()) append(modeInstructionPrompt).append("\n\n")
-                if (memoryBlock.isNotBlank()) append(memoryBlock).append("\n\n")
-                if (worldBookBlock.isNotBlank()) append(worldBookBlock).append("\n\n")
-                if (activeSkillDirective.isNotBlank()) append(activeSkillDirective).append("\n\n")
-                if (skillsBlock.isNotBlank()) append(skillsBlock).append("\n\n")
-            }.trim()
-
+            var stepsRecordedCount = 0
             val response = toolOrchestrator.executeOrchestratedChat(
                 profile = profile,
                 modelId = modelId,
@@ -404,13 +458,52 @@ class UniversalProviderAgent(
                 systemPrompt = compositeSystemPrompt,
                 webSearchRequested = shouldUseWebSearch,
                 forceSearchPrefetch = false,
+                enableProjectTools = !isFastConversational,
                 stream = profile.streamingEnabled,
                 maxToolIterations = maxStepsForMode,
                 temperature = 0.7,
                 maxTokens = 4096,
                 executionMode = currentMode,
                 cancellationToken = token,
-                onEvent = onEvent
+                onEvent = onEvent,
+                onStepUsageRecorded = { stepUsage ->
+                    stepsRecordedCount++
+                    cumulativeTokenUsage += stepUsage
+                    lastTokenUsage = stepUsage
+                    if (!sessionId.isNullOrBlank()) {
+                        try {
+                            sessionMgr?.recordSessionTurnTokenUsage(
+                                conversationId = sessionId,
+                                promptTokens = stepUsage.promptTokens,
+                                cachedTokens = stepUsage.cachedPromptTokens ?: 0,
+                                completionTokens = stepUsage.completionTokens,
+                                lastTurnPromptTokens = stepUsage.promptTokens
+                            )
+                        } catch (_: Throwable) {}
+                    }
+                    try {
+                        com.tom.rv2ide.artificial.stats.TokenTelemetryTracker.getInstance(appContext)
+                            .recordTurnUsage(
+                                promptTokens = stepUsage.promptTokens,
+                                completionTokens = stepUsage.completionTokens,
+                                cachedTokens = stepUsage.cachedPromptTokens ?: 0,
+                                latencyMs = stepUsage.latencyMs
+                            )
+                    } catch (_: Throwable) {}
+                },
+                onApiFailureAttempt = {
+                    if (!sessionId.isNullOrBlank()) {
+                        try {
+                            sessionMgr?.recordSessionTurnTokenUsage(
+                                conversationId = sessionId,
+                                promptTokens = 0,
+                                cachedTokens = 0,
+                                completionTokens = 0,
+                                lastTurnPromptTokens = 0
+                            )
+                        } catch (_: Throwable) {}
+                    }
+                }
             )
 
             if (response.text.isBlank() && response.toolCalls.isEmpty()) {
@@ -427,15 +520,37 @@ class UniversalProviderAgent(
             lastModifiedFiles = response.modifiedFiles
             lastTokenUsage = response.usage
             lastCompletionReport = response.completionReport
-            response.usage?.let { usage ->
-                cumulativeTokenUsage += usage
-                com.tom.rv2ide.artificial.stats.TokenTelemetryTracker.getInstance(appContext)
-                    .recordTurnUsage(
-                        promptTokens = usage.promptTokens,
-                        completionTokens = usage.completionTokens,
-                        cachedTokens = usage.cachedPromptTokens ?: 0,
-                        latencyMs = 0
-                    )
+            try {
+                sessionMgr?.updateTaskHandoffState(
+                    conversationId = sessionId,
+                    modifiedFiles = response.modifiedFiles,
+                    inspectedFiles = lastInspectedFiles,
+                    latestDiagnostics = response.completionReport?.remainingErrors?.take(4)?.joinToString(" | ")
+                )
+            } catch (_: Throwable) {}
+            if (stepsRecordedCount == 0) {
+                response.usage?.let { usage ->
+                    cumulativeTokenUsage += usage
+                    val ctxTokens = if (response.lastContextPromptTokens > 0) response.lastContextPromptTokens else usage.promptTokens
+                    if (!sessionId.isNullOrBlank()) {
+                        try {
+                            sessionMgr?.recordSessionTurnTokenUsage(
+                                conversationId = sessionId,
+                                promptTokens = usage.promptTokens,
+                                cachedTokens = usage.cachedPromptTokens ?: 0,
+                                completionTokens = usage.completionTokens,
+                                lastTurnPromptTokens = ctxTokens
+                            )
+                        } catch (_: Throwable) {}
+                    }
+                    com.tom.rv2ide.artificial.stats.TokenTelemetryTracker.getInstance(appContext)
+                        .recordTurnUsage(
+                            promptTokens = usage.promptTokens,
+                            completionTokens = usage.completionTokens,
+                            cachedTokens = usage.cachedPromptTokens ?: 0,
+                            latencyMs = 0
+                        )
+                }
             }
 
             conversationHistory.add(UnifiedChatMessage(role = ChatRole.USER, content = prompt))
@@ -459,12 +574,7 @@ class UniversalProviderAgent(
         try {
             val profile = registryManager.getProfile(providerId)
                 ?: return@withContext Result.failure(IllegalStateException("Provider profile not found"))
-            val oauthToken = com.tom.rv2ide.artificial.auth.OAuthAccountRegistry.getInstance(appContext).getActiveAccount(providerId)?.accessToken?.takeIf { it.isNotBlank() }
-            val effectiveKey = if (providerId.equals("antigravity", ignoreCase = true) || providerId.equals("agy", ignoreCase = true) || providerId.equals("google", ignoreCase = true)) {
-                oauthToken ?: SecureKeyStore.getProviderApiKey(appContext, providerId) ?: apiKey?.takeIf { it.isNotBlank() }
-            } else {
-                apiKey?.takeIf { it.isNotBlank() } ?: oauthToken ?: SecureKeyStore.getProviderApiKey(appContext, providerId)
-            }
+            val effectiveKey = resolveEffectiveCredentialKey()
             val agents = Agents(appContext)
             val modelId = resolveModelId(profile, agents)
 
@@ -493,16 +603,7 @@ class UniversalProviderAgent(
     suspend fun generateQuickTitle(prompt: String): String? = withContext(Dispatchers.IO) {
         try {
             val profile = registryManager.getProfile(providerId) ?: return@withContext null
-            val oauthToken = com.tom.rv2ide.artificial.auth.OAuthAccountRegistry.getInstance(appContext)
-                .getActiveAccount(providerId)?.accessToken?.takeIf { it.isNotBlank() }
-            val effectiveKey = if (providerId.equals("antigravity", ignoreCase = true) ||
-                providerId.equals("agy", ignoreCase = true) ||
-                providerId.equals("google", ignoreCase = true)
-            ) {
-                oauthToken ?: SecureKeyStore.getProviderApiKey(appContext, providerId) ?: apiKey?.takeIf { it.isNotBlank() }
-            } else {
-                apiKey?.takeIf { it.isNotBlank() } ?: oauthToken ?: SecureKeyStore.getProviderApiKey(appContext, providerId)
-            }
+            val effectiveKey = resolveEffectiveCredentialKey()
             if (profile.authStyle != AuthStyle.NONE && effectiveKey.isNullOrBlank()) {
                 return@withContext null
             }
@@ -526,6 +627,16 @@ class UniversalProviderAgent(
         }
     }
 
+    private fun isContinuationFollowUp(prompt: String): Boolean {
+        val clean = prompt.trim().lowercase().removeSuffix(".").removeSuffix("!").removeSuffix("?")
+        if (clean.length > 60) return false
+        return clean in setOf(
+            "continue", "resume", "go on", "keep going", "proceed",
+            "what happened", "why did it stop", "finish", "finish it",
+            "aage karo", "continue karo", "kya hua"
+        ) || clean.startsWith("continue ") || clean.startsWith("resume ")
+    }
+
     private fun isInlineCompletionPrompt(prompt: String): Boolean {
         return prompt.startsWith("You are an intelligent code completion AI for ")
     }
@@ -545,12 +656,35 @@ class UniversalProviderAgent(
     }
 
     private fun isSimpleGreeting(prompt: String): Boolean {
-        val clean = prompt.trim().lowercase().removeSuffix(".").removeSuffix("!").removeSuffix("?")
-        if (clean in setOf("hello", "hi", "hey", "hola", "namaste", "yo", "sup", "good morning", "good evening", "good afternoon", "who are you", "what can you do", "help")) {
-            return true
-        }
-        val codeKeywords = listOf("file", "code", "build", "error", "fix", "bug", "issue", "crash", "app", "xml", "kt", "java", "gradle", "manifest", "run", "why", "test", "how", "create", "delete", "edit", "update", "modify", "find", "search", "show")
-        return clean.length <= 15 && codeKeywords.none { clean.contains(it) }
+        val raw = prompt.trim()
+        if (raw.isEmpty() || raw.length > 60) return false
+        if (raw.contains("```") || raw.contains("@") || raw.startsWith("/") || raw.contains("http")) return false
+        if (raw.contains("/") || raw.contains("\\")) return false
+        if (Regex("""\b[A-Za-z0-9_-]+\.[A-Za-z0-9]{1,8}\b""").containsMatchIn(raw)) return false
+
+        val clean = raw.lowercase().trimEnd('.', '!', '?', ',', ' ')
+        val exactConversational = setOf(
+            "hi", "hii", "hiii", "hello", "helo", "hey", "heyy", "hola", "namaste",
+            "yo", "sup", "ok", "okay", "k", "kk", "thanks", "thank you", "thx", "ty",
+            "test", "testing", "ping", "gm", "gn", "bye", "goodbye", "cya",
+            "good morning", "good evening", "good afternoon", "good night",
+            "how are you", "who are you", "what are you", "what can you do", "help"
+        )
+        if (clean in exactConversational) return true
+
+        val codeOrTaskKeywords = setOf(
+            "file", "folder", "project", "code", "build", "compile", "error", "fix", "bug",
+            "issue", "crash", "app", "apk", "xml", "kt", "kotlin", "java", "cpp", "c++",
+            "jni", "ndk", "imgui", "gradle", "manifest", "smali", "dex", "run", "edit",
+            "create", "delete", "update", "modify", "write", "add", "remove", "find",
+            "search", "show", "inspect", "explain", "check", "debug", "refactor", "read",
+            "logcat", "git", "sql", "sqlite", "mcp", "skill", "plugin", "hermes", "proot"
+        )
+        val tokens = clean.split(Regex("""\s+""")).filter { it.isNotBlank() }
+        if (tokens.any { it in codeOrTaskKeywords }) return false
+
+        val casualPrefixes = listOf("hi ", "hello ", "hey ", "good morning", "good afternoon", "good evening", "thanks", "thank you", "how are you", "who are you")
+        return casualPrefixes.any { clean.startsWith(it) } || tokens.size <= 3 && !clean.contains("?")
     }
 
     private fun resolveLiveProjectRoot(): File? {
@@ -568,8 +702,15 @@ class UniversalProviderAgent(
         }?.takeIf { it.exists() }
         if (fromRegistry != null) return fromRegistry
 
-        return try {
+        val fromShared = try {
             com.tom.rv2ide.builder.SharedBuildOrchestrator.getActiveProjectDir()
+        } catch (_: Throwable) {
+            null
+        }?.takeIf { it.exists() }
+        if (fromShared != null) return fromShared
+
+        return try {
+            com.tom.rv2ide.utils.ProjectHelper.getProjectRoot()
         } catch (_: Throwable) {
             null
         }?.takeIf { it.exists() }
@@ -902,8 +1043,9 @@ class UniversalProviderAgent(
                     if (profile.authStyle == AuthStyle.NONE) {
                         return profile.baseUrl.isNotBlank()
                     }
-                    val hasOAuth = com.tom.rv2ide.artificial.auth.OAuthAccountRegistry.getInstance(appCtx).getActiveAccount(profileId)?.accessToken?.isNotBlank() == true
-                    return hasOAuth || SecureKeyStore.hasProviderApiKey(appCtx, profileId)
+                    val hasOAuth = com.tom.rv2ide.artificial.auth.OAuthAccountRegistry.getInstance(appCtx).getAccounts(profileId).isNotEmpty()
+                    val hasPoolKey = com.tom.rv2ide.artificial.providers.ProviderKeyPoolManager.getInstance(appCtx).getKeys(profileId).isNotEmpty()
+                    return hasOAuth || hasPoolKey || SecureKeyStore.hasProviderApiKey(appCtx, profileId)
                 }
 
                 override fun getApiKey(): String? {
@@ -914,6 +1056,8 @@ class UniversalProviderAgent(
                     }
                     val oauthKey = com.tom.rv2ide.artificial.auth.OAuthAccountRegistry.getInstance(appCtx).getActiveAccount(profileId)?.accessToken?.takeIf { it.isNotBlank() }
                     if (oauthKey != null) return oauthKey
+                    val poolKey = com.tom.rv2ide.artificial.providers.ProviderKeyPoolManager.getInstance(appCtx).getActiveHealthyKey(profileId)?.second
+                    if (!poolKey.isNullOrBlank()) return poolKey
                     return SecureKeyStore.getProviderApiKey(appCtx, profileId)
                 }
             }

@@ -147,6 +147,27 @@ object DebugBundleExporter {
                 }
             }
             appendLine()
+            appendLine("=== ANTIGRAVITY QUOTA PROBES (REDACTED) ===")
+            val probes = try {
+                com.tom.rv2ide.artificial.auth.AntigravityManager.getRecentQuotaProbes()
+            } catch (_: Throwable) {
+                emptyList()
+            }
+            if (probes.isEmpty()) {
+                appendLine("No Antigravity quota probes recorded in this session.")
+            } else {
+                probes.forEach { p ->
+                    val gemStr = p.geminiFraction?.let { String.format(Locale.US, "%.2f", it) } ?: "null"
+                    val tpStr = p.thirdPartyFraction?.let { String.format(Locale.US, "%.2f", it) } ?: "null"
+                    val headStr = p.headlineFraction?.let { String.format(Locale.US, "%.2f", it) } ?: "null"
+                    appendLine(
+                        "  - account=${p.accountKey.take(8)} | endpoint=${p.endpoint} | http=${p.httpStatus ?: "N/A"} | " +
+                            "buckets=${p.bucketsParsed} | gemini=$gemStr | 3p=$tpStr | headline=$headStr | " +
+                            "summary=${p.summaryText}${p.errorMessage?.let { " | err=$it" } ?: ""}"
+                    )
+                }
+            }
+            appendLine()
             appendLine("=== BUILD & DIAGNOSTICS ===")
             if (lastBuild != null) {
                 appendLine("Last Build: runId=${lastBuild.runId}, mode=${lastBuild.buildMode.name}, success=${lastBuild.isSuccess}, exit=${lastBuild.exitCode}, stage=${lastBuild.failedStage ?: "NONE"}, duration=${lastBuild.durationMs}ms")

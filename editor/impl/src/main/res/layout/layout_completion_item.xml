@@ -25,28 +25,43 @@
   android:minHeight="40dp"
   tools:ignore="SmallSp">
 
+  <View
+    android:id="@+id/completion_active_accent"
+    android:layout_width="3dp"
+    android:layout_height="0dp"
+    android:background="#6E8BFF"
+    android:visibility="invisible"
+    app:layout_constraintBottom_toTopOf="@id/divider"
+    app:layout_constraintStart_toStartOf="parent"
+    app:layout_constraintTop_toTopOf="parent" />
+
   <com.google.android.material.card.MaterialCardView
     android:id="@+id/completion_icon_card"
-    android:layout_width="20dp"
+    android:layout_width="wrap_content"
     android:layout_height="20dp"
-    android:layout_marginStart="8dp"
+    android:minWidth="24dp"
+    android:layout_marginStart="6dp"
     app:cardBackgroundColor="?attr/colorPrimaryContainer"
     app:cardCornerRadius="6dp"
     app:cardElevation="0dp"
     app:strokeWidth="0dp"
     app:layout_constraintBottom_toBottomOf="parent"
-    app:layout_constraintStart_toStartOf="parent"
+    app:layout_constraintStart_toEndOf="@id/completion_active_accent"
     app:layout_constraintTop_toTopOf="parent">
 
     <TextView
       android:id="@+id/completion_iconText"
-      android:layout_width="match_parent"
+      android:layout_width="wrap_content"
       android:layout_height="match_parent"
+      android:minWidth="24dp"
+      android:paddingStart="4dp"
+      android:paddingEnd="4dp"
       android:gravity="center"
+      android:maxLines="1"
       android:textAppearance="@style/TextAppearance.Material3.TitleLarge"
       android:textColor="?attr/colorOnPrimaryContainer"
-      android:textSize="14sp"
-      tools:text="F" />
+      android:textSize="9.5sp"
+      tools:text="IMGUI" />
 
   </com.google.android.material.card.MaterialCardView>
 

@@ -20,6 +20,7 @@ import com.tom.rv2ide.artificial.auth.OAuthAccountRegistry
 import com.tom.rv2ide.artificial.auth.OAuthAccount
 import com.tom.rv2ide.artificial.models.ModelCatalogManager
 import com.tom.rv2ide.artificial.providers.ProviderRegistryManager
+import com.tom.rv2ide.artificial.quota.QuotaRingView
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -76,6 +77,11 @@ object ProviderOAuthManager {
     // Claude
     private const val CLAUDE_CLIENT_ID = "9d1c250a-e61b-44d9-88ed-5944d1962f5e"
 
+    // OpenRouter OAuth PKCE
+    private const val OPENROUTER_AUTH_URL = "https://openrouter.ai/auth"
+    private const val OPENROUTER_AUTH_KEYS_URL = "https://openrouter.ai/api/v1/auth/keys"
+    private const val OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
+
     // Google Antigravity OAuth client & secret (injected from local.properties / env via BuildConfig)
     private val ANTIGRAVITY_CLIENT_ID: String get() = BuildConfig.ANTIGRAVITY_CLIENT_ID
     private val ANTIGRAVITY_CLIENT_SECRET: String get() = BuildConfig.ANTIGRAVITY_CLIENT_SECRET
@@ -100,6 +106,7 @@ object ProviderOAuthManager {
     ) {
         when (providerId.lowercase()) {
             "openai", "chatgpt" -> showOpenAiBrowserLogin(context, scope, onSuccess)
+            "openrouter", "openrouter_oauth", "openrouter-oauth" -> showOpenRouterOAuthLogin(context, scope, onSuccess)
             "claude", "anthropic" -> showClaudeLogin(context, scope, onSuccess)
             "grok", "xai" -> showGrokDeviceLogin(context, scope, onSuccess)
             "kimi", "kimi code", "moonshot" -> showKimiDeviceLogin(context, scope, onSuccess)
@@ -151,32 +158,14 @@ object ProviderOAuthManager {
 
         val accounts = listOf(
             AccountItem("antigravity", "Google Antigravity", "Antigravity Session • Zero Quota Drain", "⚡") {
-                showAntigravityLogin(context, scope) { token ->
+                showAntigravityLogin(context, scope) { _ ->
                     onAccountConnected("antigravity")
                     hubDialog?.dismiss()
                 }
             },
-            AccountItem("openai", "ChatGPT", "OpenAI Codex Direct Login", "✨") {
-                showOpenAiBrowserLogin(context, scope) { token ->
+            AccountItem("openai", "ChatGPT", "OpenAI Codex Chrome OAuth • Multi-Account Pool", "✨") {
+                showOpenAiBrowserLogin(context, scope) { _ ->
                     onAccountConnected("openai")
-                    hubDialog?.dismiss()
-                }
-            },
-            AccountItem("claude", "Claude", "Anthropic Console / Pro Flow", "🧠") {
-                showClaudeLogin(context, scope) { token ->
-                    onAccountConnected("claude")
-                    hubDialog?.dismiss()
-                }
-            },
-            AccountItem("grok", "Grok", "xAI Grok-2 / Grok-3 Device Flow", "⚡") {
-                showGrokDeviceLogin(context, scope) { token ->
-                    onAccountConnected("grok")
-                    hubDialog?.dismiss()
-                }
-            },
-            AccountItem("kimi", "Kimi Code", "Moonshot Kimi Coding API Flow", "🌙") {
-                showKimiDeviceLogin(context, scope) { token ->
-                    onAccountConnected("kimi")
                     hubDialog?.dismiss()
                 }
             }
@@ -207,11 +196,26 @@ object ProviderOAuthManager {
                 setPadding((12 * density).toInt(), (12 * density).toInt(), (12 * density).toInt(), (12 * density).toInt())
             }
 
-            val iconTv = TextView(context).apply {
-                text = acc.iconEmoji
-                textSize = 24f
-                setPadding(0, 0, (10 * density).toInt(), 0)
-                cardContent.addView(this)
+            if (activeAcc != null) {
+                val ringView = QuotaRingView(context).apply {
+                    layoutParams = LinearLayout.LayoutParams((24 * density).toInt(), (24 * density).toInt()).apply {
+                        marginEnd = (10 * density).toInt()
+                    }
+                    bindFromUsage(
+                        usedPercent = activeAcc.usedPercent,
+                        isExhausted = activeAcc.isQuotaExhausted || activeAcc.status == OAuthAccountStatus.EXHAUSTED || activeAcc.status == OAuthAccountStatus.EXPIRED,
+                        isRateLimited = activeAcc.status == OAuthAccountStatus.RATE_LIMITED,
+                        isHealthyUnknown = activeAcc.usedPercent == null && !activeAcc.isQuotaExhausted && activeAcc.status == OAuthAccountStatus.HEALTHY
+                    )
+                }
+                cardContent.addView(ringView)
+            } else {
+                val iconTv = TextView(context).apply {
+                    text = acc.iconEmoji
+                    textSize = 24f
+                    setPadding(0, 0, (10 * density).toInt(), 0)
+                    cardContent.addView(this)
+                }
             }
 
             val infoLayout = LinearLayout(context).apply {
@@ -231,13 +235,25 @@ object ProviderOAuthManager {
                 val displayEmail = if (activeAcc != null) {
                     EmailMasker.formatEmailForDisplay(context, activeAcc.email)
                 } else ""
+                val countSuffix = if (providerAccounts.size > 1) " · ${providerAccounts.size} accounts" else ""
+                val usageSuffix = if (activeAcc != null && activeAcc.usageSummary.isNotBlank()) " · ${activeAcc.usageSummary}" else ""
                 text = if (activeAcc != null) {
-                    "✓ Active: $displayEmail (${activeAcc.plan})"
+                    "✓ Active: $displayEmail (${activeAcc.plan})$countSuffix$usageSuffix"
                 } else {
                     acc.subtitle
                 }
                 textSize = 11.5f
-                setTextColor(if (activeAcc != null) android.graphics.Color.parseColor("#10B981") else resolveAttr(context, com.google.android.material.R.attr.colorOnSurfaceVariant))
+                val statusColor = when {
+                    activeAcc == null -> resolveAttr(context, com.google.android.material.R.attr.colorOnSurfaceVariant)
+                    activeAcc.isQuotaExhausted || activeAcc.status == OAuthAccountStatus.EXHAUSTED || activeAcc.status == OAuthAccountStatus.EXPIRED ->
+                        android.graphics.Color.parseColor("#F85149")
+                    activeAcc.status == OAuthAccountStatus.RATE_LIMITED ->
+                        android.graphics.Color.parseColor("#D29922")
+                    activeAcc.status == OAuthAccountStatus.UNKNOWN ->
+                        android.graphics.Color.parseColor("#9AA3B2")
+                    else -> android.graphics.Color.parseColor("#10B981")
+                }
+                setTextColor(statusColor)
                 infoLayout.addView(this)
             }
 
@@ -291,10 +307,6 @@ object ProviderOAuthManager {
                                         when (acc.id.lowercase()) {
                                             "antigravity" -> fetchAndRegisterAntigravityModels(context, activeKey)
                                             "openai" -> fetchAndRegisterCodexModels(context, activeKey)
-                                            "grok" -> fetchAndRegisterGrokModels(context, activeKey)
-                                            "kimi" -> fetchAndRegisterKimiModels(context, activeKey)
-                                            "claude" -> fetchAndRegisterClaudeModels(context, activeKey)
-                                            "gemini" -> fetchAndRegisterGeminiModels(context, activeKey)
                                         }
                                         Toast.makeText(context, "🔄 Fetching latest ${acc.name} models...", Toast.LENGTH_SHORT).show()
                                     }
@@ -1363,24 +1375,29 @@ object ProviderOAuthManager {
             } catch (_: Exception) {}
 
             if (modelsFound.isEmpty()) {
+                val freeIds = setOf("gpt-4o-mini", "gpt-4o", "o4-mini", "gpt-5-mini", "gpt-5-nano")
                 val defaults = listOf(
+                    "gpt-4o-mini" to "GPT-4o Mini (Free / Included)",
                     "gpt-4o" to "GPT-4o (Omni Multimodal & Vision)",
                     "chatgpt-4o-latest" to "ChatGPT-4o Latest",
-                    "o1" to "OpenAI o1 (Advanced Reasoning)",
+                    "o4-mini" to "OpenAI o4-mini (Fast Reasoning)",
                     "o3-mini" to "OpenAI o3-mini (High-Speed Reasoning)",
-                    "gpt-4o-mini" to "GPT-4o Mini",
+                    "o1" to "OpenAI o1 (Advanced Reasoning)",
                     "gpt-4-turbo" to "GPT-4 Turbo"
                 )
                 for ((id, name) in defaults) {
                     catalog.registerModel("openai", id, name)
-                    val caps = catalog.inferCapabilities("openai", id)
+                    val baseCaps = catalog.inferCapabilities("openai", id)
+                    val caps = if (id in freeIds) {
+                        baseCaps.copy(pricingPromptPerToken = "0", pricingCompletionPerToken = "0")
+                    } else baseCaps
                     modelsFound.add(
                         com.tom.rv2ide.artificial.providers.DiscoveredModel(
                             providerId = "openai",
                             id = id,
                             displayName = name,
                             capabilities = caps,
-                            discoveredAtMs = System.currentTimeMillis()
+                            discoveredAtMs = nowMsFallback()
                         )
                     )
                 }
@@ -1555,6 +1572,396 @@ object ProviderOAuthManager {
             reg.cacheDiscoveredModels("kimi", distinct)
         }
     }
+
+    /**
+     * Official OpenRouter OAuth PKCE (S256) flow:
+     * https://openrouter.ai/docs/guides/overview/auth/oauth
+     */
+    private fun showOpenRouterOAuthLogin(
+        context: Context,
+        scope: CoroutineScope,
+        onSuccess: (String) -> Unit
+    ) {
+        val helper = com.tom.rv2ide.artificial.dialogs.ObsidianDialogHelper
+        val density = context.resources.displayMetrics.density
+        val registry = OAuthAccountRegistry.getInstance(context)
+        val existingCount = registry.getAccounts("openrouter").size
+
+        val shell = helper.createDialogShell(context)
+        var dialogRef: androidx.appcompat.app.AlertDialog? = null
+        var authJob: Job? = null
+        var serverSocket: ServerSocket? = null
+
+        shell.addView(
+            helper.createHeader(
+                ctx = context,
+                title = "OpenRouter OAuth",
+                subtitle = "$existingCount account(s) linked · Chrome PKCE (S256)",
+                onClose = {
+                    authJob?.cancel()
+                    try { serverSocket?.close() } catch (_: Exception) {}
+                    dialogRef?.dismiss()
+                }
+            )
+        )
+
+        val statusTv = TextView(context).apply {
+            text = "Starting local PKCE callback listener...\n\nChrome will open OpenRouter so you can authorize with 1 tap and unlock all :free & paid models."
+            textSize = 12.5f
+            setTextColor(helper.TEXT_SECONDARY)
+            setPadding(0, (10 * density).toInt(), 0, (10 * density).toInt())
+        }
+        shell.addView(statusTv)
+
+        val progressBar = ProgressBar(context, null, android.R.attr.progressBarStyleHorizontal).apply {
+            isIndeterminate = true
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                (4 * density).toInt()
+            ).apply { bottomMargin = (10 * density).toInt() }
+        }
+        shell.addView(progressBar)
+
+        val btnRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.END
+        }
+        btnRow.addView(
+            helper.createButton(context, "Cancel", heightDp = 36) {
+                authJob?.cancel()
+                try { serverSocket?.close() } catch (_: Exception) {}
+                dialogRef?.dismiss()
+            }
+        )
+        shell.addView(btnRow)
+
+        dialogRef = helper.showCustomDialog(context, shell)
+        dialogRef.setOnDismissListener {
+            authJob?.cancel()
+            try { serverSocket?.close() } catch (_: Exception) {}
+        }
+
+        authJob = scope.launch(Dispatchers.IO) {
+            val server = try {
+                ServerSocket().apply {
+                    reuseAddress = true
+                    bind(InetSocketAddress("127.0.0.1", 0))
+                    soTimeout = 300_000
+                }
+            } catch (e: Exception) {
+                withContext(Dispatchers.Main) {
+                    progressBar.visibility = View.GONE
+                    statusTv.text = "❌ Failed to start callback listener: ${e.message}"
+                }
+                return@launch
+            }
+            serverSocket = server
+            val port = server.localPort
+            val callbackUrl = "http://127.0.0.1:$port/callback"
+
+            try {
+                val verifier = generatePkceVerifier()
+                val challenge = generatePkceChallenge(verifier)
+                val authUrl = "$OPENROUTER_AUTH_URL?" +
+                    "callback_url=" + java.net.URLEncoder.encode(callbackUrl, "UTF-8") +
+                    "&code_challenge=" + java.net.URLEncoder.encode(challenge, "UTF-8") +
+                    "&code_challenge_method=S256"
+
+                withContext(Dispatchers.Main) {
+                    statusTv.text = "🌐 Chrome opened!\n\nTap 'Authorize' on OpenRouter to automatically link Account #${existingCount + 1}."
+                    val urlUri = Uri.parse(authUrl)
+                    try {
+                        val chromeIntent = Intent(Intent.ACTION_VIEW, urlUri).apply {
+                            setPackage("com.android.chrome")
+                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        }
+                        context.startActivity(chromeIntent)
+                    } catch (_: Exception) {
+                        try {
+                            context.startActivity(Intent(Intent.ACTION_VIEW, urlUri).apply {
+                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                            })
+                        } catch (_: Exception) {
+                            Toast.makeText(context, "Unable to open browser", Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                }
+
+                var receivedCode: String? = null
+                var receivedError: String? = null
+                val deadline = System.currentTimeMillis() + 300_000L
+
+                while (receivedCode == null && receivedError == null && System.currentTimeMillis() < deadline) {
+                    val client = try {
+                        server.accept()
+                    } catch (_: Exception) {
+                        break
+                    }
+                    try {
+                        val reader = BufferedReader(InputStreamReader(client.getInputStream(), Charsets.UTF_8))
+                        val reqLine = reader.readLine().orEmpty()
+                        if (reqLine.startsWith("GET ") && reqLine.contains("/callback")) {
+                            val rawPath = reqLine.split(" ").getOrNull(1).orEmpty()
+                            val query = rawPath.substringAfter("?", "")
+                            val params = query.split("&").filter { it.contains("=") }.associate { p ->
+                                val idx = p.indexOf('=')
+                                val k = java.net.URLDecoder.decode(p.substring(0, idx), "UTF-8")
+                                val v = java.net.URLDecoder.decode(p.substring(idx + 1), "UTF-8")
+                                k to v
+                            }
+                            receivedCode = params["code"]?.takeIf { it.isNotBlank() }
+                            receivedError = params["error"]?.takeIf { it.isNotBlank() }
+                                ?: params["error_description"]?.takeIf { it.isNotBlank() }
+
+                            val okHtml = receivedCode != null
+                            val htmlBody = """
+                                <!DOCTYPE html>
+                                <html>
+                                <head>
+                                  <meta charset="utf-8">
+                                  <meta name="viewport" content="width=device-width, initial-scale=1">
+                                  <title>OpenRouter Authentication</title>
+                                  <style>
+                                    body { background: #0D0F12; color: #EEF1F6; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; display: flex; align-items: center; justify-content: center; height: 100vh; margin: 0; padding: 20px; box-sizing: border-box; }
+                                    .card { background: #16191F; border: 1px solid ${if (okHtml) "#1F4A2E" else "#7F1D1D"}; border-radius: 8px; padding: 28px 22px; text-align: center; max-width: 380px; width: 100%; }
+                                    h2 { margin: 0 0 8px; font-size: 19px; color: ${if (okHtml) "#3FB950" else "#F85149"}; }
+                                    p { margin: 0; font-size: 13.5px; color: #9AA3B2; line-height: 1.5; }
+                                  </style>
+                                </head>
+                                <body>
+                                  <div class="card">
+                                    <h2>${if (okHtml) "OpenRouter Connected!" else "Authorization Cancelled"}</h2>
+                                    <p>${if (okHtml) "You can close this tab and return to CURSED ACS." else "Authorization was not completed. Return to CURSED ACS to retry."}</p>
+                                  </div>
+                                </body>
+                                </html>
+                            """.trimIndent()
+                            val bytes = htmlBody.toByteArray(Charsets.UTF_8)
+                            val writer = PrintWriter(BufferedWriter(OutputStreamWriter(client.getOutputStream(), Charsets.UTF_8)), true)
+                            writer.print("HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: ${bytes.size}\r\nConnection: close\r\nCache-Control: no-store\r\n\r\n")
+                            writer.print(htmlBody)
+                            writer.flush()
+                            try { client.close() } catch (_: Exception) {}
+                            break
+                        } else {
+                            val out = client.getOutputStream()
+                            out.write("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray())
+                            out.flush()
+                            try { client.close() } catch (_: Exception) {}
+                        }
+                    } catch (_: Exception) {
+                        try { client.close() } catch (_: Exception) {}
+                    }
+                }
+                try { server.close() } catch (_: Exception) {}
+
+                if (receivedCode.isNullOrBlank()) {
+                    withContext(Dispatchers.Main) {
+                        progressBar.visibility = View.GONE
+                        statusTv.text = if (!receivedError.isNullOrBlank()) {
+                            "⚠️ OpenRouter denied authorization: $receivedError"
+                        } else {
+                            "⚠️ Authorization cancelled or no code received."
+                        }
+                    }
+                    return@launch
+                }
+
+                withContext(Dispatchers.Main) {
+                    statusTv.text = "Exchanging PKCE code with OpenRouter..."
+                }
+
+                val exchangePayload = JSONObject().apply {
+                    put("code", receivedCode)
+                    put("code_verifier", verifier)
+                    put("code_challenge_method", "S256")
+                }.toString().toRequestBody("application/json; charset=utf-8".toMediaType())
+
+                val exchangeReq = Request.Builder()
+                    .url(OPENROUTER_AUTH_KEYS_URL)
+                    .header("Accept", "application/json")
+                    .header("Content-Type", "application/json")
+                    .post(exchangePayload)
+                    .build()
+
+                val exchangeResp = httpClient.newCall(exchangeReq).execute()
+                val exchangeBody = exchangeResp.body?.string().orEmpty()
+                if (!exchangeResp.isSuccessful) {
+                    withContext(Dispatchers.Main) {
+                        progressBar.visibility = View.GONE
+                        statusTv.text = "❌ OpenRouter key exchange failed: HTTP ${exchangeResp.code}\n${exchangeBody.take(160)}"
+                    }
+                    return@launch
+                }
+
+                val apiKey = JSONObject(exchangeBody).optString("key").trim()
+                if (apiKey.isBlank()) {
+                    withContext(Dispatchers.Main) {
+                        progressBar.visibility = View.GONE
+                        statusTv.text = "❌ OpenRouter did not return an API key."
+                    }
+                    return@launch
+                }
+
+                // Fetch account key label & quota via /api/v1/key + /api/v1/credits
+                var keyLabel = ""
+                var isFreeTier = false
+                try {
+                    val keyInfoReq = Request.Builder()
+                        .url("$OPENROUTER_BASE_URL/key")
+                        .header("Authorization", "Bearer $apiKey")
+                        .header("Accept", "application/json")
+                        .get()
+                        .build()
+                    httpClient.newCall(keyInfoReq).execute().use { r ->
+                        val b = r.body?.string().orEmpty()
+                        if (r.isSuccessful && b.isNotBlank()) {
+                            val data = JSONObject(b).optJSONObject("data")
+                            keyLabel = data?.optString("label", "").orEmpty().trim()
+                            isFreeTier = data?.optBoolean("is_free_tier", false) ?: false
+                        }
+                    }
+                } catch (_: Exception) {}
+
+                val reg = ProviderRegistryManager.getInstance(context)
+                val quotaSnap = runCatching {
+                    reg.fetchProviderQuota("openrouter", apiKey, force = true)
+                }.getOrNull()
+
+                val displayLabel = keyLabel.takeIf { it.isNotBlank() }
+                    ?: "OpenRouter #${existingCount + 1} (${apiKey.takeLast(6)})"
+                val planLabel = if (isFreeTier || quotaSnap?.headline?.contains("Free", ignoreCase = true) == true) {
+                    "Free Tier"
+                } else {
+                    "OAuth Key"
+                }
+
+                withContext(Dispatchers.Main) {
+                    progressBar.visibility = View.GONE
+                    for (alias in OAuthAccountRegistry.providerAliases("openrouter")) {
+                        SecureKeyStore.putProviderApiKey(context, alias, apiKey)
+                    }
+                    val account = OAuthAccount(
+                        provider = "openrouter",
+                        email = displayLabel,
+                        plan = planLabel,
+                        accessToken = apiKey,
+                        expiresAt = 0L,
+                        isQuotaExhausted = quotaSnap?.isExhausted == true,
+                        usageSummary = quotaSnap?.headline?.takeIf { it.isNotBlank() } ?: "Connected (:free ready)",
+                        usedPercent = quotaSnap?.usedPercent,
+                        status = if (quotaSnap?.isExhausted == true) OAuthAccountStatus.EXHAUSTED else OAuthAccountStatus.HEALTHY,
+                        isActive = true
+                    )
+                    registry.saveAccount(account)
+                    registry.setActiveAccount("openrouter", account.id)
+
+                    val prof = reg.getProfile("openrouter") ?: com.tom.rv2ide.artificial.providers.ProviderTemplates.defaultOpenRouter()
+                    reg.saveProfile(prof.copy(enabled = true))
+
+                    fetchAndRegisterOpenRouterModels(context, apiKey)
+                    Toast.makeText(context, "✅ Signed in to OpenRouter ($displayLabel)", Toast.LENGTH_LONG).show()
+                    dialogRef?.dismiss()
+                    onSuccess(apiKey)
+                }
+            } catch (_: SocketTimeoutException) {
+                withContext(Dispatchers.Main) {
+                    progressBar.visibility = View.GONE
+                    statusTv.text = "⏱️ OpenRouter sign-in timed out. Tap Cancel and try again."
+                }
+            } catch (_: CancellationException) {
+            } catch (e: Exception) {
+                withContext(Dispatchers.Main) {
+                    progressBar.visibility = View.GONE
+                    statusTv.text = "❌ OpenRouter login error: ${e.message}"
+                }
+            } finally {
+                try { server.close() } catch (_: Exception) {}
+            }
+        }
+    }
+
+    fun fetchAndRegisterOpenRouterModels(context: Context, apiKey: String) {
+        CoroutineScope(Dispatchers.IO).launch {
+            val modelsFound = mutableListOf<com.tom.rv2ide.artificial.providers.DiscoveredModel>()
+            val catalog = ModelCatalogManager.getInstance(context)
+            try {
+                val req = Request.Builder()
+                    .url("$OPENROUTER_BASE_URL/models")
+                    .header("Accept", "application/json")
+                    .apply { if (apiKey.isNotBlank()) header("Authorization", "Bearer $apiKey") }
+                    .get()
+                    .build()
+                httpClient.newCall(req).execute().use { resp ->
+                    val body = resp.body?.string().orEmpty()
+                    if (resp.isSuccessful && body.isNotBlank()) {
+                        val data = JSONObject(body).optJSONArray("data")
+                        if (data != null) {
+                            for (i in 0 until data.length()) {
+                                val item = data.optJSONObject(i) ?: continue
+                                val id = item.optString("id").trim()
+                                if (id.isBlank()) continue
+                                val name = item.optString("name", id).ifBlank { id }
+                                val pricing = item.optJSONObject("pricing")
+                                val promptPrice = pricing?.optString("prompt", "")?.takeIf { it.isNotBlank() }
+                                val compPrice = pricing?.optString("completion", "")?.takeIf { it.isNotBlank() }
+                                val ctxLen = item.optInt("context_length", 0).takeIf { it > 0 }
+                                val isFree = id.endsWith(":free", ignoreCase = true) ||
+                                    (promptPrice == "0" && compPrice == "0")
+                                val baseCaps = catalog.inferCapabilities("openrouter", id)
+                                val caps = baseCaps.copy(
+                                    contextLength = ctxLen ?: baseCaps.contextLength,
+                                    pricingPromptPerToken = if (isFree) "0" else (promptPrice ?: baseCaps.pricingPromptPerToken),
+                                    pricingCompletionPerToken = if (isFree) "0" else (compPrice ?: baseCaps.pricingCompletionPerToken)
+                                )
+                                catalog.registerModel("openrouter", id, name)
+                                modelsFound.add(
+                                    com.tom.rv2ide.artificial.providers.DiscoveredModel(
+                                        providerId = "openrouter",
+                                        id = id,
+                                        displayName = name,
+                                        capabilities = caps,
+                                        discoveredAtMs = System.currentTimeMillis()
+                                    )
+                                )
+                            }
+                        }
+                    }
+                }
+            } catch (_: Exception) {}
+
+            if (modelsFound.isEmpty()) {
+                val defaults = listOf(
+                    "openrouter/free" to "OpenRouter Free Auto-Router",
+                    "deepseek/deepseek-r1-0528:free" to "DeepSeek R1 (Free)",
+                    "qwen/qwen3-coder:free" to "Qwen3 Coder (Free)",
+                    "meta-llama/llama-3.3-70b-instruct:free" to "Llama 3.3 70B Instruct (Free)",
+                    "google/gemma-3-27b-it:free" to "Gemma 3 27B (Free)"
+                )
+                for ((id, name) in defaults) {
+                    catalog.registerModel("openrouter", id, name)
+                    val baseCaps = catalog.inferCapabilities("openrouter", id)
+                    modelsFound.add(
+                        com.tom.rv2ide.artificial.providers.DiscoveredModel(
+                            providerId = "openrouter",
+                            id = id,
+                            displayName = name,
+                            capabilities = baseCaps.copy(pricingPromptPerToken = "0", pricingCompletionPerToken = "0"),
+                            discoveredAtMs = System.currentTimeMillis()
+                        )
+                    )
+                }
+            }
+
+            // Sort :free models to the top for instant visibility
+            val sorted = modelsFound.distinctBy { it.id }.sortedByDescending {
+                it.id.endsWith(":free", ignoreCase = true) || it.id == "openrouter/free"
+            }
+            ProviderRegistryManager.getInstance(context).cacheDiscoveredModels("openrouter", sorted)
+        }
+    }
+
+    private fun nowMsFallback(): Long = System.currentTimeMillis()
 
     fun fetchAndRegisterClaudeModels(context: Context, key: String) {
         CoroutineScope(Dispatchers.IO).launch {
@@ -1832,6 +2239,10 @@ object ProviderOAuthManager {
                 accessToken = token,
                 refreshToken = refreshToken.orEmpty(),
                 expiresAt = System.currentTimeMillis() + (expiresInSeconds * 1000L),
+                isQuotaExhausted = false,
+                usedPercent = null,
+                usageSummary = OAuthAccountRegistry.ANTIGRAVITY_READY_SUMMARY,
+                status = OAuthAccountStatus.HEALTHY,
                 isActive = true
             )
             OAuthAccountRegistry.getInstance(context).saveAccount(account)
@@ -2168,7 +2579,10 @@ object ProviderOAuthManager {
         val modelsFound = mutableListOf<com.tom.rv2ide.artificial.providers.DiscoveredModel>()
         for ((id, name) in defaults) {
             catalog.registerModel("antigravity", id, name)
-            val caps = catalog.inferCapabilities("antigravity", id)
+            val caps = catalog.inferCapabilities("antigravity", id).copy(
+                pricingPromptPerToken = "0",
+                pricingCompletionPerToken = "0"
+            )
             modelsFound.add(
                 com.tom.rv2ide.artificial.providers.DiscoveredModel(
                     providerId = "antigravity",
@@ -2182,7 +2596,7 @@ object ProviderOAuthManager {
         val reg = ProviderRegistryManager.getInstance(context)
         reg.cacheDiscoveredModels("antigravity", modelsFound)
 
-        // Asynchronously discover live models from Antigravity companion endpoint
+        // Asynchronously discover live models from Antigravity companion endpoint (zero quota polling)
         CoroutineScope(Dispatchers.IO).launch {
             try {
                 AntigravityManager.loadCodeAssist(key, context)
@@ -2193,7 +2607,12 @@ object ProviderOAuthManager {
                     }
                     reg.cacheDiscoveredModels("antigravity", live)
                 }
-                AntigravityManager.fetchAntigravityFullQuota(key, null, context)
+                val oauthReg = OAuthAccountRegistry.getInstance(context)
+                val accMatch = oauthReg.getAccounts("antigravity").firstOrNull { it.accessToken == key }
+                    ?: oauthReg.getActiveAccount("antigravity")
+                if (accMatch != null && (accMatch.isQuotaExhausted || accMatch.status == OAuthAccountStatus.EXHAUSTED || accMatch.status == OAuthAccountStatus.UNKNOWN)) {
+                    oauthReg.unmarkQuotaExhausted(accMatch.id)
+                }
             } catch (_: Exception) {}
         }
     }
@@ -2270,6 +2689,98 @@ object ProviderOAuthManager {
             }
         }
         return null
+    }
+
+    /**
+     * Refreshes an OAuth account's access token when near expiry or forced (e.g. HTTP 401),
+     * saving the refreshed credentials back into [OAuthAccountRegistry].
+     */
+    fun refreshOAuthTokenIfNeeded(
+        context: Context,
+        account: OAuthAccount,
+        forceRefresh: Boolean = false
+    ): OAuthAccount? {
+        val now = System.currentTimeMillis()
+        val nearExpiry = account.expiresAt > 0L && now >= (account.expiresAt - 120_000L)
+        if (!forceRefresh && !nearExpiry && account.accessToken.isNotBlank()) {
+            return account
+        }
+        val rt = account.refreshToken.trim()
+        if (rt.isBlank()) return if (forceRefresh) null else account
+
+        val canonical = OAuthAccountRegistry.canonicalProvider(account.provider)
+        val refreshedPair: Triple<String, String?, Long>? = when (canonical) {
+            "antigravity" -> {
+                refreshAntigravityToken(rt)?.let { Triple(it.first, null, it.second) }
+            }
+            "openai" -> {
+                try {
+                    val form = FormBody.Builder()
+                        .add("grant_type", "refresh_token")
+                        .add("client_id", OPENAI_CLIENT_ID)
+                        .add("refresh_token", rt)
+                        .build()
+                    val req = Request.Builder()
+                        .url(OPENAI_OAUTH_TOKEN_URL)
+                        .header("Accept", "application/json")
+                        .header("originator", "kelivo")
+                        .header("User-Agent", "Kelivo")
+                        .post(form)
+                        .build()
+                    httpClient.newCall(req).execute().use { resp ->
+                        val body = resp.body?.string().orEmpty()
+                        if (resp.isSuccessful && body.isNotBlank()) {
+                            val json = JSONObject(body)
+                            val accTok = json.optString("access_token")
+                            val newRt = json.optString("refresh_token").takeIf { it.isNotBlank() }
+                            val exp = json.optLong("expires_in", 86400L)
+                            if (accTok.isNotBlank()) Triple(accTok, newRt, exp) else null
+                        } else null
+                    }
+                } catch (_: Exception) { null }
+            }
+            "grok" -> {
+                try {
+                    val form = FormBody.Builder()
+                        .add("grant_type", "refresh_token")
+                        .add("client_id", GROK_CLIENT_ID)
+                        .add("refresh_token", rt)
+                        .build()
+                    val req = Request.Builder()
+                        .url(GROK_TOKEN_URL)
+                        .header("Accept", "application/json")
+                        .post(form)
+                        .build()
+                    httpClient.newCall(req).execute().use { resp ->
+                        val body = resp.body?.string().orEmpty()
+                        if (resp.isSuccessful && body.isNotBlank()) {
+                            val json = JSONObject(body)
+                            val accTok = json.optString("access_token")
+                            val newRt = json.optString("refresh_token").takeIf { it.isNotBlank() }
+                            val exp = json.optLong("expires_in", 86400L)
+                            if (accTok.isNotBlank()) Triple(accTok, newRt, exp) else null
+                        } else null
+                    }
+                } catch (_: Exception) { null }
+            }
+            else -> null
+        }
+
+        if (refreshedPair == null) {
+            return if (forceRefresh) null else account
+        }
+        val updated = account.copy(
+            accessToken = refreshedPair.first,
+            refreshToken = refreshedPair.second ?: account.refreshToken,
+            expiresAt = now + (refreshedPair.third * 1000L),
+            status = OAuthAccountStatus.HEALTHY,
+            isQuotaExhausted = false,
+            quotaExhaustedAt = 0L,
+            usedPercent = if (canonical == "antigravity") null else account.usedPercent,
+            usageSummary = if (canonical == "antigravity") OAuthAccountRegistry.ANTIGRAVITY_READY_SUMMARY else account.usageSummary
+        )
+        OAuthAccountRegistry.getInstance(context).saveAccount(updated)
+        return updated
     }
 
     data class ChatGptQuotaResult(

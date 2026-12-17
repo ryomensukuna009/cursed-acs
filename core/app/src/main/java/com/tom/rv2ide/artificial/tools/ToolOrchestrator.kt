@@ -68,6 +68,9 @@ class ToolExecutionTracker(
         }
     }
 
+    private val consecutiveInvalidArgCounts = mutableMapOf<String, Int>()
+    private val fileInspectionCountsByGen = mutableMapOf<String, Int>()
+
     data class ExecutionHistoryEntry(
         val generation: Long,
         val status: ToolExecutionStatus,
@@ -77,6 +80,18 @@ class ToolExecutionTracker(
 
     fun incrementMutationGeneration() {
         mutationGeneration++
+        consecutiveInvalidArgCounts.clear()
+        fileInspectionCountsByGen.clear()
+    }
+
+    fun recordInvalidArgFailureAndShouldBlock(key: String): Boolean {
+        val next = (consecutiveInvalidArgCounts[key] ?: 0) + 1
+        consecutiveInvalidArgCounts[key] = next
+        return next >= 2
+    }
+
+    fun clearInvalidArgFailuresForTool(canonicalToolName: String) {
+        consecutiveInvalidArgCounts.keys.removeAll { it.startsWith("$canonicalToolName|") }
     }
 
     /**
@@ -167,6 +182,52 @@ class ToolExecutionTracker(
         return "$canonicalToolName(${parts.joinToString(",")})"
     }
 
+    fun extractInspectedFileKey(canonicalToolName: String, argsObj: JSONObject): Pair<String, String>? {
+        when (canonicalToolName) {
+            AgentToolRegistry.TOOL_READ_PROJECT_FILE,
+            AgentToolRegistry.TOOL_READ_FILE_RANGE,
+            AgentToolRegistry.TOOL_GET_FILE_OUTLINE -> {
+                for (alias in ToolArgumentCoercer.FILE_PATH_ALIASES) {
+                    val raw = argsObj.optString(alias, "").trim()
+                    if (raw.isNotEmpty()) {
+                        val fileName = File(raw).name.ifBlank { raw }
+                        return Pair(raw.replace('\\', '/').lowercase(), fileName)
+                    }
+                }
+                return null
+            }
+            AgentToolRegistry.TOOL_RUN_TERMINAL_COMMAND -> {
+                val cmd = argsObj.optString("command").ifBlank {
+                    argsObj.optString("cmd").ifBlank {
+                        argsObj.optString("CommandLine").ifBlank {
+                            argsObj.optString("commandLine").ifBlank {
+                                argsObj.optString("input")
+                            }
+                        }
+                    }
+                }.trim()
+                if (cmd.isEmpty() || cmd.contains(">")) return null
+                val primarySeg = cmd.substringBefore('|').substringBefore("&&").substringBefore(';').trim()
+                val tokens = primarySeg.split(Regex("""\s+""")).filter { it.isNotBlank() }
+                if (tokens.isEmpty()) return null
+                val bin = File(tokens[0]).name.lowercase()
+                if (bin !in setOf("sed", "cat", "head", "tail", "nl", "less", "more", "awk")) return null
+                // Skip sed -i (in-place edit)
+                if (bin == "sed" && tokens.any { it == "-i" || it.startsWith("-i") }) return null
+                val candidate = tokens.drop(1).lastOrNull { tok ->
+                    !tok.startsWith("-") && !tok.startsWith("'") && !tok.startsWith("\"") &&
+                        (tok.contains('.') || tok.contains('/'))
+                }?.trim('"', '\'') ?: tokens.drop(1).lastOrNull { tok ->
+                    !tok.startsWith("-") && !tok.matches(Regex("""\d+"""))
+                }?.trim('"', '\'')
+                if (candidate.isNullOrBlank()) return null
+                val fileName = File(candidate).name.ifBlank { candidate }
+                return Pair("cmd:${candidate.replace('\\', '/').lowercase()}", fileName)
+            }
+            else -> return null
+        }
+    }
+
     /**
      * Evaluates if a call should be allowed or skipped based on state and history.
      * Returns null if allowed, or ToolResultMessage describing why it was skipped.
@@ -176,8 +237,32 @@ class ToolExecutionTracker(
         rawToolName: String,
         canonicalToolName: String,
         signature: String,
-        isExplicitlyAuthorized: ((String) -> Boolean)? = null
+        isExplicitlyAuthorized: ((String) -> Boolean)? = null,
+        argsObj: JSONObject? = null
     ): ToolResultMessage? {
+        if (argsObj != null) {
+            val inspected = extractInspectedFileKey(canonicalToolName, argsObj)
+            if (inspected != null) {
+                val (normKey, displayTarget) = inspected
+                val bareKey = "name:${displayTarget.lowercase()}"
+                val count = maxOf(
+                    fileInspectionCountsByGen[normKey] ?: 0,
+                    fileInspectionCountsByGen[bareKey] ?: 0
+                )
+                if (count >= 3) {
+                    return ToolResultMessage(
+                        toolCallId = toolCallId,
+                        toolName = rawToolName,
+                        content = "LOOP GUARD: You already inspected $displayTarget $count times. Do NOT run sed/read_file on it again. Immediately call apply_file_changes/write_file to apply your changes or provide your final answer.",
+                        isError = true,
+                        status = ToolExecutionStatus.SKIPPED_POLICY_LIMIT,
+                        executionStarted = false,
+                        mutationOccurred = false,
+                        isRecoverable = false
+                    )
+                }
+            }
+        }
         if (blockedSignatures.containsKey(signature)) {
             val isAuthorizedNow = isExplicitlyAuthorized?.invoke(signature) == true
             if (isAuthorizedNow) {
@@ -238,6 +323,9 @@ class ToolExecutionTracker(
             }
 
             if (isPureReadTool) {
+                if (argsObj != null) {
+                    recordInspectionCount(canonicalToolName, argsObj)
+                }
                 val cachedText = if (!prior.content.isNullOrBlank()) {
                     "[Cached Content — Project state unchanged since previous read in this turn]:\n${prior.content}"
                 } else {
@@ -258,11 +346,21 @@ class ToolExecutionTracker(
         return null
     }
 
+    private fun recordInspectionCount(canonicalToolName: String, argsObj: JSONObject) {
+        val inspected = extractInspectedFileKey(canonicalToolName, argsObj) ?: return
+        val (normKey, displayTarget) = inspected
+        val bareKey = "name:${displayTarget.lowercase()}"
+        fileInspectionCountsByGen[normKey] = (fileInspectionCountsByGen[normKey] ?: 0) + 1
+        fileInspectionCountsByGen[bareKey] = (fileInspectionCountsByGen[bareKey] ?: 0) + 1
+    }
+
     fun recordExecution(
         signature: String,
         status: ToolExecutionStatus,
         isError: Boolean,
-        content: String? = null
+        content: String? = null,
+        canonicalToolName: String? = null,
+        argsObj: JSONObject? = null
     ) {
         executedCalls[signature] = ExecutionHistoryEntry(
             generation = mutationGeneration,
@@ -270,6 +368,9 @@ class ToolExecutionTracker(
             isError = isError,
             content = content
         )
+        if (!isError && canonicalToolName != null && argsObj != null) {
+            recordInspectionCount(canonicalToolName, argsObj)
+        }
         if (status == ToolExecutionStatus.AUTHORIZATION_DENIED) {
             blockedSignatures[signature] = System.currentTimeMillis()
         }
@@ -472,11 +573,22 @@ class ToolOrchestrator(
 
         private fun findSafeProseEndIndex(prose: String): Int {
             val lastLt = prose.lastIndexOf('<')
-            if (lastLt >= 0 && prose.length - lastLt <= 14) {
+            if (lastLt >= 0 && prose.length - lastLt <= 24) {
                 val tail = prose.substring(lastLt).lowercase()
-                val potentialTags = listOf("<think", "<thought", "<reasoning", "<analysis", "<reflection", "<antthinking")
-                if (potentialTags.any { it.startsWith(tail) }) {
+                val potentialTags = listOf(
+                    "<think", "<thought", "<thinking", "<reasoning", "<analysis",
+                    "<reflection", "<scratchpad", "<internal_monologue", "<antthinking",
+                    "<tool_call", "<tool_calls", "<|tool_call", "<|thought", "<|begin_of_thought"
+                )
+                if (potentialTags.any { it.startsWith(tail) || tail.startsWith(it) }) {
                     return lastLt
+                }
+            }
+            val lastBracket = prose.lastIndexOf('[')
+            if (lastBracket >= 0 && prose.length - lastBracket <= 14) {
+                val tail = prose.substring(lastBracket).uppercase()
+                if ("[TOOL_CALLS]".startsWith(tail)) {
+                    return lastBracket
                 }
             }
             return prose.length
@@ -499,7 +611,9 @@ class ToolOrchestrator(
         maxTokens: Int? = null,
         executionMode: com.tom.rv2ide.artificial.policy.AgentExecutionMode = com.tom.rv2ide.artificial.policy.AgentExecutionMode.AUTONOMOUS,
         cancellationToken: TransportCancellationToken = TransportCancellationToken(),
-        onEvent: (StreamEvent) -> Unit = {}
+        onEvent: (StreamEvent) -> Unit = {},
+        onStepUsageRecorded: ((com.tom.rv2ide.artificial.transport.TokenUsage) -> Unit)? = null,
+        onApiFailureAttempt: (() -> Unit)? = null
     ): UnifiedChatResponse {
         val runSessionId = java.util.UUID.randomUUID().toString()
         val rootProjectDir = projectRootProvider()
@@ -511,6 +625,31 @@ class ToolOrchestrator(
         val executionTracker = ToolExecutionTracker()
         val turnBuildGate = TurnBuildGateState()
         var cumulativeUsage = com.tom.rv2ide.artificial.transport.TokenUsage()
+        var lastTurnPromptTokens = 0
+        var apiRequestsCount = 0
+        var anyProseEmittedInLoop = false
+        var lastEmittedProseEndedWithWhitespace = true
+        var separatorNeededBeforeNextTurnProse = false
+        val allEmittedProse = StringBuilder()
+        val rawOnEvent = onEvent
+        val onEvent: (StreamEvent) -> Unit = { ev ->
+            if (ev is StreamEvent.TextDelta) {
+                val t = ev.text
+                if (t.isNotEmpty()) {
+                    if (separatorNeededBeforeNextTurnProse && anyProseEmittedInLoop && !lastEmittedProseEndedWithWhitespace && !t[0].isWhitespace()) {
+                        rawOnEvent(StreamEvent.TextDelta("\n\n"))
+                        allEmittedProse.append("\n\n")
+                    }
+                    separatorNeededBeforeNextTurnProse = false
+                    anyProseEmittedInLoop = true
+                    lastEmittedProseEndedWithWhitespace = t.last().isWhitespace()
+                    allEmittedProse.append(t)
+                    rawOnEvent(ev)
+                }
+            } else {
+                rawOnEvent(ev)
+            }
+        }
         var buildExecuted = false
         var buildPassed = false
         var lastBuildGeneration: Long? = null
@@ -666,7 +805,7 @@ class ToolOrchestrator(
             )
             var directCompactionRetried = false
             val resp = try {
-                executeTurnChat(request, apiKey, cancellationToken, directProcessor::handleEvent, ::recordCitation)
+                executeTurnChat(request, apiKey, cancellationToken, directProcessor::handleEvent, ::recordCitation, onApiFailureAttempt = onApiFailureAttempt)
             } catch (e: ProviderRequestException) {
                 if (!directCompactionRetried && ConversationCompactor.isContextLengthError(e)) {
                     directCompactionRetried = true
@@ -692,10 +831,13 @@ class ToolOrchestrator(
                         )
                     }
                     val retryReq = request.copy(messages = recoveryCompaction.messages)
-                    executeTurnChat(retryReq, apiKey, cancellationToken, directProcessor::handleEvent, ::recordCitation)
+                    executeTurnChat(retryReq, apiKey, cancellationToken, directProcessor::handleEvent, ::recordCitation, onApiFailureAttempt = onApiFailureAttempt)
                 } else {
                     throw e
                 }
+            }
+            resp.usage?.let { u ->
+                onStepUsageRecorded?.invoke(u)
             }
             val (_, cleanDirectText) = directProcessor.finalize(resp)
             if (cleanDirectText.length > directProcessor.getEmittedProseLength()) {
@@ -719,6 +861,7 @@ class ToolOrchestrator(
 
         // Case 3: Bounded Tool-Calling Loop with available tools
         val workingMessages = messages.toMutableList()
+        var activeCredentialKey = apiKey
         var iteration = 0
         var consecutiveFailureRounds = 0
         var consecutiveBuildOrTestFailures = 0
@@ -732,13 +875,27 @@ class ToolOrchestrator(
         var consecutiveSameSignatureCount = 0
         var stallBlockerMessage: String? = null
         var externalBlockerMessage: String? = null
+        var loopGuardStopMessage: String? = null
+        var prevProseForLoop: String? = null
+        var repeatedProseNudgeSent = false
+        var pendingZeroEditNudgeCheck = false
         var thoughtOnlyRecoveryCount = 0
+        var lengthContinuationCount = 0
         var lastCompactedIteration = -10
         var lastPostCompactionTokens = Int.MAX_VALUE
         val accumulatedText = StringBuilder()
         var lastResponse: UnifiedChatResponse? = null
 
-        while (maxToolIterations <= 0 || iteration < maxToolIterations) {
+        fun effectiveStepCeiling(): Int {
+            if (maxToolIterations <= 0 || maxToolIterations == Int.MAX_VALUE) return MAX_TURBO_STEPS
+            return if (turnBuildGate.buildApprovedForCurrentTurn && buildExecuted && !buildPassed) {
+                maxToolIterations + 12
+            } else {
+                maxToolIterations
+            }
+        }
+
+        while (iteration < effectiveStepCeiling()) {
             if (cancellationToken.isCancelled()) {
                 throw CancellationException("AI request cancelled")
             }
@@ -749,7 +906,10 @@ class ToolOrchestrator(
             }
             onEvent(StreamEvent.StatusUpdate(stepLabel))
 
-            // Safe 80% Auto-Context Compaction with anti-loop cooldown guard
+            // In-loop deterministic tool output pruning: keep the 3 most recent tool responses full-size
+            pruneOlderToolOutputsInLoop(workingMessages, keepRecentCount = 3, maxChars = 4_500)
+
+            // Safe 80% Auto-Context Compaction with anti-loop cooldown guard + Structured Task Handoff State
             val preBudget = ConversationCompactor.computeBudget(
                 capabilities = modelCapabilities,
                 systemPrompt = enhancedSystemPrompt,
@@ -768,6 +928,20 @@ class ToolOrchestrator(
                 if (compaction.compacted && compaction.estimatedTokensAfter < compaction.estimatedTokensBefore) {
                     workingMessages.clear()
                     workingMessages.addAll(compaction.messages)
+                    val handoffSummary = buildInLoopHandoffState(
+                        originalGoal = extractUserGoalFromMessages(messages),
+                        modifiedFiles = turnModifiedFiles,
+                        inspectedFiles = filesInspectedTracker,
+                        unrecoveredErrors = unrecoveredErrors
+                    )
+                    if (handoffSummary.isNotBlank()) {
+                        workingMessages.add(
+                            UnifiedChatMessage(
+                                role = ChatRole.USER,
+                                content = handoffSummary
+                            )
+                        )
+                    }
                     lastCompactedIteration = iteration
                     lastPostCompactionTokens = compaction.estimatedTokensAfter
                     val pillText = compaction.summaryNotice
@@ -809,7 +983,16 @@ class ToolOrchestrator(
             var compactionRetried = false
 
             val turnResponse = try {
-                executeTurnChat(req, apiKey, cancellationToken, thoughtProcessor::handleEvent, ::recordCitation)
+                apiRequestsCount++
+                executeTurnChat(
+                    request = req,
+                    apiKey = activeCredentialKey,
+                    cancellationToken = cancellationToken,
+                    onEvent = thoughtProcessor::handleEvent,
+                    recordCitation = ::recordCitation,
+                    onCredentialRotated = { rotatedKey -> activeCredentialKey = rotatedKey },
+                    onApiFailureAttempt = onApiFailureAttempt
+                )
             } catch (e: ProviderRequestException) {
                 if (isExternalBlockerException(e)) {
                     throw e
@@ -820,7 +1003,7 @@ class ToolOrchestrator(
                     return executeWithDeterministicSearchPrefetch(
                         profile = profile,
                         modelId = modelId,
-                        apiKey = apiKey,
+                        apiKey = activeCredentialKey,
                         messages = messages,
                         systemPrompt = enhancedSystemPrompt,
                         stream = stream,
@@ -860,13 +1043,27 @@ class ToolOrchestrator(
                         )
                     }
                     val retryReq = req.copy(messages = workingMessages)
-                    executeTurnChat(retryReq, apiKey, cancellationToken, thoughtProcessor::handleEvent, ::recordCitation)
+                    executeTurnChat(
+                        request = retryReq,
+                        apiKey = activeCredentialKey,
+                        cancellationToken = cancellationToken,
+                        onEvent = thoughtProcessor::handleEvent,
+                        recordCitation = ::recordCitation,
+                        onCredentialRotated = { rotatedKey -> activeCredentialKey = rotatedKey },
+                        onApiFailureAttempt = onApiFailureAttempt
+                    )
                 } else {
                     throw e
                 }
             }
 
-            turnResponse.usage?.let { cumulativeUsage += it }
+            turnResponse.usage?.let { u ->
+                cumulativeUsage += u
+                if (u.promptTokens > 0) {
+                    lastTurnPromptTokens = u.promptTokens
+                }
+                onStepUsageRecorded?.invoke(u)
+            }
             lastResponse = turnResponse
             val (explicitThoughts, cleanTurnText) = thoughtProcessor.finalize(turnResponse)
             val streamedProseLength = thoughtProcessor.getEmittedProseLength()
@@ -945,7 +1142,46 @@ class ToolOrchestrator(
                     continue
                 }
 
-                val finalAnswerText = cleanTurnText.ifBlank {
+                val finishNorm = turnResponse.finishReason?.trim()?.lowercase().orEmpty()
+                val isLengthCutoff = finishNorm == "length" || finishNorm == "max_tokens" || finishNorm == "max_output_tokens"
+                if (isLengthCutoff && lengthContinuationCount < 2) {
+                    lengthContinuationCount++
+                    onEvent(StreamEvent.StatusUpdate("Response hit token limit; continuing automatically ($lengthContinuationCount/2)..."))
+                    if (cleanTurnText.isNotBlank()) {
+                        if (accumulatedText.isNotEmpty() && !accumulatedText.endsWith("\n")) {
+                            accumulatedText.append("\n")
+                        }
+                        accumulatedText.append(cleanTurnText)
+                        workingMessages.add(
+                            UnifiedChatMessage(
+                                role = ChatRole.ASSISTANT,
+                                content = cleanTurnText.takeLast(1200)
+                            )
+                        )
+                    }
+                    val nudge = if (executionMode != com.tom.rv2ide.artificial.policy.AgentExecutionMode.PLAN_MODE &&
+                        turnModifiedFiles.isEmpty() &&
+                        (cleanTurnText.contains("```") || cleanTurnText.contains("{"))
+                    ) {
+                        "Your previous output was truncated (finish_reason=length) while drafting code in prose. Do NOT write full files in chat—call apply_file_changes directly to apply the changes now, or complete a concise summary."
+                    } else {
+                        "Your previous response was truncated (finish_reason=length). Continue directly from exactly where you stopped without repeating prior text."
+                    }
+                    workingMessages.add(UnifiedChatMessage(role = ChatRole.USER, content = nudge))
+                    separatorNeededBeforeNextTurnProse = true
+                    iteration++
+                    continue
+                }
+
+                val combinedVisibleText = if (accumulatedText.isNotEmpty() && cleanTurnText.isNotBlank()) {
+                    "${accumulatedText}\n$cleanTurnText".trim()
+                } else if (accumulatedText.isNotEmpty()) {
+                    accumulatedText.toString().trim()
+                } else {
+                    cleanTurnText
+                }
+
+                val finalAnswerText = combinedVisibleText.ifBlank {
                     if (turnModifiedFiles.isNotEmpty()) {
                         "Applied changes across ${turnModifiedFiles.size} file(s) successfully."
                     } else if (filesInspectedTracker.isNotEmpty()) {
@@ -963,12 +1199,14 @@ class ToolOrchestrator(
                     }
                 }
 
-                if (finalAnswerText.length > streamedProseLength) {
-                    val remaining = finalAnswerText.substring(streamedProseLength)
+                if (cleanTurnText.length > streamedProseLength) {
+                    val remaining = cleanTurnText.substring(streamedProseLength)
                     onEvent(StreamEvent.TextDelta(remaining))
-                } else if (streamedProseLength == 0 && finalAnswerText.isNotBlank()) {
+                } else if (streamedProseLength == 0 && allEmittedProse.isEmpty() && finalAnswerText.isNotBlank()) {
                     onEvent(StreamEvent.TextDelta(finalAnswerText))
                 }
+
+                val completeTranscriptText = allEmittedProse.toString().trim().ifBlank { finalAnswerText }
 
                 val report = buildCompletionReport(
                     userGoal = extractUserGoalFromMessages(messages),
@@ -989,27 +1227,32 @@ class ToolOrchestrator(
                     ledger = verificationLedger
                 )
                 val finalResp = turnResponse.copy(
-                    text = finalAnswerText,
+                    text = completeTranscriptText,
                     citations = mergeCitations(collectedCitations, turnResponse.citations),
                     modifiedFiles = turnModifiedFiles.toList(),
                     rollbackSessionId = if (turnModifiedFiles.isNotEmpty()) runSessionId else null,
                     usage = cumulativeUsage,
-                    completionReport = report
+                    completionReport = report,
+                    lastContextPromptTokens = if (lastTurnPromptTokens > 0) lastTurnPromptTokens else cumulativeUsage.promptTokens,
+                    apiRequestsCount = apiRequestsCount.coerceAtLeast(1)
                 )
                 onEvent(StreamEvent.Completed(finalResp))
                 return finalResp
             }
 
             // Real reasoning was already finalized by thoughtProcessor.finalize(turnResponse);
-            // never emit fake "Planned execution of X tool call(s)" boilerplate.
+            // keep only compact prose on assistant tool-call turns so internal reasoning never bloats prompts.
             thoughtOnlyRecoveryCount = 0
+            if (streamedProseLength > 0 || cleanTurnText.isNotBlank()) {
+                separatorNeededBeforeNextTurnProse = true
+            }
 
             workingMessages.add(
                 UnifiedChatMessage(
                     role = ChatRole.ASSISTANT,
-                    content = turnResponse.text,
+                    content = cleanTurnText.take(800),
                     toolCalls = turnResponse.toolCalls,
-                    reasoningText = explicitThoughts ?: turnResponse.reasoningText,
+                    reasoningText = null,
                     thoughtSignature = turnResponse.thoughtSignature
                 )
             )
@@ -1674,6 +1917,43 @@ class ToolOrchestrator(
                 }
             }
 
+            if (roundAnyMutation) {
+                pendingZeroEditNudgeCheck = false
+                repeatedProseNudgeSent = false
+                prevProseForLoop = null
+            } else {
+                if (pendingZeroEditNudgeCheck) {
+                    loopGuardStopMessage = "Stopped repetitive loop to protect your API quota — ${
+                        if (turnModifiedFiles.isEmpty()) "no files were modified." else "${turnModifiedFiles.size} file(s) modified."
+                    }"
+                    onEvent(StreamEvent.StatusUpdate(loopGuardStopMessage!!))
+                    break
+                }
+                val curProseNorm = normalizeProseForLoop(cleanTurnText)
+                val prevNorm = prevProseForLoop
+                if (curProseNorm.length >= 24 && prevNorm != null && computeProseOverlap(prevNorm, curProseNorm) > 0.75) {
+                    if (!repeatedProseNudgeSent) {
+                        repeatedProseNudgeSent = true
+                        pendingZeroEditNudgeCheck = true
+                        workingMessages.add(
+                            UnifiedChatMessage(
+                                role = ChatRole.USER,
+                                content = "LOOP GUARD: You repeated nearly identical prose without editing any files. Do NOT repeat yourself or re-read files. Immediately call apply_file_changes or write_file to apply your changes, or provide your final answer."
+                            )
+                        )
+                        onEvent(StreamEvent.StatusUpdate("Loop guard: nudging model to apply edits instead of repeating..."))
+                    } else {
+                        loopGuardStopMessage = "Stopped repetitive loop to protect your API quota — ${
+                            if (turnModifiedFiles.isEmpty()) "no files were modified." else "${turnModifiedFiles.size} file(s) modified."
+                        }"
+                        onEvent(StreamEvent.StatusUpdate(loopGuardStopMessage!!))
+                        break
+                    }
+                } else if (curProseNorm.length >= 24) {
+                    prevProseForLoop = curProseNorm
+                }
+            }
+
             val pendingSteer = drainPendingSteeringMessages()
             if (pendingSteer.isNotEmpty()) {
                 val steerCombined = pendingSteer.joinToString("\n\n")
@@ -1701,13 +1981,17 @@ class ToolOrchestrator(
             iteration++
         }
 
-        val earlyBlocker = externalBlockerMessage ?: stallBlockerMessage
+        val earlyBlocker = loopGuardStopMessage ?: externalBlockerMessage ?: stallBlockerMessage
         if (earlyBlocker != null) {
-            val blockerSummaryText = buildString {
-                appendLine("⏹️ Execution paused to avoid wasting steps/credits:")
-                appendLine()
-                appendLine(earlyBlocker)
-            }.trim()
+            val blockerSummaryText = if (loopGuardStopMessage != null) {
+                loopGuardStopMessage
+            } else {
+                buildString {
+                    appendLine("⏹️ Execution paused to avoid wasting steps/credits:")
+                    appendLine()
+                    appendLine(earlyBlocker)
+                }.trim()
+            }
             onEvent(StreamEvent.TextDelta("\n\n$blockerSummaryText"))
             val blockerReport = buildCompletionReport(
                 userGoal = extractUserGoalFromMessages(messages),
@@ -1733,7 +2017,9 @@ class ToolOrchestrator(
                 modifiedFiles = turnModifiedFiles.toList(),
                 rollbackSessionId = if (turnModifiedFiles.isNotEmpty()) runSessionId else null,
                 usage = cumulativeUsage,
-                completionReport = blockerReport
+                completionReport = blockerReport,
+                lastContextPromptTokens = if (lastTurnPromptTokens > 0) lastTurnPromptTokens else cumulativeUsage.promptTokens,
+                apiRequestsCount = apiRequestsCount.coerceAtLeast(1)
             )
             onEvent(StreamEvent.Completed(blockerResponse))
             return blockerResponse
@@ -1766,7 +2052,17 @@ class ToolOrchestrator(
         )
         var synthesisCompactionRetried = false
         val synthesisResponse = try {
-            executeTurnChat(synthesisRequest, apiKey, cancellationToken, onEvent, ::recordCitation)
+            apiRequestsCount++
+            separatorNeededBeforeNextTurnProse = true
+            executeTurnChat(
+                request = synthesisRequest,
+                apiKey = activeCredentialKey,
+                cancellationToken = cancellationToken,
+                onEvent = onEvent,
+                recordCitation = ::recordCitation,
+                onCredentialRotated = { rotatedKey -> activeCredentialKey = rotatedKey },
+                onApiFailureAttempt = onApiFailureAttempt
+            )
         } catch (e: ProviderRequestException) {
             if (!synthesisCompactionRetried && ConversationCompactor.isContextLengthError(e)) {
                 synthesisCompactionRetried = true
@@ -1781,12 +2077,24 @@ class ToolOrchestrator(
                 workingMessages.clear()
                 workingMessages.addAll(recoveryCompaction.messages)
                 val retryReq = synthesisRequest.copy(messages = workingMessages)
-                executeTurnChat(retryReq, apiKey, cancellationToken, onEvent, ::recordCitation)
+                executeTurnChat(
+                    request = retryReq,
+                    apiKey = activeCredentialKey,
+                    cancellationToken = cancellationToken,
+                    onEvent = onEvent,
+                    recordCitation = ::recordCitation,
+                    onCredentialRotated = { rotatedKey -> activeCredentialKey = rotatedKey },
+                    onApiFailureAttempt = onApiFailureAttempt
+                )
             } else {
                 throw e
             }
         }
-        synthesisResponse.usage?.let { cumulativeUsage += it }
+        synthesisResponse.usage?.let { u ->
+            cumulativeUsage += u
+            if (u.promptTokens > 0) lastTurnPromptTokens = u.promptTokens
+            onStepUsageRecorded?.invoke(u)
+        }
 
         if (synthesisResponse.toolCalls.isNotEmpty()) {
             for (toolCall in synthesisResponse.toolCalls) {
@@ -1850,7 +2158,9 @@ class ToolOrchestrator(
             modifiedFiles = turnModifiedFiles.toList(),
             rollbackSessionId = if (turnModifiedFiles.isNotEmpty()) runSessionId else null,
             usage = cumulativeUsage,
-            completionReport = synthesisReport
+            completionReport = synthesisReport,
+            lastContextPromptTokens = if (lastTurnPromptTokens > 0) lastTurnPromptTokens else cumulativeUsage.promptTokens,
+            apiRequestsCount = apiRequestsCount.coerceAtLeast(1)
         )
         onEvent(StreamEvent.Completed(finalResponse))
         return finalResponse
@@ -1966,23 +2276,50 @@ class ToolOrchestrator(
     }
 
     private fun extractThoughtContent(content: String): Pair<String?, String> {
-        val pattern = Regex("""(?s)<(thought|think|reasoning|analysis)>(.*?)(?:</\1>|$)""")
-        val matches = pattern.findAll(content).toList()
-        if (matches.isEmpty()) {
-            val detailsPattern = Regex("""(?s)<details>\s*<summary>(.*?)</summary>(.*?)</details>""")
-            val detailMatches = detailsPattern.findAll(content).toList()
-            if (detailMatches.isNotEmpty()) {
-                val detailsText = detailMatches.map { "${it.groupValues[1]}:\n${it.groupValues[2].trim()}" }.joinToString("\n\n")
-                val clean = com.tom.rv2ide.artificial.transport.OpenAICompatibleAdapter.stripToolCallMarkup(detailsPattern.replace(content, "").trim())
-                return Pair(detailsText, clean)
-            }
-            val clean = com.tom.rv2ide.artificial.transport.OpenAICompatibleAdapter.stripToolCallMarkup(content)
-            return Pair(null, clean)
+        var working = content
+        val extractedThoughts = mutableListOf<String>()
+
+        val tagPattern = Regex("""(?is)<(thought|think|thinking|reasoning|analysis|reflection|scratchpad|internal_monologue)>(.*?)(?:</\1>|$)""")
+        val tagMatches = tagPattern.findAll(working).toList()
+        if (tagMatches.isNotEmpty()) {
+            tagMatches.mapNotNull { it.groupValues[2].trim().takeIf { s -> s.isNotEmpty() } }
+                .forEach { extractedThoughts.add(it) }
+            working = tagPattern.replace(working, "")
         }
-        val thoughts = matches.map { it.groupValues[2].trim() }.filter { it.isNotEmpty() }
-        val thoughtText = thoughts.joinToString("\n\n").let { com.tom.rv2ide.artificial.transport.OpenAICompatibleAdapter.stripToolCallMarkup(it) }.ifEmpty { null }
-        val cleanContent = com.tom.rv2ide.artificial.transport.OpenAICompatibleAdapter.stripToolCallMarkup(pattern.replace(content, "").trim())
-        return Pair(thoughtText, cleanContent)
+
+        val specialThoughtPattern = Regex("""(?is)<\|(?:thought|begin_of_thought)\|>(.*?)(?:<\|/(?:thought|end_of_thought)\|>|<\|end_of_thought\|>|$)""")
+        val specialMatches = specialThoughtPattern.findAll(working).toList()
+        if (specialMatches.isNotEmpty()) {
+            specialMatches.mapNotNull { it.groupValues[1].trim().takeIf { s -> s.isNotEmpty() } }
+                .forEach { extractedThoughts.add(it) }
+            working = specialThoughtPattern.replace(working, "")
+        }
+
+        // Handle orphan closing tag (e.g. model streamed reasoning without opening tag, followed by </think>)
+        val orphanCloseRegex = Regex("""(?is)^([\s\S]*?)</(?:thought|think|thinking|reasoning|analysis|scratchpad)>""")
+        val orphanMatch = orphanCloseRegex.find(working)
+        if (orphanMatch != null) {
+            val pre = orphanMatch.groupValues[1].trim()
+            if (pre.isNotEmpty()) extractedThoughts.add(pre)
+            working = working.substring(orphanMatch.range.last + 1)
+        }
+
+        val detailsPattern = Regex("""(?is)<details>\s*<summary>(.*?)</summary>(.*?)</details>""")
+        val detailMatches = detailsPattern.findAll(working).toList()
+        if (detailMatches.isNotEmpty()) {
+            detailMatches.forEach { m ->
+                extractedThoughts.add("${m.groupValues[1]}:\n${m.groupValues[2].trim()}")
+            }
+            working = detailsPattern.replace(working, "")
+        }
+
+        val cleanedProse = com.tom.rv2ide.artificial.transport.OpenAICompatibleAdapter.stripToolCallMarkup(working)
+            .replace(Regex("""(?i)</?(?:thought|think|thinking|reasoning|analysis|reflection|scratchpad|internal_monologue)>"""), "")
+            .trim()
+        val thoughtText = extractedThoughts.joinToString("\n\n")
+            .let { com.tom.rv2ide.artificial.transport.OpenAICompatibleAdapter.stripToolCallMarkup(it) }
+            .ifEmpty { null }
+        return Pair(thoughtText, cleanedProse)
     }
 
     private fun extractUserGoalFromMessages(messages: List<UnifiedChatMessage>): String {
@@ -2298,6 +2635,26 @@ class ToolOrchestrator(
                 )
             }
             onEvent(StreamEvent.StatusUpdate(resultContent))
+            val hookWarnings = runCatching {
+                val appCtx = com.tom.rv2ide.app.IDEApplication.instance.applicationContext
+                val edited = commit.appliedEdits.firstOrNull()?.relativePath?.let { File(root, it) }
+                com.tom.rv2ide.artificial.plugins.PluginManager.getInstance(appCtx)
+                    .runHooksForEvent(com.tom.rv2ide.artificial.plugins.PluginHookEvent.ON_POST_EDIT, root, edited)
+            }.getOrDefault(emptyList())
+            val finalContent = if (hookWarnings.isNotEmpty()) {
+                resultContent + "\n\n[Plugin Post-Edit Checks]\n" + hookWarnings.joinToString("\n") { "- $it" }
+            } else {
+                resultContent
+            }
+            return ToolResultMessage(
+                toolCallId = toolCall.id,
+                toolName = toolCall.name,
+                content = finalContent,
+                isError = false,
+                status = ToolExecutionStatus.SUCCESS,
+                executionStarted = true,
+                mutationOccurred = hadPartialOrFullMutation
+            )
         }
         return ToolResultMessage(
             toolCallId = toolCall.id,
@@ -2364,17 +2721,31 @@ class ToolOrchestrator(
             val toolDef = AgentToolRegistry.findToolDefinition(canonicalName)
             val coercionResult = ToolArgumentCoercer.coerceArgs(canonicalName, toolCall.parseArgumentsObject(), toolDef)
             if (!coercionResult.isSuccess) {
+                val firstErr = coercionResult.errors.firstOrNull() ?: "Missing or invalid parameters"
+                val schemaHint = toolDef?.parameters?.joinToString(", ") { p ->
+                    val reqMark = if (p.required) "*" else ""
+                    "${p.name}$reqMark:${p.type}"
+                }?.take(180).orEmpty()
+                val failureKey = "$canonicalName|${firstErr.take(80)}"
+                val blockedRepeat = executionTracker?.recordInvalidArgFailureAndShouldBlock(failureKey) == true
+                val msg = if (blockedRepeat) {
+                    "[Tool Loop Guard: '$canonicalName' failed twice with invalid arguments ($firstErr). Do NOT repeat this call; fix the parameters or use another approach.]"
+                } else {
+                    val schemaSuffix = if (schemaHint.isNotBlank()) " Schema: $canonicalName($schemaHint)" else ""
+                    "[Invalid args for '$canonicalName': $firstErr.$schemaSuffix]"
+                }
                 return ToolResultMessage(
                     toolCallId = toolCall.id,
                     toolName = toolCall.name,
-                    content = "Tool argument validation failed:\n" + coercionResult.errors.joinToString("\n"),
+                    content = msg,
                     isError = true,
                     status = ToolExecutionStatus.INVALID_ARGUMENTS,
                     executionStarted = false,
                     mutationOccurred = false,
-                    isRecoverable = true
+                    isRecoverable = !blockedRepeat
                 )
             }
+            executionTracker?.clearInvalidArgFailuresForTool(canonicalName)
             coercionResult.args
         }
 
@@ -2385,6 +2756,7 @@ class ToolOrchestrator(
                 rawToolName = toolCall.name,
                 canonicalToolName = canonicalName,
                 signature = callSig,
+                argsObj = args,
                 isExplicitlyAuthorized = { _ ->
                     val root = projectRootProvider()
                     val mcpBinding = AgentToolRegistry.findMcpBinding(canonicalName)
@@ -2467,7 +2839,19 @@ class ToolOrchestrator(
         }
 
         if (executionTracker != null && callSig != null) {
-            executionTracker.recordExecution(callSig, finalResult.status, finalResult.isError, finalResult.content)
+            executionTracker.recordExecution(callSig, finalResult.status, finalResult.isError, finalResult.content, canonicalName, args)
+            if (finalResult.isError) {
+                val errKey = "$canonicalName|${finalResult.content.lines().firstOrNull().orEmpty().take(80)}"
+                if (executionTracker.recordInvalidArgFailureAndShouldBlock(errKey)) {
+                    executionTracker.blockSignature(callSig)
+                    return finalResult.copy(
+                        content = "${finalResult.content}\n[Tool Loop Guard: '$canonicalName' failed twice consecutively with the same error. Stop repeating this call and adjust strategy.]",
+                        isRecoverable = false
+                    )
+                }
+            } else {
+                executionTracker.clearInvalidArgFailuresForTool(canonicalName)
+            }
         }
 
         return finalResult
@@ -3844,6 +4228,14 @@ class ToolOrchestrator(
                     }
                     turnBuildGate.buildApprovedForCurrentTurn = true
                 }
+                runCatching {
+                    val appCtx = com.tom.rv2ide.app.IDEApplication.instance.applicationContext
+                    val preWarnings = com.tom.rv2ide.artificial.plugins.PluginManager.getInstance(appCtx)
+                        .runHooksForEvent(com.tom.rv2ide.artificial.plugins.PluginHookEvent.ON_PRE_BUILD, root, null)
+                    if (preWarnings.isNotEmpty()) {
+                        onEvent(StreamEvent.StatusUpdate("Plugin pre-build check: ${preWarnings.first()}"))
+                    }
+                }
 
                 onEvent(StreamEvent.StatusUpdate("Building project ($modeDisplay)..."))
                 val res = SharedBuildOrchestrator.executeBuild(projectDir = root, requestedMode = modeOverride)
@@ -4860,60 +5252,283 @@ class ToolOrchestrator(
         return msg.contains("tool") || msg.contains("function") || msg.contains("not support")
     }
 
+    private fun pruneOlderToolOutputsInLoop(
+        messages: MutableList<UnifiedChatMessage>,
+        keepRecentCount: Int = 3,
+        maxChars: Int = 4_500
+    ) {
+        val toolIndices = messages.indices.filter { messages[it].role == ChatRole.TOOL }
+        if (toolIndices.size <= keepRecentCount) return
+        val protected = toolIndices.takeLast(keepRecentCount).toSet()
+        for (idx in toolIndices) {
+            if (idx in protected) continue
+            val msg = messages[idx]
+            val content = msg.content
+            if (content.length <= maxChars) continue
+            if (content.startsWith("[Compacted earlier") || content.startsWith("[Historical ")) continue
+            if (content.contains("error:", ignoreCase = true) && content.contains("BUILD FAILED", ignoreCase = true)) continue
+            val toolName = msg.toolResult?.toolName ?: "tool"
+            val callId = msg.toolResult?.toolCallId ?: "call"
+            val lineCount = content.lines().size
+            val stub = "[Compacted earlier $toolName (callId='$callId'): $lineCount lines / ${content.length} chars inspected; re-read or call get_historical_tool_output(callId='$callId') only if needed.]"
+            val updatedTr = msg.toolResult?.copy(content = stub)
+                ?: ToolResultMessage(toolCallId = callId, toolName = toolName, content = stub)
+            messages[idx] = msg.copy(content = stub, toolResult = updatedTr)
+        }
+    }
+
+    private fun buildInLoopHandoffState(
+        originalGoal: String,
+        modifiedFiles: Set<String>,
+        inspectedFiles: Set<String>,
+        unrecoveredErrors: List<String>
+    ): String {
+        if (originalGoal.isBlank() && modifiedFiles.isEmpty() && inspectedFiles.isEmpty() && unrecoveredErrors.isEmpty()) {
+            return ""
+        }
+        return buildString {
+            appendLine("=== STRUCTURED TASK HANDOFF STATE ===")
+            if (originalGoal.isNotBlank()) appendLine("Original Goal: ${originalGoal.take(360)}")
+            if (modifiedFiles.isNotEmpty()) appendLine("Modified Files: ${modifiedFiles.joinToString(", ")}")
+            if (inspectedFiles.isNotEmpty()) appendLine("Inspected Files: ${inspectedFiles.take(12).joinToString(", ")}")
+            if (unrecoveredErrors.isNotEmpty()) appendLine("Latest Diagnostics: ${unrecoveredErrors.takeLast(4).joinToString(" | ")}")
+        }.trim()
+    }
+
+    private fun normalizeProseForLoop(text: String): String {
+        return text.lowercase()
+            .replace(Regex("""\s+"""), " ")
+            .trim()
+    }
+
+    private fun computeProseOverlap(a: String, b: String): Double {
+        if (a == b) return 1.0
+        val tokensA = a.split(' ').filter { it.length >= 2 }.toSet()
+        val tokensB = b.split(' ').filter { it.length >= 2 }.toSet()
+        if (tokensA.isEmpty() || tokensB.isEmpty()) return 0.0
+        val intersection = tokensA.count { it in tokensB }
+        return (2.0 * intersection) / (tokensA.size + tokensB.size).toDouble()
+    }
+
     private suspend fun executeTurnChat(
         request: UnifiedChatRequest,
         apiKey: String?,
         cancellationToken: TransportCancellationToken,
         onEvent: (StreamEvent) -> Unit,
-        recordCitation: (CitationItem) -> Unit
+        recordCitation: (CitationItem) -> Unit,
+        onCredentialRotated: (String) -> Unit = {},
+        onApiFailureAttempt: (() -> Unit)? = null
     ): UnifiedChatResponse {
-        try {
-            return transportClient.executeChat(
-                request = request,
-                apiKey = apiKey,
-                cancellationToken = cancellationToken
-            ) { event ->
-                when (event) {
-                    is StreamEvent.CitationAdded -> recordCitation(event.citation)
-                    is StreamEvent.Completed -> {
-                        // Suppress intermediate Completed events until turn/loop finishes
+        val ctx = try { com.tom.rv2ide.app.IDEApplication.instance.applicationContext } catch (_: Exception) { null }
+        val provider = request.profile.id
+        val oauthReg = ctx?.let { com.tom.rv2ide.artificial.auth.OAuthAccountRegistry.getInstance(it) }
+        val keyPool = ctx?.let { com.tom.rv2ide.artificial.providers.ProviderKeyPoolManager.getInstance(it) }
+        val isOpenRouter = provider.contains("openrouter", ignoreCase = true) ||
+            request.profile.protocol == ApiProtocol.OPENROUTER ||
+            request.profile.baseUrl.contains("openrouter.ai", ignoreCase = true)
+
+        var currentKey = apiKey
+        if (ctx != null && request.profile.authStyle != com.tom.rv2ide.artificial.providers.AuthStyle.NONE) {
+            val activeOAuth = oauthReg?.getActiveAccount(provider)
+            if (activeOAuth != null && activeOAuth.accessToken.isNotBlank()) {
+                val refreshed = com.tom.rv2ide.artificial.auth.ProviderOAuthManager.refreshOAuthTokenIfNeeded(ctx, activeOAuth)
+                if (refreshed != null && refreshed.accessToken.isNotBlank()) {
+                    currentKey = refreshed.accessToken
+                    onCredentialRotated(currentKey)
+                }
+            } else if (keyPool != null) {
+                keyPool.getActiveHealthyKey(provider)?.let { (_, healthyPlain) ->
+                    if (healthyPlain != currentKey) {
+                        currentKey = healthyPlain
+                        onCredentialRotated(healthyPlain)
                     }
-                    else -> onEvent(event)
                 }
             }
-        } catch (e: com.tom.rv2ide.artificial.exceptions.RateLimitException) {
-            val provider = request.profile.id
-            val ctx = try { com.tom.rv2ide.app.IDEApplication.instance.applicationContext } catch (_: Exception) { null }
-            if (ctx != null) {
-                val reg = com.tom.rv2ide.artificial.auth.OAuthAccountRegistry.getInstance(ctx)
-                val current = reg.getActiveAccount(provider)
-                if (current != null) {
-                    if (!provider.equals("antigravity", ignoreCase = true) && !provider.equals("agy", ignoreCase = true)) {
-                        reg.markQuotaExhausted(current.id)
+        }
+
+        val triedIds = mutableSetOf<String>()
+        var refreshedCurrentOnce = false
+
+        while (true) {
+            if (keyPool != null && !currentKey.isNullOrBlank()) {
+                keyPool.recordRequestAttempt(provider, currentKey)
+            }
+            try {
+                val chatResp = transportClient.executeChat(
+                    request = request,
+                    apiKey = currentKey,
+                    cancellationToken = cancellationToken
+                ) { event ->
+                    when (event) {
+                        is StreamEvent.CitationAdded -> recordCitation(event.citation)
+                        is StreamEvent.Completed -> {
+                            // Suppress intermediate Completed events until turn/loop finishes
+                        }
+                        else -> onEvent(event)
                     }
-                    val next = reg.getNextAvailableAccount(provider)
-                    if (next != null && next.accessToken.isNotBlank() && next.id != current.id) {
-                        return transportClient.executeChat(
-                            request = request,
-                            apiKey = next.accessToken,
-                            cancellationToken = cancellationToken
-                        ) { event ->
-                            when (event) {
-                                is StreamEvent.CitationAdded -> recordCitation(event.citation)
-                                is StreamEvent.Completed -> {}
-                                else -> onEvent(event)
-                            }
+                }
+                if (keyPool != null && !currentKey.isNullOrBlank()) {
+                    chatResp.usage?.let { u ->
+                        val totalTok = (u.promptTokens + u.completionTokens).toLong()
+                        if (totalTok > 0L) {
+                            keyPool.recordTokenUsage(provider, currentKey, totalTok)
                         }
                     }
                 }
+                return chatResp
+            } catch (e: Exception) {
+                if (cancellationToken.isCancelled() || e is CancellationException) throw e
+                onApiFailureAttempt?.invoke()
+
+                val msgLower = e.message.orEmpty().lowercase()
+                val statusCode = (e as? ProviderRequestException)?.statusCode
+                val isExhausted = e is com.tom.rv2ide.artificial.exceptions.QuotaExceededException ||
+                    e is com.tom.rv2ide.artificial.exceptions.InsufficientBalanceException ||
+                    statusCode == 402 ||
+                    msgLower.contains("free-models-per-day") ||
+                    msgLower.contains("insufficient_quota") ||
+                    msgLower.contains("credits exhausted") ||
+                    msgLower.contains("credit limit") ||
+                    msgLower.contains("quota_exceeded") ||
+                    msgLower.contains("daily limit") ||
+                    msgLower.contains("402 payment required")
+                val isAuthInvalid = e is com.tom.rv2ide.artificial.exceptions.InvalidApiKeyException ||
+                    statusCode == 401 || statusCode == 403
+                val isRateLimited = e is com.tom.rv2ide.artificial.exceptions.RateLimitException ||
+                    statusCode == 429 ||
+                    msgLower.contains("rate_limit_exceeded") ||
+                    msgLower.contains("rate limit") ||
+                    msgLower.contains("resource_exhausted") ||
+                    msgLower.contains("too many requests")
+
+                val isRotatable = isExhausted || isAuthInvalid || isRateLimited
+                if (!isRotatable || ctx == null) {
+                    throw e
+                }
+
+                val retryAfterSec = (e as? com.tom.rv2ide.artificial.exceptions.RateLimitException)?.retryAfterSeconds
+
+                // 1. Try OAuth Account Pool rotation (same provider)
+                val activeAcc = oauthReg?.getActiveAccount(provider)
+                if (activeAcc != null) {
+                    if (isAuthInvalid && !refreshedCurrentOnce && activeAcc.refreshToken.isNotBlank()) {
+                        refreshedCurrentOnce = true
+                        val refreshed = com.tom.rv2ide.artificial.auth.ProviderOAuthManager.refreshOAuthTokenIfNeeded(
+                            ctx, activeAcc, forceRefresh = true
+                        )
+                        if (refreshed != null && refreshed.accessToken.isNotBlank() && refreshed.accessToken != currentKey) {
+                            currentKey = refreshed.accessToken
+                            onCredentialRotated(currentKey)
+                            onEvent(StreamEvent.StatusUpdate("Refreshed OAuth session for ${activeAcc.email.ifBlank { provider }}..."))
+                            continue
+                        }
+                    }
+
+                    triedIds.add(activeAcc.id)
+                    val reasonLabel = when {
+                        isExhausted -> "quota exhausted"
+                        isAuthInvalid -> "session expired"
+                        else -> "rate limit"
+                    }
+                    val (prevAcc, nextAcc) = oauthReg.rotateToNextHealthyAccount(
+                        provider = provider,
+                        failingAccountId = activeAcc.id,
+                        isExhausted = isExhausted,
+                        isExpired = isAuthInvalid,
+                        cooldownSeconds = retryAfterSec ?: 120L,
+                        summary = if (isExhausted) "Quota exhausted" else if (isAuthInvalid) "Session expired" else "429 Cooldown",
+                        excludedAccountIds = triedIds
+                    )
+                    if (nextAcc != null && nextAcc.accessToken.isNotBlank()) {
+                        val readyNext = com.tom.rv2ide.artificial.auth.ProviderOAuthManager.refreshOAuthTokenIfNeeded(ctx, nextAcc) ?: nextAcc
+                        val prevLabel = prevAcc?.email?.ifBlank { "Account 1" } ?: "Account 1"
+                        val nextLabel = readyNext.email.ifBlank { "Account 2" }
+                        val rotTitle = "Rotated to $nextLabel — $prevLabel reached $reasonLabel"
+                        onEvent(
+                            StreamEvent.ActivityEventEmitted(
+                                AgentActivityEvent(
+                                    id = "rotate_${System.currentTimeMillis()}",
+                                    eventType = ActivityEventType.TASK_PROGRESS,
+                                    title = rotTitle,
+                                    subtitle = request.profile.displayName,
+                                    status = ActivityEventStatus.COMPLETED
+                                )
+                            )
+                        )
+                        onEvent(StreamEvent.StatusUpdate(rotTitle))
+                        currentKey = readyNext.accessToken
+                        onCredentialRotated(currentKey)
+                        refreshedCurrentOnce = false
+                        continue
+                    }
+                }
+
+                // 2. Try Multi-API Key Pool rotation (same provider)
+                if (keyPool != null) {
+                    val failingEntry = keyPool.findEntryByPlaintext(provider, currentKey) ?: keyPool.getActiveEntry(provider)
+                    if (failingEntry != null) {
+                        triedIds.add(failingEntry.id)
+                        val newStatus = when {
+                            isAuthInvalid -> com.tom.rv2ide.artificial.providers.KeyEntryStatus.INVALID
+                            isExhausted -> com.tom.rv2ide.artificial.providers.KeyEntryStatus.EXHAUSTED
+                            else -> com.tom.rv2ide.artificial.providers.KeyEntryStatus.RATE_LIMITED
+                        }
+                        val failSummary = when {
+                            isExhausted && msgLower.contains("free-models-per-day") -> "Free Tier · Daily limit reached"
+                            isExhausted -> "Exhausted"
+                            isAuthInvalid -> "Invalid / Unauthorized"
+                            else -> null
+                        }
+                        val reasonLabel = when {
+                            isExhausted -> "quota exhausted"
+                            isAuthInvalid -> "auth error"
+                            else -> "rate limit"
+                        }
+                        val exhaustResetAt = if (isExhausted) {
+                            com.tom.rv2ide.artificial.providers.ProviderKeyPoolManager.nextUtcMidnightMs()
+                        } else {
+                            0L
+                        }
+                        val rot = keyPool.rotateToNextHealthyKey(
+                            providerId = provider,
+                            failingKeyPlaintext = currentKey,
+                            newStatus = newStatus,
+                            cooldownSeconds = retryAfterSec,
+                            summary = failSummary,
+                            excludedKeyIds = triedIds,
+                            resetAtMs = exhaustResetAt
+                        )
+                        if (rot.nextEntry != null && !rot.nextPlaintextKey.isNullOrBlank()) {
+                            val prevLabel = rot.previousEntry?.label ?: "Key 1"
+                            val nextLabel = rot.nextEntry.label
+                            val rotTitle = "Rotated to $nextLabel — $prevLabel reached $reasonLabel"
+                            onEvent(
+                                StreamEvent.ActivityEventEmitted(
+                                    AgentActivityEvent(
+                                        id = "rotate_${System.currentTimeMillis()}",
+                                        eventType = ActivityEventType.TASK_PROGRESS,
+                                        title = rotTitle,
+                                        subtitle = request.profile.displayName,
+                                        status = ActivityEventStatus.COMPLETED
+                                    )
+                                )
+                            )
+                            onEvent(StreamEvent.StatusUpdate(rotTitle))
+                            currentKey = rot.nextPlaintextKey
+                            onCredentialRotated(currentKey)
+                            continue
+                        }
+                    }
+                }
+
+                if (provider.equals("grok", ignoreCase = true) && isRateLimited) {
+                    throw com.tom.rv2ide.artificial.exceptions.RateLimitException(
+                        "⚠️ Grok Free Account Quota Limit (HTTP 429): All connected Grok accounts/keys reached rate limits. Add another account in Settings > Accounts or switch to a backup model.",
+                        retryAfterSec
+                    )
+                }
+                throw e
             }
-            if (provider.equals("grok", ignoreCase = true)) {
-                throw com.tom.rv2ide.artificial.exceptions.RateLimitException(
-                    "⚠️ Grok Free Account Quota Limit (HTTP 429): You have reached the free-tier rate limit on xAI. You can add another Grok account in Settings > Accounts for auto-fallback, or switch to a paid API key / different model.",
-                    e.retryAfterSeconds
-                )
-            }
-            throw e
         }
     }
 
@@ -5036,7 +5651,7 @@ class ToolOrchestrator(
     }
 
     companion object {
-        const val MAX_TURBO_STEPS = Int.MAX_VALUE
+        const val MAX_TURBO_STEPS = 40
         const val MAX_APPROVE_STEPS = 25
         const val MAX_PLAN_STEPS = 15
         const val MAX_TURBO_BUILD_REPAIR_CYCLES = 0

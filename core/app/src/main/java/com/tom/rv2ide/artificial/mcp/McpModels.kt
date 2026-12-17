@@ -35,7 +35,9 @@ data class McpConnectionTestResult(
     val tools: List<McpDiscoveredTool> = emptyList(),
     val errorMessage: String? = null,
     val stderrTail: String = "",
-    val latencyMs: Long = 0L
+    val latencyMs: Long = 0L,
+    val probeToolName: String? = null,
+    val probeSummary: String? = null
 )
 
 data class McpServerConfig(

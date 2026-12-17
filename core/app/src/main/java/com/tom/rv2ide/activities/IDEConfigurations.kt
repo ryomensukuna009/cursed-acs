@@ -98,6 +98,7 @@ class IDEConfigurations : EdgeToEdgeIDEActivity() {
     const val EXTRA_TARGET_TOOLCHAIN_KIND = "extra.target_toolchain_kind"
     const val EXTRA_TARGET_TOOLCHAIN_VERSION = "extra.target_toolchain_version"
     const val EXTRA_AUTO_START_DOWNLOAD = "extra.auto_start_download"
+    const val EXTRA_TARGET_TAB = "extra.target_tab"
 
     private const val COLOR_BG = "#0D0F12"
     private const val COLOR_CARD = "#16191F"
@@ -136,6 +137,15 @@ class IDEConfigurations : EdgeToEdgeIDEActivity() {
   private val cardHolders = mutableMapOf<ToolchainKind, ToolchainCardHolder>()
   private var btnDeleteGit: MaterialButton? = null
   private var btnDeleteOpenssh: MaterialButton? = null
+  private var hermesStatusTv: android.widget.TextView? = null
+  private var hermesProgressBar: android.widget.ProgressBar? = null
+  private var hermesProgressLabel: android.widget.TextView? = null
+  private var hermesInstallBtn: MaterialButton? = null
+  private var hermesTestBtn: MaterialButton? = null
+  private var hermesCleanCacheBtn: MaterialButton? = null
+  private var hermesUninstallBtn: MaterialButton? = null
+  private var hermesInstallJob: Job? = null
+  private var hermesCancelSignal: AtomicBoolean? = null
 
   val importNdkLauncher =
       registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
@@ -179,6 +189,9 @@ class IDEConfigurations : EdgeToEdgeIDEActivity() {
     refreshSdkJob?.cancel()
     refreshOfflineNdkJob?.cancel()
     refreshMiscJob?.cancel()
+    hermesCancelSignal?.set(true)
+    hermesInstallJob?.cancel()
+    hermesCleanCacheBtn = null
     networkMonitorJob?.cancel()
     btnDeleteGit = null
     btnDeleteOpenssh = null
@@ -203,8 +216,10 @@ class IDEConfigurations : EdgeToEdgeIDEActivity() {
       runCatching { ToolchainKind.valueOf(name) }.getOrNull()
     }
 
+    val requestedTab = intent.getIntExtra(EXTRA_TARGET_TAB, -1)
     val initialTab =
         when {
+          requestedTab in 0..3 -> requestedTab
           targetKind == ToolchainKind.SDK_PLATFORM ||
               targetKind == ToolchainKind.SDK_BUILD_TOOLS ||
               targetKind == ToolchainKind.CMAKE -> 1
@@ -1431,6 +1446,8 @@ class IDEConfigurations : EdgeToEdgeIDEActivity() {
   // ---------------------------------------------------------------------------
 
   private fun setupMiscTab() {
+    setupAgentEnginesCard()
+
     binding.btnDownloadKotlinLsp.setOnClickListener {
       flashInfo("Installing Kotlin Language Server...")
       lifecycleScope.launch(Dispatchers.IO) {
@@ -1536,9 +1553,333 @@ class IDEConfigurations : EdgeToEdgeIDEActivity() {
     binding.btnPkgNodejs.setOnClickListener { launchTerminalCommand("pkg update -y && pkg install -y nodejs-lts", "Install nodejs-lts") }
     binding.btnPkgRipgrep.setOnClickListener { launchTerminalCommand("pkg update -y && pkg install -y ripgrep", "Install ripgrep") }
     binding.btnPkgJdk21.setOnClickListener { launchTerminalCommand("pkg update -y && pkg install -y openjdk-21", "Install openjdk-21") }
-    binding.btnPkgProot.setOnClickListener { launchTerminalCommand("pkg update -y && pkg install -y proot-distro", "Install proot-distro") }
+    binding.btnPkgProot.setOnClickListener {
+      val hermesMgr = com.tom.rv2ide.artificial.hermes.HermesEngineManager.getInstance(this)
+      flashInfo("Downloading static Android PRoot...")
+      lifecycleScope.launch {
+        val res = hermesMgr.ensureStaticProotInstalled()
+        if (!isFinishing && !isDestroyed) {
+          if (res.success) flashSuccess(res.message) else flashError(res.message)
+          refreshMiscTab()
+        }
+      }
+    }
     binding.btnPkgAndroidTools.setOnClickListener { launchTerminalCommand("pkg update -y && pkg install -y android-tools", "Install android-tools") }
     binding.btnRepairPackageDbMisc.setOnClickListener { showRepairPackageDatabaseDialog() }
+  }
+
+  private fun setupAgentEnginesCard() {
+    if (hermesStatusTv != null) return
+    val d = resources.displayMetrics.density
+    fun px(v: Int) = (v * d).toInt()
+    val hermesMgr = com.tom.rv2ide.artificial.hermes.HermesEngineManager.getInstance(this)
+
+    val card = com.google.android.material.card.MaterialCardView(this).apply {
+      radius = 8 * d
+      strokeWidth = px(1)
+      strokeColor = Color.parseColor(COLOR_STROKE)
+      setCardBackgroundColor(Color.parseColor(COLOR_CARD))
+      cardElevation = 0f
+      layoutParams = android.widget.LinearLayout.LayoutParams(
+          android.widget.LinearLayout.LayoutParams.MATCH_PARENT,
+          android.widget.LinearLayout.LayoutParams.WRAP_CONTENT
+      ).apply { bottomMargin = px(12) }
+    }
+
+    val col = android.widget.LinearLayout(this).apply {
+      orientation = android.widget.LinearLayout.VERTICAL
+      setPadding(px(16), px(16), px(16), px(16))
+    }
+
+    col.addView(android.widget.TextView(this).apply {
+      text = "Agent Engines · Hermes Agent (ACP)"
+      textSize = 15f
+      setTypeface(typeface, android.graphics.Typeface.BOLD)
+      setTextColor(Color.parseColor(COLOR_TEXT_PRIMARY))
+    })
+
+    val statusTv = android.widget.TextView(this).apply {
+      text = "Checking Hermes status..."
+      textSize = 12f
+      setTextColor(Color.parseColor(COLOR_TEXT_SECONDARY))
+      setPadding(0, px(4), 0, px(6))
+    }
+    hermesStatusTv = statusTv
+    col.addView(statusTv)
+
+    col.addView(android.widget.TextView(this).apply {
+      text = "Zero-APK-bloat on-demand setup into ~/.acs/engines/hermes/. Uses CURSED ACS's local proxy so ALL API keys, OAuth accounts, Rules, Skills, Plugins & MCP servers work automatically."
+      textSize = 12f
+      setTextColor(Color.parseColor(COLOR_TEXT_SECONDARY))
+      setPadding(0, 0, 0, px(10))
+    })
+
+    val progBar = android.widget.ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+      max = 100
+      progress = 0
+      visibility = View.GONE
+      layoutParams = android.widget.LinearLayout.LayoutParams(
+          android.widget.LinearLayout.LayoutParams.MATCH_PARENT,
+          android.widget.LinearLayout.LayoutParams.WRAP_CONTENT
+      ).apply { bottomMargin = px(4) }
+    }
+    hermesProgressBar = progBar
+    col.addView(progBar)
+
+    val progLabel = android.widget.TextView(this).apply {
+      textSize = 11f
+      setTextColor(Color.parseColor(COLOR_INDIGO))
+      visibility = View.GONE
+      setPadding(0, 0, 0, px(8))
+    }
+    hermesProgressLabel = progLabel
+    col.addView(progLabel)
+
+    val btnRow1 = android.widget.LinearLayout(this).apply {
+      orientation = android.widget.LinearLayout.HORIZONTAL
+      layoutParams = android.widget.LinearLayout.LayoutParams(
+          android.widget.LinearLayout.LayoutParams.MATCH_PARENT,
+          android.widget.LinearLayout.LayoutParams.WRAP_CONTENT
+      ).apply { bottomMargin = px(8) }
+    }
+
+    val installBtn = MaterialButton(this).apply {
+      text = "Download & Setup"
+      textSize = 12f
+      cornerRadius = px(6)
+      insetTop = 0
+      insetBottom = 0
+      setTextColor(Color.parseColor(COLOR_BG))
+      backgroundTintList = android.content.res.ColorStateList.valueOf(Color.parseColor(COLOR_INDIGO))
+      layoutParams = android.widget.LinearLayout.LayoutParams(0, px(38), 1f).apply { marginEnd = px(6) }
+      setOnClickListener {
+        if (hermesMgr.isInstalling) {
+          hermesCancelSignal?.set(true)
+          flashInfo("Cancelling Hermes installation...")
+          return@setOnClickListener
+        }
+        if (!isOnline(this@IDEConfigurations)) {
+          flashError(getString(R.string.no_internet))
+          return@setOnClickListener
+        }
+        val cancelSig = AtomicBoolean(false)
+        hermesCancelSignal = cancelSig
+        val isUpdate = hermesMgr.getStatus() == com.tom.rv2ide.artificial.hermes.HermesInstallStatus.INSTALLED_READY
+        progBar.visibility = View.VISIBLE
+        progBar.progress = 5
+        progLabel.visibility = View.VISIBLE
+        progLabel.text = "Starting..."
+        text = "Cancel"
+        hermesInstallJob = lifecycleScope.launch {
+          val res = hermesMgr.installOrUpdate(isUpdate = isUpdate, cancelSignal = cancelSig) { p ->
+            runOnUiThread {
+              if (!isFinishing && !isDestroyed) {
+                progBar.progress = p.percent
+                progLabel.text = "${p.percent}% · ${p.phase}" + if (p.detail.isNotBlank()) " (${p.detail})" else ""
+              }
+            }
+          }
+          if (!isFinishing && !isDestroyed) {
+            progBar.visibility = View.GONE
+            progLabel.visibility = View.GONE
+            if (res.success) {
+              flashSuccess(res.message)
+            } else {
+              flashError(res.message)
+            }
+            refreshAgentEnginesStatus()
+          }
+        }
+      }
+    }
+    hermesInstallBtn = installBtn
+    btnRow1.addView(installBtn)
+
+    val testBtn = MaterialButton(this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle).apply {
+      text = "Test ACP"
+      textSize = 12f
+      cornerRadius = px(6)
+      insetTop = 0
+      insetBottom = 0
+      setTextColor(Color.parseColor(COLOR_TEXT_PRIMARY))
+      backgroundTintList = android.content.res.ColorStateList.valueOf(Color.parseColor(COLOR_SURFACE))
+      strokeColor = android.content.res.ColorStateList.valueOf(Color.parseColor(COLOR_STROKE))
+      strokeWidth = px(1)
+      layoutParams = android.widget.LinearLayout.LayoutParams(0, px(38), 1f)
+      setOnClickListener {
+        flashInfo("Testing Hermes ACP handshake...")
+        lifecycleScope.launch {
+          val proj = runCatching { com.tom.rv2ide.builder.SharedBuildOrchestrator.getActiveProjectDir() }.getOrNull()
+          val res = hermesMgr.testHermesAcp(proj)
+          if (!isFinishing && !isDestroyed) {
+            showObsidianInfoDialog(
+                if (res.success) "Hermes ACP Ready (${res.latencyMs}ms)" else "Hermes ACP Test Failed",
+                res.message
+            )
+          }
+        }
+      }
+    }
+    hermesTestBtn = testBtn
+    btnRow1.addView(testBtn)
+    col.addView(btnRow1)
+
+    val btnRow2 = android.widget.LinearLayout(this).apply {
+      orientation = android.widget.LinearLayout.HORIZONTAL
+      layoutParams = android.widget.LinearLayout.LayoutParams(
+          android.widget.LinearLayout.LayoutParams.MATCH_PARENT,
+          android.widget.LinearLayout.LayoutParams.WRAP_CONTENT
+      ).apply { bottomMargin = px(8) }
+    }
+
+    val cleanCacheBtn = MaterialButton(this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle).apply {
+      text = "Clean Cache"
+      textSize = 12f
+      cornerRadius = px(6)
+      insetTop = 0
+      insetBottom = 0
+      setTextColor(Color.parseColor(COLOR_TEXT_PRIMARY))
+      backgroundTintList = android.content.res.ColorStateList.valueOf(Color.parseColor(COLOR_SURFACE))
+      strokeColor = android.content.res.ColorStateList.valueOf(Color.parseColor(COLOR_STROKE))
+      strokeWidth = px(1)
+      layoutParams = android.widget.LinearLayout.LayoutParams(0, px(38), 1f).apply { marginEnd = px(6) }
+      setOnClickListener {
+        isEnabled = false
+        flashInfo("Cleaning Hermes temporary caches...")
+        lifecycleScope.launch {
+          val res = hermesMgr.cleanInstallCaches()
+          if (!isFinishing && !isDestroyed) {
+            val reclaimedMb = res.reclaimedBytes / (1024.0 * 1024.0)
+            if (res.reclaimedBytes > 0L) {
+              flashSuccess(String.format(java.util.Locale.US, "Reclaimed %.1f MB (Hermes: %.1f MB)", reclaimedMb, res.remainingSizeMb))
+            } else {
+              flashInfo(String.format(java.util.Locale.US, "Hermes cache already clean (%.1f MB)", res.remainingSizeMb))
+            }
+            refreshAgentEnginesStatus()
+          }
+        }
+      }
+    }
+    hermesCleanCacheBtn = cleanCacheBtn
+    btnRow2.addView(cleanCacheBtn)
+
+    val uninstallBtn = MaterialButton(this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle).apply {
+      text = "Uninstall"
+      textSize = 12f
+      cornerRadius = px(6)
+      insetTop = 0
+      insetBottom = 0
+      setTextColor(Color.parseColor(COLOR_CORAL))
+      backgroundTintList = android.content.res.ColorStateList.valueOf(Color.parseColor("#261316"))
+      strokeColor = android.content.res.ColorStateList.valueOf(Color.parseColor("#522328"))
+      strokeWidth = px(1)
+      layoutParams = android.widget.LinearLayout.LayoutParams(0, px(38), 1f)
+      setOnClickListener {
+        showObsidianDeleteDialog(
+            title = "Uninstall Hermes Agent?",
+            body = "Removes downloaded rootfs and Python venv from ${hermesMgr.getEngineRootDir().absolutePath} to free disk space.",
+            onConfirm = {
+              lifecycleScope.launch(Dispatchers.IO) {
+                hermesMgr.uninstall()
+                withContext(Dispatchers.Main) {
+                  if (!isFinishing && !isDestroyed) {
+                    flashSuccess("Hermes Agent uninstalled.")
+                    refreshAgentEnginesStatus()
+                  }
+                }
+              }
+            }
+        )
+      }
+    }
+    hermesUninstallBtn = uninstallBtn
+    btnRow2.addView(uninstallBtn)
+    col.addView(btnRow2)
+
+    // Custom / Remote ACP Command Toggle + Input
+    val customToggle = com.google.android.material.materialswitch.MaterialSwitch(this).apply {
+      text = "Use Custom / Termux ACP Command"
+      textSize = 12f
+      setTextColor(Color.parseColor(COLOR_TEXT_PRIMARY))
+      isChecked = hermesMgr.isCustomCommandEnabled()
+    }
+    val customCmdInput = android.widget.EditText(this).apply {
+      hint = "e.g. hermes acp"
+      setText(hermesMgr.getCustomAcpCommand())
+      textSize = 12f
+      setTextColor(Color.parseColor(COLOR_TEXT_PRIMARY))
+      setHintTextColor(Color.parseColor(COLOR_TEXT_SECONDARY))
+      visibility = if (customToggle.isChecked) View.VISIBLE else View.GONE
+      setPadding(px(10), px(8), px(10), px(8))
+      setBackgroundColor(Color.parseColor(COLOR_SURFACE))
+    }
+    val saveCustomBtn = MaterialButton(this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle).apply {
+      text = "Save Custom ACP Command"
+      textSize = 11.5f
+      cornerRadius = px(6)
+      visibility = if (customToggle.isChecked) View.VISIBLE else View.GONE
+      setOnClickListener {
+        hermesMgr.setCustomAcpCommand(customCmdInput.text?.toString().orEmpty())
+        flashSuccess("Saved custom ACP command: ${hermesMgr.getCustomAcpCommand()}")
+        refreshAgentEnginesStatus()
+      }
+    }
+    customToggle.setOnCheckedChangeListener { _, checked ->
+      hermesMgr.setCustomCommandEnabled(checked)
+      customCmdInput.visibility = if (checked) View.VISIBLE else View.GONE
+      saveCustomBtn.visibility = if (checked) View.VISIBLE else View.GONE
+      refreshAgentEnginesStatus()
+    }
+    col.addView(customToggle)
+    col.addView(customCmdInput)
+    col.addView(saveCustomBtn)
+
+    card.addView(col)
+    binding.tabContentMisc.addView(card, 0)
+    refreshAgentEnginesStatus()
+  }
+
+  private fun refreshAgentEnginesStatus() {
+    val hermesMgr = com.tom.rv2ide.artificial.hermes.HermesEngineManager.getInstance(this)
+    val st = hermesMgr.getStatus()
+    val sizeMb = hermesMgr.getInstallSizeMb()
+    val ver = hermesMgr.getInstalledVersion()
+    val green = Color.parseColor(COLOR_EMERALD)
+    val amber = Color.parseColor(COLOR_AMBER)
+    val muted = Color.parseColor(COLOR_TEXT_SECONDARY)
+
+    when (st) {
+      com.tom.rv2ide.artificial.hermes.HermesInstallStatus.DOWNLOADING -> {
+        hermesStatusTv?.text = "Downloading / Installing..."
+        hermesStatusTv?.setTextColor(amber)
+        hermesInstallBtn?.text = "Cancel"
+      }
+      com.tom.rv2ide.artificial.hermes.HermesInstallStatus.INSTALLED_READY -> {
+        val verSuffix = if (ver.isNotBlank()) " · $ver" else ""
+        val sizeSuffix = if (sizeMb > 0.1) String.format(java.util.Locale.US, " · %.1f MB", sizeMb) else ""
+        hermesStatusTv?.text = "● Installed & Ready$verSuffix$sizeSuffix"
+        hermesStatusTv?.setTextColor(green)
+        hermesInstallBtn?.text = "Update / Repair"
+      }
+      com.tom.rv2ide.artificial.hermes.HermesInstallStatus.CUSTOM_COMMAND -> {
+        hermesStatusTv?.text = "● Custom ACP (${hermesMgr.getCustomAcpCommand()})"
+        hermesStatusTv?.setTextColor(green)
+        hermesInstallBtn?.text = "Download Local"
+      }
+      com.tom.rv2ide.artificial.hermes.HermesInstallStatus.NOT_INSTALLED -> {
+        hermesStatusTv?.text = "Not Installed (0 MB in APK)"
+        hermesStatusTv?.setTextColor(muted)
+        hermesInstallBtn?.text = "Download & Setup"
+      }
+    }
+    val hasFiles = hermesMgr.getRootfsDir().exists()
+    val hasCacheOrFiles = hasFiles || (hermesMgr.getCacheDir().listFiles()?.isNotEmpty() == true)
+    hermesTestBtn?.isEnabled = hermesMgr.isReady()
+    hermesTestBtn?.alpha = if (hermesMgr.isReady()) 1f else 0.45f
+    hermesCleanCacheBtn?.isEnabled = hasCacheOrFiles && !hermesMgr.isInstalling
+    hermesCleanCacheBtn?.alpha = if (hasCacheOrFiles && !hermesMgr.isInstalling) 1f else 0.45f
+    hermesUninstallBtn?.isEnabled = hasFiles && !hermesMgr.isInstalling
+    hermesUninstallBtn?.alpha = if (hasFiles && !hermesMgr.isInstalling) 1f else 0.45f
   }
 
   private fun refreshMiscTab() {
@@ -1566,11 +1907,14 @@ class IDEConfigurations : EdgeToEdgeIDEActivity() {
           val isNode = File(binDir, "node").exists()
           val isRg = File(binDir, "rg").exists()
           val isJdk21 = File(Environment.PREFIX, "lib/jvm/java-21-openjdk").exists() || File(binDir, "javac").exists()
-          val isProot = File(binDir, "proot-distro").exists() || File(binDir, "proot").exists()
+          val isProot = File(Environment.HOME, ".acs/engines/hermes/bin/proot").exists() ||
+              File(binDir, "proot-distro").exists() ||
+              File(binDir, "proot").exists()
           val isAdb = File(binDir, "adb").exists()
 
           withContext(Dispatchers.Main) {
             if (isFinishing || isDestroyed) return@withContext
+            refreshAgentEnginesStatus()
             val green = Color.parseColor(COLOR_EMERALD)
             val muted = Color.parseColor(COLOR_TEXT_SECONDARY)
 
@@ -1608,7 +1952,7 @@ class IDEConfigurations : EdgeToEdgeIDEActivity() {
             binding.btnPkgNodejs.text = if (isNode) "✓ nodejs-lts" else "nodejs-lts"
             binding.btnPkgRipgrep.text = if (isRg) "✓ ripgrep" else "ripgrep"
             binding.btnPkgJdk21.text = if (isJdk21) "✓ openjdk-21" else "openjdk-21"
-            binding.btnPkgProot.text = if (isProot) "✓ proot-distro" else "proot-distro"
+            binding.btnPkgProot.text = if (isProot) "✓ proot" else "proot"
             binding.btnPkgAndroidTools.text = if (isAdb) "✓ android-tools" else "android-tools"
           }
         }

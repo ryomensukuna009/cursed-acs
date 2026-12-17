@@ -399,6 +399,22 @@ object SecureKeyStore {
         return requireBackend().getSecret(searchAlias(searchProviderId)).orEmpty()
     }
 
+    fun putEncryptedSecret(alias: String, plaintext: String, context: Context? = null) {
+        requireBackend(context).putSecret(alias, plaintext)
+    }
+
+    fun getEncryptedSecret(alias: String, context: Context? = null): String? {
+        return requireBackend(context).getSecret(alias)
+    }
+
+    fun removeEncryptedSecret(alias: String, context: Context? = null) {
+        requireBackend(context).removeSecret(alias)
+    }
+
+    fun getEncryptedCiphertext(alias: String, context: Context? = null): String? {
+        return requireBackend(context).getRawCiphertextForVerification(alias)
+    }
+
     fun getSearchApiKey(context: Context?, searchProviderId: String): String? {
         return requireBackend(context).getSecret(searchAlias(searchProviderId))?.takeIf { it.isNotBlank() }
     }
