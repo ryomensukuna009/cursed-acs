@@ -1,28 +1,46 @@
 package com.tom.rv2ide.artificial.hermes
 
 import android.content.Context
+import android.graphics.Color
 import android.util.Log
+import android.view.ViewGroup
+import android.widget.LinearLayout
+import android.widget.TextView
+import com.google.android.material.dialog.MaterialAlertDialogBuilder
+import com.tom.rv2ide.app.BaseApplication
 import com.tom.rv2ide.artificial.agents.AIAgentManager
 import com.tom.rv2ide.artificial.agents.Agents
 import com.tom.rv2ide.artificial.chat.ActivityEventStatus
 import com.tom.rv2ide.artificial.chat.ActivityEventType
 import com.tom.rv2ide.artificial.chat.AgentActivityEvent
 import com.tom.rv2ide.artificial.coding.AutonomousRollbackManager
+import com.tom.rv2ide.artificial.dialogs.ObsidianDialogHelper
+import com.tom.rv2ide.artificial.diff.DiffEngine
+import com.tom.rv2ide.artificial.plugins.PluginHookEvent
+import com.tom.rv2ide.artificial.plugins.PluginManager
 import com.tom.rv2ide.artificial.policy.ActionPolicyGate
 import com.tom.rv2ide.artificial.policy.ActionType
 import com.tom.rv2ide.artificial.policy.AgentExecutionMode
+import com.tom.rv2ide.artificial.policy.ApprovalManager
 import com.tom.rv2ide.artificial.policy.BuildApprovalDecision
 import com.tom.rv2ide.artificial.policy.UserApprovalResult
 import com.tom.rv2ide.artificial.providers.ProviderRegistryManager
+import com.tom.rv2ide.artificial.rules.RulesManager
 import com.tom.rv2ide.artificial.skills.SkillManager
 import com.tom.rv2ide.artificial.tools.ProcessTreeKiller
+import com.tom.rv2ide.builder.BuildMode
+import com.tom.rv2ide.builder.SharedBuildOrchestrator
 import com.tom.rv2ide.editor.sync.EditorSyncManager
+import com.tom.rv2ide.ndk.NdkResolver
+import com.tom.rv2ide.problems.ProjectProblemRegistry
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlin.coroutines.resume
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedReader
@@ -61,17 +79,39 @@ class AcpAgentClient(private val appContext: Context) {
     data class AcpTurnResult(
         val responseText: String,
         val modifiedFiles: List<AIAgentManager.ModificationResult>,
-        val rollbackSessionId: String?
+        val rollbackSessionId: String?,
+        val hookWarnings: List<String> = emptyList(),
+        val deniedEditsCount: Int = 0
+    )
+
+    private data class TrackedFileWrite(
+        val eventId: String,
+        val title: String,
+        val filePath: String,
+        val status: ActivityEventStatus
+    )
+
+    private data class ToolCallMeta(
+        val title: String,
+        val toolKind: String,
+        val filePath: String?,
+        val command: String?,
+        val query: String?
     )
 
     private class ActiveTurnState(
         val projectRoot: File?,
         val rollbackSessionId: String,
-        val callback: AIAgentManager.AIAgentCallback
+        val callback: AIAgentManager.AIAgentCallback,
+        val preSnapshots: MutableMap<String, Pair<Long, String>>
     ) {
         val fullOutputText = StringBuilder()
         val fullThinkingText = StringBuilder()
         val touchedPaths = ConcurrentHashMap.newKeySet<String>()
+        val emittedFileWrites = ConcurrentHashMap<String, TrackedFileWrite>()
+        val toolMetaById = ConcurrentHashMap<String, ToolCallMeta>()
+        val deniedPaths = ConcurrentHashMap.newKeySet<String>()
+        val deniedReasons = ConcurrentHashMap.newKeySet<String>()
         val cancelled = AtomicBoolean(false)
         @Volatile var anyStreamReceived = false
         @Volatile var turnBuildApproved = false
@@ -170,13 +210,18 @@ class AcpAgentClient(private val appContext: Context) {
             .distinct()
             .toList()
 
+        if (!hermesMgr.isMcpSdkInstalled()) {
+            callback.onProcessing("Enabling Hermes MCP SDK (one-time)...")
+            runCatching { hermesMgr.ensureMcpSdkInstalled() }
+        }
         hermesMgr.syncContextToHermesHome(projectRoot, activePaths)
 
         val workspacePath = projectRoot?.absolutePath ?: hermesMgr.getHomeDir().absolutePath
+        val mcpSig = hermesMgr.getMcpConfigSignature(projectRoot)
         val commandKey = if (hermesMgr.isCustomCommandEnabled()) {
-            "custom:${hermesMgr.getCustomAcpCommand()}"
+            "custom:v32:${hermesMgr.getCustomAcpCommand()}:$mcpSig"
         } else {
-            "proot"
+            "proot:v32:$mcpSig"
         }
 
         // Snapshot existing workspace files so EditorSync + Rollback work cleanly for Hermes edits
@@ -184,11 +229,16 @@ class AcpAgentClient(private val appContext: Context) {
         if (projectRoot != null && projectRoot.isDirectory) {
             runCatching { AutonomousRollbackManager.startSession(rollbackSessionId, projectRoot) }
         }
-        val preTurnSnapshots = captureLightweightWorkspaceSnapshot(projectRoot)
+        val preTurnSnapshots = captureLightweightWorkspaceSnapshot(projectRoot).toMutableMap()
+        val ideContextBlock = buildHermesIdeContextBlock(projectRoot, effectiveUserPrompt, attachmentContext)
 
         val composedPrompt = buildString {
             if (!skillRes?.systemDirective.isNullOrBlank()) {
                 appendLine(skillRes!!.systemDirective)
+                appendLine()
+            }
+            if (ideContextBlock.isNotBlank()) {
+                appendLine(ideContextBlock)
                 appendLine()
             }
             if (!attachmentContext.isNullOrBlank()) {
@@ -214,7 +264,8 @@ class AcpAgentClient(private val appContext: Context) {
             val turn = ActiveTurnState(
                 projectRoot = projectRoot,
                 rollbackSessionId = rollbackSessionId,
-                callback = callback
+                callback = callback,
+                preSnapshots = preTurnSnapshots
             )
             boundTurn = turn
 
@@ -259,24 +310,78 @@ class AcpAgentClient(private val appContext: Context) {
                             )
                         }
 
-                        // Detect modified files & wire EditorSync + Rollback cleanly
+                        // Detect modified files & wire EditorSync + Rollback + Plugin ON_POST_EDIT hooks cleanly
                         val modifications = reconcileWorkspaceEdits(
                             projectRoot = projectRoot,
                             rollbackSessionId = rollbackSessionId,
-                            preSnapshots = preTurnSnapshots,
+                            preSnapshots = turn.preSnapshots,
                             reportedPaths = turn.touchedPaths
                         )
+                        val modifiedPathsSet = modifications.map { runCatching { File(it.filePath).canonicalPath }.getOrDefault(it.filePath) }.toSet()
+
+                        // Reconcile any emitted FILE_WRITE events: never leave denied/unchanged edits as COMPLETED
+                        for ((evId, tracked) in turn.emittedFileWrites) {
+                            val canon = runCatching { File(tracked.filePath).canonicalPath }.getOrDefault(tracked.filePath)
+                            val actuallyChanged = canon in modifiedPathsSet
+                            if (!actuallyChanged && tracked.status != ActivityEventStatus.FAILED) {
+                                val wasDenied = canon in turn.deniedPaths || turn.deniedPaths.isNotEmpty()
+                                val fName = File(tracked.filePath).name.ifBlank { "file" }
+                                callback.onActivityEvent(
+                                    AgentActivityEvent(
+                                        id = evId,
+                                        eventType = ActivityEventType.FILE_WRITE,
+                                        title = if (wasDenied) "Edit denied: $fName" else "Edit not applied: $fName",
+                                        subtitle = turn.deniedReasons.firstOrNull() ?: "File unchanged on disk",
+                                        filePath = tracked.filePath,
+                                        status = ActivityEventStatus.FAILED
+                                    )
+                                )
+                            }
+                        }
+
+                        // Run enabled Plugin ON_POST_EDIT hooks on genuinely modified files
+                        val hookWarnings = mutableListOf<String>()
+                        if (modifications.isNotEmpty() && projectRoot != null) {
+                            val pluginMgr = runCatching { PluginManager.getInstance(appContext) }.getOrNull()
+                            if (pluginMgr != null) {
+                                for (mod in modifications) {
+                                    val warnings = runCatching {
+                                        pluginMgr.runHooksForEvent(PluginHookEvent.ON_POST_EDIT, projectRoot, File(mod.filePath))
+                                    }.getOrDefault(emptyList())
+                                    hookWarnings.addAll(warnings)
+                                }
+                            }
+                            if (hookWarnings.isNotEmpty()) {
+                                callback.onActivityEvent(
+                                    AgentActivityEvent(
+                                        id = "hermes_post_edit_hooks_${System.currentTimeMillis()}",
+                                        eventType = ActivityEventType.TOOL_CALL,
+                                        title = "Plugin ON_POST_EDIT (${hookWarnings.size} notice${if (hookWarnings.size == 1) "" else "s"})",
+                                        subtitle = hookWarnings.first().take(120),
+                                        output = hookWarnings.joinToString("\n"),
+                                        status = ActivityEventStatus.COMPLETED
+                                    )
+                                )
+                            }
+                        }
 
                         val fallbackResultText = promptResp.optJSONObject("result")
                             ?.optString("text", "")
                             ?.takeIf { it.isNotBlank() }
                             .orEmpty()
-                        val finalText = turn.fullOutputText.toString().ifBlank { fallbackResultText }
+                        val rawFinalText = turn.fullOutputText.toString().ifBlank { fallbackResultText }
+                        val finalText = if (hookWarnings.isNotEmpty() && rawFinalText.isNotBlank()) {
+                            "$rawFinalText\n\n> **Plugin Hook Notice:** ${hookWarnings.distinct().joinToString(" | ")}"
+                        } else {
+                            rawFinalText
+                        }
 
                         AcpTurnResult(
                             responseText = finalText,
                             modifiedFiles = modifications,
-                            rollbackSessionId = if (modifications.isNotEmpty()) rollbackSessionId else null
+                            rollbackSessionId = if (modifications.isNotEmpty()) rollbackSessionId else null,
+                            hookWarnings = hookWarnings.distinct(),
+                            deniedEditsCount = turn.deniedPaths.size
                         )
                     } finally {
                         daemon.currentTurn = null
@@ -424,52 +529,132 @@ class AcpAgentClient(private val appContext: Context) {
                             "tool_call", "tool_call_update" -> {
                                 turn.anyStreamReceived = true
                                 val tcId = update.optString("toolCallId", "tc_${System.currentTimeMillis()}")
-                                val title = update.optString("title", update.optString("name", "Tool"))
+                                val prevMeta = turn.toolMetaById[tcId]
+                                val rawTitle = update.optString("title", "").ifBlank { update.optString("name", "") }.trim()
+                                val rawTitleLower = rawTitle.lowercase(Locale.ROOT)
+                                val isStatusTitle = rawTitleLower in STATUS_ONLY_WORDS
                                 val statusStr = update.optString("status", "in_progress").lowercase(Locale.ROOT)
-                                val toolKind = update.optString("kind", "").lowercase(Locale.ROOT)
+                                val incomingKind = update.optString("kind", "").trim().lowercase(Locale.ROOT)
+                                val toolKind = incomingKind.ifBlank { prevMeta?.toolKind.orEmpty() }
+                                val title = when {
+                                    rawTitle.isNotBlank() && !isStatusTitle -> rawTitle
+                                    prevMeta != null && prevMeta.title.isNotBlank() -> prevMeta.title
+                                    else -> "Tool"
+                                }
+                                val outputText = extractToolOutputText(update)
 
                                 val turnProj = turn.projectRoot
-                                update.optJSONArray("locations")?.let { locs ->
-                                    for (i in 0 until locs.length()) {
-                                        val p = locs.optJSONObject(i)?.optString("path", "").orEmpty().trim()
-                                        if (p.isNotBlank()) {
-                                            turn.touchedPaths.add(p)
-                                            if (turnProj != null && (toolKind.contains("edit") || toolKind.contains("write"))) {
-                                                val targetFile = if (File(p).isAbsolute) File(p) else File(turnProj, p)
-                                                val rel = runCatching { targetFile.relativeTo(turnProj).path.replace('\\', '/') }
-                                                    .getOrDefault(targetFile.name)
-                                                runCatching {
-                                                    AutonomousRollbackManager.recordFilePreState(
-                                                        turn.rollbackSessionId,
-                                                        turnProj,
-                                                        targetFile,
-                                                        rel
-                                                    )
-                                                }
-                                            }
-                                        }
+                                val resolvedPaths = extractTargetPathsFromToolCall(update, turnProj)
+                                for (targetFile in resolvedPaths) {
+                                    val abs = targetFile.absolutePath
+                                    turn.touchedPaths.add(abs)
+                                    if (turnProj != null && (toolKind.contains("edit") || toolKind.contains("write"))) {
+                                        recordPreEditSnapshotIfNeeded(turn, turnProj, targetFile)
                                     }
                                 }
+                                val primaryFile = resolvedPaths.firstOrNull()
+                                    ?: prevMeta?.filePath?.let { File(it) }
+                                val primaryPath = primaryFile?.absolutePath ?: prevMeta?.filePath
+
+                                val incomingCmd = extractCommandTextFromToolCall(update, if (isStatusTitle) "" else rawTitle)
+                                    .takeIf { it.isNotBlank() && it.lowercase(Locale.ROOT) !in STATUS_ONLY_WORDS }
+                                val preservedCommand = incomingCmd ?: prevMeta?.command
+                                val incomingQuery = extractSearchQueryFromToolCall(update, if (isStatusTitle) "" else rawTitle)
+                                    ?.takeIf { it.isNotBlank() && it.lowercase(Locale.ROOT) !in STATUS_ONLY_WORDS }
+                                val preservedQuery = incomingQuery ?: prevMeta?.query
+
+                                turn.toolMetaById[tcId] = ToolCallMeta(
+                                    title = title,
+                                    toolKind = toolKind,
+                                    filePath = primaryPath,
+                                    command = preservedCommand,
+                                    query = preservedQuery
+                                )
+
+                                val outputLower = outputText.lowercase(Locale.ROOT)
+                                val looksDeniedOrFailed = statusStr in setOf("failed", "error", "cancelled", "canceled", "rejected", "denied") ||
+                                    outputLower.contains("edit approval denied") ||
+                                    outputLower.contains("denied by acp client") ||
+                                    outputLower.contains("file was not modified") ||
+                                    outputLower.contains("permission denied") ||
+                                    outputLower.contains("plan mode is read-only") ||
+                                    outputLower.contains("\"error\":")
 
                                 val evType = when {
                                     toolKind.contains("edit") || toolKind.contains("write") -> ActivityEventType.FILE_WRITE
                                     toolKind.contains("read") -> ActivityEventType.FILE_READ
+                                    toolKind.contains("search") -> ActivityEventType.SEARCH
                                     toolKind.contains("exec") || toolKind.contains("bash") || toolKind.contains("term") -> ActivityEventType.TERMINAL_COMMAND
                                     else -> ActivityEventType.TOOL_CALL
                                 }
-                                val evStatus = when (statusStr) {
-                                    "completed", "done", "success" -> ActivityEventStatus.COMPLETED
-                                    "failed", "error" -> ActivityEventStatus.FAILED
+                                val evStatus = when {
+                                    looksDeniedOrFailed -> ActivityEventStatus.FAILED
+                                    statusStr == "completed" || statusStr == "done" || statusStr == "success" -> ActivityEventStatus.COMPLETED
                                     else -> ActivityEventStatus.RUNNING
                                 }
-                                turn.callback.onToolStatus(title)
+
+                                val liveLabel = formatLiveToolStatus(title, toolKind, primaryFile?.name, evStatus, preservedCommand, preservedQuery)
+                                turn.callback.onToolStatus(liveLabel)
+
+                                var linesAdded = 0
+                                var linesRemoved = 0
+                                var unifiedDiff: String? = null
+                                if (evType == ActivityEventType.FILE_WRITE && evStatus == ActivityEventStatus.COMPLETED && primaryFile != null && primaryFile.isFile) {
+                                    val prev = turn.preSnapshots[primaryPath]
+                                    val nowContent = runCatching { primaryFile.readText(Charsets.UTF_8) }.getOrNull()
+                                    if (nowContent != null && (prev == null || nowContent != prev.second)) {
+                                        val rel = if (turnProj != null) {
+                                            runCatching { primaryFile.relativeTo(turnProj).path.replace('\\', '/') }.getOrDefault(primaryFile.name)
+                                        } else primaryFile.name
+                                        val diff = runCatching { DiffEngine.computeDiff(rel, prev?.second, nowContent) }.getOrNull()
+                                        if (diff != null) {
+                                            linesAdded = diff.linesAdded
+                                            linesRemoved = diff.linesRemoved
+                                            unifiedDiff = diff.toUnifiedDiff().takeIf { it.isNotBlank() }
+                                        }
+                                        EditorSyncManager.notifyFileModified(primaryFile)
+                                        turn.callback.onFileModified(primaryFile.absolutePath, primaryFile.name, true)
+                                    }
+                                }
+
+                                val eventId = "hermes_$tcId"
+                                if (evType == ActivityEventType.FILE_WRITE && primaryPath != null) {
+                                    turn.emittedFileWrites[eventId] = TrackedFileWrite(
+                                        eventId = eventId,
+                                        title = liveLabel,
+                                        filePath = primaryPath,
+                                        status = evStatus
+                                    )
+                                }
+
+                                val meta = mutableMapOf<String, String>()
+                                if (!unifiedDiff.isNullOrBlank()) {
+                                    meta["unifiedDiff"] = unifiedDiff
+                                }
+                                val displaySubtitle = when {
+                                    evStatus == ActivityEventStatus.FAILED -> turn.deniedReasons.firstOrNull() ?: statusStr
+                                    evType == ActivityEventType.TERMINAL_COMMAND && !preservedCommand.isNullOrBlank() -> preservedCommand.take(80)
+                                    evType == ActivityEventType.SEARCH && !preservedQuery.isNullOrBlank() -> preservedQuery.take(80)
+                                    else -> primaryFile?.name ?: statusStr
+                                }
                                 turn.callback.onActivityEvent(
                                     AgentActivityEvent(
-                                        id = "hermes_$tcId",
+                                        id = eventId,
                                         eventType = evType,
-                                        title = title,
-                                        subtitle = statusStr,
-                                        status = evStatus
+                                        title = if (evStatus == ActivityEventStatus.FAILED && evType == ActivityEventType.FILE_WRITE) {
+                                            "Edit denied: ${primaryFile?.name ?: title}"
+                                        } else {
+                                            liveLabel
+                                        },
+                                        subtitle = displaySubtitle,
+                                        input = if (evType == ActivityEventType.SEARCH) preservedQuery else null,
+                                        command = if (evType == ActivityEventType.TERMINAL_COMMAND) preservedCommand else null,
+                                        filePath = primaryPath,
+                                        output = outputText.takeIf { it.isNotBlank() },
+                                        linesAdded = linesAdded,
+                                        linesRemoved = linesRemoved,
+                                        status = evStatus,
+                                        metadata = meta
                                     )
                                 )
                             }
@@ -512,9 +697,26 @@ class AcpAgentClient(private val appContext: Context) {
                 throw IllegalStateException("Hermes ACP initialize failed: ${err.optString("message")}")
             }
 
+            val proxy = LocalAgentLlmProxy.getInstance(appContext)
+            proxy.ensureStarted()
+            val sessionMcpServers = JSONArray().apply {
+                if (hermesMgr.isMcpSdkInstalled()) {
+                    put(JSONObject().apply {
+                        put("type", "http")
+                        put("name", "cursed_acs_mcp")
+                        put("url", proxy.getUnifiedLocalMcpUrl())
+                        put("headers", JSONArray().apply {
+                            put(JSONObject().apply {
+                                put("name", "Authorization")
+                                put("value", "Bearer ${proxy.localToken}")
+                            })
+                        })
+                    })
+                }
+            }
             val sessResp = sendRpc(daemon, "session/new", JSONObject().apply {
                 put("cwd", workspacePath)
-                put("mcpServers", JSONArray())
+                put("mcpServers", sessionMcpServers)
             }, timeoutMs = 25_000L)
             sessResp.optJSONObject("error")?.let { err ->
                 throw IllegalStateException("Hermes session/new failed: ${err.optString("message")}")
@@ -574,56 +776,162 @@ class AcpAgentClient(private val appContext: Context) {
             return
         }
 
+        val turn = daemon.currentTurn
         val toolCall = params.optJSONObject("toolCall") ?: JSONObject()
         val title = toolCall.optString("title", "Tool execution")
         val kind = toolCall.optString("kind", "").lowercase(Locale.ROOT)
-        val rawInput = toolCall.opt("rawInput")?.toString().orEmpty()
-        val combined = "$title $rawInput".lowercase(Locale.ROOT)
+        val rawInputObj = toolCall.optJSONObject("rawInput")
+        val rawInputStr = toolCall.opt("rawInput")?.toString().orEmpty()
+        val toolName = rawInputObj?.optString("tool", "").orEmpty()
+            .ifBlank { rawInputObj?.optString("name", "").orEmpty() }
+            .ifBlank { title.substringBefore(":").substringBefore("(").trim() }
+            .lowercase(Locale.ROOT)
 
-        val isBuildCmd = combined.contains("gradle") ||
-            combined.contains("ndk-build") ||
-            combined.contains("cmake") ||
-            combined.contains("assembledebug") ||
-            combined.contains("assemblerelease")
+        val targetFiles = extractTargetPathsFromToolCall(toolCall, projectRoot)
+        val primaryTargetFile = targetFiles.firstOrNull()
+        val cmdText = extractCommandTextFromToolCall(toolCall, title)
+        val proposedDiff = extractProposedDiffFromToolCall(toolCall)
+        val combinedCmd = "$title $cmdText $rawInputStr".lowercase(Locale.ROOT)
 
-        val allowed = runBlocking {
-            if (isBuildCmd) {
-                val decision = ActionPolicyGate.requestPreBuildConfirmation(
-                    projectName = projectRoot?.name ?: "Workspace",
-                    buildModeLabel = "Hermes ACP",
-                    modifiedFilesCount = 0
-                )
-                val ok = decision == BuildApprovalDecision.BUILD_AND_FIX_ERRORS
-                onBuildApproved(ok)
-                ok
-            } else {
-                val mode = AgentExecutionMode.getSavedMode(appContext)
-                if (mode == AgentExecutionMode.PLAN_MODE) {
-                    false
-                } else {
-                    val actType = when {
-                        kind.contains("delete") -> ActionType.DELETE_FILE
-                        kind.contains("edit") || kind.contains("write") -> ActionType.MODIFY_FILE
-                        else -> ActionType.EXECUTE_COMMAND
+        val isEditOrWrite = kind.contains("edit") || kind.contains("write") || kind.contains("delete") ||
+            toolName in setOf("patch", "write_file", "edit_file", "create_file", "delete_file", "remove_file", "skill_manage")
+        val isDelete = kind.contains("delete") || toolName in setOf("delete_file", "remove_file")
+        val isAndroidHostBuildTool = toolName == "android_host_build" || toolName.endsWith("_android_host_build")
+
+        val isBuildCmd = !isEditOrWrite && !isAndroidHostBuildTool && isBuildCommand(combinedCmd)
+        val isDestructiveCmd = !isEditOrWrite && !isAndroidHostBuildTool && isDestructiveCommand(cmdText, projectRoot)
+        val isReadOnly = !isEditOrWrite && !isAndroidHostBuildTool && !isBuildCmd && !isDestructiveCmd &&
+            isReadOnlyToolOrCommand(kind, toolName, cmdText)
+
+        val mode = AgentExecutionMode.getSavedMode(appContext)
+        val isAutoOrTurbo = mode == AgentExecutionMode.AUTONOMOUS || ApprovalManager.isTurbo(appContext)
+
+        val approvalResult: UserApprovalResult = runBlocking {
+            when {
+                isReadOnly -> UserApprovalResult.ALLOW_ONCE
+
+                isAndroidHostBuildTool -> {
+                    // BuiltInMcpServerBridge.executeAndroidHostBuild enforces the single authoritative
+                    // Ask-Before-Build UI dialog across all non-Plan modes.
+                    if (mode == AgentExecutionMode.PLAN_MODE) {
+                        turn?.deniedReasons?.add("Plan mode is read-only — switch to Auto/Ask to build projects.")
+                        UserApprovalResult.DENIED_BY_POLICY
+                    } else {
+                        UserApprovalResult.ALLOW_ONCE
                     }
-                    val res = ActionPolicyGate.checkAndRequestApproval(
-                        actionType = actType,
-                        targetDetail = rawInput.take(300).ifBlank { title },
-                        projectRoot = projectRoot,
-                        isExplicitlyDestructive = actType == ActionType.DELETE_FILE
-                    )
-                    res == UserApprovalResult.ALLOW_ONCE ||
-                        res == UserApprovalResult.ALLOW_ALWAYS
                 }
+
+                isBuildCmd -> {
+                    if (mode == AgentExecutionMode.PLAN_MODE) {
+                        turn?.deniedReasons?.add("Plan mode is read-only — switch to Auto/Ask to build projects.")
+                        UserApprovalResult.DENIED_BY_POLICY
+                    } else {
+                        val decision = ActionPolicyGate.requestPreBuildConfirmation(
+                            projectName = projectRoot?.name ?: "Workspace",
+                            buildModeLabel = "Hermes ACP",
+                            modifiedFilesCount = turn?.touchedPaths?.size ?: 0
+                        )
+                        val ok = decision == BuildApprovalDecision.BUILD_AND_FIX_ERRORS
+                        onBuildApproved(ok)
+                        if (ok) UserApprovalResult.ALLOW_ONCE else UserApprovalResult.REFUSE
+                    }
+                }
+
+                isDestructiveCmd -> {
+                    if (mode == AgentExecutionMode.PLAN_MODE) {
+                        turn?.deniedReasons?.add("Plan mode is read-only — switch to Auto/Ask to run commands.")
+                        UserApprovalResult.DENIED_BY_POLICY
+                    } else {
+                        requestDestructiveConfirmationDialog(
+                            actionLabel = "Destructive Terminal Command",
+                            detail = cmdText.ifBlank { title },
+                            projectName = projectRoot?.name ?: "Workspace"
+                        )
+                    }
+                }
+
+                isEditOrWrite -> {
+                    if (mode == AgentExecutionMode.PLAN_MODE) {
+                        turn?.deniedReasons?.add("Plan mode is read-only — switch to Auto/Ask to edit files.")
+                        targetFiles.forEach { f -> turn?.deniedPaths?.add(runCatching { f.canonicalPath }.getOrDefault(f.absolutePath)) }
+                        UserApprovalResult.DENIED_BY_POLICY
+                    } else {
+                        // Capture pre-edit snapshot BEFORE approving write/patch
+                        if (turn != null && projectRoot != null) {
+                            for (tf in targetFiles) {
+                                turn.touchedPaths.add(tf.absolutePath)
+                                recordPreEditSnapshotIfNeeded(turn, projectRoot, tf)
+                            }
+                        }
+                        val targetDetail = primaryTargetFile?.absolutePath
+                            ?: projectRoot?.let { File(it, title.substringAfter(":").trim().ifBlank { "workspace_file" }).absolutePath }
+                            ?: title
+                        val isSensitive = isSensitiveEditPath(targetDetail)
+
+                        if (isAutoOrTurbo && !isSensitive && !isDelete) {
+                            UserApprovalResult.ALLOW_ONCE
+                        } else if (isSensitive) {
+                            requestDestructiveConfirmationDialog(
+                                actionLabel = "Sensitive File Edit",
+                                detail = targetDetail,
+                                projectName = projectRoot?.name ?: "Workspace"
+                            )
+                        } else {
+                            val actType = if (isDelete) ActionType.DELETE_FILE else ActionType.MODIFY_FILE
+                            ActionPolicyGate.checkAndRequestApproval(
+                                actionType = actType,
+                                targetDetail = targetDetail,
+                                projectRoot = projectRoot,
+                                proposedDiff = proposedDiff,
+                                isExplicitlyDestructive = isDelete,
+                                engineLabel = "Hermes · ${toolName.ifBlank { if (isDelete) "delete" else "patch" }}"
+                            )
+                        }
+                    }
+                }
+
+                else -> {
+                    // Terminal / execute / external tool
+                    if (mode == AgentExecutionMode.PLAN_MODE) {
+                        turn?.deniedReasons?.add("Plan mode is read-only — switch to Auto/Ask to run commands.")
+                        UserApprovalResult.DENIED_BY_POLICY
+                    } else if (isAutoOrTurbo) {
+                        UserApprovalResult.ALLOW_ONCE
+                    } else {
+                        ActionPolicyGate.checkAndRequestApproval(
+                            actionType = ActionType.EXECUTE_COMMAND,
+                            targetDetail = cmdText.ifBlank { title }.take(300),
+                            projectRoot = projectRoot,
+                            isExplicitlyDestructive = false,
+                            engineLabel = "Hermes · ${toolName.ifBlank { "terminal" }}"
+                        )
+                    }
+                }
+            }
+        }
+
+        val allowed = approvalResult == UserApprovalResult.ALLOW_ONCE || approvalResult == UserApprovalResult.ALLOW_ALWAYS
+        if (!allowed && isEditOrWrite && turn != null) {
+            targetFiles.forEach { f ->
+                turn.deniedPaths.add(runCatching { f.canonicalPath }.getOrDefault(f.absolutePath))
+            }
+            if (turn.deniedReasons.isEmpty()) {
+                turn.deniedReasons.add(
+                    if (mode == AgentExecutionMode.PLAN_MODE) "Plan mode is read-only — switch to Auto/Ask to edit files."
+                    else "Edit denied by user"
+                )
             }
         }
 
         val options = params.optJSONArray("options")
         val chosenOptionId = if (allowed) {
-            findOptionId(options, preferAllow = true) ?: "allow_once"
+            findOptionId(options, preferAllow = true, preferAlways = (approvalResult == UserApprovalResult.ALLOW_ALWAYS))
+                ?: "allow_once"
         } else {
-            findOptionId(options, preferAllow = false) ?: "reject_once"
+            findOptionId(options, preferAllow = false, preferAlways = false)
+                ?: "deny"
         }
+        Log.i(TAG, "ACP permission [$mode] kind=$kind tool=$toolName target=${primaryTargetFile?.name ?: title} -> $approvalResult (optionId=$chosenOptionId)")
         val resultObj = JSONObject().apply {
             put("outcome", JSONObject().apply {
                 put("outcome", "selected")
@@ -633,17 +941,29 @@ class AcpAgentClient(private val appContext: Context) {
         sendRpcResult(daemon, reqId, resultObj)
     }
 
-    private fun findOptionId(options: JSONArray?, preferAllow: Boolean): String? {
+    private fun findOptionId(options: JSONArray?, preferAllow: Boolean, preferAlways: Boolean = false): String? {
         if (options == null) return null
+        val candidates = mutableListOf<Pair<String, String>>() // (id, kind)
         for (i in 0 until options.length()) {
             val opt = options.optJSONObject(i) ?: continue
             val kind = opt.optString("kind", "").lowercase(Locale.ROOT)
             val id = opt.optString("optionId", opt.optString("id", ""))
-            if (id.isBlank()) continue
-            if (preferAllow && kind.startsWith("allow")) return id
-            if (!preferAllow && (kind.startsWith("reject") || kind.startsWith("deny"))) return id
+            if (id.isNotBlank()) candidates.add(id to kind)
         }
-        return null
+        if (candidates.isEmpty()) return null
+        return if (preferAllow) {
+            if (preferAlways) {
+                candidates.firstOrNull { it.second == "allow_always" || it.first == "allow_always" || it.first == "allow_session" }?.first
+                    ?: candidates.firstOrNull { it.second == "allow_once" || it.first == "allow_once" }?.first
+                    ?: candidates.firstOrNull { it.second.startsWith("allow") }?.first
+            } else {
+                candidates.firstOrNull { it.second == "allow_once" || it.first == "allow_once" }?.first
+                    ?: candidates.firstOrNull { it.second.startsWith("allow") }?.first
+            }
+        } else {
+            candidates.firstOrNull { it.second == "reject_once" || it.first == "deny" || it.first == "reject_once" }?.first
+                ?: candidates.firstOrNull { it.second.startsWith("reject") || it.second.startsWith("deny") }?.first
+        }
     }
 
     private fun sendRpc(
@@ -773,12 +1093,367 @@ class AcpAgentClient(private val appContext: Context) {
             checkFile(f)
         }
         preSnapshots.keys.forEach { abs -> checkFile(File(abs)) }
+        if (mods.isNotEmpty()) {
+            EditorSyncManager.notifyFilesModified(mods.map { File(it.filePath) })
+        }
         return mods
+    }
+
+    private fun recordPreEditSnapshotIfNeeded(turn: ActiveTurnState, projectRoot: File, targetFile: File) {
+        val abs = targetFile.absolutePath
+        if (!turn.preSnapshots.containsKey(abs)) {
+            val content = if (targetFile.exists() && targetFile.isFile) {
+                runCatching { targetFile.readText(Charsets.UTF_8) }.getOrNull()
+            } else null
+            if (content != null) {
+                turn.preSnapshots[abs] = targetFile.lastModified() to content
+            }
+        }
+        val rel = runCatching { targetFile.relativeTo(projectRoot).path.replace('\\', '/') }
+            .getOrDefault(targetFile.name)
+        runCatching {
+            AutonomousRollbackManager.recordFilePreState(
+                turn.rollbackSessionId,
+                projectRoot,
+                targetFile,
+                rel
+            )
+        }
+    }
+
+    private fun extractTargetPathsFromToolCall(toolCall: JSONObject, projectRoot: File?): List<File> {
+        val rawPaths = linkedSetOf<String>()
+        toolCall.optJSONArray("locations")?.let { locs ->
+            for (i in 0 until locs.length()) {
+                val p = locs.optJSONObject(i)?.optString("path", "").orEmpty().trim()
+                if (p.isNotBlank()) rawPaths.add(p)
+            }
+        }
+        toolCall.optJSONArray("content")?.let { contents ->
+            for (i in 0 until contents.length()) {
+                val item = contents.optJSONObject(i) ?: continue
+                val p = item.optString("path", "").trim()
+                if (p.isNotBlank()) rawPaths.add(p)
+            }
+        }
+        val rawInputObj = toolCall.optJSONObject("rawInput")
+        if (rawInputObj != null) {
+            rawInputObj.optString("path", "").trim().takeIf { it.isNotBlank() }?.let { rawPaths.add(it) }
+            val argsObj = rawInputObj.optJSONObject("arguments")
+            if (argsObj != null) {
+                argsObj.optString("path", "").trim().takeIf { it.isNotBlank() }?.let { rawPaths.add(it) }
+                val patchBody = argsObj.optString("patch", "")
+                if (patchBody.isNotBlank()) {
+                    Regex("""^\*\*\*\s+(?:Update|Add|Delete)\s+File:\s*(.+)$""", RegexOption.MULTILINE)
+                        .findAll(patchBody)
+                        .forEach { m -> m.groupValues[1].trim().takeIf { it.isNotBlank() }?.let { rawPaths.add(it) } }
+                }
+            }
+            val directPatch = rawInputObj.optString("patch", "")
+            if (directPatch.isNotBlank()) {
+                Regex("""^\*\*\*\s+(?:Update|Add|Delete)\s+File:\s*(.+)$""", RegexOption.MULTILINE)
+                    .findAll(directPatch)
+                    .forEach { m -> m.groupValues[1].trim().takeIf { it.isNotBlank() }?.let { rawPaths.add(it) } }
+            }
+        }
+        if (rawPaths.isEmpty()) {
+            val title = toolCall.optString("title", "").trim()
+            val cleaned = title
+                .removePrefix("Approve edit:")
+                .removePrefix("write:")
+                .removePrefix("read:")
+                .replace(Regex("""^patch\s*\([^)]*\)\s*:"""), "")
+                .trim()
+            if (cleaned.isNotBlank() && cleaned != "?" && !cleaned.contains("{") && !cleaned.startsWith("terminal")) {
+                cleaned.split(",").map { it.trim() }.filter { it.isNotBlank() }.forEach { rawPaths.add(it) }
+            }
+        }
+        return rawPaths.mapNotNull { raw ->
+            val f = File(raw)
+            val resolved = when {
+                f.isAbsolute -> f
+                projectRoot != null -> File(projectRoot, raw)
+                else -> f
+            }
+            runCatching { resolved.canonicalFile }.getOrDefault(resolved)
+        }
+    }
+
+    private fun extractCommandTextFromToolCall(toolCall: JSONObject, title: String): String {
+        val rawInput = toolCall.optJSONObject("rawInput")
+        val cmd = rawInput?.optString("command", "").orEmpty().trim()
+            .ifBlank { rawInput?.optJSONObject("arguments")?.optString("command", "").orEmpty().trim() }
+            .ifBlank { rawInput?.optString("cmd", "").orEmpty().trim() }
+        if (cmd.isNotBlank()) return cmd
+        return title.removePrefix("terminal:").removePrefix("Run ").trim()
+            .takeIf { it.lowercase(Locale.ROOT) !in STATUS_ONLY_WORDS }
+            .orEmpty()
+    }
+
+    private fun extractSearchQueryFromToolCall(toolCall: JSONObject, title: String): String? {
+        val rawInput = toolCall.optJSONObject("rawInput")
+        val args = rawInput?.optJSONObject("arguments") ?: rawInput
+        val q = listOf("pattern", "query", "search", "regex", "text")
+            .firstNotNullOfOrNull { key -> args?.optString(key, "")?.trim()?.takeIf { it.isNotBlank() } }
+        if (!q.isNullOrBlank()) return q
+        val fromTitle = title.removePrefix("Searching ").removePrefix("Searched ")
+            .removePrefix("search:").removePrefix("Search:").removePrefix("Search ")
+            .trim().trim('"', '\'')
+        return fromTitle.takeIf { it.isNotBlank() && it.lowercase(Locale.ROOT) !in STATUS_ONLY_WORDS }
+    }
+
+    private fun extractProposedDiffFromToolCall(toolCall: JSONObject): String? {
+        toolCall.optJSONArray("content")?.let { contents ->
+            for (i in 0 until contents.length()) {
+                val item = contents.optJSONObject(i) ?: continue
+                if (item.optString("type") == "diff" || item.has("newText")) {
+                    val path = item.optString("path", "file")
+                    val oldTxt = if (item.isNull("oldText")) null else item.optString("oldText", "")
+                    val newTxt = item.optString("newText", "")
+                    val diff = runCatching { DiffEngine.computeDiff(File(path).name, oldTxt, newTxt).toUnifiedDiff() }.getOrNull()
+                    if (!diff.isNullOrBlank()) return diff
+                    if (newTxt.isNotBlank()) return newTxt.take(4000)
+                }
+            }
+        }
+        val args = toolCall.optJSONObject("rawInput")?.optJSONObject("arguments")
+            ?: toolCall.optJSONObject("rawInput")
+            ?: return null
+        args.optString("patch", "").takeIf { it.isNotBlank() }?.let { return it.take(4000) }
+        args.optString("new_string", "").takeIf { it.isNotBlank() }?.let { ns ->
+            val os = args.optString("old_string", "")
+            return "--- old\n$os\n+++ new\n$ns".take(4000)
+        }
+        args.optString("content", "").takeIf { it.isNotBlank() }?.let { return it.take(4000) }
+        return null
+    }
+
+    private fun extractToolOutputText(update: JSONObject): String {
+        val rawOut = update.opt("rawOutput")?.toString()?.takeIf { it.isNotBlank() && it != "null" }
+        if (!rawOut.isNullOrBlank()) return rawOut
+        val contentArr = update.optJSONArray("content") ?: return ""
+        return buildString {
+            for (i in 0 until contentArr.length()) {
+                val item = contentArr.optJSONObject(i) ?: continue
+                val text = item.optJSONObject("content")?.optString("text", "")
+                    ?: item.optString("text", "")
+                if (text.isNotBlank()) {
+                    if (isNotEmpty()) append('\n')
+                    append(text)
+                }
+            }
+        }
+    }
+
+    private fun formatLiveToolStatus(
+        title: String,
+        toolKind: String,
+        fileName: String?,
+        status: ActivityEventStatus,
+        command: String? = null,
+        query: String? = null
+    ): String {
+        val cleanTitle = title.takeIf { it.isNotBlank() && it.lowercase(Locale.ROOT) !in STATUS_ONLY_WORDS }.orEmpty()
+        if (status != ActivityEventStatus.RUNNING) {
+            return when {
+                toolKind.contains("search") && !query.isNullOrBlank() -> "Searched \"${query.take(36)}\""
+                (toolKind.contains("exec") || toolKind.contains("bash") || toolKind.contains("term")) && !command.isNullOrBlank() ->
+                    "Ran ${command.take(44)}"
+                cleanTitle.isNotBlank() -> cleanTitle
+                !fileName.isNullOrBlank() -> fileName
+                else -> "Tool"
+            }
+        }
+        return when {
+            toolKind.contains("read") && !fileName.isNullOrBlank() -> "Reading $fileName..."
+            (toolKind.contains("edit") || toolKind.contains("write")) && !fileName.isNullOrBlank() -> {
+                if (cleanTitle.contains("patch", ignoreCase = true)) "Patching $fileName..."
+                else if (cleanTitle.contains("write", ignoreCase = true)) "Writing $fileName..."
+                else "Editing $fileName..."
+            }
+            toolKind.contains("search") -> {
+                val q = (query ?: cleanTitle.removePrefix("search:")).trim().take(36)
+                if (q.isNotBlank() && q.lowercase(Locale.ROOT) !in STATUS_ONLY_WORDS) "Searching $q..." else "Searching files..."
+            }
+            toolKind.contains("exec") || toolKind.contains("bash") || toolKind.contains("term") ->
+                if (!command.isNullOrBlank()) "Running ${command.take(38)}..." else "Running command..."
+            else -> cleanTitle.ifBlank { "Working..." }
+        }
+    }
+
+    private fun isBuildCommand(lowerCombined: String): Boolean {
+        return lowerCombined.contains("gradlew") ||
+            Regex("""\bgradle\b""").containsMatchIn(lowerCombined) ||
+            lowerCombined.contains("ndk-build") ||
+            Regex("""\bcmake\b""").containsMatchIn(lowerCombined) ||
+            Regex("""\bninja\b""").containsMatchIn(lowerCombined) ||
+            Regex("""\bmake\b""").containsMatchIn(lowerCombined) ||
+            Regex("""\baapt2?\b""").containsMatchIn(lowerCombined) ||
+            lowerCombined.contains("apksigner") ||
+            lowerCombined.contains("assembledebug") ||
+            lowerCombined.contains("assemblerelease")
+    }
+
+    private fun isDestructiveCommand(cmdText: String, projectRoot: File?): Boolean {
+        if (cmdText.isBlank()) return false
+        if (ActionPolicyGate.isCatastrophicShellCommand(cmdText, projectRoot)) return true
+        val lower = cmdText.lowercase(Locale.ROOT).replace(Regex("""\s+"""), " ").trim()
+        return lower.contains("rm -rf") ||
+            lower.contains("rm -fr") ||
+            lower.contains("git reset --hard") ||
+            lower.contains("git push --force") ||
+            lower.contains("git push -f") ||
+            lower.contains("mkfs") ||
+            lower.contains("dd if=") ||
+            Regex("""\bsu\s+-c\b""").containsMatchIn(lower)
+    }
+
+    private fun isReadOnlyToolOrCommand(kind: String, toolName: String, cmdText: String): Boolean {
+        if (kind in setOf("read", "search", "think", "fetch")) return true
+        if (toolName in setOf(
+                "read_file", "search_files", "list_files", "list_dir", "skill_view", "skills_list",
+                "todo", "session_search", "fs_list_directory", "fs_read_file", "fs_search_files",
+                "android_project_summary", "android_adb_devices", "android_logcat_tail",
+                "get_ide_diagnostics", "mcp_cursed_acs_mcp_get_ide_diagnostics",
+                "web_fetch_status", "web_fetch_url", "sqlite_find_databases", "sqlite_inspect_schema",
+                "sqlite_query_readonly", "memory_list_entries", "memory_search",
+                "git_status", "git_diff", "git_log", "apk_inspect", "apk_manifest", "dex_search",
+                "elf_header", "elf_symbols", "elf_strings", "il2cpp_search", "arm_patch_calc"
+            )
+        ) return true
+        if (kind == "execute" && cmdText.isNotBlank()) {
+            val trimmed = cmdText.trim()
+            if (trimmed.contains(">") || trimmed.contains(";") || trimmed.contains("&&") || trimmed.contains("||") || trimmed.contains("$(") || trimmed.contains("`")) {
+                return false
+            }
+            val firstWord = trimmed.substringBefore(' ').substringAfterLast('/').lowercase(Locale.ROOT)
+            if (firstWord in setOf("ls", "cat", "head", "tail", "rg", "grep", "find", "pwd", "which", "file", "stat", "wc", "readelf", "nm", "strings", "objdump")) {
+                return true
+            }
+            if (trimmed.startsWith("git status") || trimmed.startsWith("git diff") || trimmed.startsWith("git log")) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private fun isSensitiveEditPath(path: String): Boolean {
+        val lower = path.lowercase(Locale.ROOT).replace('\\', '/')
+        val name = File(path).name.lowercase(Locale.ROOT)
+        return lower.contains("/.git/") ||
+            lower.contains("/.ssh/") ||
+            lower.endsWith(".jks") ||
+            lower.endsWith(".keystore") ||
+            name == "id_rsa" ||
+            name == "id_ed25519" ||
+            name == ".env" ||
+            name.startsWith(".env.")
+    }
+
+    private suspend fun requestDestructiveConfirmationDialog(
+        actionLabel: String,
+        detail: String,
+        projectName: String
+    ): UserApprovalResult = withContext(Dispatchers.Main) {
+        suspendCancellableCoroutine { continuation ->
+            val activity = BaseApplication.getCurrentActivity()
+            if (activity == null || activity.isFinishing || activity.isDestroyed) {
+                if (continuation.isActive) continuation.resume(UserApprovalResult.REFUSE)
+                return@suspendCancellableCoroutine
+            }
+            var dialog: androidx.appcompat.app.AlertDialog? = null
+            continuation.invokeOnCancellation { runCatching { dialog?.dismiss() } }
+            val d = activity.resources.displayMetrics.density
+            fun px(v: Int) = (v * d).toInt()
+            val shell = ObsidianDialogHelper.createDialogShell(activity, 18)
+            shell.addView(TextView(activity).apply {
+                text = "⚠️ Confirm $actionLabel"
+                textSize = 16f
+                typeface = android.graphics.Typeface.DEFAULT_BOLD
+                setTextColor(Color.parseColor("#F85149"))
+            })
+            shell.addView(TextView(activity).apply {
+                text = "Project: $projectName\n\n$detail"
+                textSize = 13f
+                setTextColor(Color.parseColor("#CBD5E1"))
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = px(10) }
+            })
+            val row = LinearLayout(activity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = px(16) }
+            }
+            row.addView(ObsidianDialogHelper.createButton(activity, "Deny", indigo = false, heightDp = 38) {
+                dialog?.dismiss()
+                if (continuation.isActive) continuation.resume(UserApprovalResult.REFUSE)
+            }.apply {
+                layoutParams = LinearLayout.LayoutParams(0, px(38), 1f).apply { marginEnd = px(8) }
+            })
+            row.addView(ObsidianDialogHelper.createButton(activity, "Allow Once", indigo = true, heightDp = 38) {
+                dialog?.dismiss()
+                if (continuation.isActive) continuation.resume(UserApprovalResult.ALLOW_ONCE)
+            }.apply {
+                layoutParams = LinearLayout.LayoutParams(0, px(38), 1f)
+            })
+            shell.addView(row)
+            dialog = MaterialAlertDialogBuilder(activity).setView(shell).setCancelable(true).create()
+            dialog.setOnCancelListener { if (continuation.isActive) continuation.resume(UserApprovalResult.REFUSE) }
+            dialog.window?.setBackgroundDrawable(android.graphics.drawable.ColorDrawable(Color.TRANSPARENT))
+            dialog.show()
+        }
+    }
+
+    private fun buildHermesIdeContextBlock(
+        projectRoot: File?,
+        userPrompt: String,
+        attachmentContext: String?
+    ): String {
+        val buildMode = runCatching { SharedBuildOrchestrator.getCurrentBuildMode() }.getOrDefault(BuildMode.GRADLE)
+        val activeNdk = runCatching { NdkResolver.findActiveNdkDir(projectRoot, buildMode) }.getOrNull()
+        val problemRegistry = runCatching { ProjectProblemRegistry.getInstance() }.getOrNull()
+        val activeFile = runCatching { problemRegistry?.getActiveEditorFile() }.getOrNull()
+        val activeFileDisplay = when {
+            activeFile == null -> "none"
+            projectRoot != null -> activeFile.relativeToOrNull(projectRoot)?.path?.replace('\\', '/') ?: activeFile.absolutePath
+            else -> activeFile.absolutePath
+        }
+        val errorCount = runCatching { problemRegistry?.getAllProblemFileGroups()?.sumOf { it.errorCount } ?: 0 }.getOrDefault(0)
+        val diagSnippet = if (errorCount > 0 && attachmentContext?.contains("[Mention @errors]") != true) {
+            runCatching { problemRegistry?.formatDiagnosticsForAgent()?.take(700) }.getOrNull().orEmpty()
+        } else ""
+        val rulesLayers: List<String> = runCatching {
+            RulesManager.getInstance(appContext).resolveActiveRules(projectRoot, listOfNotNull(activeFileDisplay.takeIf { it != "none" })).activeSources
+        }.getOrDefault(emptyList())
+
+        return buildString {
+            appendLine("[CURSED ACS IDE Context]")
+            appendLine("workspace_root: ${projectRoot?.absolutePath ?: "none"}")
+            appendLine("active_open_file: $activeFileDisplay")
+            appendLine("build_mode: ${buildMode.name}")
+            if (buildMode == BuildMode.OFFLINE_NDK) {
+                appendLine("toolchain_rule: OFFLINE_NDK active (ndk=${activeNdk?.absolutePath ?: "\$HOME/offline-ndk/aide_ndk_arm64"}). Java + C/C++ (ndk-build) only; NEVER mix with Online Gradle/SDK NDK or Kotlin/Compose.")
+            } else {
+                appendLine("toolchain_rule: GRADLE active (online_ndk=${activeNdk?.absolutePath ?: "\$ANDROID_HOME/ndk"}). Use ./gradlew and Online SDK/NDK only; NEVER mix with \$HOME/offline-ndk.")
+            }
+            appendLine("host_build_tool: Android NDK/Gradle binaries use Android Bionic and CANNOT run inside PRoot terminal (causes exit code 127). Only build when asked or after substantive code changes, using `android_host_build` (via cursed_acs_mcp) instead of running ndk-build/clang++/gradlew in PRoot terminal. Use `get_ide_diagnostics` (via cursed_acs_mcp) to inspect live Error Tab/LSP/build diagnostics.")
+            appendLine("verification_rule: For comment-only, formatting, or single-line text edits, verify by reading back edited lines with read_file only (do NOT run compilers, ndk-build, or /tmp/hermes-verify-* scripts). Give one concise final summary.")
+            if (rulesLayers.isNotEmpty()) {
+                appendLine("active_rules: ${rulesLayers.joinToString(", ")}")
+            }
+            appendLine("diagnostics_errors: $errorCount")
+            if (diagSnippet.isNotBlank()) {
+                appendLine("active_diagnostics:")
+                appendLine(diagSnippet)
+            }
+        }.trim()
     }
 
     companion object {
         private const val TAG = "AcpAgentClient"
         private const val IDLE_TIMEOUT_MS = 10 * 60 * 1000L
+        private val STATUS_ONLY_WORDS = setOf(
+            "completed", "in_progress", "pending", "running", "done", "success",
+            "failed", "error", "cancelled", "canceled", "rejected", "denied", "tool", "ok", ""
+        )
 
         private val daemonLock = Any()
 

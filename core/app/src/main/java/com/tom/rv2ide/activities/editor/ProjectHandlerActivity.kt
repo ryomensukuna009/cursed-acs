@@ -726,26 +726,31 @@ abstract class ProjectHandlerActivity : BaseEditorActivity() {
    */
 
   private fun cleanStaleGradleLocks() {
-    try {
-      val homeDir = Environment.HOME
-      val gradleUserHome: File? = Environment.GRADLE_USER_HOME ?: (if (homeDir != null) File(homeDir, ".gradle") else null)
-      if (gradleUserHome != null && gradleUserHome.exists()) {
-        val targets: List<File> = listOf(
-            File(gradleUserHome, "caches/journal-1"),
-            File(gradleUserHome, "caches/modules-2"),
-            File(gradleUserHome, "caches/transforms-3"),
-            File(gradleUserHome, "wrapper/dists")
-        )
-        for (dir in targets) {
-          if (!dir.exists()) continue
-          dir.walkTopDown().maxDepth(5).forEach { f ->
-            if (f.isFile && (f.name.endsWith(".lck") || f.name.endsWith(".lock") || f.name.endsWith(".part"))) {
-              f.delete()
+    Thread({
+      try {
+        val homeDir = Environment.HOME
+        val gradleUserHome: File? = Environment.GRADLE_USER_HOME ?: (if (homeDir != null) File(homeDir, ".gradle") else null)
+        if (gradleUserHome != null && gradleUserHome.exists()) {
+          val targets: List<File> = listOf(
+              File(gradleUserHome, "caches/journal-1"),
+              File(gradleUserHome, "caches/modules-2"),
+              File(gradleUserHome, "caches/transforms-3"),
+              File(gradleUserHome, "wrapper/dists")
+          )
+          for (dir in targets) {
+            if (!dir.exists()) continue
+            dir.walkTopDown().maxDepth(5).forEach { f ->
+              if (f.isFile && (f.name.endsWith(".lck") || f.name.endsWith(".lock") || f.name.endsWith(".part"))) {
+                f.delete()
+              }
             }
           }
         }
-      }
-    } catch (_: Throwable) {}
+      } catch (_: Throwable) {}
+    }, "gradle-lock-cleaner").apply {
+      isDaemon = true
+      start()
+    }
   }
 
   fun initializeProject(buildVariants: Map<String, String>) {

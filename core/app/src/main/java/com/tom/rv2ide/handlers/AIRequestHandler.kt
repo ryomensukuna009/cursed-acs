@@ -63,6 +63,7 @@ class AIRequestHandler(
         val providerName: String,
         val modelId: String,
         val isolatedAgent: AIAgent?,
+        @Volatile var isHermes: Boolean = false,
         @Volatile var acpClient: com.tom.rv2ide.artificial.hermes.AcpAgentClient? = null,
         @Volatile var hermesCompletionReport: AgentCompletionReport? = null,
         var job: Job? = null,
@@ -248,8 +249,8 @@ class AIRequestHandler(
                     }
                     val intervalMs = when {
                         streamedLen >= 8192 -> 280L
-                        streamedLen >= 2048 -> 240L
-                        else -> 100L
+                        streamedLen >= 2048 -> 200L
+                        else -> 64L
                     }
                     kotlinx.coroutines.delay(intervalMs)
                     if (!isRunStillActive(run)) break
@@ -352,35 +353,77 @@ class AIRequestHandler(
                     }
                 }
                 val nowMs = System.currentTimeMillis()
-                val shouldUpdateTelemetry = (nowMs - run.lastTokRateFlushMs) >= 450L && run.turnFirstTokenMs > 0L
-                val estTokens = if (shouldUpdateTelemetry) computeEstimatedOutputTokens(run) else null
+                val hermesSnap = if (run.isHermes) {
+                    com.tom.rv2ide.artificial.hermes.LocalAgentLlmProxy.getInstance(appContext)
+                        .getTurnTelemetrySnapshot(run.sessionId)
+                } else null
+                val effectiveFirstTokenMs = when {
+                    run.isHermes && hermesSnap != null && hermesSnap.firstUpstreamTokenTtftMs > 0L ->
+                        run.turnRequestStartMs + hermesSnap.firstUpstreamTokenTtftMs
+                    run.isHermes -> 0L
+                    else -> run.turnFirstTokenMs
+                }
+                val shouldUpdateTelemetry = (nowMs - run.lastTokRateFlushMs) >= 450L && effectiveFirstTokenMs > 0L
+                val estTokens = if (shouldUpdateTelemetry) {
+                    if (run.isHermes) {
+                        hermesSnap?.liveOutputTokens?.takeIf { it > 0 }
+                    } else {
+                        computeEstimatedOutputTokens(run)
+                    }
+                } else null
                 val tokRate = if (shouldUpdateTelemetry && estTokens != null && estTokens > 0) {
-                    run.lastTokRateFlushMs = nowMs
-                    val genSec = ((nowMs - run.turnFirstTokenMs).coerceAtLeast(250L)) / 1000.0
-                    estTokens / genSec
+                    val computed = if (run.isHermes) {
+                        hermesSnap?.liveTokensPerSecond?.takeIf { it > 0.0 }
+                    } else {
+                        val genSec = ((nowMs - effectiveFirstTokenMs).coerceAtLeast(250L)) / 1000.0
+                        estTokens / genSec
+                    }
+                    if (computed != null && computed > 0.0) {
+                        run.lastTokRateFlushMs = nowMs
+                        computed
+                    } else null
                 } else null
                 sessionManager?.updateAssistantStreamingState(
                     messageId = msgId,
                     fullTextSoFar = textToDisplay,
                     activeToolStatus = toolStatusToApply,
                     citations = citationsToApply,
-                    firstTokenMs = run.turnFirstTokenMs.takeIf { it > 0L },
+                    firstTokenMs = effectiveFirstTokenMs.takeIf { it > 0L },
                     outputTokens = estTokens,
                     tokensPerSecond = tokRate,
                     forceNotify = true
                 )
             } else {
                 val nowMs = System.currentTimeMillis()
-                if ((nowMs - run.lastTokRateFlushMs) >= 450L && run.turnFirstTokenMs > 0L) {
-                    val estTokens = computeEstimatedOutputTokens(run)
-                    if (estTokens > 0) {
+                val hermesSnap = if (run.isHermes) {
+                    com.tom.rv2ide.artificial.hermes.LocalAgentLlmProxy.getInstance(appContext)
+                        .getTurnTelemetrySnapshot(run.sessionId)
+                } else null
+                val effectiveFirstTokenMs = when {
+                    run.isHermes && hermesSnap != null && hermesSnap.firstUpstreamTokenTtftMs > 0L ->
+                        run.turnRequestStartMs + hermesSnap.firstUpstreamTokenTtftMs
+                    run.isHermes -> 0L
+                    else -> run.turnFirstTokenMs
+                }
+                if ((nowMs - run.lastTokRateFlushMs) >= 450L && effectiveFirstTokenMs > 0L) {
+                    val estTokens = if (run.isHermes) {
+                        hermesSnap?.liveOutputTokens ?: 0
+                    } else {
+                        computeEstimatedOutputTokens(run)
+                    }
+                    val tokRate = if (run.isHermes) {
+                        hermesSnap?.liveTokensPerSecond ?: 0.0
+                    } else if (estTokens > 0) {
+                        val genSec = ((nowMs - effectiveFirstTokenMs).coerceAtLeast(250L)) / 1000.0
+                        estTokens / genSec
+                    } else 0.0
+                    if (estTokens > 0 && tokRate > 0.0) {
                         run.lastTokRateFlushMs = nowMs
-                        val genSec = ((nowMs - run.turnFirstTokenMs).coerceAtLeast(250L)) / 1000.0
                         sessionManager?.updateAssistantStreamingState(
                             messageId = msgId,
-                            firstTokenMs = run.turnFirstTokenMs,
+                            firstTokenMs = effectiveFirstTokenMs,
                             outputTokens = estTokens,
-                            tokensPerSecond = estTokens / genSec
+                            tokensPerSecond = tokRate
                         )
                     }
                 }
@@ -442,6 +485,33 @@ class AIRequestHandler(
 
     private fun computeFinalTurnMetrics(run: ActiveSessionRun): Triple<Long, Int, Double> {
         val nowMs = System.currentTimeMillis()
+        if (run.isHermes) {
+            val hermesSnap = com.tom.rv2ide.artificial.hermes.LocalAgentLlmProxy.getInstance(appContext)
+                .getTurnTelemetrySnapshot(run.sessionId)
+            if (hermesSnap != null && hermesSnap.firstUpstreamTokenTtftMs > 0L) {
+                run.turnFirstTokenMs = run.turnRequestStartMs + hermesSnap.firstUpstreamTokenTtftMs
+            }
+            val finalOut = hermesSnap?.totalOutputTokens?.takeIf { it > 0 } ?: computeEstimatedOutputTokens(run)
+            val tokPerSec = when {
+                hermesSnap != null && hermesSnap.finalTokensPerSecond > 0.0 -> hermesSnap.finalTokensPerSecond
+                hermesSnap != null && finalOut > 0 && hermesSnap.activeStreamMs > 0L ->
+                    finalOut / (hermesSnap.activeStreamMs.coerceAtLeast(100L) / 1000.0)
+                else -> 0.0
+            }
+            val ttftMs = hermesSnap?.firstUpstreamTokenTtftMs?.takeIf { it > 0L }
+                ?: if (run.turnRequestStartMs > 0L && run.turnFirstTokenMs > run.turnRequestStartMs) {
+                    run.turnFirstTokenMs - run.turnRequestStartMs
+                } else 0L
+            val totalLatencyMs = if (run.turnRequestStartMs > 0L) (nowMs - run.turnRequestStartMs).coerceAtLeast(0L) else 0L
+            if (finalOut > 0 || totalLatencyMs > 0L) {
+                try {
+                    com.tom.rv2ide.artificial.stats.TokenTelemetryTracker.getInstance(appContext)
+                        .recordTurnPerformance(ttftMs = ttftMs, tokensPerSecond = tokPerSec, latencyMs = totalLatencyMs)
+                } catch (_: Throwable) {}
+            }
+            return Triple(nowMs, finalOut, tokPerSec)
+        }
+
         val realUsageOut = (run.isolatedAgent as? StreamingToolCapableAgent)?.getLastTokenUsage()?.completionTokens?.takeIf { it > 0 }
             ?: aiAgent.getLastTokenUsage()?.completionTokens?.takeIf { it > 0 }
         val finalOut = realUsageOut ?: computeEstimatedOutputTokens(run)
@@ -1348,6 +1418,7 @@ class AIRequestHandler(
         run: ActiveSessionRun,
         terminalCallbackDispatched: AtomicBoolean
     ) {
+        run.isHermes = true
         val projectRoot = try {
             com.tom.rv2ide.builder.SharedBuildOrchestrator.getActiveProjectDir()
         } catch (_: Throwable) {
@@ -1439,11 +1510,15 @@ class AIRequestHandler(
         }
 
         if (!result.rollbackSessionId.isNullOrBlank() && result.modifiedFiles.isNotEmpty()) {
+            val checks = mutableListOf("Hermes ACP Execution")
+            if (result.hookWarnings.isNotEmpty()) {
+                checks.addAll(result.hookWarnings.take(3))
+            }
             run.hermesCompletionReport = AgentCompletionReport(
                 goalOrRootCause = run.submittedUserRequest.take(200),
                 filesModified = result.modifiedFiles.map { it.filePath },
                 mainChangesSummary = "Completed by Hermes ACP (${result.modifiedFiles.size} file(s) changed).",
-                validationChecksRun = listOf("Hermes ACP Execution"),
+                validationChecksRun = checks,
                 validationPassed = true,
                 verificationLevel = com.tom.rv2ide.artificial.chat.VerificationLevel.EDITED_UNVERIFIED,
                 rollbackSessionId = result.rollbackSessionId
@@ -1456,6 +1531,10 @@ class AIRequestHandler(
             if (activeRunsBySession.remove(run.sessionId, run)) {
                 sessionManager?.markSessionRunning(run.sessionId, false)
                 if (result.modifiedFiles.isNotEmpty()) {
+                    val activeFile = getCurrentFile()
+                    if (activeFile != null && result.modifiedFiles.any { File(it.filePath).name == activeFile.name }) {
+                        runCatching { refreshEditor() }
+                    }
                     val created = result.modifiedFiles.count { it.isNewFile }
                     val modified = result.modifiedFiles.size - created
                     val details = result.modifiedFiles.map {

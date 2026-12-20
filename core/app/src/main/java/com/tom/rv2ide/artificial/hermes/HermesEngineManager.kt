@@ -13,6 +13,9 @@ import com.tom.rv2ide.artificial.plugins.PluginManager
 import com.tom.rv2ide.artificial.providers.ProviderRegistryManager
 import com.tom.rv2ide.artificial.rules.RulesManager
 import com.tom.rv2ide.artificial.skills.SkillManager
+import com.tom.rv2ide.builder.BuildMode
+import com.tom.rv2ide.builder.SharedBuildOrchestrator
+import com.tom.rv2ide.ndk.NdkResolver
 import com.tom.rv2ide.utils.Environment
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -126,11 +129,15 @@ class HermesEngineManager private constructor(context: Context) {
     fun getInstallSizeMb(): Double {
         val root = getEngineRootDir()
         if (!root.exists()) return 0.0
-        var bytes = 0L
-        root.walkTopDown().forEach { f ->
-            if (f.isFile) bytes += f.length()
-        }
+        val bytes = com.tom.rv2ide.toolchain.ToolchainDownloadClient.calculateDirectorySize(root)
         return bytes / (1024.0 * 1024.0)
+    }
+
+    fun getCachedInstallSizeMb(): Double? {
+        val root = getEngineRootDir()
+        if (!root.exists()) return 0.0
+        val cached = com.tom.rv2ide.toolchain.ToolchainDownloadClient.getCachedDirectorySize(root) ?: return null
+        return cached / (1024.0 * 1024.0)
     }
 
     suspend fun installOrUpdate(
@@ -217,7 +224,8 @@ class HermesEngineManager private constructor(context: Context) {
                   python3 -m venv /opt/hermes-venv
                 fi
                 /opt/hermes-venv/bin/pip install --upgrade pip wheel
-                /opt/hermes-venv/bin/pip install --upgrade 'hermes-agent[acp]' || /opt/hermes-venv/bin/pip install --upgrade 'git+https://github.com/NousResearch/hermes-agent.git#egg=hermes-agent[acp]'
+                /opt/hermes-venv/bin/pip install --upgrade 'hermes-agent[acp,mcp]' || /opt/hermes-venv/bin/pip install --upgrade 'hermes-agent[acp]' || /opt/hermes-venv/bin/pip install --upgrade 'git+https://github.com/NousResearch/hermes-agent.git#egg=hermes-agent[acp,mcp]'
+                /opt/hermes-venv/bin/python -c "import mcp.client.streamable_http" 2>/dev/null || /opt/hermes-venv/bin/pip install --no-input 'mcp==1.26.0' || /opt/hermes-venv/bin/pip install --no-input 'mcp>=1.9.0'
             """.trimIndent()
 
             val bootRes = runInProot(bootstrapCmd, timeoutSec = 900L, cancelSignal = cancelSignal) { line ->
@@ -256,6 +264,7 @@ class HermesEngineManager private constructor(context: Context) {
                     put("installedAt", System.currentTimeMillis())
                 }.toString(2)
             )
+            com.tom.rv2ide.toolchain.ToolchainDownloadClient.invalidateDirectorySizeCache(getEngineRootDir())
 
             onProgress(HermesInstallProgress(98, "Cleaning temporary install caches", "Reclaiming apt/pip/tarball space"))
             val reclaimedBytes = runCatching { cleanInstallCachesSync() }.getOrDefault(0L)
@@ -352,6 +361,7 @@ class HermesEngineManager private constructor(context: Context) {
 
     suspend fun cleanInstallCaches(): HermesCacheCleanResult = withContext(Dispatchers.IO) {
         val reclaimed = cleanInstallCachesSync()
+        com.tom.rv2ide.toolchain.ToolchainDownloadClient.invalidateDirectorySizeCache(getEngineRootDir())
         val remainingMb = getInstallSizeMb()
         HermesCacheCleanResult(reclaimedBytes = reclaimed, remainingSizeMb = remainingMb)
     }
@@ -420,11 +430,61 @@ class HermesEngineManager private constructor(context: Context) {
             AcpAgentClient.shutdownDaemon()
             prefs.edit().remove(PREF_INSTALLED_VERSION).apply()
             val deleted = getEngineRootDir().deleteRecursively()
+            com.tom.rv2ide.toolchain.ToolchainDownloadClient.invalidateDirectorySizeCache(getEngineRootDir())
             deleted
         } catch (e: Exception) {
             Log.e(TAG, "Failed uninstalling Hermes", e)
             false
         }
+    }
+
+    @Volatile
+    private var mcpSdkVerified: Boolean = false
+
+    fun isMcpSdkInstalled(): Boolean {
+        if (mcpSdkVerified) return true
+        if (isCustomCommandEnabled()) return true
+        val libDir = File(getRootfsDir(), "opt/hermes-venv/lib")
+        val found = libDir.listFiles()?.any { pyDir ->
+            pyDir.isDirectory && pyDir.name.startsWith("python") &&
+                File(pyDir, "site-packages/mcp/client/streamable_http.py").isFile
+        } == true
+        if (found) mcpSdkVerified = true
+        return found
+    }
+
+    /**
+     * Self-heals existing Hermes installs created before `[mcp]` extra was added (e.g. Fix 28-31).
+     * Without Python `mcp` SDK in `/opt/hermes-venv`, Hermes `tools/mcp_tool.py` sets
+     * `_MCP_AVAILABLE = False` and silently skips `mcp_servers` from `config.yaml`.
+     */
+    fun ensureMcpSdkInstalled(): Boolean {
+        if (isMcpSdkInstalled()) return true
+        if (isCustomCommandEnabled() || !getHermesExecInRootfs().exists()) return false
+        Log.i(TAG, "Hermes venv missing Python 'mcp' SDK — installing mcp==1.26.0 for built-in MCP bridge...")
+        val (exit, out) = runInProot(
+            "/opt/hermes-venv/bin/pip install --no-input 'mcp==1.26.0' || /opt/hermes-venv/bin/pip install --no-input 'mcp>=1.9.0'",
+            timeoutSec = 180L
+        )
+        val ok = exit == 0 && isMcpSdkInstalled()
+        if (ok) {
+            Log.i(TAG, "Installed Python 'mcp' SDK into Hermes venv successfully.")
+        } else {
+            Log.w(TAG, "Failed installing Python 'mcp' SDK (exit=$exit): ${out.takeLast(300)}")
+        }
+        return ok
+    }
+
+    fun getMcpConfigSignature(projectRoot: File?): String {
+        val proxyPort = runCatching { LocalAgentLlmProxy.getInstance(appContext).ensureStarted() }.getOrDefault(-1)
+        val enabled = runCatching {
+            McpClientManager.getInstance(appContext).getServers(projectRoot).filter { it.enabled }
+        }.getOrDefault(emptyList())
+        val mcpPart = if (enabled.isEmpty()) "none" else enabled.joinToString(";") { srv ->
+            val kind = if (BuiltInMcpServerBridge.isBuiltInServer(srv)) "builtin" else srv.transportType.name
+            "${srv.id}:$kind:${srv.endpointUrl}:${srv.command}"
+        }
+        return "port=$proxyPort;host=v32;mcpSdk=${isMcpSdkInstalled()};$mcpPart".hashCode().toString()
     }
 
     /**
@@ -435,6 +495,7 @@ class HermesEngineManager private constructor(context: Context) {
         val hermesHome = getHermesHomeDir()
         val proxy = LocalAgentLlmProxy.getInstance(appContext)
         proxy.activeProjectRoot = projectRoot
+        proxy.ensureStarted()
         val openAiBaseUrl = proxy.getOpenAiBaseUrl()
         val localToken = proxy.localToken
 
@@ -450,14 +511,37 @@ class HermesEngineManager private constructor(context: Context) {
                 appendLine("OPENAI_BASE_URL=$openAiBaseUrl")
                 appendLine("HERMES_BASE_URL=$openAiBaseUrl")
                 appendLine("HERMES_MODEL=$modelId")
+                appendLine("PYTHONUNBUFFERED=1")
+                appendLine("HERMES_VERIFY_ON_STOP=0")
             }
         )
 
-        // 2. Sync Rules + Plugin Rules into $HERMES_HOME/AGENTS.md
+        // 2. Sync Rules + Plugin Rules + Toolchain Isolation into $HERMES_HOME/AGENTS.md
+        val buildMode = runCatching { SharedBuildOrchestrator.getCurrentBuildMode() }.getOrDefault(BuildMode.GRADLE)
+        val activeNdk = runCatching { NdkResolver.findActiveNdkDir(projectRoot, buildMode) }.getOrNull()
+        val toolchainBlock = buildString {
+            appendLine("=== CURSED ACS TOOLCHAIN & WORKSPACE ===")
+            if (projectRoot != null) appendLine("Workspace: ${projectRoot.absolutePath}")
+            if (buildMode == BuildMode.OFFLINE_NDK) {
+                appendLine("Build Mode: OFFLINE_NDK (Java + C/C++ NDK via ndk-build / OfflineBuildEngine only; no Kotlin/Compose).")
+                appendLine("Offline NDK: ${activeNdk?.absolutePath ?: "\$HOME/offline-ndk/aide_ndk_arm64"} (NEVER mix with Online Gradle/SDK NDK).")
+            } else {
+                appendLine("Build Mode: GRADLE (Online Gradle + Android SDK/NDK).")
+                appendLine("Online NDK: ${activeNdk?.absolutePath ?: "\$ANDROID_HOME/ndk"} (NEVER mix with \$HOME/offline-ndk).")
+            }
+            appendLine("Execution & Build Rules:")
+            appendLine("- For comment-only, formatting, or single-line text edits: verify by reading back edited lines with read_file; do NOT run compilers, ndk-build, or /tmp/hermes-verify-* scripts.")
+            appendLine("- Give ONE concise final summary after all tool steps finish; never repeat the same summary block multiple times.")
+            appendLine("- Android NDK/Gradle binaries use Android Bionic and CANNOT run inside PRoot's terminal (causes exit code 127). Only build when asked or after substantive code edits, using `android_host_build` (cursed_acs_mcp). Use `get_ide_diagnostics` (cursed_acs_mcp) to read IDE Error Tab/LSP/build errors.")
+        }.trim()
         val rulesBundle = RulesManager.getInstance(appContext).resolveActiveRules(projectRoot, activeAndReferencedPaths)
         val pluginRules = runCatching { PluginManager.getInstance(appContext).buildEnabledPluginRulesBlock() }.getOrDefault("")
         val combinedRules = buildString {
-            if (rulesBundle.promptBlock.isNotBlank()) appendLine(rulesBundle.promptBlock)
+            appendLine(toolchainBlock)
+            if (rulesBundle.promptBlock.isNotBlank()) {
+                appendLine()
+                appendLine(rulesBundle.promptBlock)
+            }
             if (pluginRules.isNotBlank() && !rulesBundle.promptBlock.contains(pluginRules)) {
                 appendLine()
                 appendLine("=== ENABLED PLUGINS RULES ===")
@@ -493,6 +577,8 @@ class HermesEngineManager private constructor(context: Context) {
         // 4. Sync custom provider + MCP Servers into $HERMES_HOME/config.yaml
         val mcpMgr = McpClientManager.getInstance(appContext)
         val enabledMcps = mcpMgr.getServers(projectRoot).filter { it.enabled }
+        val externalMcps = enabledMcps.filterNot { BuiltInMcpServerBridge.isBuiltInServer(it) }
+        val unifiedUrl = proxy.getUnifiedLocalMcpUrl()
         val yaml = buildString {
             appendLine("model:")
             appendLine("  provider: \"custom\"")
@@ -501,25 +587,35 @@ class HermesEngineManager private constructor(context: Context) {
             appendLine("  base_url: \"${yamlEscape(openAiBaseUrl)}\"")
             appendLine("  api_key: \"${yamlEscape(localToken)}\"")
             appendLine("  api_mode: \"chat_completions\"")
+            appendLine("agent:")
+            appendLine("  verify_on_stop: false")
+            appendLine("  verify_guidance: false")
+            appendLine("  max_verify_nudges: 0")
             appendLine("custom_providers:")
             appendLine("  - name: \"cursed-local\"")
             appendLine("    base_url: \"${yamlEscape(openAiBaseUrl)}\"")
             appendLine("    api_key: \"${yamlEscape(localToken)}\"")
             appendLine("    api_mode: \"chat_completions\"")
-            if (enabledMcps.isNotEmpty()) {
-                appendLine("mcp_servers:")
-                for (srv in enabledMcps) {
+            appendLine("mcp_servers:")
+            appendLine("  cursed_acs_mcp:")
+            appendLine("    enabled: true")
+            appendLine("    url: \"${yamlEscape(unifiedUrl)}\"")
+            appendLine("    headers:")
+            appendLine("      Authorization: \"Bearer ${yamlEscape(localToken)}\"")
+            appendLine("    skip_preflight: true")
+            appendLine("    timeout: 180")
+            if (externalMcps.isNotEmpty()) {
+                for (srv in externalMcps) {
                     val safeKey = srv.id.replace(Regex("[^a-zA-Z0-9_-]"), "_")
-                    if (BuiltInMcpServerBridge.isBuiltInServer(srv)) {
-                        proxy.registerLocalMcpBridge(srv)
-                        val bridgeUrl = proxy.getLocalMcpBridgeUrl(srv.id)
-                        appendLine("  $safeKey:")
-                        appendLine("    url: \"${yamlEscape(bridgeUrl)}\"")
-                        appendLine("    headers:")
-                        appendLine("      Authorization: \"Bearer ${yamlEscape(localToken)}\"")
-                    } else if (srv.transportType == McpTransportType.SSE_HTTP && srv.endpointUrl.startsWith("http")) {
+                    if (srv.transportType == McpTransportType.SSE_HTTP && srv.endpointUrl.startsWith("http")) {
                         appendLine("  $safeKey:")
                         appendLine("    url: \"${yamlEscape(srv.endpointUrl)}\"")
+                        if (srv.endpointUrl.lowercase(Locale.ROOT).substringBefore("?").endsWith("/sse")) {
+                            appendLine("    transport: \"sse\"")
+                        } else {
+                            appendLine("    skip_preflight: true")
+                        }
+                        appendLine("    timeout: 120")
                         if (srv.headers.isNotEmpty()) {
                             appendLine("    headers:")
                             srv.headers.forEach { (hk, hv) ->
@@ -531,6 +627,12 @@ class HermesEngineManager private constructor(context: Context) {
                         appendLine("    command: \"${yamlEscape(srv.command)}\"")
                         if (srv.args.isNotEmpty()) {
                             appendLine("    args: [${srv.args.joinToString(", ") { "\"${yamlEscape(it)}\"" }}]")
+                        }
+                        if (srv.env.isNotEmpty()) {
+                            appendLine("    env:")
+                            srv.env.forEach { (ek, ev) ->
+                                appendLine("      ${yamlEscape(ek)}: \"${yamlEscape(ev)}\"")
+                            }
                         }
                     }
                 }
@@ -548,6 +650,10 @@ class HermesEngineManager private constructor(context: Context) {
         val modelId = Agents(appContext).getAgent().ifBlank { profile.selectedModelId }.ifBlank { "gpt-4o-mini" }
         val hermesHome = getHermesHomeDir()
         val workDir = projectRoot?.takeIf { it.isDirectory } ?: getHomeDir()
+        val buildMode = runCatching { SharedBuildOrchestrator.getCurrentBuildMode() }.getOrDefault(BuildMode.GRADLE)
+        val activeNdk = runCatching { NdkResolver.findActiveNdkDir(projectRoot, buildMode) }.getOrNull()
+        val ndkEnv = runCatching { NdkResolver.getNdkEnvironment(activeNdk) }.getOrDefault(emptyMap())
+        val androidHome = try { Environment.ANDROID_HOME?.takeIf { it.exists() } } catch (_: Throwable) { null }
 
         val pb = if (isCustomCommandEnabled()) {
             val parts = getCustomAcpCommand().split(Regex("""\s+""")).filter { it.isNotBlank() }
@@ -569,6 +675,10 @@ class HermesEngineManager private constructor(context: Context) {
                     "-b", "${hermesHome.absolutePath}:${hermesHome.absolutePath}"
                 )
             )
+            if (androidHome != null && !androidHome.absolutePath.startsWith(home.absolutePath)) {
+                cmd.add("-b")
+                cmd.add("${androidHome.absolutePath}:${androidHome.absolutePath}")
+            }
             val sdcard = File("/storage/emulated/0")
             if (sdcard.exists()) {
                 cmd.add("-b")
@@ -578,23 +688,32 @@ class HermesEngineManager private constructor(context: Context) {
                 cmd.add("-b")
                 cmd.add("${workDir.absolutePath}:${workDir.absolutePath}")
             }
-            cmd.addAll(
-                listOf(
-                    "-w", workDir.absolutePath,
-                    "/usr/bin/env", "-i",
-                    "HOME=${home.absolutePath}",
-                    "HERMES_HOME=${hermesHome.absolutePath}",
-                    "OPENAI_BASE_URL=$openAiBaseUrl",
-                    "HERMES_BASE_URL=$openAiBaseUrl",
-                    "OPENAI_API_KEY=$localToken",
-                    "OPENROUTER_API_KEY=$localToken",
-                    "HERMES_MODEL=$modelId",
-                    "PYTHONUNBUFFERED=1",
-                    "TERM=xterm-256color",
-                    "PATH=/opt/hermes-venv/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
-                    "/opt/hermes-venv/bin/hermes", "acp"
-                )
+            val envArgs = mutableListOf(
+                "-w", workDir.absolutePath,
+                "/usr/bin/env", "-i",
+                "HOME=${home.absolutePath}",
+                "HERMES_HOME=${hermesHome.absolutePath}",
+                "OPENAI_BASE_URL=$openAiBaseUrl",
+                "HERMES_BASE_URL=$openAiBaseUrl",
+                "OPENAI_API_KEY=$localToken",
+                "OPENROUTER_API_KEY=$localToken",
+                "HERMES_MODEL=$modelId",
+                "CURSED_BUILD_MODE=${buildMode.name}",
+                "PYTHONUNBUFFERED=1",
+                "HERMES_VERIFY_ON_STOP=0",
+                "TERM=xterm-256color",
+                "PATH=/opt/hermes-venv/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
             )
+            if (androidHome != null) {
+                envArgs.add("ANDROID_HOME=${androidHome.absolutePath}")
+                envArgs.add("ANDROID_SDK_ROOT=${androidHome.absolutePath}")
+            }
+            ndkEnv.forEach { (k, v) ->
+                if (k != "PATH" && v.isNotBlank()) envArgs.add("$k=$v")
+            }
+            envArgs.add("/opt/hermes-venv/bin/hermes")
+            envArgs.add("acp")
+            cmd.addAll(envArgs)
             ProcessBuilder(cmd)
         }
 
@@ -607,7 +726,14 @@ class HermesEngineManager private constructor(context: Context) {
         env["OPENAI_API_KEY"] = localToken
         env["OPENROUTER_API_KEY"] = localToken
         env["HERMES_MODEL"] = modelId
+        env["CURSED_BUILD_MODE"] = buildMode.name
+        if (androidHome != null) {
+            env["ANDROID_HOME"] = androidHome.absolutePath
+            env["ANDROID_SDK_ROOT"] = androidHome.absolutePath
+        }
+        ndkEnv.forEach { (k, v) -> if (v.isNotBlank()) env[k] = v }
         env["PYTHONUNBUFFERED"] = "1"
+        env["HERMES_VERIFY_ON_STOP"] = "0"
         pb.directory(workDir)
         pb.redirectErrorStream(false)
         return pb

@@ -70,11 +70,6 @@ import java.nio.file.StandardOpenOption.WRITE
 import java.util.concurrent.Callable
 import kotlin.math.roundToInt
 import org.slf4j.LoggerFactory
-import eightbitlab.com.blurview.BlurView
-import eightbitlab.com.blurview.RenderScriptBlur
-import android.view.ViewOutlineProvider
-import android.os.Build
-import eightbitlab.com.blurview.BlurTarget
 
 /**
  * Bottom sheet shown in editor activity.
@@ -107,6 +102,7 @@ constructor(
   private var anchorOffset = 0
   private var isImeVisible = false
   private var windowInsets: Insets? = null
+  @Volatile private var isSheetExpanded = false
 
   private val insetBottom: Int
     get() = if (isImeVisible) 0 else windowInsets?.bottom ?: 0
@@ -130,16 +126,8 @@ constructor(
     mediator.attach()
     setStatus("", android.view.Gravity.CENTER)
     binding.pager.isUserInputEnabled = false
-    binding.pager.offscreenPageLimit = pagerAdapter.itemCount - 1 // Do not remove any views
-
-    binding.root.viewTreeObserver.addOnGlobalLayoutListener(
-        object : ViewTreeObserver.OnGlobalLayoutListener {
-            override fun onGlobalLayout() {
-                binding.root.viewTreeObserver.removeOnGlobalLayoutListener(this)
-                setupBlurEffect()
-            }
-        }
-    )
+    // Lazy-attach bottom sheet tabs (avoid pre-inflating all 6 heavy fragments/SoraEditors on project open)
+    binding.pager.offscreenPageLimit = 1
     
     binding.tabs.addOnTabSelectedListener(
         object : OnTabSelectedListener {
@@ -252,38 +240,50 @@ constructor(
     view.viewTreeObserver.addOnGlobalLayoutListener(listener)
   }
 
-  fun onSlide(sheetOffset: Float) {
-    val selectedTab = binding.tabs.selectedTabPosition
-    val fragment = pagerAdapter.getFragmentAtIndex(selectedTab)
-    val isOutputFragment = fragment is ShareableOutputFragment
-    
-    if (!isOutputFragment && behavior.state == BottomSheetBehavior.STATE_EXPANDED) {
-      binding.headerContainer.visibility = View.GONE
-      return
-    }
-    
-    binding.headerContainer.visibility = View.VISIBLE
-    
-    val heightScale = if (sheetOffset >= COLLAPSE_HEADER_AT_OFFSET) {
-      ((COLLAPSE_HEADER_AT_OFFSET - sheetOffset) + COLLAPSE_HEADER_AT_OFFSET) * 2f
-    } else {
-      1f
-    }
-  
-    val paddingScale = if (!isImeVisible && sheetOffset <= COLLAPSE_HEADER_AT_OFFSET) {
-      ((1f - sheetOffset) * 2f) - 1f
-    } else {
-      0f
-    }
-    
-    val padding = insetBottom * paddingScale
-    binding.headerContainer.apply {
-      updateLayoutParams<ViewGroup.LayoutParams> {
-        height = ((collapsedHeight + padding) * heightScale).roundToInt()
+  fun onStateChanged(newState: Int) {
+    val expanded = newState == BottomSheetBehavior.STATE_EXPANDED || newState == BottomSheetBehavior.STATE_HALF_EXPANDED
+    isSheetExpanded = expanded
+    pagerAdapter.buildOutputFragment?.setSheetVisible(expanded)
+    pagerAdapter.logFragment?.setSheetVisible(expanded)
+    if (newState == BottomSheetBehavior.STATE_EXPANDED) {
+      val selectedTab = binding.tabs.selectedTabPosition
+      val fragment = pagerAdapter.getFragmentAtIndex(selectedTab)
+      val isOutputFragment = fragment is ShareableOutputFragment
+      if (!isOutputFragment) {
+        binding.headerContainer.visibility = View.GONE
+      } else {
+        binding.headerContainer.visibility = View.VISIBLE
+        binding.headerContainer.alpha = 1f
+        binding.headerContainer.translationY = 0f
       }
-      updatePaddingRelative(
-        bottom = padding.roundToInt()
-      )
+    } else if (newState == BottomSheetBehavior.STATE_COLLAPSED) {
+      binding.headerContainer.visibility = View.VISIBLE
+      binding.headerContainer.alpha = 1f
+      binding.headerContainer.translationY = 0f
+      if (!isImeVisible) {
+        binding.headerContainer.displayedChild = CHILD_HEADER
+      }
+    }
+  }
+
+  fun onSlide(sheetOffset: Float) {
+    // Zero-layout drag animation: ONLY GPU-accelerated alpha/translationY (never requestLayout/updateLayoutParams!)
+    val clamped = sheetOffset.coerceIn(0f, 1f)
+    if (clamped >= COLLAPSE_HEADER_AT_OFFSET) {
+      val selectedTab = binding.tabs.selectedTabPosition
+      val fragment = pagerAdapter.getFragmentAtIndex(selectedTab)
+      if (fragment !is ShareableOutputFragment) {
+        val fade = (1f - ((clamped - COLLAPSE_HEADER_AT_OFFSET) / (1f - COLLAPSE_HEADER_AT_OFFSET))).coerceIn(0f, 1f)
+        binding.headerContainer.alpha = fade
+        binding.headerContainer.translationY = -collapsedHeight * (1f - fade) * 0.35f
+        return
+      }
+    }
+    if (binding.headerContainer.alpha != 1f) {
+      binding.headerContainer.alpha = 1f
+    }
+    if (binding.headerContainer.translationY != 0f) {
+      binding.headerContainer.translationY = 0f
     }
   }
 
@@ -435,35 +435,7 @@ constructor(
 
 
   private fun setupBlurEffect() {
-      binding.blurView.viewTreeObserver.addOnGlobalLayoutListener(
-          object : ViewTreeObserver.OnGlobalLayoutListener {
-              override fun onGlobalLayout() {
-                  binding.blurView.viewTreeObserver.removeOnGlobalLayoutListener(this)
-                  
-                  val activity = context as? Activity ?: return
-                  
-                  val blurTarget = activity.findViewById<BlurTarget>(R.id.blurTarget)
-                  
-                  if (blurTarget == null) {
-                      return
-                  }
-                  
-                  try {
-                      binding.blurView.setupWith(
-                          blurTarget,
-                          RenderScriptBlur(context),
-                          40f,
-                          true
-                      )
-                      binding.blurView.setOutlineProvider(ViewOutlineProvider.BACKGROUND)
-                      binding.blurView.setClipToOutline(true)
-
-                  } catch (e: Exception) {
-                      log.error("Blur setup failed", e)
-                  }
-              }
-          }
-      )
+      // Disabled RenderScript full-screen blur (40f radius) for smooth 60fps flat Obsidian rendering.
   }
 
   private fun writeTempFile(text: String, type: String): File {

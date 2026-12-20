@@ -1013,75 +1013,52 @@ object ActionPolicyGate {
 
 
                     val dialogView = LayoutInflater.from(activity).inflate(R.layout.dialog_approval_request, null)
-
+                    val tvTitle = dialogView.findViewById<TextView>(R.id.tvApprovalTitle)
+                    val tvEnginePill = dialogView.findViewById<TextView>(R.id.tvApprovalEnginePill)
+                    val ivIcon = dialogView.findViewById<android.widget.ImageView>(R.id.ivApprovalIcon)
+                    val iconBox = dialogView.findViewById<View>(R.id.layoutApprovalIconBox)
                     val tvAction = dialogView.findViewById<TextView>(R.id.tvApprovalAction)
-
                     val tvRisk = dialogView.findViewById<TextView>(R.id.tvApprovalRisk)
-
                     val tvTarget = dialogView.findViewById<TextView>(R.id.tvApprovalTarget)
-
                     val tvScope = dialogView.findViewById<TextView>(R.id.tvApprovalScope)
-
                     val tvLineStats = dialogView.findViewById<TextView>(R.id.tvApprovalLineStats)
-
                     val scrollDiff = dialogView.findViewById<View>(R.id.scrollViewDiff)
-
                     val tvDiff = dialogView.findViewById<TextView>(R.id.tvApprovalDiff)
-
                     val scrollFiles = dialogView.findViewById<View>(R.id.scrollApprovalFiles)
-
-
 
                     scrollFiles?.visibility = View.GONE
 
+                    tvTitle?.text = if (edit.isNewFile) "Review New File" else "Review File Edit"
+                    tvEnginePill?.text = if (edit.isNewFile) "CURSED · create" else "CURSED · edit"
+                    ivIcon?.setImageResource(R.drawable.ic_code)
+                    ivIcon?.imageTintList = android.content.res.ColorStateList.valueOf(Color.parseColor("#6E8BFF"))
+                    iconBox?.backgroundTintList = android.content.res.ColorStateList.valueOf(Color.parseColor("#1A2238"))
 
+                    tvRisk?.text = if (edit.isNewFile) "NEW FILE" else "SAFE EDIT"
+                    tvRisk?.backgroundTintList = android.content.res.ColorStateList.valueOf(Color.parseColor("#163022"))
+                    tvRisk?.setTextColor(Color.parseColor("#3FB950"))
 
-                    tvAction?.text = if (edit.isNewFile) "Create File" else "Modify File"
-
-                    tvRisk?.text = "PROJECT MUTATION"
-
-                    tvRisk?.setBackgroundResource(com.tom.rv2ide.resources.R.drawable.bg_count_pill_accent)
-
-                    tvRisk?.setTextColor(Color.BLACK)
-
-
-
+                    val relPath = formatRelativeProjectPath(edit.relativePath, projectRoot)
+                    tvAction?.text = File(relPath).name.ifBlank { edit.relativePath }
+                    tvTarget?.text = relPath
                     val scopeName = projectRoot?.name ?: "Active Workspace"
-
-                    tvScope?.text = "Scope: $scopeName"
-
-                    tvTarget?.text = edit.relativePath
-
-
+                    tvScope?.text = "Project · $scopeName"
 
                     tvLineStats?.visibility = View.VISIBLE
-
-                    tvLineStats?.text = "+${diff.linesAdded}  -${diff.linesRemoved}"
+                    tvLineStats?.text = formatLineStatsSpannable(diff.linesAdded, diff.linesRemoved)
 
                     scrollDiff?.visibility = View.VISIBLE
                     val dm = activity.resources.displayMetrics
-                    val maxDiffPx = minOf((180 * dm.density).toInt(), (dm.heightPixels * 0.28).toInt())
+                    val maxDiffPx = minOf((220 * dm.density).toInt(), (dm.heightPixels * 0.34).toInt())
                     (scrollDiff as? com.tom.rv2ide.ui.MaxHeightNestedScrollView)?.maxHeightPx = maxDiffPx
 
-
-
-                    val spannable = DiffVisualFormatter.formatDiffSpannable(diff, activity, onlyHunks = true)
-
-                    tvDiff?.text = spannable
-
-
+                    tvDiff?.text = formatUnifiedDiffObsidian(diff.toUnifiedDiff())
 
                     val dialog = MaterialAlertDialogBuilder(activity)
-
-                        .setTitle("🛡️ Agent Action Approval")
-
-                        .setIcon(com.tom.rv2ide.resources.R.drawable.ic_warning)
-
                         .setView(dialogView)
-
                         .setCancelable(true)
-
                         .create()
+                    dialog.window?.setBackgroundDrawable(android.graphics.drawable.ColorDrawable(Color.TRANSPARENT))
                     activeDialog = dialog
 
 
@@ -1167,30 +1144,18 @@ object ActionPolicyGate {
 
 
                     btnHold?.setOnClickListener {
-
+                        activeHoldCancel = null
+                        activeHoldResume = null
+                        onHoldStateChanged?.invoke(false, null)
                         dialog.dismiss()
-
-                        activeHoldCancel = {
-
-                            if (continuation.isActive) continuation.resume(UserApprovalResult.REFUSE)
-
-                        }
-
-                        activeHoldResume = {
-
-                            if (continuation.isActive) {
-                                showDialog()
-                            }
-
-                        }
-
-                        onHoldStateChanged?.invoke(true, activeHoldResume)
-
+                        if (continuation.isActive) continuation.resume(UserApprovalResult.DENIED_BY_POLICY)
                     }
 
 
 
                     dialog.show()
+                    val maxW = (activity.resources.displayMetrics.widthPixels * 0.92f).toInt()
+                    dialog.window?.setLayout(maxW, ViewGroup.LayoutParams.WRAP_CONTENT)
 
                 }
 
@@ -1222,7 +1187,9 @@ object ActionPolicyGate {
 
         proposedDiff: String? = null,
 
-        isExplicitlyDestructive: Boolean = false
+        isExplicitlyDestructive: Boolean = false,
+
+        engineLabel: String? = null
 
     ): UserApprovalResult {
 
@@ -1311,135 +1278,142 @@ object ActionPolicyGate {
 
 
                         val dialogView = LayoutInflater.from(activity).inflate(R.layout.dialog_approval_request, null)
-
+                        val tvTitle = dialogView.findViewById<TextView>(R.id.tvApprovalTitle)
+                        val tvEnginePill = dialogView.findViewById<TextView>(R.id.tvApprovalEnginePill)
+                        val ivIcon = dialogView.findViewById<android.widget.ImageView>(R.id.ivApprovalIcon)
+                        val iconBox = dialogView.findViewById<View>(R.id.layoutApprovalIconBox)
                         val tvAction = dialogView.findViewById<TextView>(R.id.tvApprovalAction)
-
                         val tvRisk = dialogView.findViewById<TextView>(R.id.tvApprovalRisk)
-
                         val tvTarget = dialogView.findViewById<TextView>(R.id.tvApprovalTarget)
-
                         val tvScope = dialogView.findViewById<TextView>(R.id.tvApprovalScope)
-
+                        val tvLineStats = dialogView.findViewById<TextView>(R.id.tvApprovalLineStats)
                         val scrollDiff = dialogView.findViewById<View>(R.id.scrollViewDiff)
-
                         val tvDiff = dialogView.findViewById<TextView>(R.id.tvApprovalDiff)
-
                         val scrollFiles = dialogView.findViewById<View>(R.id.scrollApprovalFiles)
-
-
 
                         scrollFiles?.visibility = View.GONE
 
+                        val isFileAction = actionType == ActionType.MODIFY_FILE ||
+                            actionType == ActionType.CREATE_FILE ||
+                            actionType == ActionType.DELETE_FILE
+                        val isBuildAction = actionType == ActionType.EXECUTE_BUILD
+                        val isCmdAction = actionType == ActionType.EXECUTE_COMMAND
 
-
-                        tvAction?.text = actionType.displayName
-
-                        tvRisk?.text = eval.riskLevel.displayName
-
-
-
-                        when (eval.riskLevel) {
-
-                            ActionRiskLevel.READ_ONLY,
-
-                            ActionRiskLevel.SAFE_PROJECT_MUTATION -> {
-
-                                tvRisk?.setBackgroundResource(com.tom.rv2ide.resources.R.drawable.bg_count_pill_accent)
-
-                                tvRisk?.setTextColor(Color.BLACK)
-
-                            }
-
-                            ActionRiskLevel.BUILD_OR_TEST,
-
-                            ActionRiskLevel.COMMAND_NON_DESTRUCTIVE -> {
-
-                                tvRisk?.setBackgroundResource(com.tom.rv2ide.resources.R.drawable.bg_count_pill_warning)
-
-                                tvRisk?.setTextColor(Color.BLACK)
-
-                            }
-
-                            ActionRiskLevel.COMMAND_DESTRUCTIVE,
-
-                            ActionRiskLevel.DESTRUCTIVE_FILE_OP,
-
-                            ActionRiskLevel.SENSITIVE_OR_OUT_OF_WORKSPACE -> {
-
-                                tvRisk?.setBackgroundResource(com.tom.rv2ide.resources.R.drawable.bg_count_pill_error)
-
-                                tvRisk?.setTextColor(Color.WHITE)
-
-                            }
-
+                        tvTitle?.text = when {
+                            isBuildAction -> "Confirm Build Execution"
+                            isCmdAction -> "Confirm Terminal Command"
+                            actionType == ActionType.DELETE_FILE -> "Confirm File Deletion"
+                            actionType == ActionType.CREATE_FILE -> "Review New File"
+                            isFileAction -> "Review File Edit"
+                            else -> actionType.displayName
                         }
+                        val defaultToolTag = when {
+                            isBuildAction -> "build"
+                            isCmdAction -> "terminal"
+                            actionType == ActionType.DELETE_FILE -> "delete"
+                            actionType == ActionType.CREATE_FILE -> "create"
+                            isFileAction -> "edit"
+                            else -> "action"
+                        }
+                        tvEnginePill?.text = engineLabel?.takeIf { it.isNotBlank() } ?: "CURSED · $defaultToolTag"
 
-
-
-                        tvTarget?.text = targetDetail
+                        val (riskLabel, riskBgHex, riskFgHex, iconTintHex, iconBgHex) = when (eval.riskLevel) {
+                            ActionRiskLevel.READ_ONLY,
+                            ActionRiskLevel.SAFE_PROJECT_MUTATION -> arrayOf(
+                                if (actionType == ActionType.CREATE_FILE) "NEW FILE" else "SAFE EDIT",
+                                "#163022", "#3FB950", "#6E8BFF", "#1A2238"
+                            )
+                            ActionRiskLevel.BUILD_OR_TEST -> arrayOf(
+                                "BUILD",
+                                "#2B2212", "#D29922", "#D29922", "#2B2212"
+                            )
+                            ActionRiskLevel.COMMAND_NON_DESTRUCTIVE -> arrayOf(
+                                "COMMAND",
+                                "#1A2238", "#6E8BFF", "#6E8BFF", "#1A2238"
+                            )
+                            ActionRiskLevel.COMMAND_DESTRUCTIVE,
+                            ActionRiskLevel.DESTRUCTIVE_FILE_OP,
+                            ActionRiskLevel.SENSITIVE_OR_OUT_OF_WORKSPACE -> arrayOf(
+                                "HIGH RISK",
+                                "#33171A", "#F85149", "#F85149", "#33171A"
+                            )
+                        }
+                        tvRisk?.text = riskLabel
+                        tvRisk?.backgroundTintList = android.content.res.ColorStateList.valueOf(Color.parseColor(riskBgHex))
+                        tvRisk?.setTextColor(Color.parseColor(riskFgHex))
+                        ivIcon?.setImageResource(
+                            when {
+                                isFileAction && eval.riskLevel == ActionRiskLevel.SAFE_PROJECT_MUTATION -> R.drawable.ic_code
+                                eval.riskLevel == ActionRiskLevel.COMMAND_DESTRUCTIVE ||
+                                    eval.riskLevel == ActionRiskLevel.DESTRUCTIVE_FILE_OP ||
+                                    eval.riskLevel == ActionRiskLevel.SENSITIVE_OR_OUT_OF_WORKSPACE -> com.tom.rv2ide.resources.R.drawable.ic_warning
+                                else -> R.drawable.ic_check_circle
+                            }
+                        )
+                        ivIcon?.imageTintList = android.content.res.ColorStateList.valueOf(Color.parseColor(iconTintHex))
+                        iconBox?.backgroundTintList = android.content.res.ColorStateList.valueOf(Color.parseColor(iconBgHex))
 
                         val scopeName = projectRoot?.name ?: "Active Workspace"
+                        val buildModeLabel = if (com.tom.rv2ide.preferences.internal.BuildPreferences.isOfflineNdkBuild) "Offline NDK" else "Gradle"
 
-                        tvScope?.text = "Scope: $scopeName"
-
-
+                        if (isFileAction) {
+                            val relPath = formatRelativeProjectPath(targetDetail, projectRoot)
+                            tvAction?.text = File(relPath).name.ifBlank { targetDetail }
+                            tvTarget?.text = relPath
+                            tvScope?.text = "Project · $scopeName"
+                        } else if (isBuildAction) {
+                            tvAction?.text = scopeName
+                            tvTarget?.text = targetDetail
+                            tvScope?.text = "Toolchain · $buildModeLabel  ·  CWD: $scopeName"
+                        } else {
+                            tvAction?.text = if (isCmdAction) "Shell Command" else actionType.displayName
+                            tvTarget?.text = targetDetail
+                            tvScope?.text = "Working Dir · $scopeName  ·  $buildModeLabel"
+                        }
 
                         if (!proposedDiff.isNullOrBlank()) {
-
                             scrollDiff?.visibility = View.VISIBLE
                             val dm2 = activity.resources.displayMetrics
-                            val maxDiffPx2 = minOf((180 * dm2.density).toInt(), (dm2.heightPixels * 0.28).toInt())
+                            val maxDiffPx2 = minOf((220 * dm2.density).toInt(), (dm2.heightPixels * 0.34).toInt())
                             (scrollDiff as? com.tom.rv2ide.ui.MaxHeightNestedScrollView)?.maxHeightPx = maxDiffPx2
 
                             val targetFile = File(targetDetail)
+                            val origContent = if (isFileAction && targetFile.exists() && targetFile.isFile) {
+                                runCatching { targetFile.readText() }.getOrNull()
+                            } else null
+                            val isDiffFormat = proposedDiff.contains("@@") ||
+                                proposedDiff.startsWith("---") ||
+                                proposedDiff.startsWith("+++") ||
+                                proposedDiff.contains("*** Update File:") ||
+                                proposedDiff.contains("\n+") ||
+                                proposedDiff.contains("\n-")
 
-                            val origContent = if (targetFile.exists() && targetFile.isFile) targetFile.readText() else null
-
-                            val isDiffFormat = proposedDiff.contains("@@") || proposedDiff.startsWith("---") || proposedDiff.startsWith("+++")
-
-
-
-                            if (!isDiffFormat && (actionType == ActionType.MODIFY_FILE || actionType == ActionType.CREATE_FILE)) {
-
+                            val renderedDiffText = if (!isDiffFormat && (actionType == ActionType.MODIFY_FILE || actionType == ActionType.CREATE_FILE)) {
                                 val computed = DiffEngine.computeDiff(targetFile.name, origContent, proposedDiff)
-
-                                tvDiff?.text = DiffVisualFormatter.formatDiffSpannable(computed, activity, onlyHunks = true)
-
+                                tvLineStats?.visibility = View.VISIBLE
+                                tvLineStats?.text = formatLineStatsSpannable(computed.linesAdded, computed.linesRemoved)
+                                computed.toUnifiedDiff()
                             } else {
-
-                                val boundedDiff = if (proposedDiff.length > 5000) {
-
-                                    proposedDiff.take(5000) + "\n... [diff truncated for display]"
-
+                                val (added, removed) = countDiffAddedRemoved(proposedDiff)
+                                if (added > 0 || removed > 0) {
+                                    tvLineStats?.visibility = View.VISIBLE
+                                    tvLineStats?.text = formatLineStatsSpannable(added, removed)
                                 } else {
-
-                                    proposedDiff
-
+                                    tvLineStats?.visibility = View.GONE
                                 }
-
-                                tvDiff?.text = boundedDiff
-
+                                proposedDiff
                             }
-
+                            tvDiff?.text = formatUnifiedDiffObsidian(renderedDiffText)
                         } else {
-
+                            tvLineStats?.visibility = View.GONE
                             scrollDiff?.visibility = View.GONE
-
                         }
 
-
-
                         val dialog = MaterialAlertDialogBuilder(activity)
-
-                            .setTitle("🛡️ Agent Action Approval")
-
-                            .setIcon(com.tom.rv2ide.resources.R.drawable.ic_warning)
-
                             .setView(dialogView)
-
                             .setCancelable(true)
-
                             .create()
+                        dialog.window?.setBackgroundDrawable(android.graphics.drawable.ColorDrawable(Color.TRANSPARENT))
                         activeDialog = dialog
 
 
@@ -1533,28 +1507,18 @@ object ActionPolicyGate {
 
 
                         btnHold?.setOnClickListener {
-
+                            activeHoldCancel = null
+                            activeHoldResume = null
+                            onHoldStateChanged?.invoke(false, null)
                             dialog.dismiss()
-
-                            activeHoldCancel = {
-
-                                if (continuation.isActive) continuation.resume(UserApprovalResult.REFUSE)
-
-                            }
-
-                            activeHoldResume = {
-
-                                showDialog()
-
-                            }
-
-                            onHoldStateChanged?.invoke(true, activeHoldResume)
-
+                            if (continuation.isActive) continuation.resume(UserApprovalResult.DENIED_BY_POLICY)
                         }
 
 
 
                         dialog.show()
+                        val maxW2 = (activity.resources.displayMetrics.widthPixels * 0.92f).toInt()
+                        dialog.window?.setLayout(maxW2, ViewGroup.LayoutParams.WRAP_CONTENT)
 
                     }
 
@@ -1574,6 +1538,93 @@ object ActionPolicyGate {
 
         }
 
+    }
+
+    private fun formatRelativeProjectPath(rawPath: String, projectRoot: File?): String {
+        val clean = rawPath.replace('\\', '/').trim()
+        if (projectRoot != null) {
+            val rootPrefix = projectRoot.absolutePath.replace('\\', '/').trimEnd('/') + "/"
+            if (clean.startsWith(rootPrefix)) {
+                return clean.removePrefix(rootPrefix)
+            }
+            val rel = runCatching { File(clean).relativeTo(projectRoot).path.replace('\\', '/') }.getOrNull()
+            if (!rel.isNullOrBlank() && !rel.startsWith("..")) {
+                return rel
+            }
+        }
+        return clean.replace(Regex("^/storage/emulated/0/AndroidIDEProjects/[^/]+/"), "")
+    }
+
+    private fun countDiffAddedRemoved(rawDiff: String): Pair<Int, Int> {
+        var added = 0
+        var removed = 0
+        for (line in rawDiff.lineSequence()) {
+            if (line.startsWith("+") && !line.startsWith("+++")) added++
+            else if (line.startsWith("-") && !line.startsWith("---")) removed++
+        }
+        return added to removed
+    }
+
+    private fun formatLineStatsSpannable(added: Int, removed: Int): CharSequence {
+        val sb = android.text.SpannableStringBuilder()
+        val addStr = "+$added"
+        val addStart = sb.length
+        sb.append(addStr)
+        sb.setSpan(
+            android.text.style.ForegroundColorSpan(Color.parseColor("#3FB950")),
+            addStart,
+            sb.length,
+            android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
+        )
+        sb.append(" / ")
+        val remStart = sb.length
+        sb.append("-$removed")
+        sb.setSpan(
+            android.text.style.ForegroundColorSpan(Color.parseColor("#F85149")),
+            remStart,
+            sb.length,
+            android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
+        )
+        return sb
+    }
+
+    private fun formatUnifiedDiffObsidian(rawDiff: String): CharSequence {
+        val bounded = if (rawDiff.length > 6000) rawDiff.take(6000) + "\n... [diff truncated]" else rawDiff
+        val sb = android.text.SpannableStringBuilder()
+        val lines = bounded.lines()
+        val addBg = Color.parseColor("#1A3FB950")
+        val addFg = Color.parseColor("#56D364")
+        val remBg = Color.parseColor("#24F85149")
+        val remFg = Color.parseColor("#FF7B72")
+        val hunkFg = Color.parseColor("#79C0FF")
+        val ctxFg = Color.parseColor("#CBD5E1")
+        val padLines = lines.filterNot { line ->
+            line.startsWith("--- ") || line.startsWith("+++ ") || line == "---" || line == "+++" || line.startsWith("*** Begin Patch") || line.startsWith("*** End Patch")
+        }
+        val toRender = if (padLines.isNotEmpty()) padLines else lines
+        toRender.forEachIndexed { idx, line ->
+            val start = sb.length
+            sb.append(line)
+            val end = sb.length
+            when {
+                line.startsWith("@@") || line.startsWith("*** ") -> {
+                    sb.setSpan(android.text.style.ForegroundColorSpan(hunkFg), start, end, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                }
+                line.startsWith("+") -> {
+                    sb.setSpan(android.text.style.ForegroundColorSpan(addFg), start, end, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                    sb.setSpan(android.text.style.BackgroundColorSpan(addBg), start, end, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                }
+                line.startsWith("-") -> {
+                    sb.setSpan(android.text.style.ForegroundColorSpan(remFg), start, end, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                    sb.setSpan(android.text.style.BackgroundColorSpan(remBg), start, end, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                }
+                else -> {
+                    sb.setSpan(android.text.style.ForegroundColorSpan(ctxFg), start, end, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                }
+            }
+            if (idx < toRender.lastIndex) sb.append('\n')
+        }
+        return sb
     }
 
     fun isCatastrophicShellCommand(command: String, projectRoot: File? = null): Boolean {

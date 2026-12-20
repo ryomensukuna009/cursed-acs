@@ -2,7 +2,15 @@ package com.tom.rv2ide.artificial.mcp
 
 import android.content.Context
 import android.database.sqlite.SQLiteDatabase
+import com.tom.rv2ide.artificial.policy.ActionPolicyGate
+import com.tom.rv2ide.artificial.policy.BuildApprovalDecision
+import com.tom.rv2ide.artificial.tools.ProcessTreeKiller
+import com.tom.rv2ide.builder.BuildMode
+import com.tom.rv2ide.builder.SharedBuildOrchestrator
+import com.tom.rv2ide.ndk.NdkResolver
+import com.tom.rv2ide.ndk.NdkSmokeTester
 import com.tom.rv2ide.utils.Environment
+import kotlinx.coroutines.runBlocking
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONArray
@@ -119,6 +127,8 @@ object BuiltInMcpServerBridge {
             )
 
             BuiltInKind.ANDROID_TOOLS -> listOf(
+                androidHostBuildToolDef(server),
+                getIdeDiagnosticsToolDef(server),
                 tool(
                     server = server,
                     name = "android_project_summary",
@@ -446,6 +456,18 @@ object BuiltInMcpServerBridge {
 
     private fun handleAndroidTool(toolName: String, args: JSONObject, rootDir: File): String {
         return when (toolName) {
+            TOOL_ANDROID_HOST_BUILD -> executeAndroidHostBuild(
+                context = com.tom.rv2ide.app.IDEApplication.instance.applicationContext,
+                arguments = args,
+                projectRoot = rootDir
+            )
+
+            TOOL_GET_IDE_DIAGNOSTICS -> executeGetIdeDiagnostics(
+                context = com.tom.rv2ide.app.IDEApplication.instance.applicationContext,
+                arguments = args,
+                projectRoot = rootDir
+            )
+
             "android_project_summary" -> {
                 val manifests = mutableListOf<File>()
                 val gradles = mutableListOf<File>()
@@ -1421,6 +1443,439 @@ object BuiltInMcpServerBridge {
             out.trim().take(8000).ifBlank { "(empty command output)" }
         } catch (e: Exception) {
             "Command unavailable (${cmd.firstOrNull()}): ${e.message}"
+        }
+    }
+
+    const val TOOL_ANDROID_HOST_BUILD = "android_host_build"
+    const val TOOL_GET_IDE_DIAGNOSTICS = "get_ide_diagnostics"
+
+    private const val ANDROID_HOST_BUILD_SCHEMA =
+        """{"type":"object","properties":{"mode":{"type":"string","enum":["offline_ndk","gradle","auto"],"description":"Build mode: offline_ndk, gradle, or auto."},"project_path":{"type":"string","description":"Optional project root directory path."},"ndk_project_path":{"type":"string","description":"Optional NDK_PROJECT_PATH for offline_ndk."},"abi":{"type":"string","description":"Optional APP_ABI filter (e.g. arm64-v8a)."},"clean":{"type":"boolean","description":"Run clean before building."},"dry_run":{"type":"boolean","description":"Dry-run without compiling."},"tasks":{"type":"array","items":{"type":"string"},"description":"Optional Gradle tasks (default assembleDebug)."}},"required":[]}"""
+
+    private const val GET_IDE_DIAGNOSTICS_SCHEMA =
+        """{"type":"object","properties":{"max_items":{"type":"integer","description":"Max diagnostics to return (default 40)."},"severity_filter":{"type":"string","enum":["all","error","warning"],"description":"Filter by severity: all, error, or warning."},"file_filter":{"type":"string","description":"Optional filename or path substring filter."}},"required":[]}"""
+
+    fun androidHostBuildToolDef(server: McpServerConfig? = null): McpDiscoveredTool {
+        return McpDiscoveredTool(
+            name = TOOL_ANDROID_HOST_BUILD,
+            description = "Run Android host Offline NDK or Gradle build (asks approval).",
+            inputSchemaJson = ANDROID_HOST_BUILD_SCHEMA,
+            serverId = server?.id ?: "cursed-acs-host-build",
+            serverName = server?.name ?: "CURSED ACS Host Build",
+            readOnlyHint = false
+        )
+    }
+
+    fun getIdeDiagnosticsToolDef(server: McpServerConfig? = null): McpDiscoveredTool {
+        return McpDiscoveredTool(
+            name = TOOL_GET_IDE_DIAGNOSTICS,
+            description = "Read IDE Error Tab, LSP diagnostics, and latest build errors.",
+            inputSchemaJson = GET_IDE_DIAGNOSTICS_SCHEMA,
+            serverId = server?.id ?: "cursed-acs-diagnostics",
+            serverName = server?.name ?: "CURSED ACS Diagnostics",
+            readOnlyHint = true
+        )
+    }
+
+    /**
+     * Reads CURSED ACS's live Error Tab / Diagnostics / Build Output registry
+     * (Clangd/LSP diagnostics + latest Gradle/NDK build errors with file path, line, severity, and message).
+     */
+    fun executeGetIdeDiagnostics(
+        context: Context,
+        arguments: JSONObject,
+        projectRoot: File?
+    ): String {
+        return try {
+            val registry = com.tom.rv2ide.problems.ProjectProblemRegistry.getInstance()
+            val effectiveRoot = projectRoot ?: registry.getProjectRoot()
+                ?: SharedBuildOrchestrator.getActiveProjectDir()
+            if (effectiveRoot != null && registry.getProjectRoot() == null) {
+                registry.setProjectRoot(effectiveRoot)
+            }
+            val maxItems = arguments.optInt("max_items", 40).coerceIn(1, 150)
+            val sevFilter = arguments.optString("severity_filter", "all").trim().lowercase(Locale.ROOT)
+            val fileFilter = arguments.optString("file_filter", "").trim().lowercase(Locale.ROOT)
+
+            val groups = registry.getAllProblemFileGroups()
+            val lastSummary = registry.getLastBuildSummary().orEmpty()
+            val buildState = registry.getBuildState().name
+
+            if (groups.isEmpty()) {
+                return buildString {
+                    appendLine("IDE Diagnostics Status: $buildState")
+                    if (lastSummary.isNotBlank()) appendLine("Last Build: $lastSummary")
+                    append(
+                        if (registry.hasProjectBeenBuilt()) {
+                            "No errors or warnings currently reported in the Error Tab."
+                        } else {
+                            "No active LSP diagnostics or build errors yet. Run android_host_build to compile and collect errors."
+                        }
+                    )
+                }.trim()
+            }
+
+            val items = mutableListOf<String>()
+            var totalErrors = 0
+            var totalWarnings = 0
+            var totalInfos = 0
+
+            for (group in groups) {
+                val rawPath = if (group.file.name == "[Project Build]") {
+                    "[Project Build]"
+                } else if (effectiveRoot != null) {
+                    runCatching { group.file.relativeTo(effectiveRoot).path.replace('\\', '/') }
+                        .getOrDefault(group.file.absolutePath)
+                } else {
+                    group.file.absolutePath
+                }
+                if (fileFilter.isNotBlank() && !rawPath.lowercase(Locale.ROOT).contains(fileFilter)) {
+                    continue
+                }
+                for (diag in group.diagnostics) {
+                    val sev = diag.severity.name
+                    when (sev) {
+                        "ERROR" -> totalErrors++
+                        "WARNING" -> totalWarnings++
+                        else -> totalInfos++
+                    }
+                    if (sevFilter == "error" && sev != "ERROR") continue
+                    if (sevFilter == "warning" && sev != "WARNING") continue
+                    if (items.size >= maxItems) continue
+                    val lineNum = (diag.range.start.line + 1).coerceAtLeast(1)
+                    val colNum = (diag.range.start.column + 1).coerceAtLeast(1)
+                    val source = diag.source.ifBlank { "IDE" }
+                    val loc = if (rawPath == "[Project Build]") rawPath else "$rawPath:$lineNum:$colNum"
+                    items.add("[$sev] [$source] $loc - ${diag.message.trim().replace('\n', ' ').take(300)}")
+                }
+            }
+
+            buildString {
+                appendLine("IDE Diagnostics (buildState=$buildState): $totalErrors error(s), $totalWarnings warning(s), $totalInfos info")
+                if (lastSummary.isNotBlank()) appendLine("Last Build: $lastSummary")
+                if (items.isEmpty()) {
+                    appendLine("No diagnostics matched filter (severity=$sevFilter, file='${fileFilter.ifBlank { "*" }}').")
+                } else {
+                    appendLine()
+                    items.forEach { appendLine(it) }
+                    val shown = items.size
+                    val matchingTotal = when (sevFilter) {
+                        "error" -> totalErrors
+                        "warning" -> totalWarnings
+                        else -> totalErrors + totalWarnings + totalInfos
+                    }
+                    if (matchingTotal > shown) {
+                        appendLine("... (${matchingTotal - shown} more omitted; increase max_items)")
+                    }
+                }
+            }.trim()
+        } catch (t: Throwable) {
+            "[MCP Tool Error] Failed reading IDE diagnostics: ${t.message ?: t.javaClass.simpleName}"
+        }
+    }
+
+    /**
+     * Executes Android NDK (`ndk-build`) or Gradle builds natively in CURSED ACS's Android host
+     * environment (outside Ubuntu glibc PRoot so Bionic `/system/bin/sh` & `/system/bin/linker64`
+     * work reliably), enforcing strict Offline NDK vs Online Gradle isolation and mandatory
+     * Ask-Before-Build confirmation across ALL modes including Auto/Turbo.
+     */
+    fun executeAndroidHostBuild(
+        context: Context,
+        arguments: JSONObject,
+        projectRoot: File?
+    ): String {
+        val baseRoot = resolveRootDir(context, projectRoot)
+        val rawProjPath = arguments.optString("project_path", "").trim()
+        val resolvedProjectDir = if (rawProjPath.isNotBlank()) {
+            val f = resolveInspectableFile(baseRoot, rawProjPath)
+            if (f == null || !f.isDirectory) {
+                return "[MCP Tool Error] Invalid or missing project_path: $rawProjPath"
+            }
+            f
+        } else {
+            projectRoot?.takeIf { it.isDirectory }
+                ?: SharedBuildOrchestrator.getActiveProjectDir()?.takeIf { it.isDirectory }
+                ?: baseRoot
+        }
+
+        if (!resolvedProjectDir.exists() || !resolvedProjectDir.isDirectory) {
+            return "[MCP Tool Error] Project directory does not exist: ${resolvedProjectDir.absolutePath}"
+        }
+
+        val modeArg = arguments.optString("mode", "auto").trim().lowercase(Locale.ROOT)
+        val effectiveMode = when (modeArg) {
+            "offline_ndk", "ndk", "ndk-build", "offline" -> BuildMode.OFFLINE_NDK
+            "gradle", "online", "gradlew" -> BuildMode.GRADLE
+            else -> SharedBuildOrchestrator.getCurrentBuildMode()
+        }
+
+        val clean = arguments.optBoolean("clean", false)
+        val dryRun = arguments.optBoolean("dry_run", false)
+        val requestedAbi = arguments.optString("abi", "").trim()
+        val rawNdkProjectPath = arguments.optString("ndk_project_path", "").trim()
+
+        val gradleTasks = mutableListOf<String>()
+        arguments.optJSONArray("tasks")?.let { arr ->
+            for (i in 0 until arr.length()) {
+                val t = arr.optString(i, "").trim()
+                if (t.isNotBlank()) gradleTasks.add(t)
+            }
+        }
+        if (gradleTasks.isEmpty()) gradleTasks.add("assembleDebug")
+        if (clean && effectiveMode == BuildMode.GRADLE && gradleTasks.none { it == "clean" }) {
+            gradleTasks.add(0, "clean")
+        }
+
+        val modeLabel = when (effectiveMode) {
+            BuildMode.OFFLINE_NDK -> buildString {
+                append("Host Offline NDK (ndk-build")
+                if (clean) append(" + clean")
+                if (dryRun) append(" --dry-run")
+                if (requestedAbi.isNotBlank()) append(", ABI=$requestedAbi")
+                append(")")
+            }
+            BuildMode.GRADLE -> buildString {
+                append("Host Gradle (${gradleTasks.joinToString(" ")}")
+                if (dryRun) append(" --dry-run")
+                append(")")
+            }
+        }
+
+        val decision = runBlocking {
+            ActionPolicyGate.requestPreBuildConfirmation(
+                projectName = resolvedProjectDir.name,
+                buildModeLabel = modeLabel,
+                modifiedFilesCount = 0
+            )
+        }
+        if (decision != BuildApprovalDecision.BUILD_AND_FIX_ERRORS) {
+            return "Build cancelled by user."
+        }
+
+        return when (effectiveMode) {
+            BuildMode.OFFLINE_NDK -> runHostOfflineNdkBuild(
+                projectDir = resolvedProjectDir,
+                rawNdkProjectPath = rawNdkProjectPath,
+                requestedAbi = requestedAbi,
+                clean = clean,
+                dryRun = dryRun
+            )
+            BuildMode.GRADLE -> runHostGradleBuild(
+                projectDir = resolvedProjectDir,
+                tasks = gradleTasks,
+                dryRun = dryRun
+            )
+        }
+    }
+
+    private fun runHostOfflineNdkBuild(
+        projectDir: File,
+        rawNdkProjectPath: String,
+        requestedAbi: String,
+        clean: Boolean,
+        dryRun: Boolean
+    ): String {
+        val activeNdk = NdkResolver.resolveOfflineNdk(projectDir)?.dir
+            ?: return "[MCP Tool Error] Offline NDK not installed in ${NdkResolver.getOfflineNdkBaseDir().absolutePath}."
+
+        val ndkBuildScript = File(activeNdk, "ndk-build").takeIf { it.exists() }
+            ?: File(activeNdk, "build/ndk-build").takeIf { it.exists() }
+            ?: return "[MCP Tool Error] ndk-build script not found in ${activeNdk.absolutePath}."
+        if (!ndkBuildScript.canExecute()) {
+            runCatching { ndkBuildScript.setExecutable(true, false) }
+        }
+
+        val explicitNdkProjDir = if (rawNdkProjectPath.isNotBlank()) {
+            resolveInspectableFile(projectDir, rawNdkProjectPath)?.takeIf { it.isDirectory }
+                ?: return "[MCP Tool Error] Invalid ndk_project_path: $rawNdkProjectPath"
+        } else null
+
+        val androidMkCandidates = listOfNotNull(
+            explicitNdkProjDir?.let { File(it, "jni/Android.mk") },
+            explicitNdkProjDir?.let { File(it, "Android.mk") },
+            File(projectDir, "jni/Android.mk"),
+            File(projectDir, "app/src/main/jni/Android.mk"),
+            File(projectDir, "src/main/jni/Android.mk"),
+            File(projectDir, "Android.mk")
+        )
+        val androidMk = androidMkCandidates.firstOrNull { it.exists() && it.isFile }
+
+        if (androidMk == null && explicitNdkProjDir == null) {
+            val res = runBlocking {
+                SharedBuildOrchestrator.executeBuild(
+                    projectDir = projectDir,
+                    requestedMode = BuildMode.OFFLINE_NDK
+                )
+            }
+            return res.formatSummary()
+        }
+
+        val jniParent = if (androidMk != null && androidMk.parentFile?.name == "jni") {
+            androidMk.parentFile?.parentFile
+        } else {
+            androidMk?.parentFile
+        }
+        val ndkProjectDir = explicitNdkProjDir ?: jniParent ?: projectDir
+        val appMk = androidMk?.parentFile?.let { File(it, "Application.mk") }?.takeIf { it.exists() && it.isFile }
+        val shBinary = NdkSmokeTester().resolveShellBinary(activeNdk)
+        val jobCount = Runtime.getRuntime().availableProcessors().coerceIn(1, 4)
+
+        val baseArgs = mutableListOf(
+            shBinary,
+            ndkBuildScript.absolutePath,
+            "-j$jobCount",
+            "NDK_PROJECT_PATH=${ndkProjectDir.absolutePath}"
+        )
+        if (androidMk != null) {
+            baseArgs.add("APP_BUILD_SCRIPT=${androidMk.absolutePath}")
+        }
+        if (appMk != null) {
+            baseArgs.add("NDK_APPLICATION_MK=${appMk.absolutePath}")
+        }
+        if (requestedAbi.isNotBlank()) {
+            baseArgs.add("APP_ABI=$requestedAbi")
+        }
+
+        val startMs = System.currentTimeMillis()
+        val combinedLog = StringBuilder()
+
+        if (clean && !dryRun) {
+            val cleanCmd = baseArgs + "clean"
+            val (cleanExit, cleanOut) = executeHostProcess(cleanCmd, ndkProjectDir, activeNdk, shBinary, 60L)
+            combinedLog.appendLine("=== ndk-build clean (exit=$cleanExit) ===")
+            combinedLog.appendLine(cleanOut)
+            if (cleanExit != 0) {
+                return buildString {
+                    appendLine("Status: FAILED (clean exit=$cleanExit, mode=OFFLINE_NDK)")
+                    appendLine("NDK: ${activeNdk.absolutePath}")
+                    appendLine("NDK_PROJECT_PATH: ${ndkProjectDir.absolutePath}")
+                    appendLine()
+                    append(combinedLog.toString().takeLast(6000).trim())
+                }.trim()
+            }
+        }
+
+        val buildCmd = baseArgs.toMutableList()
+        if (dryRun) buildCmd.add("-n")
+        val (exitCode, buildOut) = executeHostProcess(buildCmd, ndkProjectDir, activeNdk, shBinary, 180L)
+        val durationMs = System.currentTimeMillis() - startMs
+        combinedLog.appendLine("=== ndk-build${if (dryRun) " -n" else ""} (exit=$exitCode, ${durationMs}ms) ===")
+        combinedLog.appendLine(buildOut)
+
+        return buildString {
+            appendLine("Status: ${if (exitCode == 0) "SUCCESS" else "FAILED"} (exit=$exitCode, mode=OFFLINE_NDK, duration=${durationMs}ms)")
+            appendLine("NDK: ${activeNdk.absolutePath}")
+            appendLine("NDK_PROJECT_PATH: ${ndkProjectDir.absolutePath}")
+            if (requestedAbi.isNotBlank()) appendLine("APP_ABI: $requestedAbi")
+            appendLine()
+            append(combinedLog.toString().takeLast(6500).trim())
+        }.trim()
+    }
+
+    private fun runHostGradleBuild(
+        projectDir: File,
+        tasks: List<String>,
+        dryRun: Boolean
+    ): String {
+        if (dryRun) {
+            val gradlew = File(projectDir, "gradlew")
+            if (gradlew.exists() && gradlew.isFile) {
+                runCatching { gradlew.setExecutable(true, false) }
+                val gradleNdk = NdkResolver.resolveGradleSdkNdk(projectDir)?.dir
+                NdkResolver.ensureLocalProperties(projectDir, gradleNdk)
+                val cmd = listOf("/system/bin/sh", gradlew.absolutePath) + tasks + "--dry-run" + "--console=plain"
+                val (exitCode, out) = executeHostProcess(cmd, projectDir, gradleNdk, "/system/bin/sh", 120L)
+                return buildString {
+                    appendLine("Status: ${if (exitCode == 0) "SUCCESS" else "FAILED"} (exit=$exitCode, mode=GRADLE --dry-run)")
+                    appendLine("Project: ${projectDir.absolutePath}")
+                    appendLine()
+                    append(out.takeLast(6000).trim())
+                }.trim()
+            }
+        }
+        val res = runBlocking {
+            SharedBuildOrchestrator.executeBuild(
+                projectDir = projectDir,
+                requestedMode = BuildMode.GRADLE,
+                gradleTasks = tasks
+            )
+        }
+        val tail = res.rawLog.takeLast(4500).trim()
+        return if (tail.isNotBlank() && !res.isSuccess) {
+            "${res.formatSummary()}\n\n=== Build Output Tail ===\n$tail"
+        } else {
+            res.formatSummary()
+        }
+    }
+
+    private fun executeHostProcess(
+        cmd: List<String>,
+        workDir: File,
+        activeNdk: File?,
+        shBinary: String,
+        timeoutSec: Long
+    ): Pair<Int, String> {
+        return try {
+            val pb = ProcessBuilder(cmd)
+                .directory(workDir)
+                .redirectErrorStream(true)
+            val env = pb.environment()
+            runCatching { Environment.putEnvironment(env, false) }
+            // Ensure zero PRoot/glibc env leakage into Android Bionic host binaries
+            env.keys.filter { it.startsWith("PROOT_") }.forEach { env.remove(it) }
+            env.remove("LD_PRELOAD")
+            env.remove("LD_LIBRARY_PATH")
+
+            val pathEntries = mutableListOf<String>()
+            if (activeNdk != null && activeNdk.exists()) {
+                val binDir = File(activeNdk, "bin")
+                if (binDir.isDirectory) pathEntries.add(binDir.absolutePath)
+                listOf("linux-arm64", "linux-aarch64", "android-aarch64", "android-arm", "linux-x86_64").forEach { host ->
+                    val pBin = File(activeNdk, "prebuilt/$host/bin")
+                    if (pBin.isDirectory) pathEntries.add(pBin.absolutePath)
+                }
+                env["ANDROID_NDK_ROOT"] = activeNdk.absolutePath
+                env["ANDROID_NDK_HOME"] = activeNdk.absolutePath
+                env["NDK_ROOT"] = activeNdk.absolutePath
+            }
+            runCatching { Environment.BIN_DIR?.takeIf { it.isDirectory }?.absolutePath }
+                .getOrNull()?.let { pathEntries.add(it) }
+            val existingPath = env["PATH"] ?: "/system/bin"
+            env["PATH"] = (pathEntries + existingPath + "/system/bin").distinct().joinToString(":")
+            env["SHELL"] = shBinary
+            runCatching { Environment.HOME?.absolutePath }.getOrNull()?.let { env["HOME"] = it }
+            runCatching { Environment.TMP_DIR?.takeIf { it.exists() || it.mkdirs() }?.absolutePath }
+                .getOrNull()?.let { env["TMPDIR"] = it }
+
+            val proc = ProcessTreeKiller.startIsolated(pb)
+            val out = StringBuilder()
+            val readerThread = Thread({
+                try {
+                    proc.inputStream.bufferedReader(Charsets.UTF_8).useLines { lines ->
+                        for (line in lines) {
+                            out.appendLine(line)
+                            if (out.length > 24_000) {
+                                out.delete(0, out.length - 18_000)
+                            }
+                        }
+                    }
+                } catch (_: Throwable) {}
+            }, "host-build-out").apply {
+                isDaemon = true
+                start()
+            }
+
+            val finished = proc.waitFor(timeoutSec, TimeUnit.SECONDS)
+            if (!finished) {
+                ProcessTreeKiller.killProcessTree(proc, forceImmediate = true)
+                runCatching { readerThread.join(1000L) }
+                return -1 to (out.toString().trim() + "\n[Timed out after ${timeoutSec}s]").trim()
+            }
+            runCatching { readerThread.join(1500L) }
+            proc.exitValue() to out.toString().trim()
+        } catch (t: Throwable) {
+            -1 to "Host build process error: ${t.message ?: t.javaClass.simpleName}"
         }
     }
 

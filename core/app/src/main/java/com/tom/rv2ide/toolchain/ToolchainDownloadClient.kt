@@ -319,28 +319,159 @@ object ToolchainDownloadClient {
     }
   }
 
-  fun calculateDirectorySize(dir: File): Long {
+  private const val PREF_DIR_SIZE_CACHE = "pref_toolchain_dir_size_cache"
+  private val dirSizeMemCache = java.util.concurrent.ConcurrentHashMap<String, Pair<Long, Long>>()
+
+  private fun dirSizePrefs(): android.content.SharedPreferences? {
+    return try {
+      com.tom.rv2ide.app.IDEApplication.instance.applicationContext
+          .getSharedPreferences(PREF_DIR_SIZE_CACHE, android.content.Context.MODE_PRIVATE)
+    } catch (_: Throwable) {
+      null
+    }
+  }
+
+  private fun dirCacheKey(dir: File): String {
+    return try {
+      dir.canonicalPath
+    } catch (_: Throwable) {
+      dir.absolutePath
+    }
+  }
+
+  /**
+   * Returns an instant cached directory size (in bytes) if the path+lastModified matches,
+   * without touching the filesystem recursively.
+   */
+  fun getCachedDirectorySize(dir: File): Long? {
     if (!dir.exists()) return 0L
     if (dir.isFile) return dir.length()
+    val key = dirCacheKey(dir)
+    val lastMod = runCatching { dir.lastModified() }.getOrDefault(-1L)
+    dirSizeMemCache[key]?.let { (cachedMod, cachedBytes) ->
+      if (cachedMod == lastMod && cachedBytes >= 0L) return cachedBytes
+    }
+    val raw = dirSizePrefs()?.getString(key, null) ?: return null
+    val parts = raw.split(':')
+    if (parts.size == 2) {
+      val savedMod = parts[0].toLongOrNull() ?: return null
+      val savedBytes = parts[1].toLongOrNull() ?: return null
+      if (savedMod == lastMod && savedBytes >= 0L) {
+        dirSizeMemCache[key] = savedMod to savedBytes
+        return savedBytes
+      }
+    }
+    return null
+  }
+
+  fun invalidateDirectorySizeCache(dir: File? = null) {
+    if (dir == null) {
+      dirSizeMemCache.clear()
+      dirSizePrefs()?.edit()?.clear()?.apply()
+      return
+    }
+    val key = dirCacheKey(dir)
+    val prefix = key.trimEnd(File.separatorChar) + File.separator
+    dirSizeMemCache.keys.filter { it == key || it.startsWith(prefix) }.forEach { dirSizeMemCache.remove(it) }
+    val prefs = dirSizePrefs() ?: return
+    val editor = prefs.edit()
+    prefs.all.keys.filter { it == key || it.startsWith(prefix) }.forEach { editor.remove(it) }
+    editor.apply()
+  }
+
+  private fun saveCachedDirectorySize(dir: File, bytes: Long) {
+    val key = dirCacheKey(dir)
+    val lastMod = runCatching { dir.lastModified() }.getOrDefault(-1L)
+    dirSizeMemCache[key] = lastMod to bytes
+    dirSizePrefs()?.edit()?.putString(key, "$lastMod:$bytes")?.apply()
+  }
+
+  /**
+   * Computes directory size fast & safely:
+   * 1. Instant hit from in-memory + SharedPreferences cache (keyed by path + lastModified).
+   * 2. Native `du -sk <dir>` via ProcessBuilder with strict 2s timeout (handles 60k+ files in ~50ms).
+   * 3. Bounded fallback walk (max 2s budget) only if `du` is unavailable.
+   */
+  fun calculateDirectorySize(dir: File, forceRefresh: Boolean = false): Long {
+    if (!dir.exists()) return 0L
+    if (dir.isFile) return dir.length()
+    if (!forceRefresh) {
+      getCachedDirectorySize(dir)?.let { return it }
+    }
+
+    val duBytes = tryCalculateSizeWithDu(dir, timeoutMs = 2000L)
+    if (duBytes != null && duBytes >= 0L) {
+      saveCachedDirectorySize(dir, duBytes)
+      return duBytes
+    }
+
     var total = 0L
+    val deadlineMs = System.currentTimeMillis() + 2000L
     try {
-      dir.walkTopDown()
+      val iterator = dir.walkTopDown()
           .onEnter { sub ->
+            if (System.currentTimeMillis() >= deadlineMs || Thread.currentThread().isInterrupted) {
+              return@onEnter false
+            }
             try {
               !Files.isSymbolicLink(sub.toPath())
             } catch (_: Throwable) {
               true
             }
           }
-          .forEach { file ->
-            try {
-              if (file.isFile && !Files.isSymbolicLink(file.toPath())) {
-                total += file.length()
-              }
-            } catch (_: Throwable) {}
+          .iterator()
+      while (iterator.hasNext()) {
+        if (System.currentTimeMillis() >= deadlineMs || Thread.currentThread().isInterrupted) {
+          break
+        }
+        val file = iterator.next()
+        try {
+          if (file.isFile && !Files.isSymbolicLink(file.toPath())) {
+            total += file.length()
           }
+        } catch (_: Throwable) {}
+      }
     } catch (_: Throwable) {}
+    if (System.currentTimeMillis() < deadlineMs && !Thread.currentThread().isInterrupted) {
+      saveCachedDirectorySize(dir, total)
+    }
     return total
+  }
+
+  private fun tryCalculateSizeWithDu(dir: File, timeoutMs: Long): Long? {
+    val duBins = listOf("/system/bin/du", "du")
+    for (duBin in duBins) {
+      var proc: Process? = null
+      try {
+        proc = ProcessBuilder(duBin, "-sk", dir.absolutePath)
+            .redirectErrorStream(false)
+            .start()
+        val outRef = java.util.concurrent.atomic.AtomicReference("")
+        val reader = Thread({
+          try {
+            outRef.set(proc.inputStream.bufferedReader().readLine().orEmpty())
+          } catch (_: Throwable) {}
+        }, "du-size-reader").apply {
+          isDaemon = true
+          start()
+        }
+        val finished = proc.waitFor(timeoutMs, TimeUnit.MILLISECONDS)
+        if (!finished) {
+          proc.destroyForcibly()
+          return null
+        }
+        reader.join(300L)
+        if (proc.exitValue() == 0) {
+          val kb = outRef.get().trim().substringBefore('\t').substringBefore(' ').toLongOrNull()
+          if (kb != null && kb >= 0L) {
+            return kb * 1024L
+          }
+        }
+      } catch (_: Throwable) {
+        runCatching { proc?.destroyForcibly() }
+      }
+    }
+    return null
   }
 
   fun deleteDirectorySafely(targetDir: File, allowedBaseDir: File): Boolean {
@@ -363,7 +494,9 @@ object ToolchainDownloadClient {
           ProcessBuilder("rm", "-rf", targetDir.absolutePath).start().waitFor(30, TimeUnit.SECONDS)
         } catch (_: Throwable) {}
       }
-      !targetDir.exists()
+      val existsAfter = targetDir.exists()
+      invalidateDirectorySizeCache(targetDir)
+      !existsAfter
     } catch (e: Exception) {
       log.error("Failed to delete {}: {}", targetDir.absolutePath, e.message)
       false

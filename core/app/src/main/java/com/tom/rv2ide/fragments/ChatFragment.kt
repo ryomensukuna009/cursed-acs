@@ -85,6 +85,8 @@ import androidx.core.view.ViewCompat
 
 import androidx.core.view.WindowCompat
 
+import androidx.core.view.WindowInsetsAnimationCompat
+
 import androidx.core.view.WindowInsetsCompat
 
 import androidx.fragment.app.Fragment
@@ -511,6 +513,9 @@ class ChatFragment : Fragment() {
     @Volatile
     private var pendingConversationUpdate: ChatConversation? = null
 
+    private var visibleMessageLimit: Int = CHAT_PAGE_SIZE
+    private var isLoadingEarlierMessages: Boolean = false
+
     private val conversationUpdateRunnable = Runnable {
         if (!isAdded || view == null) return@Runnable
         val conversation = pendingConversationUpdate ?: return@Runnable
@@ -519,8 +524,9 @@ class ChatFragment : Fragment() {
             return@Runnable
         }
         val lastMsg = conversation.messages.lastOrNull()
+        val expectedVisibleCount = conversation.messages.size.coerceAtMost(visibleMessageLimit)
         conversationTitleText.text = conversation.title.ifBlank { "New Conversation" }
-        if (lastMsg != null && lastMsg.isStreaming && chatMessageAdapter.itemCount == conversation.messages.size) {
+        if (lastMsg != null && lastMsg.isStreaming && chatMessageAdapter.displayedMessageCount == expectedVisibleCount) {
             // Read follow state before the streamed row changes height; otherwise a
             // layout update may look like a user-requested jump to the newest item.
             val shouldFollowStream = !chatRecyclerView.canScrollVertically(1) &&
@@ -583,6 +589,7 @@ class ChatFragment : Fragment() {
     companion object {
 
         private const val ACTIVE_PROVIDER_PING_TTL_MS = 5 * 60 * 1000L
+        private const val CHAT_PAGE_SIZE = 20
 
         @Volatile
         private var lastLazyVerifiedProviderId: String? = null
@@ -1152,6 +1159,60 @@ class ChatFragment : Fragment() {
 
         }
 
+        ViewCompat.setWindowInsetsAnimationCallback(
+            rootView,
+            object : WindowInsetsAnimationCompat.Callback(DISPATCH_MODE_CONTINUE_ON_SUBTREE) {
+                private var startImeBottom = 0
+                private var endImeBottom = 0
+
+                override fun onPrepare(animation: WindowInsetsAnimationCompat) {
+                    if ((animation.typeMask and WindowInsetsCompat.Type.ime()) != 0) {
+                        val insets = ViewCompat.getRootWindowInsets(rootView)
+                        startImeBottom = insets?.getInsets(WindowInsetsCompat.Type.ime())?.bottom ?: 0
+                    }
+                }
+
+                override fun onStart(
+                    animation: WindowInsetsAnimationCompat,
+                    bounds: WindowInsetsAnimationCompat.BoundsCompat
+                ): WindowInsetsAnimationCompat.BoundsCompat {
+                    if ((animation.typeMask and WindowInsetsCompat.Type.ime()) != 0) {
+                        endImeBottom = bounds.upperBound.bottom
+                    }
+                    return bounds
+                }
+
+                override fun onProgress(
+                    insets: WindowInsetsCompat,
+                    runningAnimations: MutableList<WindowInsetsAnimationCompat>
+                ): WindowInsetsCompat {
+                    val imeAnim = runningAnimations.firstOrNull {
+                        (it.typeMask and WindowInsetsCompat.Type.ime()) != 0
+                    } ?: return insets
+                    val imeBottom = insets.getInsets(WindowInsetsCompat.Type.ime()).bottom
+                    val sysBottom = insets.getInsets(WindowInsetsCompat.Type.systemBars()).bottom
+                    val delta = (imeBottom - sysBottom).coerceAtLeast(0)
+                    val targetShift = (endImeBottom - sysBottom).coerceAtLeast(0)
+                    val offsetY = (targetShift - delta).coerceAtLeast(0).toFloat()
+                    if (imeAnim.interpolatedFraction < 1f && endImeBottom > startImeBottom) {
+                        composerContainer.translationY = offsetY * 0.15f
+                        chatRecyclerView.translationY = offsetY * 0.15f
+                    }
+                    return insets
+                }
+
+                override fun onEnd(animation: WindowInsetsAnimationCompat) {
+                    if ((animation.typeMask and WindowInsetsCompat.Type.ime()) != 0) {
+                        composerContainer.translationY = 0f
+                        chatRecyclerView.translationY = 0f
+                        if (!userScrolledUp) {
+                            scrollToLatest(smooth = false)
+                        }
+                    }
+                }
+            }
+        )
+
     }
 
 
@@ -1215,6 +1276,12 @@ class ChatFragment : Fragment() {
             onRevertToBeforeMessage = { msgItem ->
 
                 showRevertToBeforeMessageDialog(msgItem)
+
+            },
+
+            onLoadEarlierMessages = {
+
+                loadEarlierMessages()
 
             }
 
@@ -2155,6 +2222,7 @@ class ChatFragment : Fragment() {
 
         val rv = RecyclerView(ctx).apply {
             layoutManager = LinearLayoutManager(ctx)
+            itemAnimator = null
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 (300 * d).toInt()
@@ -4309,10 +4377,51 @@ $detail
 
 
 
+    private fun loadEarlierMessages() {
+        if (!isAdded || view == null || isLoadingEarlierMessages) return
+        val sessionId = currentDisplayedSessionId.takeIf { it.isNotBlank() } ?: return
+        val lm = chatRecyclerView.layoutManager as? LinearLayoutManager ?: return
+        isLoadingEarlierMessages = true
+        val anchorPos = lm.findFirstVisibleItemPosition()
+        val anchorView = if (anchorPos >= 0) lm.findViewByPosition(anchorPos) else null
+        val anchorOffset = anchorView?.top ?: 0
+        val prevDisplayedCount = chatMessageAdapter.displayedMessageCount
+        val appCtx = context?.applicationContext ?: return
+        val nextLimit = visibleMessageLimit + CHAT_PAGE_SIZE
+
+        viewLifecycleOwner.lifecycleScope.launch {
+            val loaded = withContext(Dispatchers.IO) {
+                val conv = sessionManager.getActiveConversation(userRootProject)
+                if (conv.id != sessionId) return@withContext null
+                val all = conv.messages
+                val sliced = if (all.size > nextLimit) all.takeLast(nextLimit) else all
+                val remaining = (all.size - sliced.size).coerceAtLeast(0)
+                val newlyRevealed = (sliced.size - prevDisplayedCount).coerceAtLeast(0)
+                if (newlyRevealed > 0) {
+                    withContext(Dispatchers.Default) {
+                        chatMessageAdapter.prewarmMarkdownCache(appCtx, sliced.take(newlyRevealed))
+                    }
+                }
+                Triple(sliced, remaining, newlyRevealed)
+            }
+            isLoadingEarlierMessages = false
+            if (!isAdded || view == null || loaded == null) return@launch
+            val (sliced, remaining, newlyRevealed) = loaded
+            visibleMessageLimit = nextLimit
+            chatMessageAdapter.submitMessages(sliced, remaining)
+            if (anchorPos >= 0 && newlyRevealed > 0) {
+                (chatRecyclerView.layoutManager as? LinearLayoutManager)
+                    ?.scrollToPositionWithOffset(anchorPos + newlyRevealed, anchorOffset)
+            }
+        }
+    }
+
     private fun renderConversationState(conversation: ChatConversation) {
         val switchedSession = currentDisplayedSessionId != conversation.id
         currentDisplayedSessionId = conversation.id
         if (switchedSession) {
+            visibleMessageLimit = CHAT_PAGE_SIZE
+            isLoadingEarlierMessages = false
             userScrolledUp = false
             jumpToLatestBtn.visibility = View.GONE
             pendingConversationUpdate = null
@@ -4323,10 +4432,25 @@ $detail
         }
         conversationTitleText.text = conversation.title.ifBlank { "New Conversation" }
 
-        val hasMessages = conversation.messages.isNotEmpty()
+        val allMessages = conversation.messages
+        val hasMessages = allMessages.isNotEmpty()
+        val displayedSlice = if (allMessages.size > visibleMessageLimit) {
+            allMessages.takeLast(visibleMessageLimit)
+        } else {
+            allMessages
+        }
+        val remainingEarlier = (allMessages.size - displayedSlice.size).coerceAtLeast(0)
         emptyStateContainer.visibility = if (hasMessages) View.GONE else View.VISIBLE
         chatRecyclerView.visibility = View.VISIBLE
-        chatMessageAdapter.submitMessages(conversation.messages)
+        if (switchedSession && displayedSlice.isNotEmpty()) {
+            val appCtx = context?.applicationContext
+            if (appCtx != null) {
+                viewLifecycleOwner.lifecycleScope.launch(Dispatchers.Default) {
+                    chatMessageAdapter.prewarmMarkdownCache(appCtx, displayedSlice)
+                }
+            }
+        }
+        chatMessageAdapter.submitMessages(displayedSlice, remainingEarlier)
 
         if (::liveTokenBadge.isInitialized) {
             val providerId = agentsHelper.getProvider()
@@ -6002,7 +6126,7 @@ $detail
         val profile = registryManager.getProfile(providerId)
 
         val options = arrayOf(
-            "🔑 Connected Accounts (ChatGPT, Claude, Grok, Kimi, Gemini)",
+            "🔑 Connected Accounts (Google Antigravity, OpenAI / ChatGPT)",
             "Select / Search Model (${agentsHelper.getAgent()})",
             "Switch AI Provider (${profile?.displayName ?: providerId})",
             "Configure Current Provider / API Key",

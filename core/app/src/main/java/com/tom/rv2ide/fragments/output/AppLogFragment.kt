@@ -105,6 +105,18 @@ class AppLogFragment :
     private val cache = StringBuilder()
     private var cacheLineTrack = ArrayBlockingQueue<Int>(MAX_LINE_COUNT, true)
     private val isTrimming = AtomicBoolean(false)
+    @Volatile private var sheetVisible = true
+
+    fun setSheetVisible(visible: Boolean) {
+        sheetVisible = visible
+        if (visible) {
+            val hasData = cacheLock.withLock { cache.isNotEmpty() }
+            if (hasData) {
+                logHandler.removeCallbacks(logRunnable)
+                logHandler.postDelayed(logRunnable, 40L)
+            }
+        }
+    }
 
     private val logHandler = Handler(Looper.getMainLooper())
     private val logRunnable =
@@ -332,6 +344,7 @@ class AppLogFragment :
         }
 
         if (
+            !sheetVisible ||
             isTrimming.get() ||
             cache.isNotEmpty() ||
             System.currentTimeMillis() - lastLog <= LOG_FREQUENCY
@@ -340,7 +353,12 @@ class AppLogFragment :
                 logHandler.removeCallbacks(logRunnable)
 
                 cache.append(lineStr)
-                logHandler.postDelayed(logRunnable, LOG_DELAY)
+                if (cache.length > MAX_CHUNK_SIZE * 6) {
+                    cache.delete(0, cache.length - MAX_CHUNK_SIZE * 4)
+                }
+                if (sheetVisible) {
+                    logHandler.postDelayed(logRunnable, LOG_DELAY)
+                }
 
                 lastLog = System.currentTimeMillis()
 

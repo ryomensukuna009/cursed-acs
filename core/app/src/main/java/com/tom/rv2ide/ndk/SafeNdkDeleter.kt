@@ -408,21 +408,7 @@ class SafeNdkDeleter(
     }
 
     fun calculateDirectorySize(dir: File): Long {
-        if (!dir.exists()) return 0L
-        if (dir.isFile) return dir.length()
-        var size = 0L
-        try {
-            dir.walkTopDown()
-                .onFail { _, exc -> log.debug("Skipping unreadable in size calc: {}", exc.message) }
-                .forEach { file ->
-                    try {
-                        if (file.isFile && !Files.isSymbolicLink(file.toPath())) {
-                            size += file.length()
-                        }
-                    } catch (_: Throwable) {}
-                }
-        } catch (_: Throwable) {}
-        return size
+        return com.tom.rv2ide.toolchain.ToolchainDownloadClient.calculateDirectorySize(dir)
     }
 
     @androidx.annotation.VisibleForTesting

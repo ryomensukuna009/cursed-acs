@@ -206,6 +206,7 @@ class AIPreferencesFragment(
         preferencesTabLayout = view.findViewById(R.id.preferencesTabLayout)
         containerApiProviders = view.findViewById(R.id.containerApiProviders)
         containerAccountLogin = view.findViewById(R.id.containerAccountLogin)
+        updateAccountsHubSubtitleCopy(containerAccountLogin)
         containerMcp = view.findViewById(R.id.containerMcp)
         containerSkills = view.findViewById(R.id.containerSkills)
         accountCardsContainer = view.findViewById(R.id.accountCardsContainer)
@@ -1040,6 +1041,21 @@ class AIPreferencesFragment(
         }
         btnAddSkill.setOnClickListener {
             showAddSkillDialog()
+        }
+    }
+
+    private fun updateAccountsHubSubtitleCopy(root: View) {
+        if (root is TextView) {
+            val txt = root.text?.toString().orEmpty()
+            if (txt.contains("ChatGPT, Claude", ignoreCase = true) || txt.contains("Grok, or Kimi", ignoreCase = true)) {
+                root.text = "Sign in with multiple Google Antigravity or OpenAI / ChatGPT accounts for automatic failover without losing context."
+            }
+            return
+        }
+        if (root is android.view.ViewGroup) {
+            for (i in 0 until root.childCount) {
+                updateAccountsHubSubtitleCopy(root.getChildAt(i))
+            }
         }
     }
 

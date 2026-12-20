@@ -30,11 +30,24 @@ class BuildOutputFragment : NonEditableEditorFragment() {
   private val flushHandler = Handler(Looper.getMainLooper())
   private var flushPending = false
   private var currentLineCount = 0
+  @Volatile private var sheetVisible = true
+
+  fun setSheetVisible(visible: Boolean) {
+    sheetVisible = visible
+    if (visible && !flushPending) {
+      val hasData = synchronized(pendingOutputBuffer) { pendingOutputBuffer.isNotEmpty() }
+      if (hasData) {
+        flushPending = true
+        flushHandler.postDelayed(flushRunnable, 40L)
+      }
+    }
+  }
 
   companion object {
     private const val MAX_LINES = 10000
     private const val TRIM_TO_LINES = 8000
-    private const val FLUSH_DELAY_MS = 150L
+    private const val MAX_PENDING_CHARS = 120_000
+    private const val FLUSH_DELAY_MS = 140L
     private const val BATCH_SIZE = 100
   }
 
@@ -85,7 +98,15 @@ class BuildOutputFragment : NonEditableEditorFragment() {
           "${formatted}\n"
         }
 
-    synchronized(pendingOutputBuffer) { pendingOutputBuffer.append(message) }
+    synchronized(pendingOutputBuffer) {
+      pendingOutputBuffer.append(message)
+      if (pendingOutputBuffer.length > MAX_PENDING_CHARS) {
+        pendingOutputBuffer.delete(0, pendingOutputBuffer.length - (MAX_PENDING_CHARS * 3 / 4))
+      }
+    }
+
+    // Pause heavy UI editor appends while sheet is collapsed; flush immediately when expanded
+    if (!sheetVisible) return
 
     // Schedule flush if not already pending
     if (!flushPending) {

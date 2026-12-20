@@ -134,6 +134,13 @@ class IDEConfigurations : EdgeToEdgeIDEActivity() {
   private var remoteBuildToolsUrls: Map<String, String> = emptyMap()
   private var pendingAutoDownloadConsumed = false
 
+  private var activeTabIndex: Int = 0
+  private var tabHostParent: LinearLayout? = null
+  private var tabViews: Array<View> = emptyArray()
+  private val tabInitialized = BooleanArray(4)
+  private var hermesHasFilesCached: Boolean = false
+  private var hermesHasCacheCached: Boolean = false
+
   private val cardHolders = mutableMapOf<ToolchainKind, ToolchainCardHolder>()
   private var btnDeleteGit: MaterialButton? = null
   private var btnDeleteOpenssh: MaterialButton? = null
@@ -165,19 +172,14 @@ class IDEConfigurations : EdgeToEdgeIDEActivity() {
 
     binding.toolbar.setNavigationOnClickListener { finish() }
 
-    setupCardHolders()
-    setupPolicyCard()
     setupTabs()
-    setupTerminalUtilities()
-    setupOfflineNdkTab()
-    setupMiscTab()
     monitorNetworkConnection()
     fetchRemoteManifestsAndRefresh()
   }
 
   override fun onResume() {
     super.onResume()
-    refreshAllTabs(includeSizes = true)
+    refreshActiveTab(includeSizes = true)
   }
 
   override fun onDestroy() {
@@ -204,12 +206,95 @@ class IDEConfigurations : EdgeToEdgeIDEActivity() {
 
   private fun setupTabs() {
     val tabLayout: TabLayout = binding.packagesTabLayout
+    tabViews = arrayOf(
+        binding.tabContentToolchains,
+        binding.tabContentSdk,
+        binding.tabContentOfflineNdk,
+        binding.tabContentMisc
+    )
+    tabHostParent = binding.tabContentToolchains.parent as? LinearLayout
 
-    fun switchTab(position: Int) {
-      binding.tabContentToolchains.visibility = if (position == 0) View.VISIBLE else View.GONE
-      binding.tabContentSdk.visibility = if (position == 1) View.VISIBLE else View.GONE
-      binding.tabContentOfflineNdk.visibility = if (position == 2) View.VISIBLE else View.GONE
-      binding.tabContentMisc.visibility = if (position == 3) View.VISIBLE else View.GONE
+    fun cancelTabJob(position: Int) {
+      when (position) {
+        0 -> { refreshToolchainsJob?.cancel(); refreshToolchainsJob = null }
+        1 -> { refreshSdkJob?.cancel(); refreshSdkJob = null }
+        2 -> { refreshOfflineNdkJob?.cancel(); refreshOfflineNdkJob = null }
+        3 -> { refreshMiscJob?.cancel(); refreshMiscJob = null }
+      }
+    }
+
+    fun unloadTab(position: Int) {
+      cancelTabJob(position)
+      when (position) {
+        0 -> {
+          cardHolders[ToolchainKind.JDK]?.clearDynamicViews()
+          cardHolders[ToolchainKind.GRADLE]?.clearDynamicViews()
+          cardHolders[ToolchainKind.ONLINE_NDK]?.clearDynamicViews()
+        }
+        1 -> {
+          cardHolders[ToolchainKind.SDK_PLATFORM]?.clearDynamicViews()
+          cardHolders[ToolchainKind.SDK_BUILD_TOOLS]?.clearDynamicViews()
+          cardHolders[ToolchainKind.CMAKE]?.clearDynamicViews()
+        }
+        2 -> {
+          binding.containerOfflineNdkVersions.removeAllViews()
+        }
+        3 -> {
+          // Keep static views wired; dynamic status re-scans on re-entry
+        }
+      }
+      tabViews.getOrNull(position)?.let { v ->
+        v.visibility = View.GONE
+        tabHostParent?.removeView(v)
+      }
+    }
+
+    fun ensureTabInitialized(position: Int) {
+      if (position !in 0..3 || tabInitialized[position]) return
+      tabInitialized[position] = true
+      when (position) {
+        0 -> {
+          setupPolicyCard()
+          setupToolchainCardsForTab(0)
+          setupTerminalUtilities()
+        }
+        1 -> {
+          setupToolchainCardsForTab(1)
+        }
+        2 -> {
+          setupOfflineNdkTab()
+        }
+        3 -> {
+          setupMiscTab()
+        }
+      }
+    }
+
+    fun switchTab(position: Int, forceAttach: Boolean = false) {
+      val prev = activeTabIndex
+      if (!forceAttach && prev == position && tabViews.getOrNull(position)?.parent != null) {
+        return
+      }
+      if (forceAttach) {
+        tabViews.forEachIndexed { idx, v ->
+          if (idx != position) {
+            cancelTabJob(idx)
+            v.visibility = View.GONE
+            tabHostParent?.removeView(v)
+          }
+        }
+      } else {
+        unloadTab(prev)
+      }
+      activeTabIndex = position
+      binding.packagesScrollView.scrollTo(0, 0)
+      tabViews.getOrNull(position)?.let { targetView ->
+        targetView.visibility = View.VISIBLE
+        if (targetView.parent == null) {
+          tabHostParent?.addView(targetView)
+        }
+      }
+      ensureTabInitialized(position)
     }
 
     val targetKind = intent.getStringExtra(EXTRA_TARGET_TOOLCHAIN_KIND)?.let { name ->
@@ -229,19 +314,14 @@ class IDEConfigurations : EdgeToEdgeIDEActivity() {
         }
 
     tabLayout.getTabAt(initialTab)?.select()
-    switchTab(initialTab)
+    switchTab(initialTab, forceAttach = true)
 
     tabLayout.addOnTabSelectedListener(
         object : TabLayout.OnTabSelectedListener {
           override fun onTabSelected(tab: TabLayout.Tab?) {
             tab?.let {
               switchTab(it.position)
-              when (it.position) {
-                0 -> refreshToolchainsTab(includeSizes = true)
-                1 -> refreshSdkTab(includeSizes = true)
-                2 -> refreshOfflineNdkTab(includeSizes = true)
-                3 -> refreshMiscTab()
-              }
+              refreshActiveTab(includeSizes = true)
             }
           }
 
@@ -287,70 +367,80 @@ class IDEConfigurations : EdgeToEdgeIDEActivity() {
   // Uniform Obsidian Toolchain Card Setup
   // ---------------------------------------------------------------------------
 
-  private fun setupCardHolders() {
-    cardHolders[ToolchainKind.JDK] =
-        ToolchainCardHolder(
-            kind = ToolchainKind.JDK,
-            root = binding.cardToolchainJdk.root,
-            title = "Java Development Kit (JDK)",
-            subtitle = MultiVersionToolchainManager.getJvmBaseDir().absolutePath,
-            iconRes = R.drawable.ic_language_java,
-            pickerHint = "Select OpenJDK version",
-            secondaryActionLabel = "Restart Daemon",
-            onSecondaryAction = { restartGradleDaemonForJdk() },
-        )
-
-    cardHolders[ToolchainKind.GRADLE] =
-        ToolchainCardHolder(
-            kind = ToolchainKind.GRADLE,
-            root = binding.cardToolchainGradle.root,
-            title = "Gradle Distributions",
-            subtitle = MultiVersionToolchainManager.getManagedGradleBaseDir().absolutePath,
-            iconRes = R.drawable.ic_gradle,
-            pickerHint = "Select Gradle version",
-            secondaryActionLabel = "Custom",
-            onSecondaryAction = { showCustomGradleDownloadDialog() },
-        )
-
-    cardHolders[ToolchainKind.ONLINE_NDK] =
-        ToolchainCardHolder(
-            kind = ToolchainKind.ONLINE_NDK,
-            root = binding.cardToolchainOnlineNdk.root,
-            title = "Online Gradle NDK",
-            subtitle = "${NdkResolver.getOnlineSdkNdkBaseDir().absolutePath} (Gradle mode only)",
-            iconRes = R.drawable.ic_cfg,
-            pickerHint = "Select Online NDK version",
-        )
-
-    cardHolders[ToolchainKind.SDK_PLATFORM] =
-        ToolchainCardHolder(
-            kind = ToolchainKind.SDK_PLATFORM,
-            root = binding.cardSdkPlatforms.root,
-            title = "Android SDK Platforms",
-            subtitle = MultiVersionToolchainManager.getSdkPlatformsDir().absolutePath,
-            iconRes = R.drawable.ic_package,
-            pickerHint = "Select Android API level",
-        )
-
-    cardHolders[ToolchainKind.SDK_BUILD_TOOLS] =
-        ToolchainCardHolder(
-            kind = ToolchainKind.SDK_BUILD_TOOLS,
-            root = binding.cardSdkBuildTools.root,
-            title = "Android SDK Build-Tools",
-            subtitle = MultiVersionToolchainManager.getSdkBuildToolsDir().absolutePath,
-            iconRes = R.drawable.ic_tune,
-            pickerHint = "Select Build-Tools version",
-        )
-
-    cardHolders[ToolchainKind.CMAKE] =
-        ToolchainCardHolder(
-            kind = ToolchainKind.CMAKE,
-            root = binding.cardSdkCmake.root,
-            title = "CMake Native Build",
-            subtitle = MultiVersionToolchainManager.getSdkCmakeDir().absolutePath,
-            iconRes = R.drawable.ic_code,
-            pickerHint = "Select CMake version",
-        )
+  private fun setupToolchainCardsForTab(tabIndex: Int) {
+    if (tabIndex == 0) {
+      if (!cardHolders.containsKey(ToolchainKind.JDK)) {
+        cardHolders[ToolchainKind.JDK] =
+            ToolchainCardHolder(
+                kind = ToolchainKind.JDK,
+                root = binding.cardToolchainJdk.root,
+                title = "Java Development Kit (JDK)",
+                subtitle = MultiVersionToolchainManager.getJvmBaseDir().absolutePath,
+                iconRes = R.drawable.ic_language_java,
+                pickerHint = "Select OpenJDK version",
+                secondaryActionLabel = "Restart Daemon",
+                onSecondaryAction = { restartGradleDaemonForJdk() },
+            )
+      }
+      if (!cardHolders.containsKey(ToolchainKind.GRADLE)) {
+        cardHolders[ToolchainKind.GRADLE] =
+            ToolchainCardHolder(
+                kind = ToolchainKind.GRADLE,
+                root = binding.cardToolchainGradle.root,
+                title = "Gradle Distributions",
+                subtitle = MultiVersionToolchainManager.getManagedGradleBaseDir().absolutePath,
+                iconRes = R.drawable.ic_gradle,
+                pickerHint = "Select Gradle version",
+                secondaryActionLabel = "Custom",
+                onSecondaryAction = { showCustomGradleDownloadDialog() },
+            )
+      }
+      if (!cardHolders.containsKey(ToolchainKind.ONLINE_NDK)) {
+        cardHolders[ToolchainKind.ONLINE_NDK] =
+            ToolchainCardHolder(
+                kind = ToolchainKind.ONLINE_NDK,
+                root = binding.cardToolchainOnlineNdk.root,
+                title = "Online Gradle NDK",
+                subtitle = "${NdkResolver.getOnlineSdkNdkBaseDir().absolutePath} (Gradle mode only)",
+                iconRes = R.drawable.ic_cfg,
+                pickerHint = "Select Online NDK version",
+            )
+      }
+    } else if (tabIndex == 1) {
+      if (!cardHolders.containsKey(ToolchainKind.SDK_PLATFORM)) {
+        cardHolders[ToolchainKind.SDK_PLATFORM] =
+            ToolchainCardHolder(
+                kind = ToolchainKind.SDK_PLATFORM,
+                root = binding.cardSdkPlatforms.root,
+                title = "Android SDK Platforms",
+                subtitle = MultiVersionToolchainManager.getSdkPlatformsDir().absolutePath,
+                iconRes = R.drawable.ic_package,
+                pickerHint = "Select Android API level",
+            )
+      }
+      if (!cardHolders.containsKey(ToolchainKind.SDK_BUILD_TOOLS)) {
+        cardHolders[ToolchainKind.SDK_BUILD_TOOLS] =
+            ToolchainCardHolder(
+                kind = ToolchainKind.SDK_BUILD_TOOLS,
+                root = binding.cardSdkBuildTools.root,
+                title = "Android SDK Build-Tools",
+                subtitle = MultiVersionToolchainManager.getSdkBuildToolsDir().absolutePath,
+                iconRes = R.drawable.ic_tune,
+                pickerHint = "Select Build-Tools version",
+            )
+      }
+      if (!cardHolders.containsKey(ToolchainKind.CMAKE)) {
+        cardHolders[ToolchainKind.CMAKE] =
+            ToolchainCardHolder(
+                kind = ToolchainKind.CMAKE,
+                root = binding.cardSdkCmake.root,
+                title = "CMake Native Build",
+                subtitle = MultiVersionToolchainManager.getSdkCmakeDir().absolutePath,
+                iconRes = R.drawable.ic_code,
+                pickerHint = "Select CMake version",
+            )
+      }
+    }
   }
 
   private inner class ToolchainCardHolder(
@@ -536,6 +626,11 @@ class IDEConfigurations : EdgeToEdgeIDEActivity() {
       }
     }
 
+    fun clearDynamicViews() {
+      containerInstalled.removeAllViews()
+      actvPicker.setAdapter(null)
+    }
+
     fun setDownloading(active: Boolean, progress: DownloadProgress? = null) {
       layoutProgress.visibility = if (active) View.VISIBLE else View.GONE
       btnDownload.isEnabled = !active
@@ -606,7 +701,7 @@ class IDEConfigurations : EdgeToEdgeIDEActivity() {
   // ---------------------------------------------------------------------------
 
   private fun fetchRemoteManifestsAndRefresh() {
-    refreshAllTabs(includeSizes = false)
+    refreshActiveTab(includeSizes = false)
 
     lifecycleScope.launch(Dispatchers.IO) {
       val ndkVers = MultiVersionToolchainManager.fetchAvailableOnlineNdkVersions()
@@ -618,8 +713,9 @@ class IDEConfigurations : EdgeToEdgeIDEActivity() {
         remoteOnlineNdkVersions = ndkVers
         remoteCmakeVersions = cmakeVers
         remoteBuildToolsUrls = btMap
-        refreshToolchainsTab(includeSizes = true)
-        refreshSdkTab(includeSizes = true)
+        if (activeTabIndex == 0 || activeTabIndex == 1) {
+          refreshActiveTab(includeSizes = true)
+        }
         handlePendingAutoDownloadIfNeeded()
       }
     }
@@ -639,14 +735,21 @@ class IDEConfigurations : EdgeToEdgeIDEActivity() {
     }
   }
 
+  private fun refreshActiveTab(includeSizes: Boolean) {
+    when (activeTabIndex) {
+      0 -> refreshToolchainsTab(includeSizes)
+      1 -> refreshSdkTab(includeSizes)
+      2 -> refreshOfflineNdkTab(includeSizes)
+      3 -> refreshMiscTab()
+    }
+  }
+
   private fun refreshAllTabs(includeSizes: Boolean) {
-    refreshToolchainsTab(includeSizes)
-    refreshSdkTab(includeSizes)
-    refreshOfflineNdkTab(includeSizes)
-    refreshMiscTab()
+    refreshActiveTab(includeSizes)
   }
 
   private fun refreshToolchainsTab(includeSizes: Boolean) {
+    if (activeTabIndex != 0) return
     refreshToolchainsJob?.cancel()
     refreshToolchainsJob =
         lifecycleScope.launch(Dispatchers.IO) {
@@ -658,16 +761,16 @@ class IDEConfigurations : EdgeToEdgeIDEActivity() {
           val daemonNeedsRestart = isDaemonRestartRecommended()
 
           withContext(Dispatchers.Main) {
-            if (isFinishing || isDestroyed) return@withContext
+            if (isFinishing || isDestroyed || activeTabIndex != 0) return@withContext
             bindToolchainsUi(jdksFast, gradlesFast, ndksFast, hasGit, hasSsh, daemonNeedsRestart)
           }
 
-          if (includeSizes) {
+          if (includeSizes && isActive && activeTabIndex == 0) {
             val jdksFull = MultiVersionToolchainManager.listInstalledJdks(includeSizes = true)
             val gradlesFull = MultiVersionToolchainManager.listInstalledGradle(includeSizes = true)
             val ndksFull = MultiVersionToolchainManager.listInstalledOnlineNdks(includeSizes = true)
             withContext(Dispatchers.Main) {
-              if (isFinishing || isDestroyed) return@withContext
+              if (isFinishing || isDestroyed || activeTabIndex != 0) return@withContext
               bindToolchainsUi(jdksFull, gradlesFull, ndksFull, hasGit, hasSsh, daemonNeedsRestart)
             }
           }
@@ -726,6 +829,7 @@ class IDEConfigurations : EdgeToEdgeIDEActivity() {
   }
 
   private fun refreshSdkTab(includeSizes: Boolean) {
+    if (activeTabIndex != 1) return
     refreshSdkJob?.cancel()
     refreshSdkJob =
         lifecycleScope.launch(Dispatchers.IO) {
@@ -734,16 +838,16 @@ class IDEConfigurations : EdgeToEdgeIDEActivity() {
           val cmakeFast = MultiVersionToolchainManager.listInstalledCmake(includeSizes = false)
 
           withContext(Dispatchers.Main) {
-            if (isFinishing || isDestroyed) return@withContext
+            if (isFinishing || isDestroyed || activeTabIndex != 1) return@withContext
             bindSdkUi(platformsFast, btFast, cmakeFast)
           }
 
-          if (includeSizes) {
+          if (includeSizes && isActive && activeTabIndex == 1) {
             val platformsFull = MultiVersionToolchainManager.listInstalledSdkPlatforms(includeSizes = true)
             val btFull = MultiVersionToolchainManager.listInstalledBuildTools(includeSizes = true)
             val cmakeFull = MultiVersionToolchainManager.listInstalledCmake(includeSizes = true)
             withContext(Dispatchers.Main) {
-              if (isFinishing || isDestroyed) return@withContext
+              if (isFinishing || isDestroyed || activeTabIndex != 1) return@withContext
               bindSdkUi(platformsFull, btFull, cmakeFull)
             }
           }
@@ -995,49 +1099,53 @@ class IDEConfigurations : EdgeToEdgeIDEActivity() {
   }
 
   private fun confirmAndDeleteInstalled(item: InstalledToolchainVersion) {
-    val sizeStr =
-        if (item.sizeBytes > 0L) ToolchainFormatters.formatBytes(item.sizeBytes)
-        else ToolchainFormatters.formatBytes(ToolchainDownloadClient.calculateDirectorySize(item.installDir))
+    lifecycleScope.launch(Dispatchers.IO) {
+      val resolvedBytes =
+          if (item.sizeBytes > 0L) item.sizeBytes
+          else ToolchainDownloadClient.calculateDirectorySize(item.installDir)
+      val sizeStr = ToolchainFormatters.formatBytes(resolvedBytes)
+      withContext(Dispatchers.Main) {
+        if (isFinishing || isDestroyed) return@withContext
+        val activeNote =
+            if (item.isActive) {
+              "\n\nThis is currently the Active ${item.kind.displayName}. If another version is installed, it will become Active automatically."
+            } else ""
 
-    val activeNote =
-        if (item.isActive) {
-          "\n\nThis is currently the Active ${item.kind.displayName}. If another version is installed, it will become Active automatically."
-        } else ""
-
-    showObsidianDeleteDialog(
-        title = "Delete ${formatInstalledTitle(item)}?",
-        body = "Path: ${item.installDir.absolutePath}\nDisk space freed: $sizeStr$activeNote",
-        onConfirm = {
-          lifecycleScope.launch(Dispatchers.IO) {
-            val res =
-                when (item.kind) {
-                  ToolchainKind.GRADLE -> MultiVersionToolchainManager.deleteGradle(item)
-                  ToolchainKind.JDK -> MultiVersionToolchainManager.deleteJdk(item)
-                  ToolchainKind.ONLINE_NDK -> {
-                    when (val r = MultiVersionToolchainManager.deleteOnlineNdk(item.version)) {
-                      is SafeNdkDeleteResult.Success ->
-                          ToolchainActionResult(true, item.version, message = "Removed Online NDK ${item.version}")
-                      is SafeNdkDeleteResult.Rejected ->
-                          ToolchainActionResult(false, item.version, message = r.reason)
-                      is SafeNdkDeleteResult.Error ->
-                          ToolchainActionResult(false, item.version, message = r.message)
-                      else -> ToolchainActionResult(false, item.version, message = "Unknown delete result")
+        showObsidianDeleteDialog(
+            title = "Delete ${formatInstalledTitle(item)}?",
+            body = "Path: ${item.installDir.absolutePath}\nDisk space freed: $sizeStr$activeNote",
+            onConfirm = {
+              lifecycleScope.launch(Dispatchers.IO) {
+                val res =
+                    when (item.kind) {
+                      ToolchainKind.GRADLE -> MultiVersionToolchainManager.deleteGradle(item)
+                      ToolchainKind.JDK -> MultiVersionToolchainManager.deleteJdk(item)
+                      ToolchainKind.ONLINE_NDK -> {
+                        when (val r = MultiVersionToolchainManager.deleteOnlineNdk(item.version)) {
+                          is SafeNdkDeleteResult.Success ->
+                              ToolchainActionResult(true, item.version, message = "Removed Online NDK ${item.version}")
+                          is SafeNdkDeleteResult.Rejected ->
+                              ToolchainActionResult(false, item.version, message = r.reason)
+                          is SafeNdkDeleteResult.Error ->
+                              ToolchainActionResult(false, item.version, message = r.message)
+                          else -> ToolchainActionResult(false, item.version, message = "Unknown delete result")
+                        }
+                      }
+                      ToolchainKind.SDK_PLATFORM -> MultiVersionToolchainManager.deleteSdkPlatform(item)
+                      ToolchainKind.SDK_BUILD_TOOLS -> MultiVersionToolchainManager.deleteBuildTools(item)
+                      ToolchainKind.CMAKE -> MultiVersionToolchainManager.deleteCmake(item)
                     }
-                  }
-                  ToolchainKind.SDK_PLATFORM -> MultiVersionToolchainManager.deleteSdkPlatform(item)
-                  ToolchainKind.SDK_BUILD_TOOLS -> MultiVersionToolchainManager.deleteBuildTools(item)
-                  ToolchainKind.CMAKE -> MultiVersionToolchainManager.deleteCmake(item)
-                }
 
-            withContext(Dispatchers.Main) {
-              if (isFinishing || isDestroyed) return@withContext
-              if (res.success) flashSuccess(res.message) else flashError(res.message)
-              refreshToolchainsTab(includeSizes = true)
-              refreshSdkTab(includeSizes = true)
-            }
-          }
-        },
-    )
+                withContext(Dispatchers.Main) {
+                  if (isFinishing || isDestroyed) return@withContext
+                  if (res.success) flashSuccess(res.message) else flashError(res.message)
+                  refreshActiveTab(includeSizes = true)
+                }
+              }
+            },
+        )
+      }
+    }
   }
 
   // ---------------------------------------------------------------------------
@@ -1294,6 +1402,7 @@ class IDEConfigurations : EdgeToEdgeIDEActivity() {
   }
 
   private fun refreshOfflineNdkTab(includeSizes: Boolean) {
+    if (activeTabIndex != 2) return
     refreshOfflineNdkJob?.cancel()
     refreshOfflineNdkJob =
         lifecycleScope.launch(Dispatchers.IO) {
@@ -1302,16 +1411,29 @@ class IDEConfigurations : EdgeToEdgeIDEActivity() {
           val versions = deleter.getInstalledVersions()
           val active = deleter.getActiveNdkVersion()
 
-          val rows =
-              versions.map { ver ->
-                val dir = File(offlineBase, ver)
-                val size = if (includeSizes) deleter.calculateDirectorySize(dir) else 0L
-                Triple(ver, dir, size)
-              }
+          val rowsFast = versions.map { ver ->
+            val dir = File(offlineBase, ver)
+            val cached = ToolchainDownloadClient.getCachedDirectorySize(dir) ?: 0L
+            Triple(ver, dir, cached)
+          }
 
           withContext(Dispatchers.Main) {
-            if (isFinishing || isDestroyed) return@withContext
-            bindOfflineNdkUi(rows, active)
+            if (isFinishing || isDestroyed || activeTabIndex != 2) return@withContext
+            bindOfflineNdkUi(rowsFast, active)
+          }
+
+          if (includeSizes && isActive && activeTabIndex == 2 && rowsFast.any { it.third <= 0L }) {
+            val rowsFull =
+                versions.map { ver ->
+                  val dir = File(offlineBase, ver)
+                  val size = deleter.calculateDirectorySize(dir)
+                  Triple(ver, dir, size)
+                }
+
+            withContext(Dispatchers.Main) {
+              if (isFinishing || isDestroyed || activeTabIndex != 2) return@withContext
+              bindOfflineNdkUi(rowsFull, active)
+            }
           }
         }
   }
@@ -1836,13 +1958,18 @@ class IDEConfigurations : EdgeToEdgeIDEActivity() {
 
     card.addView(col)
     binding.tabContentMisc.addView(card, 0)
-    refreshAgentEnginesStatus()
+    // Show instant placeholder/cached status without blocking main thread
+    val cachedMb = hermesMgr.getCachedInstallSizeMb()
+    refreshAgentEnginesStatus(sizeMb = cachedMb, hasFiles = hermesHasFilesCached, hasCache = hermesHasCacheCached)
   }
 
-  private fun refreshAgentEnginesStatus() {
+  private fun refreshAgentEnginesStatus(
+      sizeMb: Double? = null,
+      hasFiles: Boolean = hermesHasFilesCached,
+      hasCache: Boolean = hermesHasCacheCached,
+  ) {
     val hermesMgr = com.tom.rv2ide.artificial.hermes.HermesEngineManager.getInstance(this)
     val st = hermesMgr.getStatus()
-    val sizeMb = hermesMgr.getInstallSizeMb()
     val ver = hermesMgr.getInstalledVersion()
     val green = Color.parseColor(COLOR_EMERALD)
     val amber = Color.parseColor(COLOR_AMBER)
@@ -1856,7 +1983,11 @@ class IDEConfigurations : EdgeToEdgeIDEActivity() {
       }
       com.tom.rv2ide.artificial.hermes.HermesInstallStatus.INSTALLED_READY -> {
         val verSuffix = if (ver.isNotBlank()) " · $ver" else ""
-        val sizeSuffix = if (sizeMb > 0.1) String.format(java.util.Locale.US, " · %.1f MB", sizeMb) else ""
+        val sizeSuffix = when {
+          sizeMb != null && sizeMb > 0.1 -> String.format(java.util.Locale.US, " · %.1f MB", sizeMb)
+          sizeMb == null -> " · Checking..."
+          else -> ""
+        }
         hermesStatusTv?.text = "● Installed & Ready$verSuffix$sizeSuffix"
         hermesStatusTv?.setTextColor(green)
         hermesInstallBtn?.text = "Update / Repair"
@@ -1872,20 +2003,24 @@ class IDEConfigurations : EdgeToEdgeIDEActivity() {
         hermesInstallBtn?.text = "Download & Setup"
       }
     }
-    val hasFiles = hermesMgr.getRootfsDir().exists()
-    val hasCacheOrFiles = hasFiles || (hermesMgr.getCacheDir().listFiles()?.isNotEmpty() == true)
     hermesTestBtn?.isEnabled = hermesMgr.isReady()
     hermesTestBtn?.alpha = if (hermesMgr.isReady()) 1f else 0.45f
-    hermesCleanCacheBtn?.isEnabled = hasCacheOrFiles && !hermesMgr.isInstalling
-    hermesCleanCacheBtn?.alpha = if (hasCacheOrFiles && !hermesMgr.isInstalling) 1f else 0.45f
+    hermesCleanCacheBtn?.isEnabled = hasCache && !hermesMgr.isInstalling
+    hermesCleanCacheBtn?.alpha = if (hasCache && !hermesMgr.isInstalling) 1f else 0.45f
     hermesUninstallBtn?.isEnabled = hasFiles && !hermesMgr.isInstalling
     hermesUninstallBtn?.alpha = if (hasFiles && !hermesMgr.isInstalling) 1f else 0.45f
   }
 
   private fun refreshMiscTab() {
+    if (activeTabIndex != 3) return
     refreshMiscJob?.cancel()
     refreshMiscJob =
         lifecycleScope.launch(Dispatchers.IO) {
+          val hermesMgr = com.tom.rv2ide.artificial.hermes.HermesEngineManager.getInstance(this@IDEConfigurations)
+          val hermesHasFiles = hermesMgr.getRootfsDir().exists()
+          val hermesHasCache = hermesHasFiles || (hermesMgr.getCacheDir().listFiles()?.isNotEmpty() == true)
+          val hermesCachedMb = hermesMgr.getCachedInstallSizeMb()
+
           val isKotlinInstalled =
               (File(Environment.SERVERS_KOTLIN_DIR, "bin/kotlin-language-server").exists() ||
                   File(Environment.HOME, "acs/servers/kotlin/bin/kotlin-language-server").exists()) &&
@@ -1913,8 +2048,10 @@ class IDEConfigurations : EdgeToEdgeIDEActivity() {
           val isAdb = File(binDir, "adb").exists()
 
           withContext(Dispatchers.Main) {
-            if (isFinishing || isDestroyed) return@withContext
-            refreshAgentEnginesStatus()
+            if (isFinishing || isDestroyed || activeTabIndex != 3) return@withContext
+            hermesHasFilesCached = hermesHasFiles
+            hermesHasCacheCached = hermesHasCache
+            refreshAgentEnginesStatus(sizeMb = hermesCachedMb, hasFiles = hermesHasFiles, hasCache = hermesHasCache)
             val green = Color.parseColor(COLOR_EMERALD)
             val muted = Color.parseColor(COLOR_TEXT_SECONDARY)
 
@@ -1954,6 +2091,15 @@ class IDEConfigurations : EdgeToEdgeIDEActivity() {
             binding.btnPkgJdk21.text = if (isJdk21) "✓ openjdk-21" else "openjdk-21"
             binding.btnPkgProot.text = if (isProot) "✓ proot" else "proot"
             binding.btnPkgAndroidTools.text = if (isAdb) "✓ android-tools" else "android-tools"
+          }
+
+          // Compute exact Hermes directory size asynchronously via cached du -sk (never blocks UI thread)
+          if (hermesHasFiles && isActive && activeTabIndex == 3) {
+            val sizeMb = hermesMgr.getInstallSizeMb()
+            withContext(Dispatchers.Main) {
+              if (isFinishing || isDestroyed || activeTabIndex != 3) return@withContext
+              refreshAgentEnginesStatus(sizeMb = sizeMb, hasFiles = hermesHasFiles, hasCache = hermesHasCache)
+            }
           }
         }
   }

@@ -342,7 +342,7 @@ open class UnifiedTransportClient(
         var lastTraceId: String? = null
         var lastTargetUrl = targetUrls.first()
 
-        if (isAntigravity) {
+        if (isAntigravity && com.tom.rv2ide.BuildConfig.DEBUG) {
             try {
                 val hdrList = built.headers.entries
                     .filter { !it.key.equals("Authorization", ignoreCase = true) }
@@ -379,10 +379,12 @@ open class UnifiedTransportClient(
             if (resp.isSuccessful) {
                 captureRateLimitHeaders(request.profile.id, resp, secrets.firstOrNull { it.isNotBlank() })
                 if (isAntigravity) {
-                    try {
-                        val respTrace = resp.header("x-cloudaicompanion-trace-id") ?: resp.header("x-request-id") ?: ""
-                        android.util.Log.d("AG_WIRE_DEBUG", "WIRE_RESP[$callerTag] host=${targetUrl.substringAfter("://").substringBefore("/")} code=${resp.code} traceId=$respTrace OK")
-                    } catch (_: Throwable) {}
+                    if (com.tom.rv2ide.BuildConfig.DEBUG) {
+                        try {
+                            val respTrace = resp.header("x-cloudaicompanion-trace-id") ?: resp.header("x-request-id") ?: ""
+                            android.util.Log.d("AG_WIRE_DEBUG", "WIRE_RESP[$callerTag] host=${targetUrl.substringAfter("://").substringBefore("/")} code=${resp.code} traceId=$respTrace OK")
+                        } catch (_: Throwable) {}
+                    }
                     recordAntigravitySnapshot(targetUrl, built, request, resp.code, "", secrets)
                 }
                 response = resp
@@ -396,15 +398,19 @@ open class UnifiedTransportClient(
                 lastRawErr = try { resp.body?.string().orEmpty() } catch (_: Exception) { "" }
                 resp.close()
                 if (isAntigravity) {
-                    try {
-                        android.util.Log.d("AG_WIRE_DEBUG", "WIRE_RESP[$callerTag] host=${targetUrl.substringAfter("://").substringBefore("/")} code=$lastErrCode traceId=$lastTraceId retryAfter=$lastRetryAfter raw=${SecretRedactor.redact(lastRawErr, secrets).take(600)}")
-                    } catch (_: Throwable) {}
+                    if (com.tom.rv2ide.BuildConfig.DEBUG) {
+                        try {
+                            android.util.Log.d("AG_WIRE_DEBUG", "WIRE_RESP[$callerTag] host=${targetUrl.substringAfter("://").substringBefore("/")} code=$lastErrCode traceId=$lastTraceId retryAfter=$lastRetryAfter raw=${SecretRedactor.redact(lastRawErr, secrets).take(600)}")
+                        } catch (_: Throwable) {}
+                    }
                     recordAntigravitySnapshot(targetUrl, built, request, lastErrCode, lastRawErr, secrets)
                 }
-                try {
-                    val authLog = built.headers["Authorization"]?.take(20) ?: "NONE"
-                    android.util.Log.e("UnifiedTransportClient", "[DEBUG_AGY] URL=$targetUrl, Code=$lastErrCode, TraceId=$lastTraceId, PayloadChars=${built.bodyJson.length}, Tools=${request.tools.size}, Auth=${authLog}..., Body=$lastRawErr")
-                } catch (_: Throwable) {}
+                if (com.tom.rv2ide.BuildConfig.DEBUG) {
+                    try {
+                        val authLog = built.headers["Authorization"]?.take(20) ?: "NONE"
+                        android.util.Log.e("UnifiedTransportClient", "[DEBUG_AGY] URL=$targetUrl, Code=$lastErrCode, TraceId=$lastTraceId, PayloadChars=${built.bodyJson.length}, Tools=${request.tools.size}, Auth=${authLog}..., Body=$lastRawErr")
+                    } catch (_: Throwable) {}
+                }
                 val canFallbackHost = isAntigravity && targetUrl != targetUrls.last() && (
                     lastErrCode == 404 ||
                         lastErrCode in 500..599 ||

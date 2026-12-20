@@ -2,6 +2,7 @@ package com.tom.rv2ide.artificial.hermes
 
 import android.content.Context
 import android.util.Log
+import com.tom.rv2ide.BuildConfig
 import com.tom.rv2ide.artificial.agents.Agents
 import com.tom.rv2ide.artificial.auth.OAuthAccountRegistry
 import com.tom.rv2ide.artificial.auth.OAuthAccountStatus
@@ -73,6 +74,133 @@ class LocalAgentLlmProxy private constructor(context: Context) {
         val chatSessionId: String? = null
     )
 
+    data class TurnTelemetrySnapshot(
+        val firstUpstreamTokenTtftMs: Long,
+        val totalOutputTokens: Int,
+        val liveOutputTokens: Int,
+        val activeStreamMs: Long,
+        val liveTokensPerSecond: Double,
+        val finalTokensPerSecond: Double
+    )
+
+    private class TurnTelemetryState {
+        private val lock = Any()
+        private var firstUpstreamTokenTtftMs: Long = 0L
+        private var totalOutputTokens: Int = 0
+        private var streamedOutputTokens: Int = 0
+        private var streamedActiveMs: Long = 0L
+        private var fallbackOutputTokens: Int = 0
+        private var fallbackElapsedMs: Long = 0L
+        private var activeCallStartMs: Long = 0L
+        private var activeCallFirstTokenMs: Long = 0L
+        private var activeCallLastChunkMs: Long = 0L
+        private var activeCallStreamChars: Int = 0
+
+        fun onCallStarted(startMs: Long) {
+            synchronized(lock) {
+                activeCallStartMs = startMs
+                activeCallFirstTokenMs = 0L
+                activeCallLastChunkMs = 0L
+                activeCallStreamChars = 0
+            }
+        }
+
+        fun onFirstToken(callStartMs: Long, firstTokenMs: Long) {
+            synchronized(lock) {
+                if (activeCallFirstTokenMs == 0L) {
+                    activeCallFirstTokenMs = firstTokenMs
+                }
+                activeCallLastChunkMs = firstTokenMs
+                if (firstUpstreamTokenTtftMs == 0L) {
+                    firstUpstreamTokenTtftMs = (firstTokenMs - callStartMs).coerceAtLeast(1L)
+                }
+            }
+        }
+
+        fun onStreamChars(deltaChars: Int, chunkMs: Long = System.currentTimeMillis()) {
+            if (deltaChars <= 0) return
+            synchronized(lock) {
+                activeCallStreamChars += deltaChars
+                if (chunkMs > activeCallLastChunkMs) {
+                    activeCallLastChunkMs = chunkMs
+                }
+            }
+        }
+
+        fun onCallCompleted(
+            callStartMs: Long,
+            callFirstTokenMs: Long,
+            callEndMs: Long,
+            outTokens: Int
+        ) {
+            synchronized(lock) {
+                if (firstUpstreamTokenTtftMs == 0L && outTokens > 0) {
+                    firstUpstreamTokenTtftMs = (callEndMs - callStartMs).coerceAtLeast(1L)
+                }
+                totalOutputTokens += outTokens
+                if (callFirstTokenMs > 0L) {
+                    val effectiveEndMs = if (activeCallLastChunkMs >= callFirstTokenMs && (callEndMs - activeCallLastChunkMs) > 600L) {
+                        activeCallLastChunkMs
+                    } else {
+                        callEndMs
+                    }
+                    streamedOutputTokens += outTokens
+                    streamedActiveMs += (effectiveEndMs - callFirstTokenMs).coerceAtLeast(25L)
+                } else if (outTokens > 0) {
+                    fallbackOutputTokens += outTokens
+                    fallbackElapsedMs += (callEndMs - callStartMs).coerceAtLeast(50L)
+                }
+                activeCallStartMs = 0L
+                activeCallFirstTokenMs = 0L
+                activeCallLastChunkMs = 0L
+                activeCallStreamChars = 0
+            }
+        }
+
+        fun snapshot(nowMs: Long = System.currentTimeMillis()): TurnTelemetrySnapshot {
+            synchronized(lock) {
+                val activeEstTokens = if (activeCallStreamChars > 0) ((activeCallStreamChars + 3) / 4).coerceAtLeast(1) else 0
+                val liveOut = totalOutputTokens + activeEstTokens
+                // Only compute live tok/s from active upstream LLM streaming windows (never from
+                // TTFT-polluted fallbackElapsedMs or idle tool-execution wall-clock gaps).
+                val (rateTokens, rateMs) = if (streamedActiveMs > 0L || activeCallFirstTokenMs > 0L) {
+                    val liveStreamMs = if (activeCallFirstTokenMs > 0L) {
+                        val effectiveEnd = if (activeCallLastChunkMs >= activeCallFirstTokenMs && (nowMs - activeCallLastChunkMs) > 600L) {
+                            activeCallLastChunkMs
+                        } else {
+                            nowMs
+                        }
+                        (effectiveEnd - activeCallFirstTokenMs).coerceAtLeast(25L)
+                    } else 0L
+                    (streamedOutputTokens + activeEstTokens) to (streamedActiveMs + liveStreamMs)
+                } else {
+                    0 to 0L
+                }
+                val liveRate = if (rateTokens > 0 && rateMs > 0L) {
+                    rateTokens / (rateMs.coerceAtLeast(100L) / 1000.0)
+                } else 0.0
+
+                val (finalTokens, finalMs) = if (streamedActiveMs > 0L) {
+                    streamedOutputTokens to streamedActiveMs
+                } else {
+                    fallbackOutputTokens to fallbackElapsedMs
+                }
+                val finalRate = if (finalTokens > 0 && finalMs > 0L) {
+                    finalTokens / (finalMs.coerceAtLeast(100L) / 1000.0)
+                } else 0.0
+
+                return TurnTelemetrySnapshot(
+                    firstUpstreamTokenTtftMs = firstUpstreamTokenTtftMs,
+                    totalOutputTokens = totalOutputTokens,
+                    liveOutputTokens = liveOut,
+                    activeStreamMs = finalMs,
+                    liveTokensPerSecond = liveRate,
+                    finalTokensPerSecond = finalRate
+                )
+            }
+        }
+    }
+
     @Volatile
     var port: Int = -1
         private set
@@ -83,12 +211,24 @@ class LocalAgentLlmProxy private constructor(context: Context) {
     var activeProjectRoot: File? = null
 
     private val activeTurnRouteRef = AtomicReference<ActiveTurnRoute?>(null)
+    private val turnTelemetryBySession = ConcurrentHashMap<String, TurnTelemetryState>()
 
     private val mcpServersById = ConcurrentHashMap<String, McpServerConfig>()
+    private val mcpSessions = ConcurrentHashMap.newKeySet<String>()
     private val thoughtSignaturesByCallId = ConcurrentHashMap<String, String>()
+    private val agyToOriginalToolName = ConcurrentHashMap<String, String>()
 
     fun setActiveTurnRoute(providerId: String, modelId: String, chatSessionId: String? = null) {
-        activeTurnRouteRef.set(ActiveTurnRoute(providerId.trim(), modelId.trim(), chatSessionId?.takeIf { it.isNotBlank() }))
+        val cleanSession = chatSessionId?.takeIf { it.isNotBlank() }
+        if (cleanSession != null) {
+            turnTelemetryBySession[cleanSession] = TurnTelemetryState()
+        }
+        activeTurnRouteRef.set(ActiveTurnRoute(providerId.trim(), modelId.trim(), cleanSession))
+    }
+
+    fun getTurnTelemetrySnapshot(chatSessionId: String?): TurnTelemetrySnapshot? {
+        val key = chatSessionId?.takeIf { it.isNotBlank() } ?: return null
+        return turnTelemetryBySession[key]?.snapshot()
     }
 
     fun clearActiveTurnRouteIfSession(chatSessionId: String?) {
@@ -137,6 +277,8 @@ class LocalAgentLlmProxy private constructor(context: Context) {
 
     fun getOpenAiBaseUrl(): String = "http://127.0.0.1:${ensureStarted()}/v1"
 
+    fun getUnifiedLocalMcpUrl(): String = "http://127.0.0.1:${ensureStarted()}/mcp"
+
     fun getLocalMcpBridgeUrl(serverId: String): String = "http://127.0.0.1:${ensureStarted()}/mcp/$serverId"
 
     fun stop() {
@@ -150,8 +292,9 @@ class LocalAgentLlmProxy private constructor(context: Context) {
         socket.use { sock ->
             try {
                 sock.soTimeout = 180_000
+                sock.tcpNoDelay = true
                 val input = BufferedInputStream(sock.getInputStream())
-                val output = BufferedOutputStream(sock.getOutputStream())
+                val output = BufferedOutputStream(sock.getOutputStream(), 4096)
 
                 val remoteAddr = sock.inetAddress
                 if (remoteAddr == null || !remoteAddr.isLoopbackAddress) {
@@ -188,9 +331,30 @@ class LocalAgentLlmProxy private constructor(context: Context) {
                     req.method == "POST" && (path == "/v1/chat/completions" || path == "/chat/completions") -> {
                         handleChatCompletions(req.body, output)
                     }
+                    req.method == "POST" && (path == "/mcp" || path == "/mcp/") -> {
+                        handleUnifiedLocalMcpRpc(req.headers, req.body, output)
+                    }
                     req.method == "POST" && path.startsWith("/mcp/") -> {
                         val serverId = path.removePrefix("/mcp/").trim('/')
-                        handleLocalMcpRpc(serverId, req.body, output)
+                        handleLocalMcpRpc(serverId, req.headers, req.body, output)
+                    }
+                    req.method == "GET" && (path == "/mcp" || path.startsWith("/mcp/")) -> {
+                        val accept = headerIgnoreCase(req.headers, "accept")?.lowercase(Locale.ROOT).orEmpty()
+                        if (accept.contains("text/event-stream")) {
+                            // Per MCP Streamable HTTP spec, return 405 when server does not open an unsolicited GET SSE stream.
+                            writeMethodNotAllowed(output, "POST, DELETE, HEAD")
+                        } else {
+                            writeJsonResponse(output, 200, JSONObject().put("status", "ok").put("transport", "streamable-http"))
+                        }
+                    }
+                    req.method == "HEAD" && (path == "/mcp" || path.startsWith("/mcp/")) -> {
+                        val hdr = "HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        output.write(hdr.toByteArray(StandardCharsets.US_ASCII))
+                        output.flush()
+                    }
+                    req.method == "DELETE" && (path == "/mcp" || path.startsWith("/mcp/")) -> {
+                        headerIgnoreCase(req.headers, "mcp-session-id")?.takeIf { it.isNotBlank() }?.let { mcpSessions.remove(it) }
+                        writeEmptyAccepted(output)
                     }
                     else -> {
                         writeJsonResponse(
@@ -299,12 +463,27 @@ class LocalAgentLlmProxy private constructor(context: Context) {
         val chatMessages = parsedMessages.second
         val latestUserText = chatMessages.lastOrNull { it.role == ChatRole.USER }?.content.orEmpty()
         val hasToolHistory = chatMessages.any { it.role == ChatRole.TOOL || it.toolCalls.isNotEmpty() }
+        val hasBuildHistory = hasToolHistory && chatMessages.any {
+            it.content.contains("ndk-build", ignoreCase = true) ||
+                it.content.contains("android_host_build", ignoreCase = true) ||
+                it.content.contains("exit code 127", ignoreCase = true)
+        }
+        val hasErrorHistory = hasToolHistory && chatMessages.any {
+            it.content.contains("error:", ignoreCase = true) ||
+                it.content.contains("failed", ignoreCase = true) ||
+                it.content.contains("get_ide_diagnostics", ignoreCase = true)
+        }
+        val toolSelectionHint = buildString {
+            append(latestUserText)
+            if (hasBuildHistory) append(" android_host_build build")
+            if (hasErrorHistory) append(" get_ide_diagnostics error diagnostic")
+        }
         val isAntigravityFastChat = isAntigravity && !hasToolHistory && isSimpleConversationalTurn(latestUserText)
 
         val systemPrompt = if (isAntigravityFastChat) {
             compactGreetingSystemPromptForAntigravity(parsedMessages.first)
         } else if (isAntigravity) {
-            slimSystemPromptForAntigravity(parsedMessages.first, maxChars = 1100)
+            slimSystemPromptForAntigravity(parsedMessages.first, maxChars = 1400)
         } else {
             parsedMessages.first
         }
@@ -314,7 +493,8 @@ class LocalAgentLlmProxy private constructor(context: Context) {
             parseOpenAiTools(
                 arr = reqJson.optJSONArray("tools"),
                 sanitizeForGemini = isGemini,
-                compactForAntigravity = isAntigravity
+                compactForAntigravity = isAntigravity,
+                promptHint = toolSelectionHint
             )
         }
 
@@ -340,11 +520,19 @@ class LocalAgentLlmProxy private constructor(context: Context) {
         } else {
             baseUnifiedRequest
         }
-        if (isAntigravity) {
+        if (isAntigravity && BuildConfig.DEBUG) {
             runCatching {
+                val rawArr = reqJson.optJSONArray("tools")
+                val rawNames = if (rawArr != null) {
+                    (0 until rawArr.length()).mapNotNull { i ->
+                        val o = rawArr.optJSONObject(i)
+                        (o?.optJSONObject("function") ?: o)?.optString("name", "")?.takeIf { it.isNotBlank() }
+                    }
+                } else emptyList()
+                val keptNames = tools.map { it.name }
                 Log.d(
                     "AG_WIRE_DEBUG",
-                    "PROXY_IN model=$modelId stream=$stream msgCount=${chatMessages.size} rawTools=${reqJson.optJSONArray("tools")?.length() ?: 0} filteredTools=${tools.size} fastChat=$isAntigravityFastChat sysLen=${unifiedRequest.systemPrompt?.length ?: 0}"
+                    "PROXY_IN model=$modelId stream=$stream msgCount=${chatMessages.size} rawTools=${rawNames.size} filteredTools=${keptNames.size} fastChat=$isAntigravityFastChat sysLen=${unifiedRequest.systemPrompt?.length ?: 0} | Hermes sent tools=$rawNames | kept=$keptNames"
                 )
             }
         }
@@ -385,11 +573,22 @@ class LocalAgentLlmProxy private constructor(context: Context) {
                 output.flush()
             }
 
+            val turnTelemetry = chatSessionId?.let { turnTelemetryBySession[it] }
+            val callStartMs = System.currentTimeMillis()
+            var callFirstTokenMs = 0L
+            turnTelemetry?.onCallStarted(callStartMs)
+
             try {
                 val finalResp = executeWithRotation(profile, modelId, chatSessionId, unifiedRequest) { ev ->
                     when (ev) {
                         is StreamEvent.ThinkingDelta -> {
                             if (ev.text.isNotEmpty()) {
+                                val nowMs = System.currentTimeMillis()
+                                if (callFirstTokenMs == 0L) {
+                                    callFirstTokenMs = nowMs
+                                    turnTelemetry?.onFirstToken(callStartMs, callFirstTokenMs)
+                                }
+                                turnTelemetry?.onStreamChars(ev.text.length, nowMs)
                                 streamedReasoningChars += ev.text.length
                                 val d = JSONObject().apply {
                                     if (!sentRole) {
@@ -403,6 +602,12 @@ class LocalAgentLlmProxy private constructor(context: Context) {
                         }
                         is StreamEvent.TextDelta -> {
                             if (ev.text.isNotEmpty()) {
+                                val nowMs = System.currentTimeMillis()
+                                if (callFirstTokenMs == 0L) {
+                                    callFirstTokenMs = nowMs
+                                    turnTelemetry?.onFirstToken(callStartMs, callFirstTokenMs)
+                                }
+                                turnTelemetry?.onStreamChars(ev.text.length, nowMs)
                                 streamedTextChars += ev.text.length
                                 val d = JSONObject().apply {
                                     if (!sentRole) {
@@ -417,6 +622,11 @@ class LocalAgentLlmProxy private constructor(context: Context) {
                         else -> {}
                     }
                 }
+                val callEndMs = System.currentTimeMillis()
+                val totalChars = streamedTextChars + streamedReasoningChars
+                val estStreamOut = if (totalChars > 0) ((totalChars + 3) / 4).coerceAtLeast(1) else 0
+                val callOutTokens = finalResp.usage?.completionTokens?.takeIf { it > 0 } ?: estStreamOut
+                turnTelemetry?.onCallCompleted(callStartMs, callFirstTokenMs, callEndMs, callOutTokens)
 
                 if (streamedReasoningChars == 0 && !finalResp.reasoningText.isNullOrBlank()) {
                     val d = JSONObject().apply {
@@ -518,8 +728,16 @@ class LocalAgentLlmProxy private constructor(context: Context) {
                 }
             }
         } else {
+            val turnTelemetry = chatSessionId?.let { turnTelemetryBySession[it] }
+            val callStartMs = System.currentTimeMillis()
+            turnTelemetry?.onCallStarted(callStartMs)
             try {
                 val finalResp = executeWithRotation(profile, modelId, chatSessionId, unifiedRequest) {}
+                val callEndMs = System.currentTimeMillis()
+                val estNonStreamOut = ((finalResp.text.length + (finalResp.reasoningText?.length ?: 0) + 3) / 4)
+                    .takeIf { it > 0 } ?: 0
+                val callOutTokens = finalResp.usage?.completionTokens?.takeIf { it > 0 } ?: estNonStreamOut
+                turnTelemetry?.onCallCompleted(callStartMs, 0L, callEndMs, callOutTokens)
                 val messageObj = JSONObject().apply {
                     put("role", "assistant")
                     put("content", if (finalResp.text.isNotEmpty() || finalResp.toolCalls.isEmpty()) finalResp.text else JSONObject.NULL)
@@ -647,11 +865,13 @@ class LocalAgentLlmProxy private constructor(context: Context) {
                     com.tom.rv2ide.artificial.auth.ProviderOAuthManager.refreshOAuthTokenIfNeeded(appContext, acc)
                 }.getOrNull() ?: acc
                 val tokenToUse = refreshed.accessToken.ifBlank { acc.accessToken }
-                runCatching {
-                    Log.d(
-                        "AG_WIRE_DEBUG",
-                        "PROXY_ACCT attempt=${idx + 1}/${candidateAccounts.size} acc=${acc.email.take(4)}*** proj=${acc.projectId} fallback429=${idx == candidateAccounts.lastIndex}"
-                    )
+                if (BuildConfig.DEBUG) {
+                    runCatching {
+                        Log.d(
+                            "AG_WIRE_DEBUG",
+                            "PROXY_ACCT attempt=${idx + 1}/${candidateAccounts.size} acc=${acc.email.take(4)}*** proj=${acc.projectId} fallback429=${idx == candidateAccounts.lastIndex}"
+                        )
+                    }
                 }
                 try {
                     val resp = transportClient.executeChat(
@@ -854,7 +1074,138 @@ class LocalAgentLlmProxy private constructor(context: Context) {
         throw (lastError ?: IllegalStateException("All credentials exhausted for ${profile.displayName}"))
     }
 
-    private fun handleLocalMcpRpc(serverId: String, bodyStr: String, output: OutputStream) {
+    private fun negotiateMcpProtocolVersion(params: JSONObject): String {
+        val requested = params.optString("protocolVersion", "").trim()
+        return when (requested) {
+            "2025-03-26", "2024-11-05" -> requested
+            else -> com.tom.rv2ide.artificial.mcp.McpServerConfig.STREAMABLE_PROTOCOL_VERSION
+        }
+    }
+
+    private fun handleUnifiedLocalMcpRpc(reqHeaders: Map<String, String>, bodyStr: String, output: OutputStream) {
+        val req = try {
+            JSONObject(bodyStr)
+        } catch (_: Exception) {
+            writeJsonResponse(output, 400, JSONObject().put("error", "Invalid JSON-RPC"))
+            return
+        }
+        val id = req.opt("id")
+        val method = req.optString("method", "")
+        val params = req.optJSONObject("params") ?: JSONObject()
+        val incomingSessionId = headerIgnoreCase(reqHeaders, "mcp-session-id")?.takeIf { it.isNotBlank() }
+        if (BuildConfig.DEBUG) {
+            Log.d(TAG, "Unified /mcp RPC method=$method id=$id session=${incomingSessionId ?: "<new>"}")
+        }
+
+        if (method == "notifications/initialized" || method.startsWith("notifications/") || id == null || id === JSONObject.NULL) {
+            writeEmptyAccepted(output, incomingSessionId)
+            return
+        }
+
+        val enabledBuiltIns = McpClientManager.getInstance(appContext)
+            .getServers(activeProjectRoot)
+            .filter { it.enabled && BuiltInMcpServerBridge.isBuiltInServer(it) }
+
+        var responseSessionId: String? = incomingSessionId
+        val resultObj = when (method) {
+            "initialize" -> {
+                val sid = incomingSessionId ?: UUID.randomUUID().toString()
+                mcpSessions.add(sid)
+                responseSessionId = sid
+                val negotiatedVersion = negotiateMcpProtocolVersion(params)
+                JSONObject().apply {
+                    put("protocolVersion", negotiatedVersion)
+                    put("capabilities", JSONObject().apply {
+                        put("tools", JSONObject().apply { put("listChanged", false) })
+                    })
+                    put("serverInfo", JSONObject().apply {
+                        put("name", "cursed-acs-builtin-mcp")
+                        put("version", "1.0.0")
+                    })
+                }
+            }
+            "ping" -> JSONObject()
+            "tools/list" -> {
+                val seenNames = HashSet<String>()
+                val toolNames = mutableListOf<String>()
+                val arr = JSONArray()
+                val coreHostTools = listOf(
+                    BuiltInMcpServerBridge.androidHostBuildToolDef(),
+                    BuiltInMcpServerBridge.getIdeDiagnosticsToolDef()
+                )
+                for (coreTool in coreHostTools) {
+                    if (seenNames.add(coreTool.name)) {
+                        toolNames.add(coreTool.name)
+                        arr.put(JSONObject().apply {
+                            put("name", coreTool.name)
+                            put("description", coreTool.description)
+                            put("inputSchema", runCatching { JSONObject(coreTool.inputSchemaJson) }.getOrDefault(JSONObject()))
+                        })
+                    }
+                }
+                for (srv in enabledBuiltIns) {
+                    for (t in BuiltInMcpServerBridge.listTools(srv)) {
+                        if (!seenNames.add(t.name)) continue
+                        toolNames.add(t.name)
+                        arr.put(JSONObject().apply {
+                            put("name", t.name)
+                            put("description", t.description)
+                            put("inputSchema", runCatching { JSONObject(t.inputSchemaJson) }.getOrDefault(JSONObject()))
+                        })
+                    }
+                }
+                Log.i(TAG, "MCP tools/list returned ${arr.length()} tools: $toolNames")
+                JSONObject().put("tools", arr)
+            }
+            "tools/call" -> {
+                val toolName = params.optString("name", "")
+                val toolArgs = params.optJSONObject("arguments") ?: JSONObject()
+                val textOut = when (toolName) {
+                    BuiltInMcpServerBridge.TOOL_ANDROID_HOST_BUILD -> {
+                        BuiltInMcpServerBridge.executeAndroidHostBuild(appContext, toolArgs, activeProjectRoot)
+                    }
+                    BuiltInMcpServerBridge.TOOL_GET_IDE_DIAGNOSTICS -> {
+                        BuiltInMcpServerBridge.executeGetIdeDiagnostics(appContext, toolArgs, activeProjectRoot)
+                    }
+                    else -> {
+                        val owner = enabledBuiltIns.firstOrNull { srv ->
+                            BuiltInMcpServerBridge.listTools(srv).any { it.name == toolName }
+                        }
+                        if (owner != null) {
+                            BuiltInMcpServerBridge.callTool(appContext, owner, toolName, toolArgs, activeProjectRoot)
+                        } else {
+                            "[MCP Tool Error] Built-in MCP tool '$toolName' is not enabled or not found."
+                        }
+                    }
+                }
+                JSONObject().apply {
+                    put("content", JSONArray().apply {
+                        put(JSONObject().apply {
+                            put("type", "text")
+                            put("text", textOut)
+                        })
+                    })
+                    put("isError", textOut.startsWith("[MCP Tool Error]"))
+                }
+            }
+            else -> {
+                writeJsonResponse(output, 200, JSONObject().apply {
+                    put("jsonrpc", "2.0")
+                    put("id", id)
+                    put("error", JSONObject().put("code", -32601).put("message", "Method not found: $method"))
+                }, sessionId = responseSessionId)
+                return
+            }
+        }
+
+        writeJsonResponse(output, 200, JSONObject().apply {
+            put("jsonrpc", "2.0")
+            put("id", id)
+            put("result", resultObj)
+        }, sessionId = responseSessionId)
+    }
+
+    private fun handleLocalMcpRpc(serverId: String, reqHeaders: Map<String, String>, bodyStr: String, output: OutputStream) {
         val server = mcpServersById[serverId]
             ?: McpClientManager.getInstance(appContext).getServer(serverId, activeProjectRoot)
         if (server == null) {
@@ -870,23 +1221,34 @@ class LocalAgentLlmProxy private constructor(context: Context) {
         val id = req.opt("id")
         val method = req.optString("method", "")
         val params = req.optJSONObject("params") ?: JSONObject()
+        val incomingSessionId = headerIgnoreCase(reqHeaders, "mcp-session-id")?.takeIf { it.isNotBlank() }
+        if (BuildConfig.DEBUG) {
+            Log.d(TAG, "Local /mcp/$serverId RPC method=$method id=$id")
+        }
 
-        if (method == "notifications/initialized" || id == null || id === JSONObject.NULL) {
-            writeEmptyAccepted(output)
+        if (method == "notifications/initialized" || method.startsWith("notifications/") || id == null || id === JSONObject.NULL) {
+            writeEmptyAccepted(output, incomingSessionId)
             return
         }
 
+        var responseSessionId: String? = incomingSessionId
         val resultObj = when (method) {
-            "initialize" -> JSONObject().apply {
-                put("protocolVersion", McpServerConfig.PROTOCOL_VERSION)
-                put("capabilities", JSONObject().apply {
-                    put("tools", JSONObject().apply { put("listChanged", false) })
-                })
-                put("serverInfo", JSONObject().apply {
-                    put("name", server.name)
-                    put("version", "1.0.0")
-                })
+            "initialize" -> {
+                val sid = incomingSessionId ?: UUID.randomUUID().toString()
+                mcpSessions.add(sid)
+                responseSessionId = sid
+                JSONObject().apply {
+                    put("protocolVersion", negotiateMcpProtocolVersion(params))
+                    put("capabilities", JSONObject().apply {
+                        put("tools", JSONObject().apply { put("listChanged", false) })
+                    })
+                    put("serverInfo", JSONObject().apply {
+                        put("name", server.name)
+                        put("version", "1.0.0")
+                    })
+                }
             }
+            "ping" -> JSONObject()
             "tools/list" -> {
                 val tools = if (BuiltInMcpServerBridge.isBuiltInServer(server)) {
                     BuiltInMcpServerBridge.listTools(server)
@@ -928,7 +1290,7 @@ class LocalAgentLlmProxy private constructor(context: Context) {
                     put("jsonrpc", "2.0")
                     put("id", id)
                     put("error", JSONObject().put("code", -32601).put("message", "Method not found: $method"))
-                })
+                }, sessionId = responseSessionId)
                 return
             }
         }
@@ -937,7 +1299,7 @@ class LocalAgentLlmProxy private constructor(context: Context) {
             put("jsonrpc", "2.0")
             put("id", id)
             put("result", resultObj)
-        })
+        }, sessionId = responseSessionId)
     }
 
     private fun parseOpenAiMessages(
@@ -1073,16 +1435,17 @@ class LocalAgentLlmProxy private constructor(context: Context) {
         return if (combined.length > 800) combined.take(780).trimEnd() + "..." else combined
     }
 
-    private fun slimSystemPromptForAntigravity(raw: String?, maxChars: Int = 1100): String {
+    private fun slimSystemPromptForAntigravity(raw: String?, maxChars: Int = 1400): String {
         // Use CURSED's proven Antigravity coding identity instead of Hermes/Nous Research boilerplate,
         // while preserving any workspace context, memory, or AGENTS.md user rules.
-        val cursedHeader = "You are \"Cursed AI\", the expert Android software engineering & reverse-engineering assistant in CURSED ACS. Use the provided tools directly to inspect, read, edit, search, and run commands in the active workspace."
+        val cursedHeader = "You are \"Cursed AI\", the expert Android software engineering & reverse-engineering assistant in CURSED ACS. Use the provided tools directly to inspect, read, edit, search, and run commands in the active workspace. Verify comment-only or single-line edits with read_file only (never run compilers, ndk-build, or /tmp scripts), and give one concise final summary."
         val workspaceLine = activeProjectRoot?.absolutePath?.let { "Active workspace root: $it" }.orEmpty()
         if (raw.isNullOrBlank()) {
             return listOf(cursedHeader, workspaceLine).filter { it.isNotBlank() }.joinToString("\n\n")
         }
         val blocks = raw.split(Regex("\n{2,}"))
-        val kept = ArrayList<String>()
+        val priorityBlocks = ArrayList<String>()
+        val otherBlocks = ArrayList<String>()
         val seen = HashSet<String>()
         for (block in blocks) {
             val trimmed = block.trim()
@@ -1100,15 +1463,24 @@ class LocalAgentLlmProxy private constructor(context: Context) {
                 lower.contains("you have access to the following tools") ||
                 lower.contains("skills_list") ||
                 lower.contains("delegate_task") ||
-                lower.contains("mixture_of_agents")
+                lower.contains("mixture_of_agents") ||
+                lower.contains("hermes-verify-") ||
+                lower.contains("ad-hoc verification")
             ) {
                 continue
             }
             val normKey = trimmed.replace(Regex("\\s+"), " ")
             if (seen.add(normKey)) {
-                kept.add(trimmed)
+                val isPriority = lower.contains("cursed acs") ||
+                    lower.contains("mandatory user") ||
+                    lower.contains("layer ") ||
+                    lower.contains("android_host_build") ||
+                    lower.contains("offline_ndk") ||
+                    lower.contains("execution & build rules")
+                if (isPriority) priorityBlocks.add(trimmed) else otherBlocks.add(trimmed)
             }
         }
+        val kept = priorityBlocks + otherBlocks
         val body = buildString {
             append(cursedHeader)
             if (workspaceLine.isNotBlank()) append("\n").append(workspaceLine)
@@ -1299,40 +1671,85 @@ class LocalAgentLlmProxy private constructor(context: Context) {
         return out
     }
 
-    private fun antigravityToolPriority(name: String): Int {
+    private fun antigravityToolPriority(name: String, promptHint: String = ""): Int {
         val n = name.lowercase(Locale.ROOT)
-        return when {
-            n in setOf(
+        if (n in setOf(
                 "read_file", "search_files", "patch", "write_file", "terminal",
                 "execute_command", "run_command", "bash", "shell",
                 "edit_file", "replace_in_file", "grep", "glob", "find_files",
                 "list_files", "list_dir", "list_directory"
-            ) -> 0
-            n.startsWith("file_") || n.startsWith("project_") || n.startsWith("build_") || n.startsWith("acs_") -> 1
+            )
+        ) return 0
+
+        val hint = promptHint.lowercase(Locale.ROOT)
+        val wantsRe = hint.contains("apk") || hint.contains("dex") || hint.contains(".so") ||
+            hint.contains("elf") || hint.contains("il2cpp") || hint.contains("dump.cs") ||
+            hint.contains("offset") || hint.contains("hook") || hint.contains("reverse") ||
+            hint.contains("symbol") || hint.contains("manifest") || hint.contains("arm64")
+        val wantsGit = hint.contains("git") || hint.contains("diff") || hint.contains("commit")
+        val wantsDb = hint.contains("sqlite") || hint.contains(".db") || hint.contains("database") || hint.contains("room")
+        val wantsWeb = hint.contains("http") || hint.contains("docs") || hint.contains("context7") || hint.contains("fetch")
+        val wantsMem = hint.contains("memory") || hint.contains("remember") || hint.contains("note")
+        val wantsBuild = hint.contains("build") || hint.contains("compile") || hint.contains("ndk") ||
+            hint.contains("gradle") || hint.contains("assemble") || hint.contains("android.mk") ||
+            hint.contains("application.mk") || hint.contains("cmake") || hint.contains("apk") ||
+            hint.contains("rebuild") || hint.contains("android_host_build") || hint.contains("offline")
+        val wantsDiag = hint.contains("error") || hint.contains("fix") || hint.contains("diagnostic") ||
+            hint.contains("crash") || hint.contains("log") || hint.contains("warning") ||
+            hint.contains("problem") || hint.contains("fail") || hint.contains("undefined") ||
+            hint.contains("unresolved") || hint.contains("get_ide_diagnostics")
+        val wantsMcpExplicit = hint.contains("mcp")
+
+        val isCoreHostTool = n.contains("android_host_build") || n.contains("get_ide_diagnostics")
+        val isRelevantMcp = when {
+            (wantsBuild || wantsDiag || wantsMcpExplicit) && n.contains("android_host_build") -> true
+            (wantsBuild || wantsDiag || wantsMcpExplicit) && n.contains("get_ide_diagnostics") -> true
+            (wantsRe || wantsMcpExplicit) && (n.contains("apk_") || n.contains("dex_") || n.contains("elf_") || n.contains("il2cpp_") || n.contains("arm_patch")) -> true
+            (wantsGit || wantsMcpExplicit) && n.contains("git_") -> true
+            (wantsDb || wantsMcpExplicit) && n.contains("sqlite_") -> true
+            (wantsWeb || wantsMcpExplicit) && (n.contains("web_fetch") || n.contains("resolve-library") || n.contains("get-library")) -> true
+            (wantsMem || wantsMcpExplicit) && n.contains("memory_") -> true
+            wantsMcpExplicit && (n.contains("mcp_") || n.contains("android_")) -> true
+            else -> false
+        }
+        return when {
+            isRelevantMcp -> 1
+            isCoreHostTool -> 2
+            n.startsWith("file_") || n.startsWith("project_") || n.startsWith("build_") || n.startsWith("acs_") -> 2
             else -> 3
         }
     }
 
     private fun toAntigravityToolName(hermesName: String): String {
-        return when (hermesName.trim()) {
-            "terminal" -> "run_terminal_command"
-            "read_file" -> "read_project_file"
-            "search_files" -> "search_project"
-            "write_file" -> "write_project_file"
-            "patch" -> "patch_project_file"
-            "list_dir", "list_files" -> "list_directory"
-            else -> sanitizeGeminiToolName(hermesName)
+        val raw = hermesName.trim()
+        val lower = raw.lowercase(Locale.ROOT)
+        val mapped = when {
+            raw == "terminal" -> "run_terminal_command"
+            raw == "read_file" -> "read_project_file"
+            raw == "search_files" -> "search_project"
+            raw == "write_file" -> "write_project_file"
+            raw == "patch" -> "patch_project_file"
+            raw == "list_dir" || raw == "list_files" -> "list_directory"
+            lower.endsWith("android_host_build") -> "android_host_build"
+            lower.endsWith("get_ide_diagnostics") -> "get_ide_diagnostics"
+            else -> sanitizeGeminiToolName(raw)
         }
+        if (raw.isNotBlank() && mapped != raw) {
+            agyToOriginalToolName[mapped] = raw
+        }
+        return mapped
     }
 
     private fun fromAntigravityToolName(agyName: String): String {
-        return when (agyName.trim()) {
+        val clean = agyName.trim()
+        agyToOriginalToolName[clean]?.let { return it }
+        return when (clean) {
             "run_terminal_command" -> "terminal"
             "read_project_file" -> "read_file"
             "search_project" -> "search_files"
             "write_project_file" -> "write_file"
             "patch_project_file" -> "patch"
-            else -> agyName.trim()
+            else -> clean
         }
     }
 
@@ -1349,12 +1766,14 @@ class LocalAgentLlmProxy private constructor(context: Context) {
     private fun parseOpenAiTools(
         arr: JSONArray?,
         sanitizeForGemini: Boolean = false,
-        compactForAntigravity: Boolean = false
+        compactForAntigravity: Boolean = false,
+        promptHint: String = ""
     ): List<ToolDefinition> {
         if (arr == null) return emptyList()
-        val maxTools = if (compactForAntigravity) 5 else Int.MAX_VALUE
-        val maxToolDesc = if (compactForAntigravity) 90 else if (sanitizeForGemini) 280 else Int.MAX_VALUE
-        val maxParamDesc = if (compactForAntigravity) 48 else 180
+        val hasRelevantMcpHint = compactForAntigravity && promptHint.isNotBlank()
+        val maxTools = if (compactForAntigravity) (if (hasRelevantMcpHint) 9 else 8) else Int.MAX_VALUE
+        val maxToolDesc = if (compactForAntigravity) 70 else if (sanitizeForGemini) 280 else Int.MAX_VALUE
+        val maxParamDesc = if (compactForAntigravity) 50 else 180
 
         val rawItems = mutableListOf<Triple<Int, Int, JSONObject>>()
         for (i in 0 until arr.length()) {
@@ -1362,13 +1781,15 @@ class LocalAgentLlmProxy private constructor(context: Context) {
             val fn = obj.optJSONObject("function") ?: obj
             val name = fn.optString("name", "").trim()
             if (name.isBlank()) continue
-            val prio = if (compactForAntigravity) antigravityToolPriority(name) else 0
+            val prio = if (compactForAntigravity) antigravityToolPriority(name, promptHint) else 0
             if (compactForAntigravity && prio >= 3) continue
             rawItems.add(Triple(prio, i, fn))
         }
 
-        val selected = if (compactForAntigravity && rawItems.size > maxTools) {
-            rawItems.sortedWith(compareBy<Triple<Int, Int, JSONObject>> { it.first }.thenBy { it.second }).take(maxTools)
+        val selected = if (compactForAntigravity) {
+            val core = rawItems.filter { it.first == 0 }.sortedBy { it.second }.take(5)
+            val mcpOrExtra = rawItems.filter { it.first in 1..2 }.sortedWith(compareBy<Triple<Int, Int, JSONObject>> { it.first }.thenBy { it.second }).take((maxTools - core.size).coerceAtLeast(0))
+            core + mcpOrExtra
         } else {
             rawItems
         }
@@ -1561,26 +1982,36 @@ class LocalAgentLlmProxy private constructor(context: Context) {
         output.flush()
     }
 
-    private fun writeJsonResponse(output: OutputStream, status: Int, json: JSONObject) {
+    private fun writeJsonResponse(output: OutputStream, status: Int, json: JSONObject, sessionId: String? = null) {
         val bytes = json.toString().toByteArray(StandardCharsets.UTF_8)
         val statusText = when (status) {
             200 -> "OK"
             400 -> "Bad Request"
             401 -> "Unauthorized"
             404 -> "Not Found"
+            405 -> "Method Not Allowed"
             else -> "Error"
         }
+        val sessionHdr = if (!sessionId.isNullOrBlank()) "Mcp-Session-Id: $sessionId\r\n" else ""
         val hdr = "HTTP/1.1 $status $statusText\r\n" +
             "Content-Type: application/json; charset=utf-8\r\n" +
             "Content-Length: ${bytes.size}\r\n" +
+            sessionHdr +
             "Connection: close\r\n\r\n"
         output.write(hdr.toByteArray(StandardCharsets.US_ASCII))
         output.write(bytes)
         output.flush()
     }
 
-    private fun writeEmptyAccepted(output: OutputStream) {
-        val hdr = "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    private fun writeEmptyAccepted(output: OutputStream, sessionId: String? = null) {
+        val sessionHdr = if (!sessionId.isNullOrBlank()) "Mcp-Session-Id: $sessionId\r\n" else ""
+        val hdr = "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\n${sessionHdr}Connection: close\r\n\r\n"
+        output.write(hdr.toByteArray(StandardCharsets.US_ASCII))
+        output.flush()
+    }
+
+    private fun writeMethodNotAllowed(output: OutputStream, allowMethods: String) {
+        val hdr = "HTTP/1.1 405 Method Not Allowed\r\nAllow: $allowMethods\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
         output.write(hdr.toByteArray(StandardCharsets.US_ASCII))
         output.flush()
     }

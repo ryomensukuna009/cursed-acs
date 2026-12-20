@@ -210,16 +210,15 @@ class ChatMessageAdapter(
     private val onReviewSessionChanges: ((messageId: String, sessionId: String, files: List<String>) -> Unit)? = null,
     private val onEditMessage: ((ChatMessageItem) -> Unit)? = null,
     private val isKnownProjectFile: ((String) -> Boolean)? = null,
-    private val onRevertToBeforeMessage: ((ChatMessageItem) -> Unit)? = null
-) : RecyclerView.Adapter<ChatMessageAdapter.MessageViewHolder>() {
-
-
-
-
-
-
+    private val onRevertToBeforeMessage: ((ChatMessageItem) -> Unit)? = null,
+    private val onLoadEarlierMessages: (() -> Unit)? = null
+) : RecyclerView.Adapter<RecyclerView.ViewHolder>() {
 
     private val items = mutableListOf<ChatMessageItem>()
+    private var remainingEarlierCount: Int = 0
+    val displayedMessageCount: Int get() = items.size
+    private val hasLoadEarlierHeader: Boolean get() = remainingEarlierCount > 0
+    private fun headerOffset(): Int = if (hasLoadEarlierHeader) 1 else 0
 
 
 
@@ -385,6 +384,8 @@ class ChatMessageAdapter(
 
 
     companion object {
+        private const val VIEW_TYPE_MESSAGE = 0
+        private const val VIEW_TYPE_LOAD_EARLIER = 1
         private const val PAYLOAD_STREAM_UPDATE = "stream_update"
         private const val PAYLOAD_STREAM_DELTA = "stream_delta"
         private const val PAYLOAD_TELEMETRY_TICK = "telemetry_tick"
@@ -574,12 +575,64 @@ class ChatMessageAdapter(
             next.blocks[lastIdx] is AssistantBlock.MarkdownSegment
     }
 
-    fun submitMessages(newItems: List<ChatMessageItem>) {
+    /**
+     * Pre-parses Markdown blocks and rendered spans off the main thread (Dispatchers.Default)
+     * so RecyclerView onBindViewHolder hits LRU cache directly without scroll jank.
+     */
+    fun prewarmMarkdownCache(ctx: Context, messages: List<ChatMessageItem>) {
+        if (messages.isEmpty()) return
+        for (msg in messages) {
+            if (msg.role != ChatRole.ASSISTANT || msg.isStreaming) continue
+            val content = msg.content
+            if (content.isBlank() || content.length > 32_000) continue
+            val blocks = getCachedMarkdownBlocks(content)
+            for (b in blocks) {
+                if (b is MarkdownBlock.TextBlock && b.text.isNotBlank() && b.text.length <= 16_000) {
+                    val key = "${msg.id}_${b.text.length}_${b.text.hashCode()}"
+                    if (renderedFileSpannableCache.get(key) == null) {
+                        val rendered = runCatching {
+                            ChatMarkdownRenderer.renderTextSpannable(
+                                rawText = b.text,
+                                context = ctx,
+                                onFileClick = onOpenFile,
+                                isKnownProjectFile = isKnownProjectFile
+                            )
+                        }.getOrNull()
+                        if (rendered != null) {
+                            renderedFileSpannableCache.put(key, SpannedString(rendered))
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fun submitMessages(newItems: List<ChatMessageItem>, remainingEarlier: Int = 0) {
+        val prevHeader = hasLoadEarlierHeader
+        val prevRemaining = remainingEarlierCount
+        val nextRemaining = remainingEarlier.coerceAtLeast(0)
+        val nextHeader = nextRemaining > 0
+        val offset = if (nextHeader) 1 else 0
+
+        if (prevHeader != nextHeader) {
+            remainingEarlierCount = nextRemaining
+            if (nextHeader) {
+                notifyItemInserted(0)
+            } else {
+                notifyItemRemoved(0)
+            }
+        } else if (prevRemaining != nextRemaining && nextHeader) {
+            remainingEarlierCount = nextRemaining
+            notifyItemChanged(0)
+        } else {
+            remainingEarlierCount = nextRemaining
+        }
+
         if (items.isEmpty()) {
             if (newItems.isNotEmpty()) {
                 items.addAll(newItems)
                 recomputeRevertibleUserMessages()
-                notifyItemRangeInserted(0, newItems.size)
+                notifyItemRangeInserted(offset, newItems.size)
             }
             return
         }
@@ -605,7 +658,7 @@ class ChatMessageAdapter(
                             (prevItem.outputTokens != nextItem.outputTokens ||
                              prevItem.tokensPerSecond != nextItem.tokensPerSecond)
                         notifyItemChanged(
-                            lastIdx,
+                            lastIdx + offset,
                             when {
                                 activityChanged -> PAYLOAD_STREAM_UPDATE
                                 telemetryOnlyChanged -> PAYLOAD_TELEMETRY_TICK
@@ -615,14 +668,14 @@ class ChatMessageAdapter(
                     } else {
                         val prevRevertible = revertibleUserMessageIds.toSet()
                         recomputeRevertibleUserMessages()
-                        notifyItemChanged(lastIdx)
+                        notifyItemChanged(lastIdx + offset)
                         if (prevRevertible != revertibleUserMessageIds) {
                             for (i in 0 until lastIdx) {
                                 val m = items[i]
                                 if (m.role == ChatRole.USER &&
                                     (prevRevertible.contains(m.id) != revertibleUserMessageIds.contains(m.id))
                                 ) {
-                                    notifyItemChanged(i)
+                                    notifyItemChanged(i + offset)
                                 }
                             }
                         }
@@ -643,7 +696,7 @@ class ChatMessageAdapter(
             if (prefixIdentical) {
                 items.add(newItems.last())
                 recomputeRevertibleUserMessages()
-                notifyItemInserted(items.size - 1)
+                notifyItemInserted(items.size - 1 + offset)
                 return
             }
         }
@@ -691,7 +744,20 @@ class ChatMessageAdapter(
             }
         })
 
-        diff.dispatchUpdatesTo(this)
+        diff.dispatchUpdatesTo(object : androidx.recyclerview.widget.ListUpdateCallback {
+            override fun onInserted(position: Int, count: Int) {
+                notifyItemRangeInserted(position + offset, count)
+            }
+            override fun onRemoved(position: Int, count: Int) {
+                notifyItemRangeRemoved(position + offset, count)
+            }
+            override fun onMoved(fromPosition: Int, toPosition: Int) {
+                notifyItemMoved(fromPosition + offset, toPosition + offset)
+            }
+            override fun onChanged(position: Int, count: Int, payload: Any?) {
+                notifyItemRangeChanged(position + offset, count, payload)
+            }
+        })
     }
 
 
@@ -703,6 +769,7 @@ class ChatMessageAdapter(
     private var lastStreamNotifyMs = 0L
 
     fun updateSingleMessage(updated: ChatMessageItem) {
+        val offset = headerOffset()
         val idx = items.indexOfFirst { it.id == updated.id }
         if (idx >= 0) {
             val prev = items[idx]
@@ -712,32 +779,32 @@ class ChatMessageAdapter(
                 val activityOrStatusChanged = !isOnlyTailMarkdownDelta(prev, updated)
                 if (activityOrStatusChanged) {
                     lastStreamNotifyMs = now
-                    notifyItemChanged(idx, PAYLOAD_STREAM_UPDATE)
+                    notifyItemChanged(idx + offset, PAYLOAD_STREAM_UPDATE)
                 } else if (prev.content != updated.content) {
                     lastStreamNotifyMs = now
-                    notifyItemChanged(idx, PAYLOAD_STREAM_DELTA)
+                    notifyItemChanged(idx + offset, PAYLOAD_STREAM_DELTA)
                 } else if (prev.outputTokens != updated.outputTokens || prev.tokensPerSecond != updated.tokensPerSecond) {
-                    notifyItemChanged(idx, PAYLOAD_TELEMETRY_TICK)
+                    notifyItemChanged(idx + offset, PAYLOAD_TELEMETRY_TICK)
                 }
             } else {
                 lastStreamNotifyMs = 0L
                 val prevRevertible = revertibleUserMessageIds.toSet()
                 recomputeRevertibleUserMessages()
-                notifyItemChanged(idx)
+                notifyItemChanged(idx + offset)
                 if (prevRevertible != revertibleUserMessageIds) {
                     for (i in 0 until idx) {
                         val m = items[i]
                         if (m.role == ChatRole.USER &&
                             (prevRevertible.contains(m.id) != revertibleUserMessageIds.contains(m.id))
                         ) {
-                            notifyItemChanged(i)
+                            notifyItemChanged(i + offset)
                         }
                     }
                 }
             }
         } else {
             items.add(updated)
-            notifyItemInserted(items.size - 1)
+            notifyItemInserted(items.size - 1 + offset)
         }
     }
 
@@ -747,7 +814,13 @@ class ChatMessageAdapter(
 
 
 
-    override fun getItemCount(): Int = items.size
+    override fun getItemCount(): Int = items.size + headerOffset()
+
+    override fun getItemViewType(position: Int): Int {
+        return if (hasLoadEarlierHeader && position == 0) VIEW_TYPE_LOAD_EARLIER else VIEW_TYPE_MESSAGE
+    }
+
+    class LoadEarlierViewHolder(val button: TextView) : RecyclerView.ViewHolder(button)
 
 
 
@@ -779,8 +852,29 @@ class ChatMessageAdapter(
         }
     }
 
-    override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): MessageViewHolder {
+    override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): RecyclerView.ViewHolder {
         val context = parent.context
+        if (viewType == VIEW_TYPE_LOAD_EARLIER) {
+            val tv = TextView(context).apply {
+                layoutParams = RecyclerView.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply {
+                    setMargins(dp(context, 16), dp(context, 8), dp(context, 16), dp(context, 4))
+                }
+                gravity = android.view.Gravity.CENTER
+                setPadding(dp(context, 12), dp(context, 8), dp(context, 12), dp(context, 8))
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                setTextColor(Color.parseColor("#93C5FD"))
+                background = android.graphics.drawable.GradientDrawable().apply {
+                    cornerRadius = dp(context, 8).toFloat()
+                    setColor(Color.parseColor("#111622"))
+                    setStroke(dp(context, 1), Color.parseColor("#253047"))
+                }
+                setOnClickListener { onLoadEarlierMessages?.invoke() }
+            }
+            return LoadEarlierViewHolder(tv)
+        }
         val rootLayout = MessageItemRootLayout(context).apply {
             layoutParams = RecyclerView.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
@@ -795,36 +889,54 @@ class ChatMessageAdapter(
         return MessageViewHolder(rootLayout)
     }
 
-    override fun onBindViewHolder(holder: MessageViewHolder, position: Int) {
-        holder.bind(items[position])
+    override fun onBindViewHolder(holder: RecyclerView.ViewHolder, position: Int) {
+        if (holder is LoadEarlierViewHolder) {
+            holder.button.text = "Load earlier messages ($remainingEarlierCount remaining)"
+            return
+        }
+        val msgIdx = position - headerOffset()
+        if (msgIdx in items.indices && holder is MessageViewHolder) {
+            holder.bind(items[msgIdx])
+        }
     }
 
     override fun onBindViewHolder(
-        holder: MessageViewHolder,
+        holder: RecyclerView.ViewHolder,
         position: Int,
         payloads: MutableList<Any>
     ) {
-        when {
-            payloads.contains(PAYLOAD_STREAM_UPDATE) -> holder.updateStreamingContent(items[position])
-            payloads.contains(PAYLOAD_STREAM_DELTA) -> holder.updateStreamingDelta(items[position])
-            payloads.contains(PAYLOAD_TELEMETRY_TICK) -> holder.updateStreamingTelemetry(items[position])
-            else -> super.onBindViewHolder(holder, position, payloads)
+        if (holder is LoadEarlierViewHolder) {
+            holder.button.text = "Load earlier messages ($remainingEarlierCount remaining)"
+            return
+        }
+        val msgIdx = position - headerOffset()
+        if (holder is MessageViewHolder && msgIdx in items.indices) {
+            when {
+                payloads.contains(PAYLOAD_STREAM_UPDATE) -> holder.updateStreamingContent(items[msgIdx])
+                payloads.contains(PAYLOAD_STREAM_DELTA) -> holder.updateStreamingDelta(items[msgIdx])
+                payloads.contains(PAYLOAD_TELEMETRY_TICK) -> holder.updateStreamingTelemetry(items[msgIdx])
+                else -> super.onBindViewHolder(holder, position, payloads)
+            }
         }
     }
 
-    override fun onViewAttachedToWindow(holder: MessageViewHolder) {
+    override fun onViewAttachedToWindow(holder: RecyclerView.ViewHolder) {
         super.onViewAttachedToWindow(holder)
-        if (holder.wasDetached) {
-            refreshSelectableTextViews(holder.itemView)
-            holder.wasDetached = false
+        if (holder is MessageViewHolder) {
+            if (holder.wasDetached) {
+                refreshSelectableTextViews(holder.itemView)
+                holder.wasDetached = false
+            }
+            holder.resumeLiveStatusTimerIfNeeded()
         }
-        holder.resumeLiveStatusTimerIfNeeded()
     }
 
-    override fun onViewDetachedFromWindow(holder: MessageViewHolder) {
-        holder.stopLiveStatusTimer()
-        clearSelectableTextSelection(holder.itemView)
-        holder.wasDetached = true
+    override fun onViewDetachedFromWindow(holder: RecyclerView.ViewHolder) {
+        if (holder is MessageViewHolder) {
+            holder.stopLiveStatusTimer()
+            clearSelectableTextSelection(holder.itemView)
+            holder.wasDetached = true
+        }
         super.onViewDetachedFromWindow(holder)
     }
 
@@ -847,11 +959,13 @@ class ChatMessageAdapter(
         imageDecodeScope = null
     }
 
-    override fun onViewRecycled(holder: MessageViewHolder) {
-        holder.stopLiveStatusTimer()
-        clearSelectableTextSelection(holder.itemView)
-        clearPendingImageLoads(holder.itemView)
-        holder.wasDetached = false
+    override fun onViewRecycled(holder: RecyclerView.ViewHolder) {
+        if (holder is MessageViewHolder) {
+            holder.stopLiveStatusTimer()
+            clearSelectableTextSelection(holder.itemView)
+            clearPendingImageLoads(holder.itemView)
+            holder.wasDetached = false
+        }
         super.onViewRecycled(holder)
     }
 
@@ -1693,33 +1807,56 @@ class ChatMessageAdapter(
                         ?: event.title.removePrefix("Web ").ifBlank { "web" }
                 }
                 event.eventType == ActivityEventType.FILE_READ -> {
-                    verb = if (event.title.startsWith("Outline ")) "Outlined" else "Read"
+                    verb = when {
+                        event.status == ActivityEventStatus.RUNNING -> if (event.title.startsWith("Outline ")) "Outlining" else "Reading"
+                        event.title.startsWith("Outline ") -> "Outlined"
+                        else -> "Read"
+                    }
                     val baseName = fileName ?: event.title.removePrefix("Reading ").removePrefix("Read ").removePrefix("Outline ").ifBlank { "file" }
                     target = baseName.substringBefore(':')
                 }
                 event.eventType == ActivityEventType.FILE_WRITE -> {
+                    val isDenied = (event.title + " " + event.subtitle.orEmpty() + " " + event.output.orEmpty())
+                        .let { it.contains("denied", ignoreCase = true) || it.contains("rejected", ignoreCase = true) || it.contains("plan mode", ignoreCase = true) }
                     verb = when {
+                        event.status == ActivityEventStatus.FAILED -> if (isDenied) "Edit denied" else "Edit failed"
+                        event.status == ActivityEventStatus.RUNNING -> when {
+                            canonical == "delete_file" || canonical == "remove_file" || event.title.startsWith("Delete", ignoreCase = true) -> "Deleting"
+                            event.isNewFile -> "Creating"
+                            event.title.contains("patch", ignoreCase = true) -> "Patching"
+                            else -> "Editing"
+                        }
                         canonical == "delete_file" || canonical == "remove_file" || event.title.startsWith("Delete", ignoreCase = true) -> "Deleted"
                         event.isNewFile -> "Created"
                         else -> "Edited"
                     }
                     target = fileName ?: event.title
                         .removePrefix("Modifying ").removePrefix("Modified ")
-                        .removePrefix("Editing ").removePrefix("Edit ")
+                        .removePrefix("Editing ").removePrefix("Edit denied: ").removePrefix("Edit not applied: ").removePrefix("Edit ")
+                        .removePrefix("Patching ").removePrefix("Writing ")
                         .removePrefix("Creating ").removePrefix("Create ")
                         .removePrefix("Deleting ").removePrefix("Delete ")
+                        .removeSuffix("...")
                         .ifBlank { "file" }
                 }
                 event.eventType == ActivityEventType.TERMINAL_COMMAND -> {
-                    verb = "Ran command"
-                    target = (event.command ?: event.subtitle ?: event.title)
-                        .removePrefix("Run ").trim().take(48).ifBlank { "command" }
+                    verb = if (event.status == ActivityEventStatus.RUNNING) "Running command" else "Ran command"
+                    val statusWords = setOf("completed", "in_progress", "pending", "running", "done", "success", "failed", "error", "tool")
+                    val candidateCmd = sequenceOf(event.command, event.subtitle, event.title)
+                        .mapNotNull { it?.removePrefix("Run ")?.removePrefix("Ran ")?.removePrefix("Running ")?.trim() }
+                        .firstOrNull { it.isNotBlank() && it.lowercase(Locale.ROOT) !in statusWords }
+                    target = candidateCmd?.take(48).orEmpty()
                 }
                 event.eventType == ActivityEventType.SEARCH -> {
-                    verb = "Searched"
-                    val q = event.input?.takeIf { it.isNotBlank() }
-                        ?: event.subtitle?.takeIf { it.isNotBlank() && !it.endsWith("matches") && !it.endsWith("match") }
-                        ?: event.title.removePrefix("Searching ").removePrefix("Search ").removePrefix("Search completed").ifBlank { "workspace" }
+                    verb = if (event.status == ActivityEventStatus.RUNNING) "Searching" else "Searched"
+                    val statusWords = setOf("completed", "in_progress", "pending", "running", "done", "success", "failed", "error", "tool")
+                    val q = sequenceOf(
+                        event.input,
+                        event.subtitle?.takeIf { !it.endsWith("matches") && !it.endsWith("match") },
+                        event.title.removePrefix("Searching ").removePrefix("Searched ").removePrefix("Search completed").removePrefix("Search ")
+                    ).mapNotNull { it?.trim()?.trim('"', '\'') }
+                        .firstOrNull { it.isNotBlank() && it.lowercase(Locale.ROOT) !in statusWords }
+                        ?: "workspace"
                     target = if (q.startsWith("\"") || q == "workspace") q else "\"$q\""
                 }
                 event.eventType == ActivityEventType.VERIFICATION -> {
@@ -3470,6 +3607,8 @@ class ChatMessageAdapter(
                                 }
                             }
                             val hasGroupFail = blk.steps.any { it.status == ActivityEventStatus.FAILED }
+                            val failedWrites = blk.steps.count { it.eventType == ActivityEventType.FILE_WRITE && it.status == ActivityEventStatus.FAILED }
+                            val okWrites = blk.steps.count { it.eventType == ActivityEventType.FILE_WRITE && it.status == ActivityEventStatus.COMPLETED }
                             val dotColor = when {
                                 isActiveGroup -> tlTheme.runningColor
                                 hasGroupFail -> tlTheme.errorColor
@@ -3483,7 +3622,18 @@ class ChatMessageAdapter(
                                     setColor(dotColor)
                                 }
                             })
-                            val groupLabel = blk.summaryLabel.ifBlank { "${blk.steps.size} step(s)" }
+                            val rawGroupLabel = blk.summaryLabel.ifBlank { "${blk.steps.size} step(s)" }
+                            val groupLabel = if (!isActiveGroup && failedWrites > 0 && okWrites == 0) {
+                                val wasDenied = blk.steps.any {
+                                    val txt = "${it.title} ${it.subtitle.orEmpty()} ${it.output.orEmpty()}"
+                                    txt.contains("denied", ignoreCase = true) || txt.contains("rejected", ignoreCase = true) || txt.contains("plan mode", ignoreCase = true)
+                                }
+                                if (wasDenied) "Edit denied" else "Edit failed"
+                            } else if (!isActiveGroup && failedWrites > 0 && rawGroupLabel.startsWith("Edited ")) {
+                                "Edited $okWrites file${if (okWrites == 1) "" else "s"} ($failedWrites failed)"
+                            } else {
+                                rawGroupLabel
+                            }
                             val labelTv = TextView(ctx).apply {
                                 text = groupLabel
                                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)

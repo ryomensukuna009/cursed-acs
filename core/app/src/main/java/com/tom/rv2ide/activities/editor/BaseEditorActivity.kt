@@ -959,17 +959,20 @@ override fun onApplySystemBarInsets(insets: Insets) {
     startAutoSave()
     
     SeasonalEffects.setSnowflakeCount(0)
-    // Initialize lsp setup
-    val setup = Setup(this)
-    setup.scanProjectForLanguageServers(ProjectManagerImpl.getInstance().projectDir) { isSuccessfullyInstalled ->
-      if (isSuccessfullyInstalled) {
-        flashSuccess("Installation succeeded")
-        if (!editorViewModel.isInitializing) {
-          flashInfo("Reinitializing project...")
-          (this as? ProjectHandlerActivity)?.initializeProject()
+    // Stagger non-critical LSP scan so the first editor frame renders instantly on project open
+    window.decorView.postDelayed({
+      if (isFinishing || isDestroyed) return@postDelayed
+      val setup = Setup(this)
+      setup.scanProjectForLanguageServers(ProjectManagerImpl.getInstance().projectDir) { isSuccessfullyInstalled ->
+        if (isSuccessfullyInstalled) {
+          flashSuccess("Installation succeeded")
+          if (!editorViewModel.isInitializing) {
+            flashInfo("Reinitializing project...")
+            (this as? ProjectHandlerActivity)?.initializeProject()
+          }
         }
       }
-    }
+    }, 350L)
 
     if (BuildPreferences.isKtIndexingNotificationEnabled) {
       // Use IndexingBanner to show progress
@@ -1699,6 +1702,7 @@ override fun onApplySystemBarInsets(insets: Insets) {
     editorBottomSheet?.addBottomSheetCallback(
         object : BottomSheetCallback() {
           override fun onStateChanged(bottomSheet: View, newState: Int) {
+            content.bottomSheet.onStateChanged(newState)
             if (newState == BottomSheetBehavior.STATE_EXPANDED) {
               val editor = provideCurrentEditor()
               editor?.editor?.ensureWindowsDismissed()
