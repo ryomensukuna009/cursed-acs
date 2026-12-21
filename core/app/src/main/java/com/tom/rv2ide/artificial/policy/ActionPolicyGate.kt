@@ -27,11 +27,14 @@ import com.tom.rv2ide.app.BaseApplication
 
 import com.tom.rv2ide.artificial.rules.WritingRules
 
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
-
 import kotlinx.coroutines.suspendCancellableCoroutine
-
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 import org.slf4j.LoggerFactory
 
@@ -308,6 +311,138 @@ object ActionPolicyGate {
 
     private val sessionApprovedOnce = ConcurrentHashMap.newKeySet<String>()
 
+    // Serialize interactive approval prompts so parallel distinct-file edits never stack dialogs
+    private val approvalDialogMutex = Mutex()
+
+    // Foreground tracking via Application.ActivityLifecycleCallbacks (zero extra dependencies)
+    private val lifecycleTrackingRegistered = AtomicBoolean(false)
+    private val resumedActivityCount = AtomicInteger(0)
+    private val notificationRequestSeq = AtomicInteger(28000)
+    private val pendingNotificationApprovals = ConcurrentHashMap<Int, CompletableDeferred<UserApprovalResult>>()
+
+    fun initForegroundTracking(context: Context) {
+        if (!lifecycleTrackingRegistered.compareAndSet(false, true)) return
+        try {
+            val app = (context.applicationContext as? android.app.Application)
+                ?: BaseApplication.getBaseInstance()
+                ?: run {
+                    lifecycleTrackingRegistered.set(false)
+                    return
+                }
+            val current = BaseApplication.getCurrentActivity()
+            if (current != null && !current.isFinishing && !current.isDestroyed) {
+                resumedActivityCount.set(1)
+            }
+            app.registerActivityLifecycleCallbacks(object : android.app.Application.ActivityLifecycleCallbacks {
+                override fun onActivityCreated(activity: Activity, savedInstanceState: android.os.Bundle?) {}
+                override fun onActivityStarted(activity: Activity) {}
+                override fun onActivityResumed(activity: Activity) {
+                    resumedActivityCount.incrementAndGet()
+                }
+                override fun onActivityPaused(activity: Activity) {
+                    resumedActivityCount.updateAndGet { c -> (c - 1).coerceAtLeast(0) }
+                }
+                override fun onActivityStopped(activity: Activity) {}
+                override fun onActivitySaveInstanceState(activity: Activity, outState: android.os.Bundle) {}
+                override fun onActivityDestroyed(activity: Activity) {}
+            })
+        } catch (_: Throwable) {
+            lifecycleTrackingRegistered.set(false)
+        }
+    }
+
+    fun isAppInForeground(context: Context? = null): Boolean {
+        if (context != null) initForegroundTracking(context)
+        if (!lifecycleTrackingRegistered.get()) {
+            val act = BaseApplication.getCurrentActivity()
+            return act != null && !act.isFinishing && !act.isDestroyed
+        }
+        return resumedActivityCount.get() > 0
+    }
+
+    fun resolveNotificationApproval(
+        context: Context,
+        requestId: Int,
+        result: UserApprovalResult
+    ) {
+        val deferred = pendingNotificationApprovals.remove(requestId)
+        dismissApprovalNotification(context, requestId)
+        deferred?.complete(result)
+    }
+
+    private fun dismissApprovalNotification(context: Context, requestId: Int) {
+        try {
+            val nm = context.applicationContext?.getSystemService(Context.NOTIFICATION_SERVICE) as? android.app.NotificationManager
+                ?: context.getSystemService(Context.NOTIFICATION_SERVICE) as? android.app.NotificationManager
+            nm?.cancel(requestId)
+        } catch (_: Throwable) {}
+    }
+
+    private suspend fun requestApprovalViaNotification(
+        context: Context,
+        title: String,
+        body: String
+    ): UserApprovalResult {
+        val appCtx = context.applicationContext ?: context
+        if (!com.tom.rv2ide.artificial.services.AgentExecutionService.hasNotificationPermission(appCtx)) {
+            return UserApprovalResult.REFUSE
+        }
+        val requestId = notificationRequestSeq.incrementAndGet()
+        val deferred = CompletableDeferred<UserApprovalResult>()
+        pendingNotificationApprovals[requestId] = deferred
+        try {
+            val nm = appCtx.getSystemService(Context.NOTIFICATION_SERVICE) as? android.app.NotificationManager
+                ?: return UserApprovalResult.REFUSE
+            com.tom.rv2ide.artificial.services.AgentExecutionService.ensureAlertsChannel(appCtx, nm)
+            val flags = android.app.PendingIntent.FLAG_UPDATE_CURRENT or android.app.PendingIntent.FLAG_IMMUTABLE
+
+            val launchIntent = appCtx.packageManager.getLaunchIntentForPackage(com.tom.rv2ide.BuildConfig.APPLICATION_ID)
+            val contentIntent = if (launchIntent != null) {
+                android.app.PendingIntent.getActivity(appCtx, requestId, launchIntent, flags)
+            } else null
+
+            val allowIntent = android.content.Intent(appCtx, com.tom.rv2ide.artificial.services.AttentionActionReceiver::class.java).apply {
+                action = com.tom.rv2ide.artificial.services.AttentionActionReceiver.ACTION_APPROVE_ONCE
+                putExtra(com.tom.rv2ide.artificial.services.AttentionActionReceiver.EXTRA_REQUEST_ID, requestId)
+            }
+            val denyIntent = android.content.Intent(appCtx, com.tom.rv2ide.artificial.services.AttentionActionReceiver::class.java).apply {
+                action = com.tom.rv2ide.artificial.services.AttentionActionReceiver.ACTION_DENY
+                putExtra(com.tom.rv2ide.artificial.services.AttentionActionReceiver.EXTRA_REQUEST_ID, requestId)
+            }
+
+            val allowPi = android.app.PendingIntent.getBroadcast(appCtx, requestId * 2, allowIntent, flags)
+            val denyPi = android.app.PendingIntent.getBroadcast(appCtx, requestId * 2 + 1, denyIntent, flags)
+
+            val notification = androidx.core.app.NotificationCompat.Builder(
+                appCtx,
+                com.tom.rv2ide.artificial.services.AgentExecutionService.CHANNEL_ALERTS_ID
+            )
+                .setSmallIcon(R.drawable.ic_launcher_notification)
+                .setContentTitle(title)
+                .setContentText(body)
+                .setStyle(androidx.core.app.NotificationCompat.BigTextStyle().bigText(body))
+                .setPriority(androidx.core.app.NotificationCompat.PRIORITY_HIGH)
+                .setCategory(androidx.core.app.NotificationCompat.CATEGORY_MESSAGE)
+                .setAutoCancel(true)
+                .setOngoing(true)
+                .addAction(0, "Allow Once", allowPi)
+                .addAction(0, "Deny", denyPi)
+                .apply {
+                    if (contentIntent != null) setContentIntent(contentIntent)
+                }
+                .build()
+
+            nm.notify(requestId, notification)
+            return deferred.await()
+        } catch (t: Throwable) {
+            log.warn("ActionPolicyGate: Background approval notification failed: {}", t.message)
+            return UserApprovalResult.REFUSE
+        } finally {
+            pendingNotificationApprovals.remove(requestId)
+            dismissApprovalNotification(appCtx, requestId)
+        }
+    }
+
 
 
     fun clearSessionApprovals() {
@@ -409,7 +544,21 @@ object ActionPolicyGate {
         projectName: String,
         buildModeLabel: String,
         modifiedFilesCount: Int = 0
-    ): BuildApprovalDecision = withContext(Dispatchers.Main) {
+    ): BuildApprovalDecision = approvalDialogMutex.withLock {
+        val appCtx = BaseApplication.getBaseInstance()
+        if (appCtx != null && !isAppInForeground(appCtx)) {
+            val notifResult = requestApprovalViaNotification(
+                context = appCtx,
+                title = "Confirm Build: $projectName",
+                body = "Build $projectName ($buildModeLabel)${if (modifiedFilesCount > 0) " · $modifiedFilesCount modified file(s)" else ""}?"
+            )
+            return@withLock if (notifResult == UserApprovalResult.ALLOW_ONCE || notifResult == UserApprovalResult.ALLOW_ALWAYS) {
+                BuildApprovalDecision.BUILD_AND_FIX_ERRORS
+            } else {
+                BuildApprovalDecision.SKIP_BUILD
+            }
+        }
+        withContext(Dispatchers.Main) {
         suspendCancellableCoroutine { continuation ->
             try {
                 val activity = BaseApplication.getCurrentActivity()
@@ -518,6 +667,7 @@ object ActionPolicyGate {
                 if (continuation.isActive) continuation.resume(BuildApprovalDecision.SKIP_BUILD)
             }
         }
+    }
     }
 
     fun evaluatePolicy(
@@ -966,7 +1116,24 @@ object ActionPolicyGate {
 
         projectRoot: File?
 
-    ): UserApprovalResult = withContext(Dispatchers.Main) {
+    ): UserApprovalResult = approvalDialogMutex.withLock {
+        val appCtx = BaseApplication.getBaseInstance()
+        if (appCtx != null && !isAppInForeground(appCtx)) {
+            val relPath = formatRelativeProjectPath(edit.relativePath, projectRoot)
+            val fileName = File(relPath).name.ifBlank { edit.relativePath }
+            val actionLabel = if (edit.isNewFile) "Create" else "Edit"
+            val notifResult = requestApprovalViaNotification(
+                context = appCtx,
+                title = "Approve $actionLabel: $fileName",
+                body = "$relPath in ${projectRoot?.name ?: "Active Workspace"}"
+            )
+            if (notifResult == UserApprovalResult.ALLOW_ONCE) {
+                val actionType = if (edit.isNewFile) ActionType.CREATE_FILE else ActionType.MODIFY_FILE
+                sessionApprovedOnce.add("${actionType.name}:${edit.targetFile.absolutePath}")
+            }
+            return@withLock notifResult
+        }
+        withContext(Dispatchers.Main) {
 
         suspendCancellableCoroutine { continuation ->
 
@@ -1174,6 +1341,7 @@ object ActionPolicyGate {
         }
 
     }
+    }
 
 
 
@@ -1244,8 +1412,28 @@ object ActionPolicyGate {
 
 
         // User confirmation prompt required
+        return approvalDialogMutex.withLock {
+            if (!isAppInForeground(context)) {
+                val targetName = when (actionType) {
+                    ActionType.EXECUTE_BUILD -> "Confirm Build: ${projectRoot?.name ?: targetDetail}"
+                    ActionType.EXECUTE_COMMAND -> "Approve Command"
+                    ActionType.DELETE_FILE -> "Approve Delete: ${File(targetDetail).name.ifBlank { targetDetail }}"
+                    ActionType.CREATE_FILE -> "Approve Create: ${File(targetDetail).name.ifBlank { targetDetail }}"
+                    ActionType.MODIFY_FILE -> "Approve Edit: ${File(targetDetail).name.ifBlank { targetDetail }}"
+                    else -> "Approve ${actionType.displayName}"
+                }
+                val notifResult = requestApprovalViaNotification(
+                    context = context,
+                    title = targetName,
+                    body = targetDetail.take(220)
+                )
+                if (notifResult == UserApprovalResult.ALLOW_ONCE) {
+                    sessionApprovedOnce.add("${actionType.name}:$targetDetail")
+                }
+                return@withLock notifResult
+            }
 
-        return withContext(Dispatchers.Main) {
+            withContext(Dispatchers.Main) {
 
             suspendCancellableCoroutine { continuation ->
 
@@ -1538,6 +1726,7 @@ object ActionPolicyGate {
 
         }
 
+    }
     }
 
     private fun formatRelativeProjectPath(rawPath: String, projectRoot: File?): String {

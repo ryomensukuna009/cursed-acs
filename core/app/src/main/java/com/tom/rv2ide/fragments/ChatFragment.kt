@@ -303,6 +303,15 @@ class ChatFragment : Fragment() {
     private var steeringQueueBanner: LinearLayout? = null
     private var tvSteeringQueueText: TextView? = null
     private var btnCancelQueuedSteer: View? = null
+    private var persistentQueueStrip: LinearLayout? = null
+    private var persistentQueueHeader: View? = null
+    private var tvPersistentQueueCount: TextView? = null
+    private var tvPersistentQueuePreview: TextView? = null
+    private var tvPersistentQueueExpandHint: TextView? = null
+    private var btnPersistentQueueClear: View? = null
+    private var btnPersistentQueueRemoveNext: View? = null
+    private var persistentQueueItemsContainer: LinearLayout? = null
+    private var isPersistentQueueExpanded: Boolean = false
     private var editingMessageBanner: View? = null
     private var tvEditingMessagePreview: TextView? = null
     private var btnCancelEditMessage: View? = null
@@ -1060,6 +1069,14 @@ class ChatFragment : Fragment() {
         steeringQueueBanner = view.findViewById(R.id.steeringQueueBanner)
         tvSteeringQueueText = view.findViewById(R.id.tvSteeringQueueText)
         btnCancelQueuedSteer = view.findViewById(R.id.btnCancelQueuedSteer)
+        persistentQueueStrip = view.findViewById(R.id.persistentQueueStrip)
+        persistentQueueHeader = view.findViewById(R.id.persistentQueueHeader)
+        tvPersistentQueueCount = view.findViewById(R.id.tvPersistentQueueCount)
+        tvPersistentQueuePreview = view.findViewById(R.id.tvPersistentQueuePreview)
+        tvPersistentQueueExpandHint = view.findViewById(R.id.tvPersistentQueueExpandHint)
+        btnPersistentQueueClear = view.findViewById(R.id.btnPersistentQueueClear)
+        btnPersistentQueueRemoveNext = view.findViewById(R.id.btnPersistentQueueRemoveNext)
+        persistentQueueItemsContainer = view.findViewById(R.id.persistentQueueItemsContainer)
         editingMessageBanner = view.findViewById(R.id.editingMessageBanner)
         tvEditingMessagePreview = view.findViewById(R.id.tvEditingMessagePreview)
         btnCancelEditMessage = view.findViewById(R.id.btnCancelEditMessage)
@@ -1436,6 +1453,15 @@ class ChatFragment : Fragment() {
             }
         }
 
+        aiRequestHandler.onMessageQueueChanged = { sessionId, items ->
+            if (isAdded && view != null) {
+                val activeId = sessionManager.getActiveConversation()?.id
+                if (activeId == null || activeId == sessionId) {
+                    renderPersistentQueueStrip(items)
+                }
+            }
+        }
+
         aiRequestHandler.onContextCompacted = { _, _, _, _, _ ->
             if (isAdded && view != null) {
                 refreshHeaderBar()
@@ -1570,6 +1596,15 @@ class ChatFragment : Fragment() {
             }
         })
 
+        promptInput.setOnEditorActionListener { _, actionId, _ ->
+            if (actionId == android.view.inputmethod.EditorInfo.IME_ACTION_SEND && aiRequestHandler.isGenerating()) {
+                enqueuePromptFromComposer()
+                true
+            } else {
+                false
+            }
+        }
+
         btnBackupContinue?.setOnClickListener {
             val failover = pendingBackupFailover ?: return@setOnClickListener
             pendingBackupFailover = null
@@ -1601,14 +1636,26 @@ class ChatFragment : Fragment() {
 
         btnSteerQueue?.setOnClickListener {
             if (!aiRequestHandler.isGenerating()) return@setOnClickListener
-            val steerText = promptInput.text?.toString()?.trim().orEmpty()
-            if (steerText.isEmpty()) return@setOnClickListener
-            isRestoringDraft = true
-            promptInput.text?.clear()
-            isRestoringDraft = false
-            sessionManager.saveDraftText("", userRootProject)
-            aiRequestHandler.enqueueSteering(steerText)
-            applyComposerSendStopState(true)
+            enqueuePromptFromComposer()
+        }
+
+        persistentQueueHeader?.setOnClickListener {
+            val items = aiRequestHandler.getQueuedPrompts(sessionManager.getActiveConversation()?.id)
+            if (items.size > 1) {
+                isPersistentQueueExpanded = !isPersistentQueueExpanded
+                renderPersistentQueueStrip(items)
+            }
+        }
+
+        btnPersistentQueueRemoveNext?.setOnClickListener {
+            val sid = sessionManager.getActiveConversation()?.id ?: return@setOnClickListener
+            aiRequestHandler.removeQueuedPromptAt(0, sid)
+        }
+
+        btnPersistentQueueClear?.setOnClickListener {
+            val sid = sessionManager.getActiveConversation()?.id ?: return@setOnClickListener
+            isPersistentQueueExpanded = false
+            aiRequestHandler.clearQueuedPrompts(sid)
         }
 
         btnCancelQueuedSteer?.setOnClickListener {
@@ -4578,6 +4625,7 @@ $detail
         }
         if (::aiRequestHandler.isInitialized) {
             aiRequestHandler.setDisplayedSession(conversation.id)
+            renderPersistentQueueStrip(aiRequestHandler.getQueuedPrompts(conversation.id))
         }
         conversationTitleText.text = conversation.title.ifBlank { "New Conversation" }
 
@@ -4632,6 +4680,93 @@ $detail
             view?.post {
                 applyComposerSendStopState(isRunning)
             }
+        }
+    }
+
+    private fun enqueuePromptFromComposer() {
+        val text = promptInput.text?.toString()?.trim().orEmpty()
+        if (text.isEmpty()) return
+        val sid = sessionManager.getActiveConversation()?.id ?: return
+        val added = aiRequestHandler.enqueuePrompt(text, sid)
+        if (!added) {
+            showSnackbar("Queue is full (max ${com.tom.rv2ide.artificial.chat.MessageQueueManager.MAX_QUEUE_PER_SESSION} items)")
+            return
+        }
+        isRestoringDraft = true
+        promptInput.text?.clear()
+        isRestoringDraft = false
+        sessionManager.saveDraftText("", userRootProject)
+        applyComposerSendStopState(true)
+    }
+
+    private fun renderPersistentQueueStrip(items: List<String>) {
+        if (!isAdded || view == null) return
+        val strip = persistentQueueStrip ?: return
+        if (items.isEmpty()) {
+            isPersistentQueueExpanded = false
+            strip.visibility = View.GONE
+            persistentQueueItemsContainer?.visibility = View.GONE
+            persistentQueueItemsContainer?.removeAllViews()
+            return
+        }
+        strip.visibility = View.VISIBLE
+        tvPersistentQueueCount?.text = "Queued (${items.size})"
+        tvPersistentQueuePreview?.text = items.first()
+        val hasMultiple = items.size > 1
+        tvPersistentQueueExpandHint?.visibility = if (hasMultiple) View.VISIBLE else View.GONE
+        tvPersistentQueueExpandHint?.text = if (isPersistentQueueExpanded) "▴" else "▾"
+
+        val container = persistentQueueItemsContainer ?: return
+        if (!isPersistentQueueExpanded || !hasMultiple) {
+            container.visibility = View.GONE
+            container.removeAllViews()
+            return
+        }
+        val ctx = context ?: return
+        val d = resources.displayMetrics.density
+        container.removeAllViews()
+        container.visibility = View.VISIBLE
+        val sid = sessionManager.getActiveConversation()?.id ?: return
+        items.forEachIndexed { idx, itemText ->
+            val row = LinearLayout(ctx).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = android.view.Gravity.CENTER_VERTICAL
+                setPadding(0, (4 * d).toInt(), 0, (4 * d).toInt())
+                isClickable = true
+                isFocusable = true
+                setOnClickListener {
+                    val removed = aiRequestHandler.removeQueuedPromptAt(idx, sid)
+                    if (!removed.isNullOrBlank()) {
+                        isRestoringDraft = true
+                        promptInput.setText(removed)
+                        promptInput.setSelection(removed.length)
+                        isRestoringDraft = false
+                        applyComposerSendStopState(aiRequestHandler.isGenerating())
+                    }
+                }
+            }
+            val label = TextView(ctx).apply {
+                text = "${idx + 1}. $itemText"
+                textSize = 11.5f
+                maxLines = 1
+                ellipsize = android.text.TextUtils.TruncateAt.END
+                setTextColor(androidx.core.content.ContextCompat.getColor(ctx, R.color.ai_text_secondary))
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            }
+            val delBtn = TextView(ctx).apply {
+                text = "✕"
+                textSize = 11f
+                setTextColor(androidx.core.content.ContextCompat.getColor(ctx, R.color.ai_text_muted))
+                setPadding((8 * d).toInt(), (2 * d).toInt(), (4 * d).toInt(), (2 * d).toInt())
+                isClickable = true
+                isFocusable = true
+                setOnClickListener {
+                    aiRequestHandler.removeQueuedPromptAt(idx, sid)
+                }
+            }
+            row.addView(label)
+            row.addView(delBtn)
+            container.addView(row)
         }
     }
 

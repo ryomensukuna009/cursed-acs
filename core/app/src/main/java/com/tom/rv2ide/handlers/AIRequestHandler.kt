@@ -18,7 +18,9 @@ import com.tom.rv2ide.artificial.chat.AgentActivityEvent
 import com.tom.rv2ide.artificial.chat.AgentCompletionReport
 import com.tom.rv2ide.artificial.chat.ChatFileModification
 import com.tom.rv2ide.artificial.chat.ConversationSessionManager
-import com.tom.rv2ide.artificial.services.AIAgentForegroundService
+import com.tom.rv2ide.artificial.chat.MessageQueueManager
+import com.tom.rv2ide.artificial.policy.ActionPolicyGate
+import com.tom.rv2ide.artificial.services.AgentExecutionService
 import com.tom.rv2ide.artificial.transport.CitationItem
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
@@ -106,8 +108,40 @@ class AIRequestHandler(
     var onGenerationStateChanged: ((Boolean) -> Unit)? = null
     var onSteeringQueueChanged: ((List<String>) -> Unit)? = null
     var onSteeringConsumed: ((List<String>) -> Unit)? = null
+    var onMessageQueueChanged: ((sessionId: String, items: List<String>) -> Unit)? = null
     var onContextCompacted: ((beforePct: Int, afterPct: Int, beforeTokens: Int, afterTokens: Int, notice: String) -> Unit)? = null
     var onBackupFailoverAvailable: ((primaryLabel: String, backupProviderId: String, backupModelId: String, errorSummary: String, continuationPrompt: String) -> Unit)? = null
+
+    private val messageQueueManager by lazy { MessageQueueManager.getInstance(appContext) }
+
+    fun enqueuePrompt(text: String, sessionId: String? = currentDisplayedSessionId): Boolean {
+        val targetId = sessionId?.takeIf { it.isNotBlank() } ?: return false
+        val added = messageQueueManager.enqueue(targetId, text)
+        if (added) {
+            val snapshot = messageQueueManager.peekAll(targetId)
+            runOnMain { onMessageQueueChanged?.invoke(targetId, snapshot) }
+        }
+        return added
+    }
+
+    fun getQueuedPrompts(sessionId: String? = currentDisplayedSessionId): List<String> {
+        val targetId = sessionId?.takeIf { it.isNotBlank() } ?: return emptyList()
+        return messageQueueManager.peekAll(targetId)
+    }
+
+    fun removeQueuedPromptAt(index: Int, sessionId: String? = currentDisplayedSessionId): String? {
+        val targetId = sessionId?.takeIf { it.isNotBlank() } ?: return null
+        val removed = messageQueueManager.removeAt(targetId, index)
+        val snapshot = messageQueueManager.peekAll(targetId)
+        runOnMain { onMessageQueueChanged?.invoke(targetId, snapshot) }
+        return removed
+    }
+
+    fun clearQueuedPrompts(sessionId: String? = currentDisplayedSessionId) {
+        val targetId = sessionId?.takeIf { it.isNotBlank() } ?: return
+        messageQueueManager.clear(targetId)
+        runOnMain { onMessageQueueChanged?.invoke(targetId, emptyList()) }
+    }
 
     private val appContext: android.content.Context
         get() = hostContext?.applicationContext
@@ -707,7 +741,14 @@ class AIRequestHandler(
         run.assistantMessageId = placeholder?.id
 
         val terminalCallbackDispatched = AtomicBoolean(false)
-        AIAgentForegroundService.start(appContext, "Analyzing your request...")
+        ActionPolicyGate.initForegroundTracking(appContext)
+        AgentExecutionService.onStopRequestedListener = { cancel() }
+        val engineTag = if (sessionManager?.getConversationEngine(resolvedSessionId) == com.tom.rv2ide.artificial.chat.AgentEngineType.HERMES) {
+            "CURSED ACS · Hermes working..."
+        } else {
+            "CURSED ACS · Agent working..."
+        }
+        AgentExecutionService.start(appContext, engineTag)
 
         run.job = lifecycleScope.launch {
             try {
@@ -845,7 +886,13 @@ class AIRequestHandler(
 
     private fun stopForegroundServiceIfIdle() {
         if (activeRunsBySession.values.none { it.job?.isActive == true }) {
-            AIAgentForegroundService.stop(appContext)
+            AgentExecutionService.stop(appContext)
+        }
+    }
+
+    private fun maybePostCompletionAlert(title: String, body: String) {
+        if (!ActionPolicyGate.isAppInForeground(appContext)) {
+            AgentExecutionService.postCompletionNotification(appContext, title, body)
         }
     }
 
@@ -885,7 +932,7 @@ class AIRequestHandler(
             callback = object : AIAgentManager.AIAgentCallback {
                 override fun onProcessing(message: String) {
                     if (!isRunStillActive(run)) return
-                    AIAgentForegroundService.updateProgress(appContext, message)
+                    AgentExecutionService.updateProgress(appContext, message)
                     run.lastToolBannerSnapshot = message
                     synchronized(run.streamCoalesceLock) {
                         if (!isRunStillActive(run)) return
@@ -897,7 +944,7 @@ class AIRequestHandler(
 
                 override fun onToolStatus(statusMessage: String) {
                     if (!isRunStillActive(run)) return
-                    AIAgentForegroundService.updateProgress(appContext, statusMessage)
+                    AgentExecutionService.updateProgress(appContext, statusMessage)
                     run.lastToolBannerSnapshot = "🔎 $statusMessage"
                     synchronized(run.streamCoalesceLock) {
                         if (!isRunStillActive(run)) return
@@ -997,7 +1044,7 @@ class AIRequestHandler(
                 }
 
                 override fun onFileModifying(filePath: String, fileName: String) {
-                    AIAgentForegroundService.updateProgress(appContext, "Writing $fileName...")
+                    AgentExecutionService.updateProgress(appContext, "Writing $fileName...")
                     lifecycleScope.launch(Dispatchers.Main) {
                         if (!isRunStillActive(run)) return@launch
                         if (isDisplayed(run.sessionId)) {
@@ -1111,7 +1158,7 @@ class AIRequestHandler(
 
                 override fun onRetry(attemptNumber: Int, message: String) {
                     if (!isRunStillActive(run)) return
-                    AIAgentForegroundService.updateProgress(appContext, "Retry #$attemptNumber: $message")
+                    AgentExecutionService.updateProgress(appContext, "Retry #$attemptNumber: $message")
                     val retryStatus = "Retry #$attemptNumber: $message"
                     run.lastToolBannerSnapshot = "🔄 $retryStatus"
                     synchronized(run.streamCoalesceLock) {
@@ -1189,6 +1236,13 @@ class AIRequestHandler(
             setIdleUiState()
         }
         stopForegroundServiceIfIdle()
+        val count = modifications.size
+        val alertBody = if (count > 0) {
+            "Done ($count file${if (count == 1) "" else "s"} changed)"
+        } else {
+            "Done"
+        }
+        maybePostCompletionAlert("CURSED ACS · $alertBody", safeResponse.take(140))
         dispatchNextQueuedSteeringIfAny(run)
     }
 
@@ -1245,18 +1299,38 @@ class AIRequestHandler(
     }
 
     private fun dispatchNextQueuedSteeringIfAny(run: ActiveSessionRun) {
-        if (run.pendingSteerTexts.isEmpty()) return
-        val queued = run.pendingSteerTexts.toList()
-        run.pendingSteerTexts.clear()
-        (run.isolatedAgent as? StreamingToolCapableAgent)?.clearSteeringQueue()
-        if (isDisplayed(run.sessionId)) {
-            onSteeringQueueChanged?.invoke(emptyList())
+        if (run.pendingSteerTexts.isNotEmpty()) {
+            val queued = run.pendingSteerTexts.toList()
+            run.pendingSteerTexts.clear()
+            (run.isolatedAgent as? StreamingToolCapableAgent)?.clearSteeringQueue()
+            if (isDisplayed(run.sessionId)) {
+                onSteeringQueueChanged?.invoke(emptyList())
+            }
+            val combined = queued.joinToString("\n\n").trim()
+            if (combined.isNotEmpty()) {
+                execute(
+                    userRequest = combined,
+                    explicitWebSearch = run.explicitWebSearch,
+                    appendUserTurn = true,
+                    targetSessionId = run.sessionId
+                )
+                return
+            }
         }
-        val combined = queued.joinToString("\n\n").trim()
-        if (combined.isNotEmpty()) {
+        // Auto-dispatch next prompt from persistent per-session queue after a 250ms settle delay
+        val nextQueued = messageQueueManager.dequeueNext(run.sessionId) ?: return
+        val remaining = messageQueueManager.peekAll(run.sessionId)
+        runOnMain { onMessageQueueChanged?.invoke(run.sessionId, remaining) }
+        lifecycleScope.launch(Dispatchers.Main) {
+            kotlinx.coroutines.delay(250L)
+            if (isSessionGenerating(run.sessionId)) {
+                messageQueueManager.enqueue(run.sessionId, nextQueued)
+                onMessageQueueChanged?.invoke(run.sessionId, messageQueueManager.peekAll(run.sessionId))
+                return@launch
+            }
             execute(
-                userRequest = combined,
-                explicitWebSearch = run.explicitWebSearch,
+                userRequest = nextQueued,
+                explicitWebSearch = false,
                 appendUserTurn = true,
                 targetSessionId = run.sessionId
             )
@@ -1298,6 +1372,7 @@ class AIRequestHandler(
             setIdleUiState()
         }
         stopForegroundServiceIfIdle()
+        maybePostCompletionAlert("CURSED ACS · Done", safeResponse.take(140))
         dispatchNextQueuedSteeringIfAny(run)
     }
 
@@ -1365,6 +1440,7 @@ class AIRequestHandler(
             }
         }
         stopForegroundServiceIfIdle()
+        maybePostCompletionAlert("CURSED ACS · Task failed", displayMsg.take(140))
     }
 
     private fun bindTurnCheckpointIfAny(
@@ -1439,7 +1515,7 @@ class AIRequestHandler(
         val callback = object : AIAgentManager.AIAgentCallback {
             override fun onProcessing(message: String) {
                 if (!isRunStillActive(run)) return
-                AIAgentForegroundService.updateProgress(appContext, message)
+                AgentExecutionService.updateProgress(appContext, message)
                 run.lastToolBannerSnapshot = message
                 synchronized(run.streamCoalesceLock) {
                     if (!isRunStillActive(run)) return
@@ -1451,7 +1527,7 @@ class AIRequestHandler(
 
             override fun onToolStatus(statusMessage: String) {
                 if (!isRunStillActive(run)) return
-                AIAgentForegroundService.updateProgress(appContext, statusMessage)
+                AgentExecutionService.updateProgress(appContext, statusMessage)
                 run.lastToolBannerSnapshot = "🔎 $statusMessage"
                 synchronized(run.streamCoalesceLock) {
                     if (!isRunStillActive(run)) return

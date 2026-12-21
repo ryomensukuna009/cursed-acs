@@ -214,6 +214,24 @@
       android:stopWithTask="true" />
 
     <service
+      android:name=".artificial.services.AgentExecutionService"
+      android:enabled="true"
+      android:exported="false"
+      android:foregroundServiceType="dataSync"
+      android:stopWithTask="true" />
+
+    <receiver
+      android:name=".artificial.services.AttentionActionReceiver"
+      android:enabled="true"
+      android:exported="false">
+      <intent-filter>
+        <action android:name="com.tom.rv2ide.artificial.services.ACTION_APPROVE_ONCE" />
+        <action android:name="com.tom.rv2ide.artificial.services.ACTION_DENY" />
+        <action android:name="com.tom.rv2ide.artificial.services.ACTION_STOP_AGENT" />
+      </intent-filter>
+    </receiver>
+
+    <service
       android:name="com.termux.app.TermuxService"
       android:enabled="true"
       android:exported="false"

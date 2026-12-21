@@ -437,9 +437,18 @@ class UniversalProviderAgent(
                     com.tom.rv2ide.artificial.policy.AgentExecutionMode.AUTONOMOUS ->
                         "[TURBO MODE]: Act end-to-end with automatic rollback snapshots. Always keep verified edits on disk unless user asks to undo; builds still use the Build Confirmation Gate."
                 }
+                val isFirstTurn = sessionMessages.size <= 1 && conversationHistory.isEmpty()
+                val speedRulesBlock = "SPEED RULES: Use `search_project` first to find all occurrences; batch independent `read_project_file` and `apply_file_changes` calls in parallel in a single turn; when renaming Android app/display names check `res/values/strings.xml`, `AndroidManifest.xml`, and relevant C++/Java labels together."
+                val turn1MiniMapBlock = if (isFirstTurn && currentProjectDir != null && currentProjectDir.exists()) {
+                    buildMiniRepoMap(currentProjectDir)
+                } else {
+                    ""
+                }
                 buildString {
                     append(writingRules.useThis()).append("\n\n")
+                    append(speedRulesBlock).append("\n\n")
                     append(modeInstructionPrompt).append("\n\n")
+                    if (turn1MiniMapBlock.isNotBlank()) append(turn1MiniMapBlock).append("\n\n")
                     if (memoryBlock.isNotBlank()) append(memoryBlock).append("\n\n")
                     if (worldBookBlock.isNotBlank()) append(worldBookBlock).append("\n\n")
                     if (activeSkillDirective.isNotBlank()) append(activeSkillDirective).append("\n\n")
@@ -985,6 +994,91 @@ class UniversalProviderAgent(
             val lastModified: Long,
             val content: String
         )
+
+        private data class CachedMiniRepoMap(
+            val rootLastModified: Long,
+            val generatedAtMs: Long,
+            val content: String
+        )
+
+        private val miniRepoMapCache = java.util.concurrent.ConcurrentHashMap<String, CachedMiniRepoMap>()
+        private val MINI_MAP_SKIP_DIRS = setOf(
+            "build", ".gradle", ".git", ".cxx", ".externalNativeBuild",
+            "obj", "libs", "intermediates", "node_modules", ".idea", "captures"
+        )
+        private val MINI_MAP_BINARY_EXTS = setOf(
+            "so", "apk", "dex", "jar", "png", "jpg", "jpeg", "webp", "gif",
+            "o", "a", "ttf", "otf", "zip", "class", "bin", "pak", "ico", "mp3", "mp4"
+        )
+
+        /**
+         * Fast Turn-1 Mini RepoMap (<= 400 tokens / ~1,400 chars, maxDepth=4, ~80 key files),
+         * prioritizing Android & NDK landmarks so the agent skips blind list_files turns.
+         */
+        fun buildMiniRepoMap(projectDir: File?): String {
+            if (projectDir == null || !projectDir.exists() || !projectDir.isDirectory) return ""
+            val cacheKey = try { projectDir.canonicalPath } catch (_: Throwable) { projectDir.absolutePath }
+            val now = System.currentTimeMillis()
+            val rootMtime = projectDir.lastModified()
+            val cached = miniRepoMapCache[cacheKey]
+            if (cached != null && cached.rootLastModified == rootMtime && (now - cached.generatedAtMs) < 30_000L) {
+                return cached.content
+            }
+
+            return try {
+                val maxDepth = 4
+                val maxFiles = 80
+                val maxChars = 1400
+                val landmarks = mutableListOf<String>()
+                val nativeAndBuild = mutableListOf<String>()
+                val sources = mutableListOf<String>()
+                val others = mutableListOf<String>()
+
+                projectDir.walkTopDown()
+                    .maxDepth(maxDepth)
+                    .onEnter { dir -> dir == projectDir || dir.name !in MINI_MAP_SKIP_DIRS }
+                    .forEach { file ->
+                        if (!file.isFile) return@forEach
+                        val ext = file.extension.lowercase()
+                        if (ext in MINI_MAP_BINARY_EXTS) return@forEach
+                        val rel = file.relativeToOrNull(projectDir)?.path?.replace('\\', '/') ?: return@forEach
+                        val name = file.name
+                        when {
+                            name == "AndroidManifest.xml" || rel.endsWith("res/values/strings.xml") ||
+                                name == "settings.gradle" || name == "settings.gradle.kts" ||
+                                name == "build.gradle" || name == "build.gradle.kts" -> landmarks.add(rel)
+                            name == "Android.mk" || name == "Application.mk" || name == "CMakeLists.txt" ||
+                                (rel.contains("/jni/") && ext in setOf("h", "hpp", "c", "cpp", "cc")) ||
+                                ext in setOf("h", "hpp", "cpp", "c") -> nativeAndBuild.add(rel)
+                            ext in setOf("kt", "java") -> sources.add(rel)
+                            ext in setOf("xml", "properties", "pro", "json") -> others.add(rel)
+                        }
+                    }
+
+                val prioritized = (landmarks.sorted() + nativeAndBuild.sorted() + sources.sorted() + others.sorted())
+                    .distinct()
+                    .take(maxFiles)
+
+                if (prioritized.isEmpty()) return ""
+
+                val sb = StringBuilder()
+                sb.appendLine("=== MINI REPO MAP (Turn-1 Skeleton) ===")
+                sb.appendLine("root: ${projectDir.name}")
+                for (path in prioritized) {
+                    val line = "  $path\n"
+                    if (sb.length + line.length > maxChars - 40) {
+                        sb.appendLine("  ... (more files; use search_project)")
+                        break
+                    }
+                    sb.append(line)
+                }
+                val result = sb.toString().trim()
+                miniRepoMapCache[cacheKey] = CachedMiniRepoMap(rootMtime, now, result)
+                result
+            } catch (_: Throwable) {
+                ""
+            }
+        }
 
         private const val MAX_PROJECT_RULES_CHARS = 3500
         private val projectRulesCache = java.util.concurrent.ConcurrentHashMap<String, LoadedProjectRulesInfo>()

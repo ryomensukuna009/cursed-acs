@@ -42,7 +42,13 @@ import com.tom.rv2ide.utils.Environment
 import com.tom.rv2ide.utils.IBuildSystemUtils
 import java.io.File
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import org.json.JSONObject
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * State-aware execution tracker to prevent duplicate, ineffective, or denied tool calls
@@ -78,18 +84,21 @@ class ToolExecutionTracker(
         val content: String? = null
     )
 
+    @Synchronized
     fun incrementMutationGeneration() {
         mutationGeneration++
         consecutiveInvalidArgCounts.clear()
         fileInspectionCountsByGen.clear()
     }
 
+    @Synchronized
     fun recordInvalidArgFailureAndShouldBlock(key: String): Boolean {
         val next = (consecutiveInvalidArgCounts[key] ?: 0) + 1
         consecutiveInvalidArgCounts[key] = next
         return next >= 2
     }
 
+    @Synchronized
     fun clearInvalidArgFailuresForTool(canonicalToolName: String) {
         consecutiveInvalidArgCounts.keys.removeAll { it.startsWith("$canonicalToolName|") }
     }
@@ -232,6 +241,7 @@ class ToolExecutionTracker(
      * Evaluates if a call should be allowed or skipped based on state and history.
      * Returns null if allowed, or ToolResultMessage describing why it was skipped.
      */
+    @Synchronized
     fun evaluateCall(
         toolCallId: String,
         rawToolName: String,
@@ -354,6 +364,7 @@ class ToolExecutionTracker(
         fileInspectionCountsByGen[bareKey] = (fileInspectionCountsByGen[bareKey] ?: 0) + 1
     }
 
+    @Synchronized
     fun recordExecution(
         signature: String,
         status: ToolExecutionStatus,
@@ -376,19 +387,24 @@ class ToolExecutionTracker(
         }
     }
 
+    @Synchronized
     fun blockSignature(signature: String) {
         blockedSignatures[signature] = System.currentTimeMillis()
     }
 
+    @Synchronized
     fun unblockSignature(signature: String) {
         blockedSignatures.remove(signature)
         executedCalls.remove(signature)
     }
 
+    @Synchronized
     fun hasRecordedExecution(signature: String): Boolean = executedCalls.containsKey(signature)
 
+    @Synchronized
     fun isSignatureBlocked(signature: String): Boolean = blockedSignatures.containsKey(signature)
 
+    @Synchronized
     fun clearBlockedSignatures() {
         blockedSignatures.clear()
     }
@@ -620,8 +636,8 @@ class ToolOrchestrator(
         if (rootProjectDir != null && rootProjectDir.exists()) {
             AutonomousRollbackManager.startSession(runSessionId, rootProjectDir)
         }
-        val turnModifiedFiles = LinkedHashSet<String>()
-        val filesInspectedTracker = LinkedHashSet<String>()
+        val turnModifiedFiles = java.util.Collections.synchronizedSet(LinkedHashSet<String>())
+        val filesInspectedTracker = java.util.Collections.synchronizedSet(LinkedHashSet<String>())
         val executionTracker = ToolExecutionTracker()
         val turnBuildGate = TurnBuildGateState()
         var cumulativeUsage = com.tom.rv2ide.artificial.transport.TokenUsage()
@@ -716,7 +732,8 @@ class ToolOrchestrator(
         }
 
         val isEditAuthorized = com.tom.rv2ide.artificial.rules.WritingRules.isEditCommandActive
-        val toolsToOffer = if (enableProjectTools) {
+        val userPromptForToolsLower = messages.lastOrNull { it.role == ChatRole.USER }?.content.orEmpty().lowercase()
+        val rawToolsToOffer = if (enableProjectTools) {
             AgentToolRegistry.getToolsForExecutionMode(
                 mode = executionMode,
                 isEditAuthorized = isEditAuthorized,
@@ -728,6 +745,11 @@ class ToolOrchestrator(
             AgentToolRegistry.WEB_TOOLS
         } else {
             emptyList()
+        }
+        val toolsToOffer = if (enableProjectTools) {
+            buildSlimCodingTools(rawToolsToOffer, executionMode, userPromptForToolsLower)
+        } else {
+            rawToolsToOffer
         }
 
         val modelSupportsTools = when {
@@ -906,8 +928,8 @@ class ToolOrchestrator(
             }
             onEvent(StreamEvent.StatusUpdate(stepLabel))
 
-            // In-loop deterministic tool output pruning: keep the 3 most recent tool responses full-size
-            pruneOlderToolOutputsInLoop(workingMessages, keepRecentCount = 3, maxChars = 4_500)
+            // In-loop deterministic tool output compaction: keep latest 2 tool results full-size, compact older outputs > 700 chars
+            pruneOlderToolOutputsInLoop(workingMessages, keepRecentCount = 2, maxChars = 700)
 
             // Safe 80% Auto-Context Compaction with anti-loop cooldown guard + Structured Task Handoff State
             val preBudget = ConversationCompactor.computeBudget(
@@ -1262,7 +1284,23 @@ class ToolOrchestrator(
             var roundAllSucceeded = true
             var roundBuildProgressed = false
 
-            for (toolCall in turnResponse.toolCalls) {
+            data class PreparedToolInvocation(
+                val index: Int,
+                val toolCall: ToolCall,
+                val canonicalName: String,
+                val argsObj: JSONObject,
+                val preWriteTargetPath: String,
+                val preWriteExistedOnDisk: Boolean,
+                val toolEventType: ActivityEventType,
+                val toolTitle: String,
+                val toolSubtitle: String,
+                val baseMeta: MutableMap<String, String>,
+                val isPlanChecklistTool: Boolean,
+                val toolRunningEvent: AgentActivityEvent,
+                val startTimeMs: Long
+            )
+
+            val preparedCalls = turnResponse.toolCalls.mapIndexed { idx, toolCall ->
                 if (cancellationToken.isCancelled()) {
                     throw CancellationException("AI request cancelled")
                 }
@@ -1439,9 +1477,109 @@ class ToolOrchestrator(
                 if (!isPlanChecklistTool) {
                     onEvent(StreamEvent.ActivityEventEmitted(toolRunningEvent))
                 }
-
-                val toolResult = executeSingleToolCall(
+                PreparedToolInvocation(
+                    index = idx,
                     toolCall = toolCall,
+                    canonicalName = canonicalName,
+                    argsObj = argsObj,
+                    preWriteTargetPath = preWriteTargetPath,
+                    preWriteExistedOnDisk = preWriteExistedOnDisk,
+                    toolEventType = toolEventType,
+                    toolTitle = toolTitle,
+                    toolSubtitle = toolSubtitle,
+                    baseMeta = baseMeta,
+                    isPlanChecklistTool = isPlanChecklistTool,
+                    toolRunningEvent = toolRunningEvent,
+                    startTimeMs = toolCallStartTime
+                )
+            }
+
+            // Execute read-only tools concurrently, and independent single-file edits targeting distinct paths concurrently.
+            // Strictly serialize edits to the same file path, multi-file batches, builds, shell commands, and non-read-only MCP tools.
+            val resultsByIndex = arrayOfNulls<Pair<ToolResultMessage, Long>>(preparedCalls.size)
+            val seenEditPaths = HashSet<String>()
+            val parallelReadBatch = mutableListOf<PreparedToolInvocation>()
+            val parallelDistinctEditBatch = mutableListOf<PreparedToolInvocation>()
+            val serialBatch = mutableListOf<PreparedToolInvocation>()
+
+            for (prep in preparedCalls) {
+                if (preparedCalls.size == 1) {
+                    serialBatch.add(prep)
+                } else if (isParallelReadOnlyTool(prep.canonicalName)) {
+                    parallelReadBatch.add(prep)
+                } else {
+                    val distinctPath = extractDistinctSingleEditPath(prep.canonicalName, prep.argsObj)
+                    if (distinctPath != null && seenEditPaths.add(distinctPath)) {
+                        parallelDistinctEditBatch.add(prep)
+                    } else {
+                        serialBatch.add(prep)
+                    }
+                }
+            }
+
+            // Phase A: Concurrent read-only / inspection tools
+            if (parallelReadBatch.isNotEmpty()) {
+                coroutineScope {
+                    parallelReadBatch.map { prep ->
+                        async(Dispatchers.IO) {
+                            val res = executeSingleToolCall(
+                                toolCall = prep.toolCall,
+                                recordCitation = ::recordCitation,
+                                onEvent = onEvent,
+                                sessionId = runSessionId,
+                                modifiedFilesTracker = turnModifiedFiles,
+                                executionMode = executionMode,
+                                executionTracker = executionTracker,
+                                filesInspectedTracker = filesInspectedTracker,
+                                allowWebTools = webActive,
+                                userExplicitlyRequestedRollback = userExplicitlyRequestedRollback,
+                                cancellationToken = cancellationToken,
+                                turnBuildGate = turnBuildGate
+                            )
+                            prep.index to (res to (System.currentTimeMillis() - prep.startTimeMs))
+                        }
+                    }.forEach { deferred ->
+                        val (idx, pair) = deferred.await()
+                        resultsByIndex[idx] = pair
+                    }
+                }
+            }
+
+            // Phase B: Concurrent independent single-file edits on distinct paths (ActionPolicyGate serializes UI prompts safely)
+            if (parallelDistinctEditBatch.isNotEmpty()) {
+                coroutineScope {
+                    parallelDistinctEditBatch.map { prep ->
+                        async(Dispatchers.IO) {
+                            val res = executeSingleToolCall(
+                                toolCall = prep.toolCall,
+                                recordCitation = ::recordCitation,
+                                onEvent = onEvent,
+                                sessionId = runSessionId,
+                                modifiedFilesTracker = turnModifiedFiles,
+                                executionMode = executionMode,
+                                executionTracker = executionTracker,
+                                filesInspectedTracker = filesInspectedTracker,
+                                allowWebTools = webActive,
+                                userExplicitlyRequestedRollback = userExplicitlyRequestedRollback,
+                                cancellationToken = cancellationToken,
+                                turnBuildGate = turnBuildGate
+                            )
+                            prep.index to (res to (System.currentTimeMillis() - prep.startTimeMs))
+                        }
+                    }.forEach { deferred ->
+                        val (idx, pair) = deferred.await()
+                        resultsByIndex[idx] = pair
+                    }
+                }
+            }
+
+            // Phase C: Serialized same-path edits, multi-file batches, builds, shell commands, etc.
+            for (prep in serialBatch) {
+                if (cancellationToken.isCancelled()) {
+                    throw CancellationException("AI request cancelled")
+                }
+                val res = executeSingleToolCall(
+                    toolCall = prep.toolCall,
                     recordCitation = ::recordCitation,
                     onEvent = onEvent,
                     sessionId = runSessionId,
@@ -1454,7 +1592,25 @@ class ToolOrchestrator(
                     cancellationToken = cancellationToken,
                     turnBuildGate = turnBuildGate
                 )
-                val toolDuration = System.currentTimeMillis() - toolCallStartTime
+                resultsByIndex[prep.index] = res to (System.currentTimeMillis() - prep.startTimeMs)
+            }
+
+            // Post-process in EXACT original tool_call_id order
+            for (prep in preparedCalls) {
+                val pair = resultsByIndex[prep.index] ?: continue
+                val toolCall = prep.toolCall
+                val canonicalName = prep.canonicalName
+                val argsObj = prep.argsObj
+                val preWriteTargetPath = prep.preWriteTargetPath
+                val preWriteExistedOnDisk = prep.preWriteExistedOnDisk
+                val toolEventType = prep.toolEventType
+                val toolTitle = prep.toolTitle
+                val toolSubtitle = prep.toolSubtitle
+                val baseMeta = prep.baseMeta
+                val isPlanChecklistTool = prep.isPlanChecklistTool
+                val toolRunningEvent = prep.toolRunningEvent
+                val toolResult = pair.first
+                val toolDuration = pair.second
                 val diffMeta = lastToolDiffsByCallId.remove(toolCall.id)
                 val completedMeta = baseMeta.toMutableMap()
                 val toolCompletedEvent = when (toolEventType) {
@@ -3323,15 +3479,14 @@ class ToolOrchestrator(
                     )
                 }
                 onEvent(StreamEvent.StatusUpdate("Searching project for '$query'..."))
-                val matches = ProjectDependencyInspector.searchProject(root, query, ext)
-                val maxMatches = 25
-                val boundedMatches = matches.take(maxMatches)
-                val summaryLines = boundedMatches.map { 
+                val maxMatches = 50
+                val matches = fastPrunedSearchProject(root, query, ext, maxMatches)
+                val summaryLines = matches.map {
                     val truncatedContent = if (it.lineContent.length > 160) it.lineContent.take(160) + "..." else it.lineContent
-                    "${it.relativePath}:${it.lineNumber}: $truncatedContent" 
+                    "${it.relativePath}:${it.lineNumber}: $truncatedContent"
                 }
-                val truncationSuffix = if (matches.size > maxMatches) {
-                    "\n... (${matches.size - maxMatches} additional matches truncated for token efficiency. Refine your query or specify fileExtension)"
+                val truncationSuffix = if (matches.size >= maxMatches) {
+                    "\n... (capped at $maxMatches matches. Refine your query or specify fileExtension)"
                 } else ""
                 val summary = summaryLines.joinToString("\n") + truncationSuffix
                 ToolResultMessage(
@@ -5252,25 +5407,214 @@ class ToolOrchestrator(
         return msg.contains("tool") || msg.contains("function") || msg.contains("not support")
     }
 
+    private fun buildSlimCodingTools(
+        baseTools: List<com.tom.rv2ide.artificial.transport.ToolDefinition>,
+        executionMode: com.tom.rv2ide.artificial.policy.AgentExecutionMode,
+        userPromptLower: String
+    ): List<com.tom.rv2ide.artificial.transport.ToolDefinition> {
+        val coreNames = if (executionMode == com.tom.rv2ide.artificial.policy.AgentExecutionMode.PLAN_MODE) {
+            setOf(
+                AgentToolRegistry.TOOL_SEARCH_PROJECT,
+                AgentToolRegistry.TOOL_LIST_DIRECTORY,
+                AgentToolRegistry.TOOL_LIST_PROJECT_FILES,
+                AgentToolRegistry.TOOL_READ_PROJECT_FILE,
+                AgentToolRegistry.TOOL_GET_BUILD_DIAGNOSTICS
+            )
+        } else {
+            buildSet {
+                add(AgentToolRegistry.TOOL_SEARCH_PROJECT)
+                add(AgentToolRegistry.TOOL_LIST_DIRECTORY)
+                add(AgentToolRegistry.TOOL_LIST_PROJECT_FILES)
+                add(AgentToolRegistry.TOOL_READ_PROJECT_FILE)
+                add(AgentToolRegistry.TOOL_APPLY_FILE_CHANGES)
+                add(AgentToolRegistry.TOOL_DELETE_FILE)
+                add(AgentToolRegistry.TOOL_RUN_TERMINAL_COMMAND)
+                add(AgentToolRegistry.TOOL_BUILD_CURRENT_PROJECT)
+                add(AgentToolRegistry.TOOL_GET_BUILD_DIAGNOSTICS)
+                if (userPromptLower.contains("rollback") || userPromptLower.contains("revert") || userPromptLower.contains("undo")) {
+                    add(AgentToolRegistry.TOOL_ROLLBACK_AGENT_BATCH)
+                }
+                if (userPromptLower.contains("outline")) {
+                    add(AgentToolRegistry.TOOL_GET_FILE_OUTLINE)
+                }
+            }
+        }
+        return baseTools.filter { tool ->
+            val name = tool.name
+            val canonical = AgentToolRegistry.canonicalToolName(name)
+            AgentToolRegistry.isMcpTool(name) ||
+                canonical == AgentToolRegistry.TOOL_LOAD_SKILL ||
+                canonical == AgentToolRegistry.TOOL_WEB_SEARCH ||
+                canonical == AgentToolRegistry.TOOL_OPEN_URL ||
+                canonical in coreNames ||
+                name in coreNames
+        }
+    }
+
+    private fun isParallelReadOnlyTool(canonicalName: String): Boolean {
+        val mcpBinding = AgentToolRegistry.findMcpBinding(canonicalName)
+        if (mcpBinding != null) return mcpBinding.readOnlyHint
+        return when (canonicalName) {
+            AgentToolRegistry.TOOL_READ_PROJECT_FILE,
+            AgentToolRegistry.TOOL_READ_FILE_RANGE,
+            AgentToolRegistry.TOOL_LIST_PROJECT_FILES,
+            AgentToolRegistry.TOOL_LIST_DIRECTORY,
+            AgentToolRegistry.TOOL_SEARCH_PROJECT,
+            AgentToolRegistry.TOOL_GET_BUILD_DIAGNOSTICS,
+            AgentToolRegistry.TOOL_GET_FILE_OUTLINE,
+            AgentToolRegistry.TOOL_INSPECT_PROJECT,
+            AgentToolRegistry.TOOL_INSPECT_FILE_INFO,
+            AgentToolRegistry.TOOL_FIND_SYMBOL_DEFINITION,
+            AgentToolRegistry.TOOL_FIND_SYMBOL_REFERENCES,
+            AgentToolRegistry.TOOL_GET_TYPE_HIERARCHY,
+            AgentToolRegistry.TOOL_GET_HISTORICAL_TOOL_OUTPUT,
+            AgentToolRegistry.TOOL_WEB_SEARCH,
+            AgentToolRegistry.TOOL_OPEN_URL -> true
+            else -> false
+        }
+    }
+
+    private fun extractDistinctSingleEditPath(canonicalName: String, argsObj: JSONObject): String? {
+        if (canonicalName != AgentToolRegistry.TOOL_APPLY_FILE_CHANGES &&
+            canonicalName != AgentToolRegistry.TOOL_CREATE_FILE &&
+            canonicalName != AgentToolRegistry.TOOL_WRITE_FILE
+        ) {
+            return null
+        }
+        val rawPayload = ToolArgumentCoercer.WHOLE_FILE_CONTENT_ALIASES
+            .plus(ToolArgumentCoercer.PATCH_ALIASES)
+            .firstNotNullOfOrNull { if (argsObj.has(it)) argsObj.optString(it, "") else null }
+            .orEmpty()
+        if (rawPayload.contains("FILE_TO_MODIFY:") ||
+            rawPayload.contains("FILE_TO_CREATE:") ||
+            rawPayload.contains("FILE_TO_PATCH:") ||
+            rawPayload.contains("[FILE:")
+        ) {
+            return null
+        }
+        val path = ToolArgumentCoercer.FILE_PATH_ALIASES
+            .plus("file")
+            .firstNotNullOfOrNull { argsObj.optString(it, "").trim().takeIf { v -> v.isNotEmpty() } }
+            ?: return null
+        return path.replace('\\', '/').removePrefix("./").lowercase()
+    }
+
+    private suspend fun fastPrunedSearchProject(
+        root: File,
+        query: String,
+        fileExtension: String? = null,
+        maxMatches: Int = 50
+    ): List<ProjectDependencyInspector.SearchMatch> = coroutineScope {
+        val ignoredDirs = setOf(
+            "build", ".gradle", ".git", ".cxx", ".externalNativeBuild",
+            "obj", "intermediates", ".idea", "node_modules", "captures"
+        )
+        val binaryExts = setOf(
+            "so", "apk", "dex", "jar", "png", "jpg", "jpeg", "webp", "gif",
+            "o", "a", "ttf", "otf", "zip", "class", "bin", "pak", "ico", "mp3", "mp4"
+        )
+        val maxFileSizeBytes = 512L * 1024L
+        val extFilter = fileExtension?.trim()?.trimStart('.')?.lowercase()?.takeIf { it.isNotEmpty() }
+        val queryLower = query.lowercase()
+
+        val candidates = mutableListOf<File>()
+        try {
+            root.walkTopDown()
+                .onEnter { dir -> dir.name !in ignoredDirs }
+                .forEach { file ->
+                    if (!file.isFile) return@forEach
+                    if (file.length() > maxFileSizeBytes || file.length() == 0L) return@forEach
+                    val ext = file.extension.lowercase()
+                    if (ext in binaryExts) return@forEach
+                    if (extFilter != null && ext != extFilter) return@forEach
+                    candidates.add(file)
+                }
+        } catch (_: Throwable) {}
+
+        if (candidates.isEmpty()) return@coroutineScope emptyList()
+
+        val matchCount = AtomicInteger(0)
+        val collected = java.util.Collections.synchronizedList(mutableListOf<ProjectDependencyInspector.SearchMatch>())
+        val semaphore = Semaphore(4)
+
+        val chunks = candidates.chunked(24)
+        chunks.map { batch ->
+            async(Dispatchers.IO) {
+                semaphore.withPermit {
+                    for (file in batch) {
+                        if (matchCount.get() >= maxMatches) break
+                        val relPath = file.relativeToOrNull(root)?.path?.replace('\\', '/') ?: file.name
+                        try {
+                            file.bufferedReader(Charsets.UTF_8).useLines { lines ->
+                                var lineNum = 1
+                                for (line in lines) {
+                                    if (matchCount.get() >= maxMatches) break
+                                    if (line.lowercase().contains(queryLower)) {
+                                        if (matchCount.incrementAndGet() <= maxMatches) {
+                                            collected.add(
+                                                ProjectDependencyInspector.SearchMatch(
+                                                    relativePath = relPath,
+                                                    lineNumber = lineNum,
+                                                    lineContent = line.trim()
+                                                )
+                                            )
+                                        } else {
+                                            break
+                                        }
+                                    }
+                                    lineNum++
+                                }
+                            }
+                        } catch (_: Throwable) {}
+                    }
+                }
+            }
+        }.forEach { it.await() }
+
+        collected.take(maxMatches)
+    }
+
     private fun pruneOlderToolOutputsInLoop(
         messages: MutableList<UnifiedChatMessage>,
-        keepRecentCount: Int = 3,
-        maxChars: Int = 4_500
+        keepRecentCount: Int = 2,
+        maxChars: Int = 700
     ) {
         val toolIndices = messages.indices.filter { messages[it].role == ChatRole.TOOL }
         if (toolIndices.size <= keepRecentCount) return
         val protected = toolIndices.takeLast(keepRecentCount).toSet()
+        // Build callId -> compact target label map from assistant toolCalls
+        val targetByCallId = HashMap<String, String>()
+        for (m in messages) {
+            if (m.role == ChatRole.ASSISTANT && m.toolCalls.isNotEmpty()) {
+                for (tc in m.toolCalls) {
+                    val obj = runCatching { tc.parseArgumentsObject() }.getOrNull() ?: continue
+                    val target = obj.optString("filePath").ifBlank {
+                        obj.optString("path").ifBlank {
+                            obj.optString("query").ifBlank {
+                                obj.optString("subDirectory").ifBlank {
+                                    obj.optString("command").take(36)
+                                }
+                            }
+                        }
+                    }.trim()
+                    if (target.isNotEmpty()) {
+                        targetByCallId[tc.id] = target.substringAfterLast('/').take(48)
+                    }
+                }
+            }
+        }
         for (idx in toolIndices) {
             if (idx in protected) continue
             val msg = messages[idx]
             val content = msg.content
             if (content.length <= maxChars) continue
-            if (content.startsWith("[Compacted earlier") || content.startsWith("[Historical ")) continue
+            if (content.startsWith("[Compacted tool output:") || content.startsWith("[Compacted earlier") || content.startsWith("[Historical ")) continue
             if (content.contains("error:", ignoreCase = true) && content.contains("BUILD FAILED", ignoreCase = true)) continue
             val toolName = msg.toolResult?.toolName ?: "tool"
             val callId = msg.toolResult?.toolCallId ?: "call"
-            val lineCount = content.lines().size
-            val stub = "[Compacted earlier $toolName (callId='$callId'): $lineCount lines / ${content.length} chars inspected; re-read or call get_historical_tool_output(callId='$callId') only if needed.]"
+            val targetHint = targetByCallId[callId] ?: callId
+            val lineCount = content.count { it == '\n' } + 1
+            val stub = "[Compacted tool output: $toolName on $targetHint ($lineCount lines) — re-read if needed]"
             val updatedTr = msg.toolResult?.copy(content = stub)
                 ?: ToolResultMessage(toolCallId = callId, toolName = toolName, content = stub)
             messages[idx] = msg.copy(content = stub, toolResult = updatedTr)
