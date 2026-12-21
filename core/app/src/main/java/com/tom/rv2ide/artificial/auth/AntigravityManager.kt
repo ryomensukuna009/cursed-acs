@@ -781,143 +781,216 @@ object AntigravityManager {
         "gemini-2.5-flash" to "Gemini 2.5 Flash (Ultra Fast)"
     )
 
+    data class AntigravityModelsFetchResult(
+        val models: List<com.tom.rv2ide.artificial.providers.DiscoveredModel>,
+        val isLive: Boolean,
+        val errorReason: String? = null,
+        val httpStatusCode: Int = 0
+    )
+
     suspend fun fetchAvailableModels(
         token: String,
         context: Context? = null
-    ): List<com.tom.rv2ide.artificial.providers.DiscoveredModel> = withContext(Dispatchers.IO) {
-        val effectiveToken = resolveValidTokenSync(token, context)
-        if (effectiveToken.isBlank()) return@withContext emptyList()
-        val (proj, _) = loadCodeAssist(effectiveToken, context)
-        val endpoints = listOf(ENDPOINT_PROD, ENDPOINT_DAILY, ENDPOINT_SANDBOX)
-        val payloads = if (proj.isNotBlank()) listOf("""{"project":"$proj"}""", "{}") else listOf("{}")
+    ): List<com.tom.rv2ide.artificial.providers.DiscoveredModel> =
+        fetchAvailableModelsResult(token, context).models
 
-        for (endpoint in endpoints) {
-            for (bodyContent in payloads) {
-                try {
-                    logD(TAG, "[API] fetchAvailableModels on $endpoint (body: $bodyContent)")
-                    val body = bodyContent.toRequestBody("application/json".toMediaType())
+    suspend fun fetchAvailableModelsResult(
+        token: String,
+        context: Context? = null
+    ): AntigravityModelsFetchResult = withContext(Dispatchers.IO) {
+        var currentToken = resolveValidTokenSync(token, context)
+        if (currentToken.isBlank()) {
+            return@withContext AntigravityModelsFetchResult(
+                models = emptyList(),
+                isLive = false,
+                errorReason = "No valid Antigravity OAuth token",
+                httpStatusCode = 401
+            )
+        }
+        var proj = loadCodeAssist(currentToken, context).first
+        val endpoints = listOf(ENDPOINT_DAILY, ENDPOINT_PROD, ENDPOINT_SANDBOX)
+        var lastErr = "No models returned"
+        var lastCode = 0
+        var refreshedAuthOnce = false
 
-                    val builder = Request.Builder()
-                        .url("$endpoint/v1internal:fetchAvailableModels")
-                        .post(body)
+        var attemptPass = 0
+        while (attemptPass < 2) {
+            attemptPass++
+            var sawAuthFailure = false
+            val payloads = if (proj.isNotBlank()) listOf("""{"project":"$proj"}""", "{}") else listOf("{}")
 
-                    getBaseHeaders(effectiveToken).forEach { (k, v) -> builder.header(k, v) }
+            for (endpoint in endpoints) {
+                for (bodyContent in payloads) {
+                    try {
+                        logD(TAG, "[API] fetchAvailableModels on $endpoint (body: $bodyContent)")
+                        val body = bodyContent.toRequestBody("application/json".toMediaType())
 
-                    val response = httpClient.newCall(builder.build()).execute()
-                    val text = response.body?.string().orEmpty()
+                        val builder = Request.Builder()
+                            .url("$endpoint/v1internal:fetchAvailableModels")
+                            .post(body)
 
-                    if (response.isSuccessful && text.isNotBlank()) {
-                        val root = JSONObject(text)
-                        val modelsObj = root.optJSONObject("models") ?: JSONObject()
-                        val result = mutableListOf<com.tom.rv2ide.artificial.providers.DiscoveredModel>()
-                        val nowMs = System.currentTimeMillis()
+                        getBaseHeaders(currentToken).forEach { (k, v) -> builder.header(k, v) }
 
-                        val keys = modelsObj.keys()
-                        while (keys.hasNext()) {
-                            val mId = keys.next()
-                            val mObj = modelsObj.optJSONObject(mId)
-                            val disabled = mObj?.optBoolean("disabled", false) ?: false
-                            if (disabled) {
-                                continue
+                        httpClient.newCall(builder.build()).execute().use { response ->
+                            lastCode = response.code
+                            val text = response.body?.string().orEmpty()
+
+                            if (response.code == 401 || response.code == 403) {
+                                lastErr = "HTTP ${response.code}"
+                                sawAuthFailure = true
+                                logW(TAG, "[API] fetchAvailableModels auth rejected (${response.code}) on $endpoint")
+                            } else if (response.isSuccessful && text.isNotBlank()) {
+                                val root = JSONObject(text)
+                                val inner = root.optJSONObject("response") ?: root
+                                val modelsObj = inner.optJSONObject("models") ?: root.optJSONObject("models")
+                                val modelsArr = inner.optJSONArray("models") ?: root.optJSONArray("models")
+                                val result = mutableListOf<com.tom.rv2ide.artificial.providers.DiscoveredModel>()
+                                val nowMs = System.currentTimeMillis()
+
+                                fun appendAntigravityModel(rawId: String, mObj: JSONObject?) {
+                                    val mId = rawId.removePrefix("models/").trim()
+                                    if (mId.isEmpty()) return
+                                    if (mObj?.optBoolean("disabled", false) == true) return
+                                    if (!isGenuineAntigravityModel(mId)) return
+
+                                    val displayName = mObj?.optString("displayName")?.takeIf { it.isNotBlank() }
+                                        ?: mObj?.optString("display_name")?.takeIf { it.isNotBlank() }
+                                        ?: mId
+                                    val caps = try {
+                                        val ctx = context ?: com.tom.rv2ide.app.IDEApplication.instance.applicationContext
+                                        com.tom.rv2ide.artificial.models.ModelCatalogManager.getInstance(ctx).inferCapabilities("antigravity", mId)
+                                    } catch (_: Throwable) { null }
+
+                                    val rawContext = when {
+                                        mObj?.has("maxTokens") == true -> mObj.optInt("maxTokens", 0)
+                                        mObj?.has("max_tokens") == true -> mObj.optInt("max_tokens", 0)
+                                        mObj?.has("inputTokenLimit") == true -> mObj.optInt("inputTokenLimit", 0)
+                                        else -> 0
+                                    }.takeIf { it > 0 } ?: when {
+                                        mId.contains("argon", ignoreCase = true) || mId.contains("hydrogen", ignoreCase = true) -> 2097152
+                                        mId.contains("gemini", ignoreCase = true) -> 1048576
+                                        mId.contains("claude", ignoreCase = true) -> 200000
+                                        mId.contains("gpt-oss", ignoreCase = true) -> 131072
+                                        else -> 128000
+                                    }
+
+                                    val rawMaxOutput = when {
+                                        mObj?.has("maxOutputTokens") == true -> mObj.optInt("maxOutputTokens", 0)
+                                        mObj?.has("max_output_tokens") == true -> mObj.optInt("max_output_tokens", 0)
+                                        mObj?.has("outputTokenLimit") == true -> mObj.optInt("outputTokenLimit", 0)
+                                        else -> 0
+                                    }.takeIf { it > 0 } ?: when {
+                                        mId.contains("argon", ignoreCase = true) || mId.contains("hydrogen", ignoreCase = true) -> 65536
+                                        mId.contains("gemini", ignoreCase = true) -> 65536
+                                        mId.contains("claude", ignoreCase = true) -> 64000
+                                        mId.contains("gpt-oss", ignoreCase = true) -> 16384
+                                        else -> 8192
+                                    }
+
+                                    val isThinkingSupported = mObj?.optBoolean("supportsThinking", false) == true ||
+                                            mObj?.optBoolean("supports_thinking", false) == true ||
+                                            mId.contains("thinking", ignoreCase = true) ||
+                                            mId.contains("claude", ignoreCase = true) ||
+                                            mId.contains("argon", ignoreCase = true) ||
+                                            mId.contains("hydrogen", ignoreCase = true) ||
+                                            mId.contains("gemini-2.5", ignoreCase = true) ||
+                                            mId.contains("gemini-3", ignoreCase = true) ||
+                                            mId.contains("gemini-4", ignoreCase = true)
+
+                                    val baseCaps = caps ?: com.tom.rv2ide.artificial.providers.ModelCapabilities()
+                                    val realCaps = baseCaps.copy(
+                                        contextLength = rawContext,
+                                        maxOutputTokens = rawMaxOutput,
+                                        supportsStreaming = com.tom.rv2ide.artificial.providers.TriStateCapability.SUPPORTED,
+                                        supportsToolCalling = com.tom.rv2ide.artificial.providers.TriStateCapability.SUPPORTED,
+                                        supportsThinking = if (isThinkingSupported) com.tom.rv2ide.artificial.providers.TriStateCapability.SUPPORTED else baseCaps.supportsThinking
+                                    )
+
+                                    try {
+                                        val ctx = context ?: com.tom.rv2ide.app.IDEApplication.instance.applicationContext
+                                        com.tom.rv2ide.artificial.models.ModelCatalogManager.getInstance(ctx).registerModel(
+                                            providerId = "antigravity",
+                                            modelId = mId,
+                                            displayName = displayName,
+                                            supportsVision = mObj?.optBoolean("supportsImages", true) ?: true,
+                                            supportsReasoning = isThinkingSupported,
+                                            supportsTools = true,
+                                            contextLength = rawContext,
+                                            maxOutputTokens = rawMaxOutput
+                                        )
+                                    } catch (_: Throwable) {}
+
+                                    result.add(
+                                        com.tom.rv2ide.artificial.providers.DiscoveredModel(
+                                            providerId = "antigravity",
+                                            id = mId,
+                                            displayName = displayName,
+                                            capabilities = realCaps,
+                                            discoveredAtMs = nowMs
+                                        )
+                                    )
+                                }
+
+                                if (modelsObj != null) {
+                                    val keys = modelsObj.keys()
+                                    while (keys.hasNext()) {
+                                        val mId = keys.next()
+                                        appendAntigravityModel(mId, modelsObj.optJSONObject(mId))
+                                    }
+                                } else if (modelsArr != null) {
+                                    for (i in 0 until modelsArr.length()) {
+                                        val mObj = modelsArr.optJSONObject(i)
+                                        val mId = if (mObj != null) {
+                                            mObj.optString("id").ifBlank { mObj.optString("model").ifBlank { mObj.optString("name") } }
+                                        } else {
+                                            modelsArr.optString(i)
+                                        }
+                                        if (mId.isNotBlank()) appendAntigravityModel(mId, mObj)
+                                    }
+                                }
+
+                                // Sort models cleanly so official lineup appears first without altering live model IDs
+                                result.sortBy { model ->
+                                    val idx = OFFICIAL_ANTIGRAVITY_ORDER.indexOfFirst { it.first.equals(model.id, ignoreCase = true) }
+                                    if (idx >= 0) idx else 999
+                                }
+
+                                if (result.isNotEmpty()) {
+                                    logD(TAG, "[API] fetchAvailableModels live success from $endpoint: ${result.size} models")
+                                    return@withContext AntigravityModelsFetchResult(
+                                        models = result,
+                                        isLive = true,
+                                        httpStatusCode = response.code
+                                    )
+                                } else {
+                                    lastErr = "Empty models payload from $endpoint"
+                                }
+                            } else {
+                                lastErr = "HTTP ${response.code}"
                             }
-
-                            // Filter out non-coding endpoints
-                            if (!isGenuineAntigravityModel(mId)) {
-                                continue
-                            }
-                            val displayName = mObj?.optString("displayName")?.takeIf { it.isNotBlank() } ?: mId
-                            val caps = try {
-                                val ctx = context ?: com.tom.rv2ide.app.IDEApplication.instance.applicationContext
-                                com.tom.rv2ide.artificial.models.ModelCatalogManager.getInstance(ctx).inferCapabilities("antigravity", mId)
-                            } catch (_: Throwable) { null }
-
-                            val rawContext = when {
-                                mObj?.has("maxTokens") == true -> mObj.optInt("maxTokens", 0)
-                                mObj?.has("max_tokens") == true -> mObj.optInt("max_tokens", 0)
-                                else -> 0
-                            }.takeIf { it > 0 } ?: when {
-                                mId.contains("argon", ignoreCase = true) -> 2097152
-                                mId.contains("gemini", ignoreCase = true) -> 1048576
-                                mId.contains("claude", ignoreCase = true) -> 200000
-                                mId.contains("gpt-oss", ignoreCase = true) -> 131072
-                                else -> 128000
-                            }
-
-                            val rawMaxOutput = when {
-                                mObj?.has("maxOutputTokens") == true -> mObj.optInt("maxOutputTokens", 0)
-                                mObj?.has("max_output_tokens") == true -> mObj.optInt("max_output_tokens", 0)
-                                else -> 0
-                            }.takeIf { it > 0 } ?: when {
-                                mId.contains("argon", ignoreCase = true) -> 65536
-                                mId.contains("gemini", ignoreCase = true) -> 65536
-                                mId.contains("claude", ignoreCase = true) -> 64000
-                                mId.contains("gpt-oss", ignoreCase = true) -> 16384
-                                else -> 8192
-                            }
-
-                            val isThinkingSupported = mObj?.optBoolean("supportsThinking", false) == true ||
-                                    mObj?.optBoolean("supports_thinking", false) == true ||
-                                    mId.contains("thinking", ignoreCase = true) ||
-                                    mId.contains("claude", ignoreCase = true) ||
-                                    mId.contains("argon", ignoreCase = true) ||
-                                    mId.contains("gemini-2.5", ignoreCase = true) ||
-                                    mId.contains("gemini-3", ignoreCase = true) ||
-                                    mId.contains("gemini-4", ignoreCase = true)
-
-                            val baseCaps = caps ?: com.tom.rv2ide.artificial.providers.ModelCapabilities()
-                            val realCaps = baseCaps.copy(
-                                contextLength = rawContext,
-                                maxOutputTokens = rawMaxOutput,
-                                supportsStreaming = com.tom.rv2ide.artificial.providers.TriStateCapability.SUPPORTED,
-                                supportsToolCalling = com.tom.rv2ide.artificial.providers.TriStateCapability.SUPPORTED,
-                                supportsThinking = if (isThinkingSupported) com.tom.rv2ide.artificial.providers.TriStateCapability.SUPPORTED else baseCaps.supportsThinking
-                            )
-
-                            // Also register in ModelCatalogManager
-                            try {
-                                val ctx = context ?: com.tom.rv2ide.app.IDEApplication.instance.applicationContext
-                                com.tom.rv2ide.artificial.models.ModelCatalogManager.getInstance(ctx).registerModel(
-                                    providerId = "antigravity",
-                                    modelId = mId,
-                                    displayName = displayName,
-                                    supportsVision = mObj?.optBoolean("supportsImages", true) ?: true,
-                                    supportsReasoning = isThinkingSupported,
-                                    supportsTools = true,
-                                    contextLength = rawContext,
-                                    maxOutputTokens = rawMaxOutput
-                                )
-                            } catch (_: Throwable) {}
-
-                            result.add(
-                                com.tom.rv2ide.artificial.providers.DiscoveredModel(
-                                    providerId = "antigravity",
-                                    id = mId,
-                                    displayName = displayName,
-                                    capabilities = realCaps,
-                                    discoveredAtMs = nowMs
-                                )
-                            )
                         }
-
-                        // Sort models cleanly so official lineup appears first in logical priority
-                        result.sortBy { model ->
-                            val idx = OFFICIAL_ANTIGRAVITY_ORDER.indexOfFirst { it.first.equals(model.id, ignoreCase = true) }
-                            if (idx >= 0) idx else 999
-                        }
-
-                        if (result.isNotEmpty()) {
-                            return@withContext result
-                        }
+                    } catch (e: Exception) {
+                        lastErr = e.message ?: e.javaClass.simpleName
+                        logE(TAG, "[API] fetchAvailableModels error on $endpoint: ${e.message}")
                     }
-                } catch (e: Exception) {
-                    logE(TAG, "[API] fetchAvailableModels error on $endpoint: ${e.message}")
                 }
             }
+
+            if (sawAuthFailure && !refreshedAuthOnce) {
+                refreshedAuthOnce = true
+                val newTok = forceRefreshTokenSync(currentToken, context)
+                if (!newTok.isNullOrBlank() && newTok != currentToken) {
+                    currentToken = newTok
+                    proj = loadCodeAssist(currentToken, context).first
+                    continue
+                }
+            }
+            break
         }
 
-        // Clean official Antigravity fallback
+        // Honest fallback: return fallback list explicitly marked isLive=false!
         val nowMs = System.currentTimeMillis()
-        OFFICIAL_ANTIGRAVITY_ORDER.map { (id, name) ->
+        val fallbackList = OFFICIAL_ANTIGRAVITY_ORDER.map { (id, name) ->
             val inferred = try {
                 val ctx = context ?: com.tom.rv2ide.app.IDEApplication.instance.applicationContext
                 com.tom.rv2ide.artificial.models.ModelCatalogManager.getInstance(ctx).inferCapabilities("antigravity", id)
@@ -952,5 +1025,11 @@ object AntigravityManager {
                 discoveredAtMs = nowMs
             )
         }
+        AntigravityModelsFetchResult(
+            models = fallbackList,
+            isLive = false,
+            errorReason = lastErr,
+            httpStatusCode = lastCode
+        )
     }
 }

@@ -697,8 +697,12 @@ class ToolOrchestrator(
         ) == WebSearchStatus.READY
 
         val webActive = webSearchRequested && (searchReady || useGeminiGrounding)
+        val baseWithToolsRule = if (enableProjectTools) {
+            val efficiencyRule = "[TOOL EFFICIENCY] Prefer search_project over run_terminal_command(\"grep ...\") and read_project_file over shell cat/head."
+            if (systemPrompt.isNullOrBlank()) efficiencyRule else "$systemPrompt\n\n$efficiencyRule"
+        } else systemPrompt
         val enhancedSystemPrompt = buildSystemPromptWithWebRules(
-            basePrompt = systemPrompt,
+            basePrompt = baseWithToolsRule,
             webActive = webActive
         )
 
@@ -753,7 +757,6 @@ class ToolOrchestrator(
         }
 
         val modelSupportsTools = when {
-            profile.protocol == ApiProtocol.CUSTOM_GENERIC -> false
             profile.userOverrideToolCalling == TriStateCapability.UNSUPPORTED -> false
             profile.userOverrideToolCalling == TriStateCapability.SUPPORTED -> true
             modelCapabilities.supportsTools == TriStateCapability.SUPPORTED -> true
@@ -887,6 +890,11 @@ class ToolOrchestrator(
         var iteration = 0
         var consecutiveFailureRounds = 0
         var consecutiveBuildOrTestFailures = 0
+        var consecutiveFailedTerminalCmds = 0
+        var consecutiveZeroEditReadErrorSteps = 0
+        var lastFailingCallSig: String? = null
+        var consecutiveIdenticalFailCount = 0
+        var terminalThrashNudgeCount = 0
         val maxBuildRepairCycles = when (executionMode) {
             com.tom.rv2ide.artificial.policy.AgentExecutionMode.AUTONOMOUS -> MAX_TURBO_BUILD_REPAIR_CYCLES
             com.tom.rv2ide.artificial.policy.AgentExecutionMode.SIDE_AGENT -> MAX_APPROVE_BUILD_REPAIR_CYCLES
@@ -902,6 +910,7 @@ class ToolOrchestrator(
         var repeatedProseNudgeSent = false
         var pendingZeroEditNudgeCheck = false
         var thoughtOnlyRecoveryCount = 0
+        var narrateAndStopRecoveryCount = 0
         var lengthContinuationCount = 0
         var lastCompactedIteration = -10
         var lastPostCompactionTokens = Int.MAX_VALUE
@@ -928,8 +937,8 @@ class ToolOrchestrator(
             }
             onEvent(StreamEvent.StatusUpdate(stepLabel))
 
-            // In-loop deterministic tool output compaction: keep latest 2 tool results full-size, compact older outputs > 700 chars
-            pruneOlderToolOutputsInLoop(workingMessages, keepRecentCount = 2, maxChars = 700)
+            // In-loop deterministic tool output compaction: keep latest 1 tool result full-size, compact older outputs > 360 chars
+            pruneOlderToolOutputsInLoop(workingMessages, keepRecentCount = 1, maxChars = 360)
 
             // Safe 80% Auto-Context Compaction with anti-loop cooldown guard + Structured Task Handoff State
             val preBudget = ConversationCompactor.computeBudget(
@@ -1164,6 +1173,42 @@ class ToolOrchestrator(
                     continue
                 }
 
+                // Pro-grade "Narrate-and-Stop" auto-continue guard for models (e.g. DeepSeek free tiers)
+                // that announce "I'll inspect/update the project..." and stop with zero tool calls or before applying requested edits.
+                if (narrateAndStopRecoveryCount < 2 &&
+                    turnModifiedFiles.isEmpty() &&
+                    executionMode != com.tom.rv2ide.artificial.policy.AgentExecutionMode.PLAN_MODE &&
+                    cleanTurnText.isNotBlank() &&
+                    cleanTurnText.length < 480 &&
+                    !cleanTurnText.contains("```")
+                ) {
+                    val goalActionable = Regex(
+                        """\b(edit|change|rename|fix|build|create|add|delete|remove|update|modify|check|find|search|replace|patch|debug|refactor|set|turn)\b""",
+                        RegexOption.IGNORE_CASE
+                    ).containsMatchIn(lastUserPromptLower)
+                    val lowerTurnText = cleanTurnText.trim().lowercase()
+                    val isFutureNarration = listOf(
+                        "i'll ", "i will ", "let me ", "i'm going to ", "going to ",
+                        "first, i", "starting by ", "i'll start", "let's inspect", "let's check", "let's search",
+                        "now i'll", "next, i'll", "i'll update", "i will update"
+                    ).any { lowerTurnText.contains(it) }
+                    if (goalActionable && isFutureNarration) {
+                        narrateAndStopRecoveryCount++
+                        onEvent(StreamEvent.StatusUpdate("Auto-continuing to invoke tools..."))
+                        workingMessages.add(
+                            UnifiedChatMessage(role = ChatRole.ASSISTANT, content = cleanTurnText)
+                        )
+                        workingMessages.add(
+                            UnifiedChatMessage(
+                                role = ChatRole.USER,
+                                content = "Proceed immediately by invoking the required JSON tool calls (e.g., search_project, read_project_file, patch_project_file). Do not just announce what you will do."
+                            )
+                        )
+                        iteration++
+                        continue
+                    }
+                }
+
                 val finishNorm = turnResponse.finishReason?.trim()?.lowercase().orEmpty()
                 val isLengthCutoff = finishNorm == "length" || finishNorm == "max_tokens" || finishNorm == "max_output_tokens"
                 if (isLengthCutoff && lengthContinuationCount < 2) {
@@ -1283,6 +1328,10 @@ class ToolOrchestrator(
             var roundAnyMutation = false
             var roundAllSucceeded = true
             var roundBuildProgressed = false
+            var roundHadSuccessfulRead = false
+            var roundHadFailedTerminal = false
+            var roundHadAnyTerminal = false
+            var roundRepeatedIdenticalFail = false
 
             data class PreparedToolInvocation(
                 val index: Int,
@@ -1818,6 +1867,39 @@ class ToolOrchestrator(
                 if (toolResult.isError) {
                     roundAnyToolError = true
                     roundAllSucceeded = false
+                    val failSig = "$canonicalName|${argsObj.toString()}"
+                    if (failSig == lastFailingCallSig) {
+                        consecutiveIdenticalFailCount++
+                    } else {
+                        lastFailingCallSig = failSig
+                        consecutiveIdenticalFailCount = 1
+                    }
+                    if (consecutiveIdenticalFailCount >= 3) {
+                        roundRepeatedIdenticalFail = true
+                    }
+                    if (canonicalName == AgentToolRegistry.TOOL_RUN_TERMINAL_COMMAND) {
+                        roundHadFailedTerminal = true
+                    }
+                } else {
+                    lastFailingCallSig = null
+                    consecutiveIdenticalFailCount = 0
+                    if (canonicalName in setOf(
+                            AgentToolRegistry.TOOL_READ_PROJECT_FILE,
+                            AgentToolRegistry.TOOL_READ_FILE_RANGE,
+                            AgentToolRegistry.TOOL_SEARCH_PROJECT,
+                            AgentToolRegistry.TOOL_FIND_IN_PROJECT,
+                            AgentToolRegistry.TOOL_LIST_DIRECTORY,
+                            AgentToolRegistry.TOOL_LIST_PROJECT_FILES,
+                            AgentToolRegistry.TOOL_GET_FILE_OUTLINE,
+                            AgentToolRegistry.TOOL_INSPECT_FILE_INFO,
+                            AgentToolRegistry.TOOL_INSPECT_PROJECT
+                        )
+                    ) {
+                        roundHadSuccessfulRead = true
+                    }
+                }
+                if (canonicalName == AgentToolRegistry.TOOL_RUN_TERMINAL_COMMAND) {
+                    roundHadAnyTerminal = true
                 }
                 if (toolResult.mutationOccurred) {
                     roundAnyMutation = true
@@ -2060,9 +2142,38 @@ class ToolOrchestrator(
                 break
             }
 
-            // Substantive progress rule:
-            // Reset failure rounds when all tools succeed, a mutation succeeds, OR a build-repair iteration makes progress (errors dropped/changed).
+            // Substantive progress & shell thrash breaker:
             val roundHadSuccessfulMutation = roundAnyMutation && !roundAnyToolError
+            if (roundHadFailedTerminal) {
+                consecutiveFailedTerminalCmds++
+            } else if (roundHadSuccessfulMutation || (roundHadAnyTerminal && !roundAnyToolError)) {
+                consecutiveFailedTerminalCmds = 0
+            }
+
+            if (roundHadSuccessfulMutation || roundHadSuccessfulRead || roundBuildProgressed) {
+                consecutiveZeroEditReadErrorSteps = 0
+            } else if (roundAnyToolError || (terminalThrashNudgeCount > 0 && roundHadAnyTerminal)) {
+                consecutiveZeroEditReadErrorSteps++
+            }
+
+            if (consecutiveZeroEditReadErrorSteps >= 6) {
+                loopGuardStopMessage = "Stopped after $consecutiveZeroEditReadErrorSteps consecutive steps with zero successful edits or reads (shell/tool thrash guard)."
+                onEvent(StreamEvent.StatusUpdate(loopGuardStopMessage!!))
+                break
+            }
+
+            if ((consecutiveFailedTerminalCmds >= 2 || roundRepeatedIdenticalFail) && terminalThrashNudgeCount < 2) {
+                terminalThrashNudgeCount++
+                workingMessages.add(
+                    UnifiedChatMessage(
+                        role = ChatRole.USER,
+                        content = "STOP retrying failing shell commands. Use search_project, read_project_file, and patch_project_file directly to apply the requested edits, then summarize your result."
+                    )
+                )
+                onEvent(StreamEvent.StatusUpdate("Thrash guard: redirecting away from failing shell commands to direct edit tools..."))
+            }
+
+            // Reset failure rounds when all tools succeed, a mutation succeeds, OR a build-repair iteration makes progress (errors dropped/changed).
             if (roundAllSucceeded || roundHadSuccessfulMutation || roundBuildProgressed) {
                 consecutiveFailureRounds = 0
             } else {
@@ -2937,7 +3048,13 @@ class ToolOrchestrator(
             )
         }
 
-        val cappedContent = capToolOutput(rawResult.content)
+        val cappedContent = when (canonicalName) {
+            AgentToolRegistry.TOOL_READ_PROJECT_FILE,
+            AgentToolRegistry.TOOL_READ_FILE_RANGE,
+            AgentToolRegistry.TOOL_RUN_TERMINAL_COMMAND,
+            AgentToolRegistry.TOOL_SEARCH_PROJECT -> capToolOutput(rawResult.content, maxBytes = 4600, maxLines = 110)
+            else -> capToolOutput(rawResult.content)
+        }
         val finalResult = if (cappedContent == rawResult.content) {
             rawResult
         } else {
@@ -4688,14 +4805,22 @@ class ToolOrchestrator(
         } else {
             buildSet {
                 add(AgentToolRegistry.TOOL_SEARCH_PROJECT)
-                add(AgentToolRegistry.TOOL_LIST_DIRECTORY)
                 add(AgentToolRegistry.TOOL_LIST_PROJECT_FILES)
                 add(AgentToolRegistry.TOOL_READ_PROJECT_FILE)
                 add(AgentToolRegistry.TOOL_APPLY_FILE_CHANGES)
-                add(AgentToolRegistry.TOOL_DELETE_FILE)
                 add(AgentToolRegistry.TOOL_RUN_TERMINAL_COMMAND)
                 add(AgentToolRegistry.TOOL_BUILD_CURRENT_PROJECT)
                 add(AgentToolRegistry.TOOL_GET_BUILD_DIAGNOSTICS)
+                if (userPromptLower.contains("directory") || userPromptLower.contains("folder") ||
+                    userPromptLower.contains("apk") || userPromptLower.contains("extract")
+                ) {
+                    add(AgentToolRegistry.TOOL_LIST_DIRECTORY)
+                }
+                if (userPromptLower.contains("delete") || userPromptLower.contains("remove") ||
+                    userPromptLower.contains("clean") || userPromptLower.contains("rm ")
+                ) {
+                    add(AgentToolRegistry.TOOL_DELETE_FILE)
+                }
                 if (userPromptLower.contains("rollback") || userPromptLower.contains("revert") || userPromptLower.contains("undo")) {
                     add(AgentToolRegistry.TOOL_ROLLBACK_AGENT_BATCH)
                 }
@@ -4774,8 +4899,8 @@ class ToolOrchestrator(
 
     private fun pruneOlderToolOutputsInLoop(
         messages: MutableList<UnifiedChatMessage>,
-        keepRecentCount: Int = 2,
-        maxChars: Int = 700
+        keepRecentCount: Int = 1,
+        maxChars: Int = 360
     ) = ToolHistoryCompactor.pruneOlderToolOutputsInLoop(messages, keepRecentCount, maxChars)
 
     private fun buildInLoopHandoffState(
@@ -4836,6 +4961,7 @@ class ToolOrchestrator(
             }
             try {
                 var holdingRawMarkup = false
+                val rollingDeltaBuf = StringBuilder()
                 val chatResp = transportClient.executeChat(
                     request = request,
                     apiKey = currentKey,
@@ -4847,13 +4973,22 @@ class ToolOrchestrator(
                             if (holdingRawMarkup) {
                                 // Suppress raw DSML/XML tool-call markup from streaming UI
                             } else {
-                                val idx = RawToolCallFallbackParser.findMarkupStartIndex(event.text)
+                                rollingDeltaBuf.append(event.text)
+                                val combined = rollingDeltaBuf.toString()
+                                val idx = RawToolCallFallbackParser.findMarkupStartIndex(combined)
                                 if (idx >= 0) {
                                     holdingRawMarkup = true
-                                    val safe = event.text.substring(0, idx)
+                                    val safe = combined.substring(0, idx)
+                                    rollingDeltaBuf.clear()
                                     if (safe.isNotEmpty()) onEvent(StreamEvent.TextDelta(safe))
                                 } else {
-                                    onEvent(event)
+                                    val lastLt = combined.lastIndexOf('<')
+                                    val flushEnd = if (lastLt >= 0 && combined.length - lastLt <= 28) lastLt else combined.length
+                                    if (flushEnd > 0) {
+                                        val safe = combined.substring(0, flushEnd)
+                                        rollingDeltaBuf.delete(0, flushEnd)
+                                        onEvent(StreamEvent.TextDelta(safe))
+                                    }
                                 }
                             }
                         }
@@ -4863,10 +4998,27 @@ class ToolOrchestrator(
                         else -> onEvent(event)
                     }
                 }
-                val recoveredResp = if (chatResp.toolCalls.isEmpty() && RawToolCallFallbackParser.hasPotentialMarkup(chatResp.text)) {
-                    val parsed = RawToolCallFallbackParser.parse(chatResp.text)
-                    if (parsed.hadRawMarkup) {
-                        chatResp.copy(text = parsed.cleanedText, toolCalls = parsed.toolCalls)
+                if (!holdingRawMarkup && rollingDeltaBuf.isNotEmpty()) {
+                    val tail = rollingDeltaBuf.toString()
+                    rollingDeltaBuf.clear()
+                    if (!RawToolCallFallbackParser.hasPotentialMarkup(tail)) {
+                        onEvent(StreamEvent.TextDelta(tail))
+                    }
+                }
+                val recoveredResp = if (chatResp.toolCalls.isEmpty()) {
+                    val textParsed = if (RawToolCallFallbackParser.hasPotentialMarkup(chatResp.text)) {
+                        RawToolCallFallbackParser.parse(chatResp.text)
+                    } else null
+                    if (textParsed != null && (textParsed.toolCalls.isNotEmpty() || textParsed.hadRawMarkup)) {
+                        chatResp.copy(text = textParsed.cleanedText, toolCalls = textParsed.toolCalls)
+                    } else if (!chatResp.reasoningText.isNullOrBlank() && RawToolCallFallbackParser.hasPotentialMarkup(chatResp.reasoningText)) {
+                        val reasoningParsed = RawToolCallFallbackParser.parse(chatResp.reasoningText)
+                        if (reasoningParsed.toolCalls.isNotEmpty()) {
+                            chatResp.copy(
+                                reasoningText = reasoningParsed.cleanedText.takeIf { it.isNotBlank() },
+                                toolCalls = reasoningParsed.toolCalls
+                            )
+                        } else chatResp
                     } else chatResp
                 } else {
                     chatResp
@@ -4882,11 +5034,16 @@ class ToolOrchestrator(
                 return recoveredResp
             } catch (e: Exception) {
                 if (cancellationToken.isCancelled() || e is CancellationException) throw e
+                if (com.tom.rv2ide.artificial.transport.UnifiedTransportClient.isUpstreamCongestion429(e)) {
+                    throw e
+                }
                 onApiFailureAttempt?.invoke()
 
                 val msgLower = e.message.orEmpty().lowercase()
                 val statusCode = (e as? ProviderRequestException)?.statusCode
-                val isExhausted = e is com.tom.rv2ide.artificial.exceptions.QuotaExceededException ||
+                val isOpenCode = provider.equals("opencode", ignoreCase = true) ||
+                    request.profile.baseUrl.contains("opencode.ai", ignoreCase = true)
+                val isExhausted = (e is com.tom.rv2ide.artificial.exceptions.QuotaExceededException ||
                     e is com.tom.rv2ide.artificial.exceptions.InsufficientBalanceException ||
                     statusCode == 402 ||
                     msgLower.contains("free-models-per-day") ||
@@ -4895,17 +5052,24 @@ class ToolOrchestrator(
                     msgLower.contains("credit limit") ||
                     msgLower.contains("quota_exceeded") ||
                     msgLower.contains("daily limit") ||
-                    msgLower.contains("402 payment required")
+                    msgLower.contains("402 payment required")) &&
+                    (!isOpenCode || statusCode == 402 || msgLower.contains("insufficient_quota") || msgLower.contains("credits exhausted"))
                 val isAuthInvalid = e is com.tom.rv2ide.artificial.exceptions.InvalidApiKeyException ||
                     statusCode == 401 || statusCode == 403
                 val isRateLimited = e is com.tom.rv2ide.artificial.exceptions.RateLimitException ||
                     statusCode == 429 ||
+                    msgLower.contains("freeusagelimiterror") ||
                     msgLower.contains("rate_limit_exceeded") ||
                     msgLower.contains("rate limit") ||
                     msgLower.contains("resource_exhausted") ||
                     msgLower.contains("too many requests")
 
-                val isRotatable = isExhausted || isAuthInvalid || isRateLimited
+                val isRotatable = if (isOpenCode) {
+                    statusCode == 429 || e is com.tom.rv2ide.artificial.exceptions.RateLimitException ||
+                        msgLower.contains("freeusagelimiterror") || isAuthInvalid || isExhausted
+                } else {
+                    isExhausted || isAuthInvalid || isRateLimited
+                }
                 if (!isRotatable || ctx == null) {
                     throw e
                 }

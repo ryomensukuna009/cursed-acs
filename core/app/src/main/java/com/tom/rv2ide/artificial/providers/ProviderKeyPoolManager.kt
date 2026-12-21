@@ -218,10 +218,10 @@ class ProviderKeyPoolManager private constructor(private val appContext: Context
             mutableListOf()
         }
 
-        // Auto-migrate existing single key from SecureKeyStore with zero data loss
+        // Auto-migrate existing single key from SecureKeyStore (never migrate placeholder "public")
         if (list.isEmpty()) {
             val legacyKey = SecureKeyStore.getProviderApiKey(appContext, canonical).orEmpty().trim()
-            if (legacyKey.isNotBlank()) {
+            if (legacyKey.isNotBlank() && !legacyKey.equals("public", ignoreCase = true)) {
                 val id = UUID.randomUUID().toString()
                 val alias = secretAlias(canonical, id)
                 SecureKeyStore.putEncryptedSecret(alias, legacyKey, appContext)
@@ -240,10 +240,22 @@ class ProviderKeyPoolManager private constructor(private val appContext: Context
             }
         }
 
+        // Purge any fake/stale "public" placeholder entry from OpenCode or any pool
+        val removedDummy = list.removeAll { entry ->
+            val raw = runCatching { getPlaintextKey(canonical, entry.id) }.getOrNull().orEmpty().trim()
+            raw.equals("public", ignoreCase = true) ||
+                entry.maskedPreview.equals("public", ignoreCase = true) ||
+                entry.maskedPreview.equals("pu••••ic", ignoreCase = true) ||
+                entry.maskedPreview.equals("pu****ic", ignoreCase = true)
+        }
+        var mutated = removedDummy
+        if (removedDummy && list.isNotEmpty() && list.none { it.isActive }) {
+            list[0] = list[0].copy(isActive = true)
+        }
+
         // Refresh expired cooldowns and daily free-tier counters
         val now = System.currentTimeMillis()
         val today = currentUtcDayKey()
-        var mutated = false
         for (i in list.indices) {
             var item = list[i]
             val resetElapsed = item.resetAtMs > 0L && now >= item.resetAtMs
@@ -357,7 +369,7 @@ class ProviderKeyPoolManager private constructor(private val appContext: Context
         val canonical = canonicalProviderId(providerId)
         val tokens = rawInput.split('\n', '\r', ',', ';')
             .map { it.trim() }
-            .filter { it.isNotEmpty() }
+            .filter { it.isNotEmpty() && !it.equals("public", ignoreCase = true) }
 
         val existing = getKeys(canonical).toMutableList()
         val existingPlaintexts = existing.mapNotNull { entry ->
@@ -405,7 +417,7 @@ class ProviderKeyPoolManager private constructor(private val appContext: Context
     fun replaceSingleKey(providerId: String, plaintextKey: String) {
         val canonical = canonicalProviderId(providerId)
         val trimmed = plaintextKey.trim()
-        if (trimmed.isEmpty()) return
+        if (trimmed.isEmpty() || trimmed.equals("public", ignoreCase = true)) return
         val existing = getKeys(canonical).toMutableList()
         val alreadyMatches = existing.firstOrNull { getPlaintextKey(canonical, it.id) == trimmed }
         if (alreadyMatches != null) {
@@ -563,7 +575,8 @@ class ProviderKeyPoolManager private constructor(private val appContext: Context
         isExhausted: Boolean = false,
         isInvalid: Boolean = false,
         resetAtMs: Long? = null,
-        forceClearExhaustion: Boolean = false
+        forceClearExhaustion: Boolean = false,
+        forceClearRateLimitCooldown: Boolean = false
     ) {
         val canonical = canonicalProviderId(providerId)
         val list = getKeys(canonical).toMutableList()
@@ -581,7 +594,7 @@ class ProviderKeyPoolManager private constructor(private val appContext: Context
         val nextStatus = when {
             isInvalid -> KeyEntryStatus.INVALID
             effectiveExhausted -> KeyEntryStatus.EXHAUSTED
-            cur.status == KeyEntryStatus.RATE_LIMITED && cur.cooldownUntilMs > now -> KeyEntryStatus.RATE_LIMITED
+            !forceClearRateLimitCooldown && cur.status == KeyEntryStatus.RATE_LIMITED && cur.cooldownUntilMs > now -> KeyEntryStatus.RATE_LIMITED
             else -> KeyEntryStatus.HEALTHY
         }
         val nextSummary = if (stickyExhausted && !isExhausted) cur.quotaSummary else (quotaSummary ?: cur.quotaSummary)
@@ -636,7 +649,7 @@ class ProviderKeyPoolManager private constructor(private val appContext: Context
         if (failIdx >= 0) {
             val cur = list[failIdx]
             val cooldownUntil = if (effectiveStatus == KeyEntryStatus.RATE_LIMITED) {
-                now + ((cooldownSeconds ?: 60L).coerceIn(45L, 90L) * 1000L)
+                now + ((cooldownSeconds ?: 60L).coerceIn(15L, 300L) * 1000L)
             } else {
                 0L
             }
@@ -706,6 +719,26 @@ class ProviderKeyPoolManager private constructor(private val appContext: Context
             syncPrimaryKeyStore(canonical, nextPlain)
         }
         return KeyRotationResult(failingEntry, nextEntry, nextPlain)
+    }
+
+    @Synchronized
+    fun clearCooldownIfHealthy(providerId: String, plaintextKey: String? = null): Int {
+        val canonical = canonicalProviderId(providerId)
+        val list = getKeys(canonical).toMutableList()
+        if (list.isEmpty()) return 0
+        val trimmedKey = plaintextKey?.trim()
+        var cleared = 0
+        for (i in list.indices) {
+            val item = list[i]
+            if (item.status != KeyEntryStatus.RATE_LIMITED) continue
+            if (!trimmedKey.isNullOrBlank() && getPlaintextKey(canonical, item.id)?.trim() != trimmedKey) continue
+            list[i] = item.copy(status = KeyEntryStatus.HEALTHY, cooldownUntilMs = 0L)
+            cleared++
+        }
+        if (cleared > 0) {
+            saveKeysLocked(canonical, list)
+        }
+        return cleared
     }
 
     fun formatCooldownRemaining(cooldownUntilMs: Long): String {

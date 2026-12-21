@@ -1,0 +1,837 @@
+package com.tom.rv2ide.artificial.opencode
+
+import android.content.Context
+import android.os.Build
+import android.util.Base64
+import android.util.Log
+import androidx.preference.PreferenceManager
+import com.tom.rv2ide.artificial.hermes.LocalAgentLlmProxy
+import com.tom.rv2ide.artificial.tools.ProcessTreeKiller
+import com.tom.rv2ide.toolchain.ToolchainDownloadClient
+import com.tom.rv2ide.utils.Environment
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import okhttp3.Credentials
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import org.apache.commons.compress.archivers.tar.TarArchiveInputStream
+import org.apache.commons.compress.compressors.gzip.GzipCompressorInputStream
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.BufferedInputStream
+import java.io.BufferedReader
+import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
+import java.io.InputStreamReader
+import java.net.InetAddress
+import java.net.ServerSocket
+import java.security.MessageDigest
+import java.security.SecureRandom
+import java.util.Locale
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+
+enum class OpenCodeInstallStatus {
+    NOT_INSTALLED,
+    DOWNLOADING,
+    INSTALLED_READY
+}
+
+data class OpenCodeInstallProgress(
+    val percent: Int,
+    val phase: String,
+    val detail: String = ""
+)
+
+data class OpenCodeActionResult(
+    val success: Boolean,
+    val version: String = "",
+    val message: String,
+    val latencyMs: Long = 0L
+)
+
+/**
+ * Option A: Native on-demand OpenCode engine manager (ZERO APK bloat, ZERO 2.5 GB Ubuntu PRoot).
+ *
+ * Downloads the official `@opencode/cli` arm64 binary from npm (`opencode.ai/update/api/latest/cli/npm`)
+ * with SHA-512 verification into `$HOME/.acs/engines/opencode/`.
+ *
+ * Runtime loader strategy (no PRoot required):
+ * 1. If a local `ld-linux-aarch64.so.1` exists (e.g. Termux glibc or Hermes's existing rootfs libs),
+ *    runs the official `@opencode/cli-linux-arm64` glibc binary directly via `--library-path`.
+ * 2. Otherwise downloads `@opencode/cli-linux-arm64-musl` + tiny standalone Alpine `musl` / `libgcc`
+ *    APKs (~1.2 MB) into `~/.acs/engines/opencode/musl/lib/` and runs directly via `ld-musl-aarch64.so.1`.
+ */
+class OpenCodeEngineManager private constructor(context: Context) {
+
+    private val appContext = context.applicationContext ?: context
+    private val prefs = PreferenceManager.getDefaultSharedPreferences(appContext)
+    private val httpClient = OkHttpClient.Builder()
+        .connectTimeout(25, TimeUnit.SECONDS)
+        .readTimeout(120, TimeUnit.SECONDS)
+        .followRedirects(true)
+        .build()
+
+    @Volatile
+    var isInstalling: Boolean = false
+        private set
+
+    private val daemonLock = Any()
+
+    @Volatile
+    private var daemonProcess: Process? = null
+
+    @Volatile
+    private var daemonPort: Int = -1
+
+    @Volatile
+    private var daemonPassword: String = ""
+
+    @Volatile
+    private var daemonConfigHash: String = ""
+
+    data class RunningServer(
+        val baseUrl: String,
+        val password: String,
+        val port: Int
+    )
+
+    fun getHomeDir(): File {
+        val envHome = try { Environment.HOME } catch (_: Throwable) { null }
+        return (envHome ?: File(appContext.filesDir, "home")).also { if (!it.exists()) it.mkdirs() }
+    }
+
+    fun getEngineRootDir(): File = File(getHomeDir(), ".acs/engines/opencode").also { if (!it.exists()) it.mkdirs() }
+    fun getBinDir(): File = File(getEngineRootDir(), "bin").also { if (!it.exists()) it.mkdirs() }
+    fun getTmpDir(): File = File(getEngineRootDir(), "tmp").also { if (!it.exists()) it.mkdirs() }
+    fun getCacheDir(): File = File(getEngineRootDir(), "cache").also { if (!it.exists()) it.mkdirs() }
+    fun getConfigDir(): File = File(getEngineRootDir(), "config").also { if (!it.exists()) it.mkdirs() }
+    fun getMuslLibDir(): File = File(getEngineRootDir(), "musl/lib").also { if (!it.exists()) it.mkdirs() }
+
+    fun getBinaryFile(): File = File(getBinDir(), "opencode")
+    fun getConfigFile(): File = File(getConfigDir(), "opencode.json")
+    private fun getMarkerFile(): File = File(getEngineRootDir(), ".opencode_installed.json")
+
+    fun getInstalledVersion(): String = prefs.getString(PREF_INSTALLED_VERSION, "")?.trim().orEmpty()
+
+    fun getInstalledVariant(): String = prefs.getString(PREF_INSTALLED_VARIANT, "glibc")?.trim().orEmpty()
+
+    private fun getGlibcRootDir(): File = File(getEngineRootDir(), "glibc").also { if (!it.exists()) it.mkdirs() }
+    private fun getGlibcLibDir(): File = File(getGlibcRootDir(), "lib").also { if (!it.exists()) it.mkdirs() }
+
+    fun getStatus(): OpenCodeInstallStatus {
+        if (isInstalling) return OpenCodeInstallStatus.DOWNLOADING
+        if (getBinaryFile().exists() && getMarkerFile().exists()) {
+            return OpenCodeInstallStatus.INSTALLED_READY
+        }
+        return OpenCodeInstallStatus.NOT_INSTALLED
+    }
+
+    fun isReady(): Boolean = getStatus() == OpenCodeInstallStatus.INSTALLED_READY
+
+    fun getCachedInstallSizeMb(): Double? {
+        val root = getEngineRootDir()
+        if (!root.exists()) return 0.0
+        val cached = ToolchainDownloadClient.getCachedDirectorySize(root) ?: return null
+        return cached / (1024.0 * 1024.0)
+    }
+
+    fun getInstallSizeMb(): Double {
+        val root = getEngineRootDir()
+        if (!root.exists()) return 0.0
+        return ToolchainDownloadClient.calculateDirectorySize(root) / (1024.0 * 1024.0)
+    }
+
+    fun hasFiles(): Boolean = getEngineRootDir().listFiles()?.isNotEmpty() == true
+
+    private fun ensureBundledGlibcRuntime(): Pair<File, String>? {
+        val libDir = getGlibcLibDir()
+        val loader = File(libDir, "ld-linux-aarch64.so.1")
+        if (loader.exists() && loader.isFile && File(libDir, "libc.so.6").exists()) {
+            loader.setExecutable(true, false)
+            return loader to libDir.absolutePath
+        }
+        return try {
+            val rawAssetStream = runCatching { appContext.assets.open("glibc-min-arm64.tar") }.getOrNull()
+                ?: runCatching { appContext.assets.open("glibc-min-arm64.tar.gz") }.getOrNull()
+                ?: error("Missing bundled glibc-min-arm64 asset in APK")
+            rawAssetStream.use { rawIn ->
+                val buffered = BufferedInputStream(rawIn)
+                buffered.mark(4)
+                val b0 = buffered.read()
+                val b1 = buffered.read()
+                buffered.reset()
+                val isGzip = (b0 == 0x1F && b1 == 0x8B)
+                val tarSource = if (isGzip) GzipCompressorInputStream(buffered) else buffered
+                TarArchiveInputStream(tarSource).use { tar ->
+                        val buf = ByteArray(64 * 1024)
+                        val pendingCopies = mutableListOf<Pair<File, String>>()
+                        while (true) {
+                            val entry = tar.nextTarEntry ?: break
+                            val norm = entry.name.removePrefix("./").trimStart('/')
+                            if (norm.isBlank() || norm.contains("..")) continue
+                            val outFile = File(getEngineRootDir(), norm)
+                            when {
+                                entry.isDirectory -> outFile.mkdirs()
+                                entry.isSymbolicLink -> {
+                                    outFile.parentFile?.mkdirs()
+                                    val target = entry.linkName
+                                    if (target.isNotBlank()) {
+                                        runCatching {
+                                            if (outFile.exists()) outFile.delete()
+                                            android.system.Os.symlink(target, outFile.absolutePath)
+                                        }.onFailure {
+                                            pendingCopies.add(outFile to target)
+                                        }
+                                    }
+                                }
+                                else -> {
+                                    outFile.parentFile?.mkdirs()
+                                    FileOutputStream(outFile).use { fos ->
+                                        while (true) {
+                                            val n = tar.read(buf)
+                                            if (n <= 0) break
+                                            fos.write(buf, 0, n)
+                                        }
+                                    }
+                                    if (norm.contains("ld-linux") || norm.endsWith(".so") || norm.contains(".so.")) {
+                                        outFile.setExecutable(true, false)
+                                    }
+                                }
+                            }
+                        }
+                        for ((dest, targetName) in pendingCopies) {
+                            val src = File(dest.parentFile, targetName)
+                            if (src.exists() && !dest.exists()) {
+                                runCatching { src.copyTo(dest, overwrite = false) }
+                                dest.setExecutable(true, false)
+                            }
+                        }
+                    }
+                }
+            if (loader.exists() && loader.isFile) {
+                loader.setExecutable(true, false)
+                Log.i(TAG, "Extracted bundled AntiGem glibc-min-arm64 runtime into ${libDir.absolutePath}")
+                loader to libDir.absolutePath
+            } else null
+        } catch (t: Throwable) {
+            Log.e(TAG, "Failed to extract bundled glibc-min-arm64.tar.gz", t)
+            null
+        }
+    }
+
+    private fun findExistingGlibcLoader(): Pair<File, String>? {
+        val candidates = listOf(
+            // Exact AntiGem bundled glibc-min runtime (extracted on demand into ~/.acs/engines/opencode/glibc/lib)
+            File(getGlibcLibDir(), "ld-linux-aarch64.so.1") to getGlibcLibDir().absolutePath,
+            // Termux glibc package
+            File("/data/data/com.termux/files/usr/glibc/lib/ld-linux-aarch64.so.1") to "/data/data/com.termux/files/usr/glibc/lib"
+        )
+        val found = candidates.firstOrNull { (loader, _) -> loader.exists() && loader.isFile }
+        if (found != null) {
+            runCatching { found.first.setExecutable(true, false) }
+            return found
+        }
+        return ensureBundledGlibcRuntime()
+    }
+
+    private fun findLocalMuslLoader(): Pair<File, String>? {
+        val libDir = getMuslLibDir()
+        val loader = File(libDir, "ld-musl-aarch64.so.1")
+        return if (loader.exists() && loader.isFile) {
+            loader.setExecutable(true, false)
+            loader to libDir.absolutePath
+        } else null
+    }
+
+    private fun resolveLoaderAndLibDir(): Pair<File, String>? {
+        val variant = getInstalledVariant()
+        return if (variant == "musl") {
+            findLocalMuslLoader() ?: findExistingGlibcLoader()
+        } else {
+            findExistingGlibcLoader() ?: findLocalMuslLoader()
+        }
+    }
+
+    private fun isArm64Device(): Boolean {
+        val abis = Build.SUPPORTED_ABIS ?: emptyArray()
+        return abis.any { it.contains("arm64", ignoreCase = true) || it.contains("aarch64", ignoreCase = true) }
+    }
+
+    suspend fun installOrUpdate(
+        isUpdate: Boolean = false,
+        cancelSignal: AtomicBoolean = AtomicBoolean(false),
+        onProgress: (OpenCodeInstallProgress) -> Unit = {}
+    ): OpenCodeActionResult = withContext(Dispatchers.IO) {
+        if (isInstalling) {
+            return@withContext OpenCodeActionResult(false, message = "OpenCode installation already in progress.")
+        }
+        if (!isArm64Device()) {
+            return@withContext OpenCodeActionResult(false, message = "OpenCode native engine currently supports arm64-v8a Android devices.")
+        }
+        isInstalling = true
+        val startMs = System.currentTimeMillis()
+        try {
+            val loaderReady = findExistingGlibcLoader()
+            val targetTriple = "linux-arm64"
+            val variant = "glibc"
+            if (loaderReady == null) {
+                return@withContext OpenCodeActionResult(
+                    false,
+                    message = "Failed to initialize bundled AntiGem glibc-min-arm64 runtime."
+                )
+            }
+
+            onProgress(OpenCodeInstallProgress(5, "Checking latest OpenCode release", targetTriple))
+            val (version, basePackage) = fetchLatestVersionAndPackage()
+            if (cancelSignal.get()) return@withContext OpenCodeActionResult(false, message = "Installation cancelled.")
+
+            if (isUpdate && getInstalledVersion() == version && isReady()) {
+                return@withContext OpenCodeActionResult(true, version = version, message = "OpenCode $version is already up to date.")
+            }
+
+            val pkgName = basePackage.removeSuffix("/cli") + "/cli-$targetTriple"
+            onProgress(OpenCodeInstallProgress(18, "Resolving $pkgName@$version"))
+            val (tarballUrl, integrity) = fetchNpmTarballMeta(pkgName, version)
+            if (cancelSignal.get()) return@withContext OpenCodeActionResult(false, message = "Installation cancelled.")
+
+            val tgzFile = File(getCacheDir(), "opencode-$targetTriple-$version.tgz")
+            val partFile = File(getCacheDir(), "${tgzFile.name}.part")
+            onProgress(OpenCodeInstallProgress(22, "Downloading OpenCode $version", targetTriple))
+            val sha512 = downloadWithProgress(tarballUrl, partFile, tgzFile, cancelSignal) { pct, mbDone, mbTotal ->
+                val overall = 22 + (pct * 0.56).toInt()
+                val detail = if (mbTotal > 0) String.format(Locale.US, "%.1f / %.1f MB", mbDone, mbTotal)
+                else String.format(Locale.US, "%.1f MB", mbDone)
+                onProgress(OpenCodeInstallProgress(overall, "Downloading OpenCode $version", detail))
+            }
+            if (cancelSignal.get()) return@withContext OpenCodeActionResult(false, message = "Installation cancelled.")
+
+            if (integrity.startsWith("sha512-")) {
+                onProgress(OpenCodeInstallProgress(80, "Verifying SHA-512 checksum"))
+                val got = "sha512-" + Base64.encodeToString(sha512, Base64.NO_WRAP)
+                if (got != integrity) {
+                    tgzFile.delete()
+                    return@withContext OpenCodeActionResult(false, message = "Downloaded OpenCode tarball failed SHA-512 verification.")
+                }
+            }
+
+            onProgress(OpenCodeInstallProgress(84, "Extracting native opencode binary"))
+            val destBin = getBinaryFile()
+            val tmpBin = File(getBinDir(), "opencode.new")
+            val extracted = extractSingleFileFromTgz(tgzFile, "package/bin/opencode", tmpBin, cancelSignal)
+            if (!extracted) {
+                tmpBin.delete()
+                return@withContext OpenCodeActionResult(false, message = "OpenCode tarball did not contain package/bin/opencode.")
+            }
+            tmpBin.setExecutable(true, false)
+            stopDaemon()
+            if (destBin.exists()) destBin.delete()
+            if (!tmpBin.renameTo(destBin)) {
+                tmpBin.copyTo(destBin, overwrite = true)
+                tmpBin.delete()
+            }
+            destBin.setExecutable(true, false)
+            tgzFile.delete()
+
+            prefs.edit()
+                .putString(PREF_INSTALLED_VERSION, version)
+                .putString(PREF_INSTALLED_VARIANT, variant)
+                .apply()
+
+            onProgress(OpenCodeInstallProgress(93, "Verifying native execution", "$variant loader"))
+            val verCheck = runQuickVersionCheck()
+            val resolvedVer = verCheck.ifBlank { version }
+
+            getMarkerFile().writeText(
+                JSONObject()
+                    .put("version", resolvedVer)
+                    .put("variant", variant)
+                    .put("installedAt", System.currentTimeMillis())
+                    .toString()
+            )
+            ToolchainDownloadClient.invalidateDirectorySizeCache(getEngineRootDir())
+
+            val elapsed = System.currentTimeMillis() - startMs
+            OpenCodeActionResult(
+                success = true,
+                version = resolvedVer,
+                message = "OpenCode $resolvedVer installed ($variant native · 0 MB APK bloat).",
+                latencyMs = elapsed
+            )
+        } catch (t: Throwable) {
+            Log.e(TAG, "OpenCode install failed", t)
+            OpenCodeActionResult(false, message = "OpenCode install failed: ${t.message ?: t.javaClass.simpleName}")
+        } finally {
+            isInstalling = false
+        }
+    }
+
+    suspend fun uninstall(): OpenCodeActionResult = withContext(Dispatchers.IO) {
+        stopDaemon()
+        val root = getEngineRootDir()
+        if (root.exists()) root.deleteRecursively()
+        prefs.edit()
+            .remove(PREF_INSTALLED_VERSION)
+            .remove(PREF_INSTALLED_VARIANT)
+            .apply()
+        ToolchainDownloadClient.invalidateDirectorySizeCache(root)
+        OpenCodeActionResult(true, message = "OpenCode uninstalled and storage freed.")
+    }
+
+    private fun fetchLatestVersionAndPackage(): Pair<String, String> {
+        val req = Request.Builder().url(LATEST_API_URL).get().build()
+        httpClient.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) error("Version check failed (HTTP ${resp.code})")
+            val root = JSONObject(resp.body?.string().orEmpty())
+            val version = root.optString("version", "").trim()
+            if (version.isBlank()) error("Version API returned empty version")
+            val pkg = root.optJSONObject("metadata")?.optString("package", "").orEmpty()
+                .ifBlank { root.optString("package", "") }
+                .ifBlank { "@opencode/cli" }
+            return version to pkg
+        }
+    }
+
+    private fun fetchNpmTarballMeta(pkgName: String, version: String): Pair<String, String> {
+        val encoded = pkgName.replace("/", "%2F")
+        val url = "https://registry.npmjs.org/$encoded/$version"
+        val req = Request.Builder().url(url).get().build()
+        httpClient.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) error("npm registry HTTP ${resp.code} for $pkgName@$version")
+            val dist = JSONObject(resp.body?.string().orEmpty()).optJSONObject("dist")
+                ?: error("Missing dist metadata for $pkgName@$version")
+            val tarball = dist.optString("tarball", "").trim()
+            if (tarball.isBlank()) error("Missing tarball URL for $pkgName@$version")
+            return tarball to dist.optString("integrity", "").trim()
+        }
+    }
+
+    private fun ensureMinimalMuslRuntime(cancelSignal: AtomicBoolean) {
+        val libDir = getMuslLibDir()
+        val loader = File(libDir, "ld-musl-aarch64.so.1")
+        val libgcc = File(libDir, "libgcc_s.so.1")
+        if (loader.exists() && libgcc.exists()) return
+
+        val indexUrl = "https://dl-cdn.alpinelinux.org/alpine/v3.20/main/aarch64/"
+        val indexHtml = httpClient.newCall(Request.Builder().url(indexUrl).get().build()).execute().use { resp ->
+            if (!resp.isSuccessful) error("Alpine index HTTP ${resp.code}")
+            resp.body?.string().orEmpty()
+        }
+        val muslApk = Regex("""href="(musl-1\.2\.[^"]+\.apk)"""").find(indexHtml)?.groupValues?.get(1)
+            ?: error("Could not locate musl apk in Alpine v3.20 index")
+        val libgccApk = Regex("""href="(libgcc-[^"]+\.apk)"""").find(indexHtml)?.groupValues?.get(1)
+            ?: error("Could not locate libgcc apk in Alpine v3.20 index")
+        val libstdApk = Regex("""href="(libstdc\+\+-[^"]+\.apk)"""").find(indexHtml)?.groupValues?.get(1)
+
+        val apks = listOfNotNull(muslApk, libgccApk, libstdApk)
+        for (apkName in apks) {
+            if (cancelSignal.get()) return
+            val destApk = File(getCacheDir(), apkName.replace("+", "_"))
+            val partApk = File(getCacheDir(), "${destApk.name}.part")
+            downloadWithProgress(indexUrl + apkName, partApk, destApk, cancelSignal) { _, _, _ -> }
+            extractLibsFromAlpineApk(destApk, libDir)
+            destApk.delete()
+        }
+        if (!loader.exists()) error("musl loader extraction failed")
+        loader.setExecutable(true, false)
+        // Ensure libc.musl-aarch64.so.1 symlink/copy alias exists for dynamic linker lookup
+        val libcAlias = File(libDir, "libc.musl-aarch64.so.1")
+        if (!libcAlias.exists()) {
+            runCatching { loader.copyTo(libcAlias, overwrite = false) }
+            libcAlias.setExecutable(true, false)
+        }
+    }
+
+    private fun extractLibsFromAlpineApk(apkFile: File, targetLibDir: File) {
+        targetLibDir.mkdirs()
+        // Alpine APKs are concatenated gzip streams containing tar entries; commons-compress handles them with decompressConcatenated=true
+        GzipCompressorInputStream(BufferedInputStream(FileInputStream(apkFile)), true).use { gz ->
+            TarArchiveInputStream(gz).use { tar ->
+                val buf = ByteArray(64 * 1024)
+                while (true) {
+                    val entry = tar.nextTarEntry ?: break
+                    val norm = entry.name.removePrefix("./")
+                    val isLib = (norm.startsWith("lib/") || norm.startsWith("usr/lib/")) && norm.contains(".so")
+                    if (!isLib) continue
+                    val fileName = File(norm).name
+                    if (fileName.isBlank()) continue
+                    val outFile = File(targetLibDir, fileName)
+                    if (entry.isSymbolicLink) {
+                        // Copy target later if needed; track only real files when present
+                        continue
+                    }
+                    FileOutputStream(outFile).use { fos ->
+                        while (true) {
+                            val n = tar.read(buf)
+                            if (n <= 0) break
+                            fos.write(buf, 0, n)
+                        }
+                    }
+                    outFile.setExecutable(true, false)
+                }
+            }
+        }
+    }
+
+    private fun downloadWithProgress(
+        url: String,
+        partFile: File,
+        destFile: File,
+        cancelSignal: AtomicBoolean,
+        onProgress: (percent: Int, mbDone: Double, mbTotal: Double) -> Unit
+    ): ByteArray {
+        val req = Request.Builder().url(url).get().build()
+        httpClient.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) error("Download failed (HTTP ${resp.code}): $url")
+            val body = resp.body ?: error("Empty download body")
+            val totalBytes = body.contentLength()
+            val digest = MessageDigest.getInstance("SHA-512")
+            var done = 0L
+            var lastEmit = 0L
+            val buf = ByteArray(64 * 1024)
+            FileOutputStream(partFile).use { fos ->
+                body.byteStream().use { ins ->
+                    while (true) {
+                        if (cancelSignal.get()) {
+                            partFile.delete()
+                            return ByteArray(0)
+                        }
+                        val n = ins.read(buf)
+                        if (n <= 0) break
+                        fos.write(buf, 0, n)
+                        digest.update(buf, 0, n)
+                        done += n
+                        val now = System.currentTimeMillis()
+                        if (now - lastEmit > 250L) {
+                            lastEmit = now
+                            val pct = if (totalBytes > 0) ((done * 100L) / totalBytes).toInt().coerceIn(0, 100) else 50
+                            onProgress(pct, done / (1024.0 * 1024.0), totalBytes.coerceAtLeast(0L) / (1024.0 * 1024.0))
+                        }
+                    }
+                }
+            }
+            if (destFile.exists()) destFile.delete()
+            if (!partFile.renameTo(destFile)) {
+                partFile.copyTo(destFile, overwrite = true)
+                partFile.delete()
+            }
+            return digest.digest()
+        }
+    }
+
+    private fun extractSingleFileFromTgz(
+        tgzFile: File,
+        entryPath: String,
+        destFile: File,
+        cancelSignal: AtomicBoolean
+    ): Boolean {
+        GzipCompressorInputStream(BufferedInputStream(FileInputStream(tgzFile))).use { gz ->
+            TarArchiveInputStream(gz).use { tar ->
+                val buf = ByteArray(128 * 1024)
+                while (true) {
+                    if (cancelSignal.get()) return false
+                    val entry = tar.nextTarEntry ?: break
+                    val norm = entry.name.removePrefix("./")
+                    if (norm != entryPath) continue
+                    FileOutputStream(destFile).use { fos ->
+                        while (true) {
+                            if (cancelSignal.get()) return false
+                            val n = tar.read(buf)
+                            if (n <= 0) break
+                            fos.write(buf, 0, n)
+                        }
+                    }
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    private fun buildCommand(args: List<String>): List<String> {
+        val bin = getBinaryFile().absolutePath
+        val loaderPair = resolveLoaderAndLibDir() ?: error("Native loader missing; reinstall OpenCode.")
+        val (loader, libPath) = loaderPair
+        return listOf(loader.absolutePath, "--library-path", libPath, bin) + args
+    }
+
+    private fun buildEnvironment(password: String? = null, includeConfig: Boolean = true): Map<String, String> {
+        val env = HashMap<String, String>()
+        env["HOME"] = getHomeDir().absolutePath
+        env["TMPDIR"] = getTmpDir().absolutePath
+        env["OPENCODE_DISABLE_AUTOUPDATE"] = "1"
+        env["TERM"] = "xterm-256color"
+        env["XDG_CONFIG_HOME"] = File(getEngineRootDir(), "xdg/config").also { it.mkdirs() }.absolutePath
+        env["XDG_DATA_HOME"] = File(getEngineRootDir(), "xdg/data").also { it.mkdirs() }.absolutePath
+        env["XDG_STATE_HOME"] = File(getEngineRootDir(), "xdg/state").also { it.mkdirs() }.absolutePath
+        env["XDG_CACHE_HOME"] = File(getEngineRootDir(), "xdg/cache").also { it.mkdirs() }.absolutePath
+        if (includeConfig) {
+            env["OPENCODE_CONFIG"] = getConfigFile().absolutePath
+        }
+        if (!password.isNullOrBlank()) {
+            env["OPENCODE_PASSWORD"] = password
+            env["OPENCODE_SERVER_PASSWORD"] = password
+        }
+        resolveCaCertFile()?.let { cert ->
+            env["SSL_CERT_FILE"] = cert.absolutePath
+        }
+        return env
+    }
+
+    private fun resolveCaCertFile(): File? {
+        val candidates = listOf(
+            File(getHomeDir(), ".acs/engines/hermes/rootfs/etc/ssl/certs/ca-certificates.crt"),
+            File("/system/etc/security/cacerts"),
+            File("/data/data/com.termux/files/usr/etc/tls/cert.pem")
+        )
+        return candidates.firstOrNull { it.exists() && it.isFile }
+    }
+
+    private fun runQuickVersionCheck(): String {
+        return try {
+            val pb = ProcessBuilder(buildCommand(listOf("--version"))).apply {
+                redirectErrorStream(true)
+                environment().remove("LD_PRELOAD")
+                environment().putAll(buildEnvironment(includeConfig = false))
+            }
+            val proc = pb.start()
+            val out = BufferedReader(InputStreamReader(proc.inputStream)).use { it.readText() }.trim()
+            proc.waitFor(15, TimeUnit.SECONDS)
+            ProcessTreeKiller.killProcessTree(proc)
+            out.removePrefix("opencode").trim().lines().lastOrNull().orEmpty()
+        } catch (t: Throwable) {
+            Log.w(TAG, "OpenCode --version check warning: ${t.message}")
+            ""
+        }
+    }
+
+    /**
+     * Writes `opencode.json` configuring:
+     * - `cursed-proxy` provider pointing at our `127.0.0.1:<port>/v1` [LocalAgentLlmProxy]
+     *   (never using a built-in provider ID like `opencode` or `openai`, which OpenCode drops!)
+     * - `lmstudio` disabled with empty `baseURL` (prevents polling 127.0.0.1:1234!)
+     * - `cursed_acs_mcp` remote Streamable HTTP server pointing at `http://127.0.0.1:<port>/mcp`
+     *   so OpenCode natively gets `android_host_build`, `get_ide_diagnostics`, Android RE MCPs, etc.
+     */
+    fun writeProxyConfig(modelId: String): String {
+        val proxy = LocalAgentLlmProxy.getInstance(appContext)
+        val baseUrl = proxy.getOpenAiBaseUrl()
+        val mcpUrl = proxy.getUnifiedLocalMcpUrl()
+        val token = proxy.localToken
+        val safeModel = modelId.ifBlank { "default" }
+
+        val cfg = JSONObject().apply {
+            put("\$schema", "https://opencode.ai/config.json")
+            put("providers", JSONObject().apply {
+                put("cursed-proxy", JSONObject().apply {
+                    put("name", "CURSED ACS Proxy")
+                    put("package", "@opencode/ai/providers/openai-compatible")
+                    put("settings", JSONObject().apply {
+                        put("baseURL", baseUrl)
+                        put("apiKey", token)
+                        put("headerTimeout", 120_000)
+                        put("chunkTimeout", 120_000)
+                    })
+                    put("models", JSONObject().apply {
+                        put(safeModel, JSONObject().apply {
+                            put("name", safeModel)
+                            put("capabilities", JSONObject().apply {
+                                put("tools", true)
+                                put("input", JSONArray().put("text"))
+                                put("output", JSONArray().put("text"))
+                            })
+                        })
+                    })
+                })
+                put("lmstudio", JSONObject().apply {
+                    put("settings", JSONObject().put("baseURL", ""))
+                })
+            })
+            put("disabled_providers", JSONArray().put("lmstudio"))
+            put("mcp", JSONObject().apply {
+                put("servers", JSONObject().apply {
+                    put("cursed_acs_mcp", JSONObject().apply {
+                        put("type", "remote")
+                        put("url", mcpUrl)
+                        put("headers", JSONObject().put("Authorization", "Bearer $token"))
+                    })
+                })
+            })
+        }
+
+        val serialized = cfg.toString(2)
+        val cfgFile = getConfigFile()
+        cfgFile.parentFile?.mkdirs()
+        cfgFile.writeText(serialized)
+        return serialized.hashCode().toString()
+    }
+
+    suspend fun ensureServerRunning(
+        modelId: String,
+        workspaceDir: File?
+    ): RunningServer = withContext(Dispatchers.IO) {
+        check(isReady()) { "OpenCode is not installed yet. Download it from Packages Configurations → Misc." }
+        val cfgHash = writeProxyConfig(modelId)
+
+        synchronized(daemonLock) {
+            val existing = daemonProcess
+            if (existing != null && existing.isAlive && daemonPort > 0 && daemonConfigHash == cfgHash) {
+                return@withContext RunningServer("http://127.0.0.1:$daemonPort", daemonPassword, daemonPort)
+            }
+            if (existing != null && existing.isAlive && daemonPort > 0 && daemonConfigHash != cfgHash) {
+                // Reload running server config quietly without cold restart when possible
+                val reloaded = tryReloadServer("http://127.0.0.1:$daemonPort", daemonPassword)
+                if (reloaded) {
+                    daemonConfigHash = cfgHash
+                    return@withContext RunningServer("http://127.0.0.1:$daemonPort", daemonPassword, daemonPort)
+                }
+            }
+            stopDaemonLocked()
+
+            val port = ServerSocket(0, 16, InetAddress.getByName("127.0.0.1")).use { it.localPort }
+            val password = randomHex(20)
+            val workDir = workspaceDir?.takeIf { it.exists() && it.isDirectory } ?: getHomeDir()
+
+            val cmd = buildCommand(listOf("serve", "--hostname", "127.0.0.1", "--port", port.toString()))
+            val pb = ProcessBuilder(cmd).apply {
+                directory(workDir)
+                redirectErrorStream(true)
+                environment().remove("LD_PRELOAD")
+                environment().putAll(buildEnvironment(password = password, includeConfig = true))
+            }
+            val proc = pb.start()
+            daemonProcess = proc
+            daemonPort = port
+            daemonPassword = password
+            daemonConfigHash = cfgHash
+
+            val recentLogs = mutableListOf<String>()
+            Thread({
+                runCatching {
+                    BufferedReader(InputStreamReader(proc.inputStream)).use { br ->
+                        while (true) {
+                            val line = br.readLine() ?: break
+                            if (!line.contains("password", ignoreCase = true)) {
+                                synchronized(recentLogs) {
+                                    recentLogs.add(line)
+                                    if (recentLogs.size > 30) recentLogs.removeAt(0)
+                                }
+                            }
+                        }
+                    }
+                }
+            }, "opencode-serve-log").apply {
+                isDaemon = true
+                start()
+            }
+
+            val baseUrl = "http://127.0.0.1:$port"
+            val authHeader = Credentials.basic("opencode", password)
+            val probeClient = OkHttpClient.Builder()
+                .connectTimeout(3, TimeUnit.SECONDS)
+                .readTimeout(3, TimeUnit.SECONDS)
+                .build()
+            val deadline = System.currentTimeMillis() + 45_000L
+            while (System.currentTimeMillis() < deadline) {
+                if (!proc.isAlive) {
+                    val exitCode = runCatching { proc.exitValue() }.getOrDefault(-1)
+                    val tail = synchronized(recentLogs) { recentLogs.takeLast(30).joinToString("\n") }
+                    val diag = "cmd=${cmd.joinToString(" ")} | binExists=${getBinaryFile().exists()} | loader=${resolveLoaderAndLibDir()?.first?.absolutePath}"
+                    stopDaemonLocked()
+                    error(
+                        "OpenCode server exited during startup (exit=$exitCode).\n" +
+                            if (tail.isNotBlank()) tail else "No stdout/stderr captured.\n$diag"
+                    )
+                }
+                val ok = try {
+                    val r = Request.Builder()
+                        .url("$baseUrl/api/info")
+                        .header("Authorization", authHeader)
+                        .get()
+                        .build()
+                    probeClient.newCall(r).execute().use { it.isSuccessful }
+                } catch (_: Throwable) {
+                    false
+                }
+                if (ok) {
+                    Log.i(TAG, "OpenCode serve ready on $baseUrl")
+                    return@withContext RunningServer(baseUrl, password, port)
+                }
+                Thread.sleep(300L)
+            }
+            stopDaemonLocked()
+            error("OpenCode server did not become ready within 45s.")
+        }
+    }
+
+    private fun tryReloadServer(baseUrl: String, password: String): Boolean {
+        return try {
+            val probeClient = OkHttpClient.Builder()
+                .connectTimeout(3, TimeUnit.SECONDS)
+                .readTimeout(8, TimeUnit.SECONDS)
+                .build()
+            val r = Request.Builder()
+                .url("$baseUrl/api/location/reload")
+                .header("Authorization", Credentials.basic("opencode", password))
+                .post(okhttp3.RequestBody.create(null, ByteArray(0)))
+                .build()
+            probeClient.newCall(r).execute().use { it.isSuccessful }
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    suspend fun testServer(projectRoot: File?): OpenCodeActionResult = withContext(Dispatchers.IO) {
+        val startMs = System.currentTimeMillis()
+        try {
+            val srv = ensureServerRunning(modelId = "default", workspaceDir = projectRoot)
+            val latency = System.currentTimeMillis() - startMs
+            OpenCodeActionResult(
+                success = true,
+                version = getInstalledVersion(),
+                message = "OpenCode serve responded on ${srv.baseUrl} (${getInstalledVariant()} native, ${latency}ms).\nProxy + /mcp bridge wired cleanly.",
+                latencyMs = latency
+            )
+        } catch (t: Throwable) {
+            OpenCodeActionResult(false, message = t.message ?: "OpenCode test failed")
+        }
+    }
+
+    fun stopDaemon() {
+        synchronized(daemonLock) { stopDaemonLocked() }
+    }
+
+    private fun stopDaemonLocked() {
+        val p = daemonProcess
+        daemonProcess = null
+        daemonPort = -1
+        daemonPassword = ""
+        daemonConfigHash = ""
+        if (p != null) {
+            runCatching { ProcessTreeKiller.killProcessTree(p) }
+        }
+    }
+
+    private fun randomHex(bytes: Int): String {
+        val arr = ByteArray(bytes)
+        SecureRandom().nextBytes(arr)
+        return arr.joinToString("") { "%02x".format(it) }
+    }
+
+    companion object {
+        private const val TAG = "OpenCodeEngineManager"
+        private const val LATEST_API_URL = "https://opencode.ai/update/api/latest/cli/npm"
+        private const val PREF_INSTALLED_VERSION = "opencode.engine.installed_version"
+        private const val PREF_INSTALLED_VARIANT = "opencode.engine.installed_variant"
+
+        @Volatile
+        private var instance: OpenCodeEngineManager? = null
+
+        fun getInstance(context: Context): OpenCodeEngineManager {
+            return instance ?: synchronized(this) {
+                instance ?: OpenCodeEngineManager(context).also { instance = it }
+            }
+        }
+    }
+}

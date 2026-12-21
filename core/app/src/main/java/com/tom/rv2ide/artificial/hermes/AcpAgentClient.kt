@@ -1471,7 +1471,7 @@ class AcpAgentClient(private val appContext: Context) {
         if (toolCount > 0) {
             return "Completed $toolCount tool step${if (toolCount == 1) "" else "s"}."
         }
-        return "Done."
+        return "No changes applied — model returned an empty response without executing any tool calls."
     }
 
     companion object {

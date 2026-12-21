@@ -14,8 +14,8 @@ internal object ToolHistoryCompactor {
 
     fun pruneOlderToolOutputsInLoop(
         messages: MutableList<UnifiedChatMessage>,
-        keepRecentCount: Int = 2,
-        maxChars: Int = 700
+        keepRecentCount: Int = 1,
+        maxChars: Int = 360
     ) {
         val toolIndices = messages.indices.filter { messages[it].role == ChatRole.TOOL }
         if (toolIndices.size <= keepRecentCount) return

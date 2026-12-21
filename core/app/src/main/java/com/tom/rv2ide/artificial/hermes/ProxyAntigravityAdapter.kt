@@ -168,7 +168,10 @@ internal class ProxyAntigravityAdapter(
             "yo", "sup", "ok", "okay", "k", "kk", "thanks", "thank you", "thx", "ty",
             "test", "testing", "ping", "gm", "gn", "bye", "goodbye", "cya",
             "good morning", "good evening", "good afternoon", "good night",
-            "how are you", "who are you", "what are you", "what can you do", "help"
+            "how are you", "who are you", "what are you", "what can you do", "help",
+            "which model are you", "what model are you", "what model is this",
+            "which model is this", "what is your name", "who made you", "who built you",
+            "which model", "what model", "are you claude", "are you gemini", "are you gpt"
         )
         if (clean in exactConversational) return true
 
@@ -185,7 +188,8 @@ internal class ProxyAntigravityAdapter(
 
         val casualPrefixes = listOf(
             "hi ", "hello ", "hey ", "good morning", "good afternoon", "good evening",
-            "thanks", "thank you", "how are you", "who are you"
+            "thanks", "thank you", "how are you", "who are you",
+            "which model", "what model", "what is your name", "who made you", "are you "
         )
         return casualPrefixes.any { clean.startsWith(it) } || (tokens.size <= 3 && !clean.contains("?"))
     }

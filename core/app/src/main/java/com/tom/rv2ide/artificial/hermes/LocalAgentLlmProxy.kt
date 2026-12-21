@@ -475,11 +475,12 @@ class LocalAgentLlmProxy private constructor(context: Context) {
                             turnTelemetry?.onFirstToken(callStartMs, callFirstTokenMs)
                         }
                         turnTelemetry?.onStreamChars(ev.text.length, nowMs)
-                        // Guard against raw DSML/XML tool-call markup leaking into SSE text deltas
+                        // Guard against raw DSML/XML tool-call markup leaking into SSE text deltas (handles chunk splits)
                         if (holdingPotentialRawMarkup) {
                             pendingTextBuffer.append(ev.text)
-                        } else if (ev.text.contains('<')) {
-                            val combined = pendingTextBuffer.toString() + ev.text
+                        } else {
+                            pendingTextBuffer.append(ev.text)
+                            val combined = pendingTextBuffer.toString()
                             val markupIdx = RawToolCallFallbackParser.findMarkupStartIndex(combined)
                             if (markupIdx >= 0) {
                                 holdingPotentialRawMarkup = true
@@ -488,11 +489,14 @@ class LocalAgentLlmProxy private constructor(context: Context) {
                                 pendingTextBuffer.append(combined.substring(markupIdx))
                                 if (safePrefix.isNotEmpty()) emitTextDelta(safePrefix)
                             } else {
-                                pendingTextBuffer.clear()
-                                emitTextDelta(combined)
+                                val lastLt = combined.lastIndexOf('<')
+                                val flushEnd = if (lastLt >= 0 && combined.length - lastLt <= 28) lastLt else combined.length
+                                if (flushEnd > 0) {
+                                    val safe = combined.substring(0, flushEnd)
+                                    pendingTextBuffer.delete(0, flushEnd)
+                                    emitTextDelta(safe)
+                                }
                             }
-                        } else {
-                            emitTextDelta(ev.text)
                         }
                     }
                     else -> {}
@@ -512,12 +516,22 @@ class LocalAgentLlmProxy private constructor(context: Context) {
                 sendChunk(d)
             }
 
-            // Recover raw DSML/XML tool calls if model leaked markup into content
-            val recovery = antigravityAdapter.recoverRawToolCallsIfNeeded(
+            // Recover raw DSML/XML tool calls if model leaked markup into content or reasoning
+            val baseRecovery = antigravityAdapter.recoverRawToolCallsIfNeeded(
                 text = finalResp.text,
                 existingToolCalls = finalResp.toolCalls,
                 mapFromAntigravity = isAntigravity
             )
+            val recovery = if (baseRecovery.toolCalls.isEmpty() && !finalResp.reasoningText.isNullOrBlank()) {
+                val rParsed = antigravityAdapter.recoverRawToolCallsIfNeeded(
+                    text = finalResp.reasoningText,
+                    existingToolCalls = emptyList(),
+                    mapFromAntigravity = isAntigravity
+                )
+                if (rParsed.toolCalls.isNotEmpty()) {
+                    baseRecovery.copy(toolCalls = rParsed.toolCalls, hadRawMarkup = true)
+                } else baseRecovery
+            } else baseRecovery
             val resolvedToolCalls = recovery.toolCalls
             if (holdingPotentialRawMarkup) {
                 val tailParsed = RawToolCallFallbackParser.parse(pendingTextBuffer.toString())
@@ -525,6 +539,12 @@ class LocalAgentLlmProxy private constructor(context: Context) {
                     emitTextDelta(tailParsed.cleanedText)
                 }
                 pendingTextBuffer.clear()
+            } else if (pendingTextBuffer.isNotEmpty()) {
+                val tailStr = pendingTextBuffer.toString()
+                pendingTextBuffer.clear()
+                if (!RawToolCallFallbackParser.hasPotentialMarkup(tailStr)) {
+                    emitTextDelta(tailStr)
+                }
             } else if (streamedTextChars == 0) {
                 val displayText = if (recovery.hadRawMarkup) recovery.cleanedText else finalResp.text
                 if (displayText.isNotEmpty()) emitTextDelta(displayText)
@@ -749,14 +769,23 @@ class LocalAgentLlmProxy private constructor(context: Context) {
                 ?: allProviderAccounts.firstOrNull {
                     it.id !in excludedOAuthIds && !it.isQuotaExhausted && it.status != OAuthAccountStatus.RATE_LIMITED && it.status != OAuthAccountStatus.EXPIRED
                 }
-            val poolPair = if (activeOAuth == null) keyPool.getActiveHealthyKey(profile.id, excludedKeyIds) else null
+            val poolPair = if (activeOAuth == null) {
+                keyPool.getActiveHealthyKey(profile.id, excludedKeyIds)
+                    ?: if (isOpenCode && attempt == 0) {
+                        // Avoid instant 0.1s local cooldown reject on OpenCode: fall back to least-recently-failed entry
+                        keyPool.getKeys(profile.id)
+                            .filter { it.id !in excludedKeyIds && it.status != KeyEntryStatus.INVALID }
+                            .minByOrNull { it.cooldownUntilMs }
+                            ?.let { e -> keyPool.getPlaintextKey(profile.id, e.id)?.let { k -> e to k } }
+                    } else null
+            } else null
             val rawKey = activeOAuth?.accessToken?.takeIf { it.isNotBlank() }
                 ?: poolPair?.second?.takeIf { it.isNotBlank() }
                 ?: SecureKeyStore.getProviderApiKey(appContext, profile.id)?.takeIf { it.isNotBlank() }
                 ?: if (isOpenCode) "public" else if (profile.authStyle == AuthStyle.NONE) "" else ""
             try {
                 if (poolPair != null) runCatching { keyPool.recordRequestAttempt(profile.id, rawKey) }
-                val resp = transportClient.executeChat(request, rawKey, maxRetries = 2) { ev ->
+                val resp = transportClient.executeChat(request, rawKey, maxRetries = if (isOpenCode) 0 else 2) { ev ->
                     if (request.stream || ev !is StreamEvent.Completed) onEvent(ev)
                 }
                 antigravityAdapter.recordThoughtSignatures(resp.toolCalls, resp.thoughtSignature)
@@ -764,14 +793,26 @@ class LocalAgentLlmProxy private constructor(context: Context) {
                 return@runBlocking resp
             } catch (e: Throwable) {
                 lastError = e
+                if (UnifiedTransportClient.isUpstreamCongestion429(e)) {
+                    throw e
+                }
                 val msg = e.message.orEmpty().lowercase(Locale.ROOT)
-                val isRateOrAuth = e is RateLimitException || e is InvalidApiKeyException ||
-                    msg.contains("429") || msg.contains("402") || msg.contains("401") ||
-                    msg.contains("quota") || msg.contains("rate limit")
+                val statusCode = (e as? com.tom.rv2ide.artificial.exceptions.ProviderRequestException)?.statusCode
+                val isReal429 = e is RateLimitException || statusCode == 429 ||
+                    msg.contains("http 429") || msg.contains("freeusagelimiterror") ||
+                    msg.contains("rate limit exceeded") || msg.contains("too many requests")
+                val isAuthInvalid = e is InvalidApiKeyException || statusCode == 401 || statusCode == 403
+                val isRealQuota = statusCode == 402 || msg.contains("insufficient_quota") || msg.contains("credits exhausted")
+                // For OpenCode, NEVER trap keys in local cooldown on 400/404/transient errors — rotate only on 429/401/402
+                val isRateOrAuth = if (isOpenCode) {
+                    isReal429 || isAuthInvalid || isRealQuota
+                } else {
+                    isReal429 || isAuthInvalid || isRealQuota || msg.contains("quota") || msg.contains("rate limit")
+                }
                 if (!isRateOrAuth) throw e
 
-                val isConfirmedExhausted = OAuthAccountRegistry.isConfirmedQuotaExhaustion(e.message)
-                val isAuthInvalid = e is InvalidApiKeyException || msg.contains("401")
+                val isConfirmedExhausted = isRealQuota || (!isOpenCode && OAuthAccountRegistry.isConfirmedQuotaExhaustion(e.message))
+                val cooldownSec = if (isOpenCode) ((e as? RateLimitException)?.retryAfterSeconds ?: 45L).coerceIn(15L, 120L) else 60L
                 if (activeOAuth != null) {
                     excludedOAuthIds.add(activeOAuth.id)
                     val (_, nextAcc) = oauthReg.rotateToNextHealthyAccount(
@@ -779,7 +820,7 @@ class LocalAgentLlmProxy private constructor(context: Context) {
                         failingAccountId = activeOAuth.id,
                         isExhausted = isConfirmedExhausted,
                         isExpired = isAuthInvalid,
-                        cooldownSeconds = 60L,
+                        cooldownSeconds = cooldownSec,
                         summary = when {
                             isAuthInvalid -> "Session expired"
                             isConfirmedExhausted -> "Quota exhausted"
@@ -796,10 +837,11 @@ class LocalAgentLlmProxy private constructor(context: Context) {
                     excludedKeyIds.add(poolPair.first.id)
                     val status = when {
                         isAuthInvalid -> KeyEntryStatus.INVALID
-                        ProviderKeyPoolManager.isConfirmedQuotaExhaustion(null, e.message) -> KeyEntryStatus.EXHAUSTED
+                        !isOpenCode && ProviderKeyPoolManager.isConfirmedQuotaExhaustion(null, e.message) -> KeyEntryStatus.EXHAUSTED
+                        isRealQuota -> KeyEntryStatus.EXHAUSTED
                         else -> KeyEntryStatus.RATE_LIMITED
                     }
-                    if (keyPool.rotateToNextHealthyKey(profile.id, rawKey, status, 60L, e.message?.take(80), excludedKeyIds).nextEntry != null) {
+                    if (keyPool.rotateToNextHealthyKey(profile.id, rawKey, status, cooldownSec, e.message?.take(80), excludedKeyIds).nextEntry != null) {
                         continue
                     }
                 }

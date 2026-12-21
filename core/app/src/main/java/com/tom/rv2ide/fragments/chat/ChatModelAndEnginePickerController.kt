@@ -37,6 +37,7 @@ import com.tom.rv2ide.artificial.chat.ProviderIconHelper
 import com.tom.rv2ide.artificial.dialogs.ObsidianDialogHelper
 import com.tom.rv2ide.artificial.dialogs.ProviderProfileDialogs
 import com.tom.rv2ide.artificial.hermes.HermesEngineManager
+import com.tom.rv2ide.artificial.opencode.OpenCodeEngineManager
 import com.tom.rv2ide.artificial.providers.AuthStyle
 import com.tom.rv2ide.artificial.providers.KeyEntryStatus
 import com.tom.rv2ide.artificial.providers.ProviderConnectionStatus
@@ -49,7 +50,11 @@ import com.tom.rv2ide.artificial.quota.QuotaRingView
 import com.tom.rv2ide.artificial.tools.WebSearchManager
 import com.tom.rv2ide.artificial.secrets.SecureKeyStore
 import com.tom.rv2ide.artificial.stats.TokenTelemetryTracker
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.util.Locale
@@ -72,7 +77,8 @@ internal class ChatModelAndEnginePickerController(
     private val explicitWebSearchProvider: () -> Boolean,
     private val onModelOrProviderChanged: () -> Unit,
     private val onPerformManualCompaction: ((onFinished: () -> Unit) -> Unit),
-    private val onShowSnackbar: (String) -> Unit
+    private val onShowSnackbar: (String) -> Unit,
+    private val onOpenAiSettings: ((tabIndex: Int) -> Unit)? = null
 ) {
     /**
      * Declarative descriptor for each chat engine tab in the composer switcher pill.
@@ -89,6 +95,9 @@ internal class ChatModelAndEnginePickerController(
 
     private var agentSwitcherPill: LinearLayout? = null
     private val engineOptionViews = LinkedHashMap<AgentEngineType, TextView>()
+    private var pillObserverScope: CoroutineScope? = null
+    private var pillObserverJob: Job? = null
+    private var autoLockedOpenCodePrevEngine: AgentEngineType? = null
 
     private fun supportedEngines(context: Context): List<EngineSpec> = listOf(
         EngineSpec(
@@ -104,8 +113,35 @@ internal class ChatModelAndEnginePickerController(
             readyCheck = { ctx -> HermesEngineManager.getInstance(ctx).isReady() },
             onNotReady = { ctx -> showHermesSetupPromptDialog(ctx) },
             switchedToast = "Switched chat to Hermes Agent (ACP)"
+        ),
+        EngineSpec(
+            type = AgentEngineType.OPENCODE,
+            label = "OpenCode",
+            accentHex = "#0369A1",
+            readyCheck = { ctx -> OpenCodeEngineManager.getInstance(ctx).isReady() },
+            onNotReady = { ctx -> showOpenCodeSetupPromptDialog(ctx) },
+            switchedToast = "Switched chat to OpenCode Agent (Native)"
         )
     )
+
+    private fun isOpenCodeNativeOnlyProvider(providerId: String): Boolean {
+        val p = providerId.trim().lowercase(Locale.ROOT)
+        if (p == "opencode_native" || p == "opencode-native" || p == "opencode_free") return true
+        if (p != "opencode" && p != "opencode_zen" && p != "opencode-zen") return false
+        val model = agentsHelper.getAgent().trim().lowercase(Locale.ROOT)
+        val isIntegrationOAuthModel = model.contains('/') &&
+            !model.startsWith("opencode/") &&
+            !model.startsWith("cursed-proxy/")
+        return isIntegrationOAuthModel || !hasOpenCodeApiKeyConfigured()
+    }
+
+    private fun hasOpenCodeApiKeyConfigured(): Boolean {
+        val ctx = agentSwitcherPill?.context ?: return false
+        val hasPool = runCatching { ProviderKeyPoolManager.getInstance(ctx).getKeys("opencode").isNotEmpty() }.getOrDefault(false)
+        val rawStored = runCatching { SecureKeyStore.getProviderApiKey(ctx, "opencode").orEmpty().trim() }.getOrDefault("")
+        val hasRealStored = rawStored.isNotBlank() && !rawStored.equals("public", ignoreCase = true)
+        return hasPool || hasRealStored
+    }
 
     fun injectAgentSwitcherPill(activeModelChipBtn: View) {
         val parentRow = activeModelChipBtn.parent as? LinearLayout ?: return
@@ -140,11 +176,17 @@ internal class ChatModelAndEnginePickerController(
                 isClickable = true
                 isFocusable = true
                 setOnClickListener {
+                    val activeProvider = agentsHelper.getProvider()
+                    if (isOpenCodeNativeOnlyProvider(activeProvider) && spec.type != AgentEngineType.OPENCODE) {
+                        onShowSnackbar("This OpenCode provider requires the OpenCode engine")
+                        return@setOnClickListener
+                    }
                     if (spec.readyCheck != null && !spec.readyCheck.invoke(ctx)) {
                         spec.onNotReady?.invoke(ctx)
                         return@setOnClickListener
                     }
                     val sid = activeSessionIdProvider()
+                    autoLockedOpenCodePrevEngine = null
                     sessionManager.setConversationEngine(sid, spec.type)
                     updateAgentSwitcherPillUi(spec.type)
                     onShowSnackbar(spec.switchedToast)
@@ -158,23 +200,65 @@ internal class ChatModelAndEnginePickerController(
         val modelIdx = parentRow.indexOfChild(activeModelChipBtn).coerceAtLeast(0)
         parentRow.addView(pill, modelIdx + 1)
         updateAgentSwitcherPillUi(sessionManager.getConversationEngine(activeSessionIdProvider()))
+        pillObserverJob?.cancel()
+        val scope = pillObserverScope ?: CoroutineScope(Dispatchers.Main.immediate + SupervisorJob()).also {
+            pillObserverScope = it
+        }
+        pillObserverJob = scope.launch {
+            registryManager.onProviderOrModelChanged.collect {
+                if (agentSwitcherPill != null) {
+                    updateAgentSwitcherPillUi(sessionManager.getConversationEngine(activeSessionIdProvider()))
+                }
+            }
+        }
     }
 
     fun updateAgentSwitcherPillUi(engineType: AgentEngineType) {
         val ctx = agentSwitcherPill?.context ?: return
         val d = ctx.resources.displayMetrics.density
         val specsByType = supportedEngines(ctx).associateBy { it.type }
+        val openCodeLocked = isOpenCodeNativeOnlyProvider(agentsHelper.getProvider())
+        val effectiveEngine = when {
+            openCodeLocked && engineType != AgentEngineType.OPENCODE -> {
+                autoLockedOpenCodePrevEngine = engineType
+                sessionManager.setConversationEngine(activeSessionIdProvider(), AgentEngineType.OPENCODE)
+                AgentEngineType.OPENCODE
+            }
+            !openCodeLocked && engineType == AgentEngineType.OPENCODE && autoLockedOpenCodePrevEngine != null -> {
+                val restored = autoLockedOpenCodePrevEngine ?: AgentEngineType.CURSED
+                autoLockedOpenCodePrevEngine = null
+                sessionManager.setConversationEngine(activeSessionIdProvider(), restored)
+                restored
+            }
+            else -> {
+                if (!openCodeLocked && engineType != AgentEngineType.OPENCODE) {
+                    autoLockedOpenCodePrevEngine = null
+                }
+                engineType
+            }
+        }
         for ((type, tv) in engineOptionViews) {
-            val active = (type == engineType)
+            val active = (type == effectiveEngine)
+            val spec = specsByType[type]
+            val ready = spec?.readyCheck?.invoke(ctx) ?: true
+            val disabledByProvider = openCodeLocked && type != AgentEngineType.OPENCODE
+            tv.alpha = if (disabledByProvider) 0.4f else 1.0f
+            tv.text = if (ready || active) (spec?.label ?: type.name) else "${spec?.label ?: type.name} ·"
             if (active) {
-                val accentHex = specsByType[type]?.accentHex ?: "#282E3A"
+                val accentHex = spec?.accentHex ?: "#282E3A"
                 tv.setTextColor(Color.WHITE)
                 tv.background = GradientDrawable().apply {
                     cornerRadius = 5 * d
                     setColor(Color.parseColor(accentHex))
                 }
             } else {
-                tv.setTextColor(Color.parseColor("#9AA3B2"))
+                tv.setTextColor(
+                    when {
+                        disabledByProvider -> Color.parseColor("#555D6B")
+                        ready -> Color.parseColor("#9AA3B2")
+                        else -> Color.parseColor("#6B7280")
+                    }
+                )
                 tv.background = null
             }
         }
@@ -209,6 +293,45 @@ internal class ChatModelAndEnginePickerController(
             ).apply { marginEnd = helper.dp(ctx, 8) }
         })
         row.addView(helper.createButton(ctx, "Download & Setup Hermes", primary = true, heightDp = 36) {
+            dRef?.dismiss()
+            val intent = Intent(ctx, IDEConfigurations::class.java).apply {
+                putExtra(IDEConfigurations.EXTRA_TARGET_TAB, 3)
+            }
+            ctx.startActivity(intent)
+        })
+        shell.addView(row)
+        dRef = helper.showCustomDialog(ctx, shell)
+    }
+
+    fun showOpenCodeSetupPromptDialog(ctx: Context) {
+        val helper = ObsidianDialogHelper
+        val shell = helper.createDialogShell(ctx)
+        var dRef: AlertDialog? = null
+        shell.addView(
+            helper.createHeader(
+                ctx = ctx,
+                title = "OpenCode Agent Not Installed",
+                subtitle = "Native On-Demand · 0 MB APK Bloat · No PRoot",
+                onClose = { dRef?.dismiss() }
+            )
+        )
+        shell.addView(TextView(ctx).apply {
+            text = "OpenCode downloads cleanly into ~/.acs/engines/opencode/ on demand (no 2.5 GB Ubuntu PRoot needed) and routes through CURSED ACS's 127.0.0.1 proxy for Antigravity, OpenAI, OpenCode rotating keys, all 321 API providers, and /mcp build/diagnostics tools."
+            textSize = 12.5f
+            setTextColor(helper.TEXT_SECONDARY)
+            setPadding(0, helper.dp(ctx, 10), 0, helper.dp(ctx, 14))
+        })
+        val row = LinearLayout(ctx).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.END
+        }
+        row.addView(helper.createButton(ctx, "Cancel", heightDp = 36) { dRef?.dismiss() }.apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                helper.dp(ctx, 36)
+            ).apply { marginEnd = helper.dp(ctx, 8) }
+        })
+        row.addView(helper.createButton(ctx, "Download & Setup OpenCode", primary = true, heightDp = 36) {
             dRef?.dismiss()
             val intent = Intent(ctx, IDEConfigurations::class.java).apply {
                 putExtra(IDEConfigurations.EXTRA_TARGET_TAB, 3)
@@ -577,7 +700,18 @@ internal class ChatModelAndEnginePickerController(
                             standardQuotaRing?.bindFromUsage(usedPct, snap.isExhausted, false, usedPct == null)
                             accountQuotaView?.text = snap.detailText
                             if (activePoolPair != null) {
-                                keyPoolMgr.updateKeyQuota(providerId, activePoolPair.first.id, snap.usedAmount, snap.limitAmount, snap.remainingAmount, usedPct, snap.headline, snap.isExhausted, snap.isUnauthorized)
+                                keyPoolMgr.updateKeyQuota(
+                                    providerId = providerId,
+                                    keyId = activePoolPair.first.id,
+                                    usedAmount = snap.usedAmount,
+                                    limitAmount = snap.limitAmount,
+                                    remainingAmount = snap.remainingAmount,
+                                    usedPercent = usedPct,
+                                    quotaSummary = snap.headline,
+                                    isExhausted = snap.isExhausted,
+                                    isInvalid = snap.isUnauthorized,
+                                    resetAtMs = snap.resetAtMs
+                                )
                             }
                             if (activeAccount != null) {
                                 oauthReg.updateAccountQuota(
@@ -693,6 +827,41 @@ internal class ChatModelAndEnginePickerController(
             return if (context.theme.resolveAttribute(com.google.android.material.R.attr.colorOnSurface, tv, true)) tv.data else Color.WHITE
         }
 
+        fun openAiSettingsOrHub(tabIndex: Int) {
+            if (onOpenAiSettings != null) {
+                onOpenAiSettings.invoke(tabIndex)
+            } else {
+                ProviderOAuthManager.showOAuthAccountsHubDialog(context, scope) { connected ->
+                    if (connected.isNotBlank()) {
+                        agentsHelper.setProvider(connected)
+                        aiAgent.setProvider(connected)
+                        aiAgent.reinitializeWithSelectedModel()
+                        onModelOrProviderChanged()
+                        onShowSnackbar("Switched to $connected")
+                    }
+                }
+            }
+        }
+
+        fun renderManageFooterButton(targetTab: Int): MaterialButton = MaterialButton(context).apply {
+            text = "+ Manage / Add Providers & Accounts"
+            textSize = 12f
+            cornerRadius = (8 * density).toInt()
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = (10 * density).toInt() }
+            setOnClickListener {
+                dialog?.dismiss()
+                openAiSettingsOrHub(targetTab)
+            }
+        }
+
+        fun hasRealStoredApiKey(providerId: String): Boolean {
+            val raw = runCatching { SecureKeyStore.getProviderApiKey(context, providerId).orEmpty().trim() }.getOrDefault("")
+            return raw.isNotBlank() && !raw.equals("public", ignoreCase = true)
+        }
+
         fun renderApiTab(): View {
             val scroll = ScrollView(context).apply { isFillViewport = true }
             val list = LinearLayout(context).apply {
@@ -702,13 +871,36 @@ internal class ChatModelAndEnginePickerController(
             scroll.addView(list)
 
             val favIds = registryManager.getFavoriteProviderIds()
-            val profiles = registryManager.getSortedProfilesWithFavoritesFirst(onlyEnabled = true)
+            val keyPoolMgr = ProviderKeyPoolManager.getInstance(context)
+            val oauthReg = OAuthAccountRegistry.getInstance(context)
+            val accountOnlyIds = setOf("antigravity", "agy", "opencode", "opencode_zen", "opencode-zen")
+            val configuredProfiles = registryManager.getSortedProfilesWithFavoritesFirst(onlyEnabled = true)
+                .filter { p ->
+                    val pidLower = p.id.lowercase(Locale.ROOT)
+                    if (pidLower in accountOnlyIds) return@filter false
+                    val poolHasKeys = keyPoolMgr.getKeys(p.id).isNotEmpty()
+                    if (pidLower == "openai" && !poolHasKeys && oauthReg.getAccounts("openai").isNotEmpty()) {
+                        return@filter false
+                    }
+                    val hasManualKey = poolHasKeys || hasRealStoredApiKey(p.id)
+                    val isNoAuthCustom = p.authStyle == AuthStyle.NONE && p.baseUrl.isNotBlank()
+                    hasManualKey || isNoAuthCustom
+                }
             val currentProv = agentsHelper.getProvider()
             var addedFavHeader = false
             var addedRestHeader = false
 
-            for (p in profiles) {
-                val isFav = p.id.lowercase() in favIds
+            if (configuredProfiles.isEmpty()) {
+                list.addView(TextView(context).apply {
+                    text = "No configured API providers yet. Add a key or custom endpoint in AI Settings."
+                    textSize = 12.5f
+                    setTextColor(Color.parseColor("#9AA3B2"))
+                    setPadding((4 * density).toInt(), (12 * density).toInt(), (4 * density).toInt(), (8 * density).toInt())
+                })
+            }
+
+            for (p in configuredProfiles) {
+                val isFav = p.id.lowercase(Locale.ROOT) in favIds
                 if (isFav && !addedFavHeader) {
                     addedFavHeader = true
                     list.addView(TextView(context).apply {
@@ -720,13 +912,12 @@ internal class ChatModelAndEnginePickerController(
                 } else if (!isFav && addedFavHeader && !addedRestHeader) {
                     addedRestHeader = true
                     list.addView(TextView(context).apply {
-                        text = "ALL PROVIDERS"
+                        text = "CONFIGURED PROVIDERS"
                         textSize = 10.5f; typeface = Typeface.DEFAULT_BOLD
                         setTextColor(Color.parseColor("#6B7280"))
                         setPadding((4 * density).toInt(), (8 * density).toInt(), 0, (6 * density).toInt())
                     })
                 }
-                val hasKey = registryManager.hasValidCredentials(p) || p.authStyle.name == "NONE"
                 val connState = registryManager.getConnectionState(p)
                 val isActive = p.id.equals(currentProv, ignoreCase = true)
 
@@ -760,18 +951,16 @@ internal class ChatModelAndEnginePickerController(
                 info.addView(TextView(context).apply {
                     val statusText = when {
                         isActive -> "● Active in Chat"
-                        !hasKey -> "⚠️ Setup Required"
                         connState == ProviderConnectionStatus.VERIFIED -> "✓ Verified & Ready"
                         connState == ProviderConnectionStatus.TEST_FAILED -> "✕ Verification Failed"
-                        else -> "○ Untested"
+                        else -> "✓ Configured & Ready"
                     }
                     text = "$statusText • Model: ${p.selectedModelId}"; textSize = 11.5f
                     setTextColor(when {
                         isActive -> Color.parseColor("#6E8BFF")
                         connState == ProviderConnectionStatus.VERIFIED -> Color.parseColor("#3FB950")
                         connState == ProviderConnectionStatus.TEST_FAILED -> Color.parseColor("#F85149")
-                        hasKey -> Color.parseColor("#9AA3B2")
-                        else -> Color.parseColor("#D29922")
+                        else -> Color.parseColor("#9AA3B2")
                     })
                 })
                 row.addView(info)
@@ -793,6 +982,7 @@ internal class ChatModelAndEnginePickerController(
                 card.setOnClickListener { actionBtn.performClick() }
                 list.addView(card)
             }
+            list.addView(renderManageFooterButton(targetTab = 0))
             return scroll
         }
 
@@ -805,27 +995,94 @@ internal class ChatModelAndEnginePickerController(
             scroll.addView(list)
 
             val registry = OAuthAccountRegistry.getInstance(context)
+            val keyPoolMgr = ProviderKeyPoolManager.getInstance(context)
             val currentProv = agentsHelper.getProvider()
-            data class AccountProviderMeta(val providerId: String, val displayName: String, val defaultModel: String)
-            val accountProviders = listOf(
-                AccountProviderMeta("antigravity", "Google Antigravity", "gemini-3.8-flash-tiered"),
-                AccountProviderMeta("opencode", "OpenCode Zen", "big-pickle"),
-                AccountProviderMeta("qwen", "Qwen", "qwen3-coder-plus"),
-                AccountProviderMeta("openai", "ChatGPT", "gpt-4o"),
-                AccountProviderMeta("grok", "Grok", "grok-2-latest"),
-                AccountProviderMeta("claude", "Claude", "claude-3-7-sonnet-20250219"),
-                AccountProviderMeta("kimi", "Kimi Code", "kimi-k1.5-preview")
+            val openCodeReady = OpenCodeEngineManager.getInstance(context).isReady()
+            val openCodeKeysCount = keyPoolMgr.getKeys("opencode").size
+            val openCodeStoredKey = hasRealStoredApiKey("opencode")
+
+            data class ConnectedAccountCard(
+                val providerId: String,
+                val displayName: String,
+                val defaultModel: String,
+                val statusLine: String,
+                val isActive: Boolean
             )
 
-            for (meta in accountProviders) {
-                val accs = registry.getAccounts(meta.providerId)
-                val active = registry.getActiveAccount(meta.providerId)
-                val isProviderActive = meta.providerId.equals(currentProv, ignoreCase = true)
+            val connectedCards = mutableListOf<ConnectedAccountCard>()
 
+            val agyAccs = registry.getAccounts("antigravity")
+            val agyActive = registry.getActiveAccount("antigravity")
+            if (agyAccs.isNotEmpty() && agyActive != null) {
+                val isCur = currentProv.equals("antigravity", ignoreCase = true) || currentProv.equals("agy", ignoreCase = true)
+                val email = EmailMasker.formatEmailForDisplay(context, agyActive.email.ifBlank { agyActive.plan.ifBlank { "Signed In" } })
+                connectedCards.add(
+                    ConnectedAccountCard(
+                        providerId = "antigravity",
+                        displayName = "Google Antigravity",
+                        defaultModel = "gemini-3.8-flash-tiered",
+                        statusLine = if (isCur) "● Active: $email (${agyAccs.size} connected)" else "✓ Logged In: $email (${agyAccs.size} account${if (agyAccs.size > 1) "s" else ""})",
+                        isActive = isCur
+                    )
+                )
+            }
+
+            val openaiAccs = registry.getAccounts("openai")
+            val openaiActive = registry.getActiveAccount("openai")
+            if (openaiAccs.isNotEmpty() && openaiActive != null) {
+                val isCur = currentProv.equals("openai", ignoreCase = true)
+                val email = EmailMasker.formatEmailForDisplay(context, openaiActive.email.ifBlank { openaiActive.plan.ifBlank { "Signed In" } })
+                connectedCards.add(
+                    ConnectedAccountCard(
+                        providerId = "openai",
+                        displayName = "OpenAI / ChatGPT",
+                        defaultModel = "gpt-4o",
+                        statusLine = if (isCur) "● Active: $email (${openaiAccs.size} connected)" else "✓ Logged In: $email (${openaiAccs.size} account${if (openaiAccs.size > 1) "s" else ""})",
+                        isActive = isCur
+                    )
+                )
+            }
+
+            val ocAccs = registry.getAccounts("opencode")
+            val ocActiveAcc = registry.getActiveAccount("opencode")
+            if (openCodeReady || ocAccs.isNotEmpty() || openCodeKeysCount > 0 || openCodeStoredKey) {
+                val isCur = currentProv.equals("opencode", ignoreCase = true) ||
+                    currentProv.equals("opencode_zen", ignoreCase = true) ||
+                    currentProv.equals("opencode-zen", ignoreCase = true)
+                val detail = when {
+                    ocActiveAcc != null -> {
+                        val mail = EmailMasker.formatEmailForDisplay(context, ocActiveAcc.email.ifBlank { ocActiveAcc.plan.ifBlank { "OpenCode Account" } })
+                        "$mail (${ocAccs.size} account${if (ocAccs.size > 1) "s" else ""})"
+                    }
+                    openCodeKeysCount > 0 -> "Built-in Free Models + $openCodeKeysCount key${if (openCodeKeysCount > 1) "s" else ""}"
+                    openCodeStoredKey -> "Built-in Free Models + API Key"
+                    else -> "Built-in Free Models Ready"
+                }
+                connectedCards.add(
+                    ConnectedAccountCard(
+                        providerId = "opencode",
+                        displayName = "OpenCode / Zen",
+                        defaultModel = "big-pickle",
+                        statusLine = if (isCur) "● Active: $detail" else "✓ Ready: $detail",
+                        isActive = isCur
+                    )
+                )
+            }
+
+            if (connectedCards.isEmpty()) {
+                list.addView(TextView(context).apply {
+                    text = "No connected accounts yet. Sign in to Google Antigravity, OpenAI, or OpenCode in AI Settings."
+                    textSize = 12.5f
+                    setTextColor(Color.parseColor("#9AA3B2"))
+                    setPadding((4 * density).toInt(), (12 * density).toInt(), (4 * density).toInt(), (8 * density).toInt())
+                })
+            }
+
+            for (meta in connectedCards) {
                 val card = MaterialCardView(context).apply {
                     radius = 8 * density; cardElevation = 0f; strokeWidth = (1 * density).toInt()
-                    strokeColor = Color.parseColor(if (isProviderActive) "#3A4D8F" else "#282E3A")
-                    setCardBackgroundColor(Color.parseColor(if (isProviderActive) "#1A2238" else "#16191F"))
+                    strokeColor = Color.parseColor(if (meta.isActive) "#3A4D8F" else "#282E3A")
+                    setCardBackgroundColor(Color.parseColor(if (meta.isActive) "#1A2238" else "#16191F"))
                     layoutParams = LinearLayout.LayoutParams(
                         LinearLayout.LayoutParams.MATCH_PARENT,
                         LinearLayout.LayoutParams.WRAP_CONTENT
@@ -848,42 +1105,24 @@ internal class ChatModelAndEnginePickerController(
                     text = meta.displayName; textSize = 14f; setTypeface(null, Typeface.BOLD); setTextColor(onSurfaceColor())
                 })
                 info.addView(TextView(context).apply {
-                    val displayEmail = active?.let { EmailMasker.formatEmailForDisplay(context, it.email.ifBlank { it.plan }) }.orEmpty()
-                    text = when {
-                        isProviderActive && active != null -> "● Active: $displayEmail (${accs.size} connected)"
-                        active != null -> "✓ Logged In: $displayEmail (${accs.size} account${if (accs.size > 1) "s" else ""})"
-                        else -> "➕ Tap to login / connect account"
-                    }
+                    text = meta.statusLine
                     textSize = 11.5f
-                    setTextColor(Color.parseColor(if (isProviderActive) "#6E8BFF" else if (active != null) "#3FB950" else "#9AA3B2"))
+                    setTextColor(Color.parseColor(if (meta.isActive) "#6E8BFF" else "#3FB950"))
                 })
                 row.addView(info)
                 val actionBtn = MaterialButton(context).apply {
-                    text = when { isProviderActive -> "Active"; active != null -> "Switch"; else -> "Login" }
-                    isEnabled = !isProviderActive
+                    text = if (meta.isActive) "Active" else "Switch"
+                    isEnabled = !meta.isActive
                     textSize = 11.5f; cornerRadius = (8 * density).toInt()
                     setOnClickListener {
                         dialog?.dismiss()
-                        if (active != null) {
-                            agentsHelper.setProvider(meta.providerId)
-                            aiAgent.setProvider(meta.providerId)
-                            val model = registryManager.getProfile(meta.providerId)?.selectedModelId?.takeIf { it.isNotBlank() } ?: meta.defaultModel
-                            agentsHelper.setAgent(model)
-                            aiAgent.reinitializeWithSelectedModel()
-                            onModelOrProviderChanged()
-                            onShowSnackbar("Switched to ${meta.displayName} ($model)")
-                        } else {
-                            ProviderOAuthManager.showAccountLoginDialog(context, scope, meta.providerId) { connectedProv ->
-                                aiAgent.refreshRegisteredProfiles()
-                                agentsHelper.setProvider(connectedProv)
-                                aiAgent.setProvider(connectedProv)
-                                val mod = registryManager.getProfile(connectedProv)?.selectedModelId?.takeIf { it.isNotBlank() } ?: meta.defaultModel
-                                agentsHelper.setAgent(mod)
-                                aiAgent.reinitializeWithSelectedModel()
-                                onModelOrProviderChanged()
-                                onShowSnackbar("Logged in & switched to $connectedProv ($mod)")
-                            }
-                        }
+                        agentsHelper.setProvider(meta.providerId)
+                        aiAgent.setProvider(meta.providerId)
+                        val model = registryManager.getProfile(meta.providerId)?.selectedModelId?.takeIf { it.isNotBlank() } ?: meta.defaultModel
+                        agentsHelper.setAgent(model)
+                        aiAgent.reinitializeWithSelectedModel()
+                        onModelOrProviderChanged()
+                        onShowSnackbar("Switched to ${meta.displayName} ($model)")
                     }
                 }
                 row.addView(actionBtn)
@@ -892,26 +1131,7 @@ internal class ChatModelAndEnginePickerController(
                 list.addView(card)
             }
 
-            list.addView(MaterialButton(context).apply {
-                text = "⚙️ Manage Accounts & Multi-Account Fallback"
-                textSize = 12f; cornerRadius = (8 * density).toInt()
-                layoutParams = LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT
-                ).apply { topMargin = (10 * density).toInt() }
-                setOnClickListener {
-                    dialog?.dismiss()
-                    ProviderOAuthManager.showOAuthAccountsHubDialog(context, scope) { connected ->
-                        if (connected.isNotBlank()) {
-                            agentsHelper.setProvider(connected)
-                            aiAgent.setProvider(connected)
-                            aiAgent.reinitializeWithSelectedModel()
-                            onModelOrProviderChanged()
-                            onShowSnackbar("Switched to $connected")
-                        }
-                    }
-                }
-            })
+            list.addView(renderManageFooterButton(targetTab = 1))
             return scroll
         }
 
@@ -929,6 +1149,10 @@ internal class ChatModelAndEnginePickerController(
     }
 
     fun release() {
+        pillObserverJob?.cancel()
+        pillObserverJob = null
+        pillObserverScope?.cancel()
+        pillObserverScope = null
         agentSwitcherPill = null
         engineOptionViews.clear()
     }

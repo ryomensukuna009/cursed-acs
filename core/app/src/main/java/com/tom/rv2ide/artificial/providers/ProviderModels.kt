@@ -436,7 +436,10 @@ data class ModelDiscoveryResult(
     val httpStatusCode: Int = 0,
     val latencyMs: Long = 0L,
     val errorMessage: String? = null,
-    val pagesFetched: Int = 1
+    val pagesFetched: Int = 1,
+    val isLive: Boolean = true,
+    val usedFallback: Boolean = false,
+    val fallbackReason: String? = null
 ) {
     val isSuccess: Boolean
         get() = status == DiscoveryStatus.SUCCESS || status == DiscoveryStatus.EMPTY

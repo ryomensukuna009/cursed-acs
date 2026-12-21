@@ -377,45 +377,67 @@ object ProviderProfileDialogs {
 
         fun refreshPoolQuotas(showToast: Boolean) {
             val keys = keyPool.getKeys(profile.id)
-            if (keys.isEmpty()) {
-                if (showToast) Toast.makeText(context, "Add at least one API key first", Toast.LENGTH_SHORT).show()
+            val typedKey = com.tom.rv2ide.artificial.secrets.SecureKeyStore.getProviderApiKey(context, profile.id)?.takeIf { it.isNotBlank() }
+            if (keys.isEmpty() && typedKey.isNullOrBlank()) {
+                if (showToast) Toast.makeText(context, "Add or enter an API key first", Toast.LENGTH_SHORT).show()
                 return
             }
             refreshQuotaBtn.isEnabled = false
             refreshQuotaBtn.text = "..."
             scope.launch {
                 val baseUrlOverride = baseUrlInput.text?.toString()?.trim()?.takeIf { it.isNotBlank() } ?: profile.baseUrl
-                for (entry in keys) {
-                    val plain = keyPool.getPlaintextKey(profile.id, entry.id) ?: continue
+                var updatedCount = 0
+                var lastHeadline = ""
+                if (keys.isNotEmpty()) {
+                    for (entry in keys) {
+                        val plain = keyPool.getPlaintextKey(profile.id, entry.id) ?: continue
+                        val snap = registry.fetchProviderQuota(
+                            providerId = profile.id,
+                            apiKeyOrToken = plain,
+                            modelId = profile.selectedModelId,
+                            force = true,
+                            baseUrlOverride = baseUrlOverride
+                        )
+                        lastHeadline = snap.headline
+                        if (snap.isSupported || snap.isError) {
+                            updatedCount++
+                            val usedPct = snap.usedPercent ?: snap.remainingPercent?.let { (100 - it).coerceIn(0, 100) / 100f }
+                            keyPool.updateKeyQuota(
+                                providerId = profile.id,
+                                keyId = entry.id,
+                                usedAmount = snap.usedAmount,
+                                limitAmount = snap.limitAmount,
+                                remainingAmount = snap.remainingAmount,
+                                usedPercent = usedPct,
+                                quotaSummary = snap.headline,
+                                isExhausted = snap.isExhausted,
+                                isInvalid = snap.isUnauthorized,
+                                resetAtMs = snap.resetAtMs
+                            )
+                        }
+                    }
+                } else if (!typedKey.isNullOrBlank()) {
                     val snap = registry.fetchProviderQuota(
                         providerId = profile.id,
-                        apiKeyOrToken = plain,
+                        apiKeyOrToken = typedKey,
                         modelId = profile.selectedModelId,
                         force = true,
                         baseUrlOverride = baseUrlOverride
                     )
-                    if (snap.isSupported || snap.isError) {
-                        val usedPct = snap.usedPercent ?: snap.remainingPercent?.let { (100 - it).coerceIn(0, 100) / 100f }
-                        keyPool.updateKeyQuota(
-                            providerId = profile.id,
-                            keyId = entry.id,
-                            usedAmount = snap.usedAmount,
-                            limitAmount = snap.limitAmount,
-                            remainingAmount = snap.remainingAmount,
-                            usedPercent = usedPct,
-                            quotaSummary = snap.headline,
-                            isExhausted = snap.isExhausted,
-                            isInvalid = snap.isUnauthorized,
-                            resetAtMs = snap.resetAtMs
-                        )
-                    }
+                    updatedCount = 1
+                    lastHeadline = snap.headline
                 }
                 withContext(Dispatchers.Main) {
                     refreshQuotaBtn.isEnabled = true
                     refreshQuotaBtn.text = "Refresh"
                     renderKeyPoolRows()
                     if (showToast) {
-                        Toast.makeText(context, "Refreshed quota for ${keys.size} key(s)", Toast.LENGTH_SHORT).show()
+                        val msg = if (keys.isNotEmpty()) {
+                            "Refreshed quota for $updatedCount/${keys.size} key(s)"
+                        } else {
+                            "${profile.displayName}: ${lastHeadline.ifBlank { "Ready · Quota checked on request" }}"
+                        }
+                        Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
                     }
                 }
             }
@@ -613,21 +635,22 @@ object ProviderProfileDialogs {
                 isEnabled = false
                 scope.launch {
                     val disc = discoveryService.discoverModels(draft, effectiveKey)
-                    if (disc.isSuccess && disc.models.isNotEmpty()) {
+                    if (disc.isSuccess && disc.isLive && !disc.usedFallback && disc.models.isNotEmpty()) {
                         registry.saveCachedModelsForProfile(draft, disc.models)
                     }
                     withContext(Dispatchers.Main) {
                         isEnabled = true
-                        if (disc.isSuccess) {
+                        if (disc.isSuccess && disc.isLive && !disc.usedFallback) {
                             val preview = disc.models.take(5).joinToString(", ") { it.id }
                             val suffix = if (disc.models.size > 5) " (+${disc.models.size - 5} more)" else ""
                             testStatusView.text = if (disc.models.isNotEmpty()) {
-                                "✅ Connected (${disc.models.size} model${if (disc.models.size == 1) "" else "s"} in ${disc.latencyMs}ms): $preview$suffix"
+                                "✅ Connected (${disc.models.size} live model${if (disc.models.size == 1) "" else "s"} in ${disc.latencyMs}ms): $preview$suffix"
                             } else {
                                 "✅ Connected in ${disc.latencyMs}ms (endpoint returned 0 models — enter Model ID manually)"
                             }
                         } else {
-                            testStatusView.text = "❌ ${disc.errorMessage ?: "Connection failed (${disc.status})"}"
+                            val reason = disc.fallbackReason ?: disc.errorMessage ?: "Connection failed (${disc.status})"
+                            testStatusView.text = "❌ Live fetch failed ($reason)"
                         }
                     }
                 }
@@ -916,10 +939,16 @@ object ProviderProfileDialogs {
                 withContext(Dispatchers.Main) {
                     fetchBtn.isEnabled = true
                     fetchProgress.visibility = android.view.View.GONE
-                    if (res.models.isNotEmpty()) {
+                    if (res.isSuccess && res.isLive && !res.usedFallback && res.models.isNotEmpty()) {
                         currentModels = res.models
                         statusHeader.setTextColor(ObsidianDialogHelper.STATUS_SUCCESS)
                         statusHeader.text = "Fetched ${res.models.size} live models from ${profile.displayName}"
+                        refreshList(searchInput.text?.toString().orEmpty())
+                    } else if (res.models.isNotEmpty()) {
+                        currentModels = res.models
+                        val reason = res.fallbackReason ?: res.errorMessage ?: if (res.httpStatusCode > 0) "HTTP ${res.httpStatusCode}" else "unavailable"
+                        statusHeader.setTextColor(ObsidianDialogHelper.STATUS_WARNING)
+                        statusHeader.text = "Live fetch failed ($reason) · Showing ${res.models.size} fallback/cached"
                         refreshList(searchInput.text?.toString().orEmpty())
                     } else {
                         val fallbackList = when {
@@ -1019,8 +1048,9 @@ object ProviderProfileDialogs {
                                     discoveredAtMs = System.currentTimeMillis()
                                 )
                             }
-                            statusHeader.setTextColor(ObsidianDialogHelper.TEXT_SECONDARY)
-                            statusHeader.text = "Loaded ${currentModels.size} models from ${profile.displayName}"
+                            statusHeader.setTextColor(ObsidianDialogHelper.STATUS_WARNING)
+                            val reason = res.fallbackReason ?: res.errorMessage ?: if (res.httpStatusCode > 0) "HTTP ${res.httpStatusCode}" else "offline"
+                            statusHeader.text = "Live fetch failed ($reason) · Showing ${currentModels.size} fallback/cached"
                             refreshList(searchInput.text?.toString().orEmpty())
                         } else {
                             statusHeader.setTextColor(ObsidianDialogHelper.STATUS_WARNING)

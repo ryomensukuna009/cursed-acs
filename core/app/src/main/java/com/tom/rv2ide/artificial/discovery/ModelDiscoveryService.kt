@@ -117,93 +117,171 @@ class ModelDiscoveryService(
         val knownSecrets = if (cleanKey.isNotBlank()) listOf(cleanKey) else emptyList()
 
         try {
-            val isCustomProfile = !profile.isBuiltInPreset
             val normalizedBase = UrlNormalizer.normalizeBaseUrl(profile.baseUrl)
             val parsedHost = runCatching { URL(normalizedBase).host.lowercase(java.util.Locale.ROOT) }.getOrDefault("")
+            val lowerId = profile.id.trim().lowercase(java.util.Locale.ROOT)
+
+            val builtInIds = setOf("antigravity", "agy", "openai", "grok", "kimi", "opencode", "opencode_zen", "opencode-zen", "qwen", "github", "cerebras", "openrouter", "deepseek", "groq", "gemini", "claude", "ollama")
+            // Custom URLs (e.g. *.ngrok-free.app containing "grok") stay strictly isolated;
+            // known built-in IDs or exact official hosts still work even if migrated profiles lacked isBuiltInPreset=true.
+            val isBuiltInMatch = profile.isBuiltInPreset || lowerId in builtInIds || parsedHost in setOf(
+                "daily-cloudcode-pa.googleapis.com", "cloudcode-pa.googleapis.com",
+                "api.openai.com", "chatgpt.com",
+                "api.x.ai", "cli-chat-proxy.grok.com", "grok.com",
+                "api.kimi.ai", "api.moonshot.cn",
+                "opencode.ai", "portal.qwen.ai", "dashscope-intl.aliyuncs.com",
+                "api.githubcopilot.com", "api.cerebras.ai"
+            )
+            val isCustomProfile = !isBuiltInMatch
 
             val isAntigravity = !isCustomProfile && (
-                profile.id.equals("antigravity", ignoreCase = true) ||
-                    profile.id.equals("agy", ignoreCase = true) ||
+                lowerId == "antigravity" ||
+                    lowerId == "agy" ||
                     parsedHost == "daily-cloudcode-pa.googleapis.com" ||
                     parsedHost == "cloudcode-pa.googleapis.com"
                 )
             val appCtx = try { com.tom.rv2ide.app.IDEApplication.instance.applicationContext } catch (_: Throwable) { null }
-            val effectiveKey = if (isAntigravity) {
-                com.tom.rv2ide.artificial.auth.AntigravityManager.resolveValidTokenSync(cleanKey, appCtx)
-            } else {
-                cleanKey
+            var activeOAuthAcc = if (appCtx != null && !isCustomProfile) {
+                runCatching {
+                    val reg = com.tom.rv2ide.artificial.auth.OAuthAccountRegistry.getInstance(appCtx)
+                    val targetProvider = if (lowerId == "agy") "antigravity" else profile.id
+                    val all = reg.getAccounts(targetProvider)
+                    if (cleanKey.isNotBlank()) {
+                        all.firstOrNull { it.accessToken == cleanKey }
+                            ?: if (cleanKey.startsWith("ey") || cleanKey.length > 200) reg.getActiveAccount(targetProvider) else null
+                    } else {
+                        reg.getActiveAccount(targetProvider)
+                    }
+                }.getOrNull()
+            } else null
+
+            var effectiveKey = when {
+                isAntigravity -> com.tom.rv2ide.artificial.auth.AntigravityManager.resolveValidTokenSync(cleanKey, appCtx)
+                appCtx != null && activeOAuthAcc != null && (cleanKey.isBlank() || cleanKey == activeOAuthAcc.accessToken || cleanKey.startsWith("ey") || cleanKey.length > 200) -> {
+                    val refreshed = com.tom.rv2ide.artificial.auth.ProviderOAuthManager.refreshOAuthTokenIfNeeded(appCtx, activeOAuthAcc)
+                    if (refreshed != null && refreshed.accessToken.isNotBlank()) {
+                        activeOAuthAcc = refreshed
+                        refreshed.accessToken
+                    } else {
+                        cleanKey
+                    }
+                }
+                else -> cleanKey
             }
 
             val isOpenCodeProfile = !isCustomProfile && (
-                profile.id.equals("opencode", ignoreCase = true) ||
+                lowerId == "opencode" ||
+                    lowerId == "opencode_zen" ||
+                    lowerId == "opencode-zen" ||
                     parsedHost == "opencode.ai" ||
                     parsedHost.endsWith(".opencode.ai")
                 )
-            val resolvedKey = if (isOpenCodeProfile && effectiveKey.isBlank()) "public" else effectiveKey
+            var resolvedKey = if (isOpenCodeProfile && (effectiveKey.isBlank() || effectiveKey.equals("public", ignoreCase = true))) {
+                "public"
+            } else {
+                effectiveKey
+            }
 
-            // Check if auth is required (OpenCode supports Bearer public; custom tunnels like Ollama/llama.cpp/ngrok may allow empty key)
+            // Check if auth is required (OpenCode supports wire-only Bearer public; custom tunnels like Ollama/llama.cpp/ngrok may allow empty key)
             if (!isCustomProfile && profile.authStyle != AuthStyle.NONE && resolvedKey.isBlank()) {
                 return@withContext ModelDiscoveryResult(
                     status = DiscoveryStatus.AUTH_ERROR,
                     httpStatusCode = 401,
                     latencyMs = System.currentTimeMillis() - startMs,
-                    errorMessage = "Authentication is not configured for ${profile.displayName}."
+                    errorMessage = "Authentication is not configured for ${profile.displayName}.",
+                    isLive = false
                 )
             }
 
-            // Strictly match built-in providers by profile flag/ID or exact hostname so custom URLs
-            // (e.g. *.ngrok-free.app containing "grok") are NEVER hijacked by built-in presets!
             val isChatGptOAuth = !isCustomProfile &&
-                (profile.id.equals("openai", ignoreCase = true) || parsedHost == "api.openai.com" || parsedHost == "chatgpt.com") &&
-                (cleanKey.startsWith("ey") || cleanKey.length > 200)
+                (lowerId == "openai" || parsedHost == "api.openai.com" || parsedHost == "chatgpt.com") &&
+                (resolvedKey.startsWith("ey") || resolvedKey.length > 200)
             val isGrok = !isCustomProfile && (
-                profile.id.equals("grok", ignoreCase = true) ||
+                lowerId == "grok" ||
                     parsedHost == "api.x.ai" ||
                     parsedHost == "cli-chat-proxy.grok.com" ||
                     parsedHost == "grok.com" ||
                     parsedHost.endsWith(".grok.com")
                 )
-            val isGrokOAuth = isGrok && !cleanKey.startsWith("xai-")
+            val isGrokOAuth = isGrok && !resolvedKey.startsWith("xai-")
             val isKimi = !isCustomProfile && (
-                profile.id.equals("kimi", ignoreCase = true) ||
+                lowerId == "kimi" ||
                     parsedHost == "api.kimi.ai" ||
                     parsedHost == "api.moonshot.cn" ||
                     parsedHost.endsWith(".moonshot.cn")
                 )
             val isOpenCode = isOpenCodeProfile
             val isQwen = !isCustomProfile && (
-                profile.id.equals("qwen", ignoreCase = true) ||
+                lowerId == "qwen" ||
                     parsedHost == "portal.qwen.ai" ||
                     parsedHost == "dashscope-intl.aliyuncs.com" ||
                     parsedHost.endsWith(".aliyuncs.com")
                 )
             val isGitHubCopilot = !isCustomProfile && (
-                profile.id.equals("github", ignoreCase = true) ||
+                lowerId == "github" ||
                     parsedHost == "api.githubcopilot.com"
                 )
             val isCerebras = !isCustomProfile && (
-                profile.id.equals("cerebras", ignoreCase = true) ||
+                lowerId == "cerebras" ||
                     parsedHost == "api.cerebras.ai"
                 )
 
             if (isAntigravity) {
-                val antigravityModels = com.tom.rv2ide.artificial.auth.AntigravityManager.fetchAvailableModels(effectiveKey, appCtx)
-                val nowMs = System.currentTimeMillis()
-                val effectiveModels = antigravityModels.ifEmpty { getAntigravityDefaultModels(nowMs) }
+                val agyResult = com.tom.rv2ide.artificial.auth.AntigravityManager.fetchAvailableModelsResult(effectiveKey, appCtx)
+                if (agyResult.isLive && agyResult.models.isNotEmpty()) {
+                    return@withContext ModelDiscoveryResult(
+                        status = DiscoveryStatus.SUCCESS,
+                        models = agyResult.models,
+                        httpStatusCode = agyResult.httpStatusCode.takeIf { it > 0 } ?: 200,
+                        latencyMs = System.currentTimeMillis() - startMs,
+                        pagesFetched = 1,
+                        isLive = true,
+                        usedFallback = false
+                    )
+                }
+                val reason = agyResult.errorReason ?: "Antigravity live model fetch failed"
                 return@withContext ModelDiscoveryResult(
-                    status = DiscoveryStatus.SUCCESS,
-                    models = effectiveModels,
-                    httpStatusCode = 200,
+                    status = DiscoveryStatus.NETWORK_ERROR,
+                    models = agyResult.models.ifEmpty { getAntigravityDefaultModels(System.currentTimeMillis()) },
+                    httpStatusCode = agyResult.httpStatusCode,
                     latencyMs = System.currentTimeMillis() - startMs,
-                    pagesFetched = 1
+                    errorMessage = reason,
+                    pagesFetched = 0,
+                    isLive = false,
+                    usedFallback = true,
+                    fallbackReason = reason
                 )
+            }
+
+            if (isOpenCode && appCtx != null &&
+                runCatching { com.tom.rv2ide.artificial.opencode.OpenCodeEngineManager.getInstance(appCtx).isReady() }.getOrDefault(false)
+            ) {
+                val nativeModels = com.tom.rv2ide.artificial.opencode.OpenCodeAuthClient.getInstance(appCtx)
+                    .fetchLiveModels()
+                    .getOrNull()
+                    .orEmpty()
+                if (nativeModels.isNotEmpty()) {
+                    return@withContext ModelDiscoveryResult(
+                        status = DiscoveryStatus.SUCCESS,
+                        models = nativeModels,
+                        httpStatusCode = 200,
+                        latencyMs = System.currentTimeMillis() - startMs,
+                        pagesFetched = 1,
+                        isLive = true,
+                        usedFallback = false
+                    )
+                }
             }
 
             val baseDiscoveryUrl = when {
                 isChatGptOAuth -> "https://chatgpt.com/backend-api/codex/models?client_version=0.159.0"
                 isGrokOAuth -> "https://cli-chat-proxy.grok.com/v1/models-v2"
                 isKimi -> "https://api.kimi.ai/coding/v1/models"
-                isOpenCode -> "${normalizedBase.ifBlank { "https://opencode.ai/zen/v1" }}/models"
+                isOpenCode -> if (normalizedBase.contains("opencode.ai/inference", ignoreCase = true) || normalizedBase.isBlank()) {
+                    "https://opencode.ai/inference/v1/models"
+                } else {
+                    "${normalizedBase.trimEnd('/')}/models"
+                }
                 isGitHubCopilot -> "https://api.githubcopilot.com/models"
                 isQwen && cleanKey.startsWith("sk-") && parsedHost == "portal.qwen.ai" ->
                     "https://dashscope-intl.aliyuncs.com/compatible-mode/v1/models"
@@ -230,17 +308,37 @@ class ModelDiscoveryService(
             var nextUrl: String? = baseDiscoveryUrl
             var pagesFetched = 0
             var lastStatusCode = 200
+            var authRetriedOnce = false
             val nowMs = System.currentTimeMillis()
 
             while (nextUrl != null && pagesFetched < maxPages) {
                 pagesFetched++
-                val (statusCode, responseBody) = try {
-                    executeSafeGet(client, nextUrl, profile, resolvedKey)
+                var (statusCode, responseBody) = try {
+                    executeSafeGet(client, nextUrl, profile, resolvedKey, activeOAuthAcc?.accountId)
                 } catch (e: Exception) {
                     if (allModels.isNotEmpty()) {
                         break
                     }
                     throw e
+                }
+                if ((statusCode == 401 || statusCode == 403) && pagesFetched == 1 && !authRetriedOnce && appCtx != null && activeOAuthAcc != null) {
+                    authRetriedOnce = true
+                    val forceRefreshed = com.tom.rv2ide.artificial.auth.ProviderOAuthManager.refreshOAuthTokenIfNeeded(
+                        appCtx,
+                        activeOAuthAcc!!,
+                        forceRefresh = true
+                    )
+                    if (forceRefreshed != null && forceRefreshed.accessToken.isNotBlank()) {
+                        activeOAuthAcc = forceRefreshed
+                        resolvedKey = forceRefreshed.accessToken
+                        val retried = try {
+                            executeSafeGet(client, nextUrl, profile, resolvedKey, activeOAuthAcc?.accountId)
+                        } catch (e: Exception) {
+                            Pair(statusCode, responseBody)
+                        }
+                        statusCode = retried.first
+                        responseBody = retried.second
+                    }
                 }
                 lastStatusCode = statusCode
 
@@ -286,6 +384,7 @@ class ModelDiscoveryService(
                             continue
                         }
                     }
+                    val redactedError = parseErrorDetail(responseBody, knownSecrets)
                     val fallbackModels = when {
                         isChatGptOAuth -> getCodexDefaultModels(nowMs)
                         isGrok -> getGrokDefaultModels(nowMs)
@@ -299,21 +398,32 @@ class ModelDiscoveryService(
                     }
                     if (fallbackModels.isNotEmpty()) {
                         return@withContext ModelDiscoveryResult(
-                            status = DiscoveryStatus.SUCCESS,
+                            status = DiscoveryStatus.UNSUPPORTED_ENDPOINT,
                             models = fallbackModels,
-                            httpStatusCode = 200,
+                            httpStatusCode = 404,
                             latencyMs = System.currentTimeMillis() - startMs,
-                            pagesFetched = 1
+                            errorMessage = "HTTP 404 at $nextUrl. $redactedError".trim(),
+                            pagesFetched = 0,
+                            isLive = false,
+                            usedFallback = true,
+                            fallbackReason = "HTTP 404"
                         )
                     }
-                    val redactedError = parseErrorDetail(responseBody, knownSecrets)
                     return@withContext ModelDiscoveryResult(
                         status = DiscoveryStatus.UNSUPPORTED_ENDPOINT,
                         httpStatusCode = 404,
                         latencyMs = System.currentTimeMillis() - startMs,
-                        errorMessage = "Models endpoint not found (HTTP 404 at $nextUrl). $redactedError".trim()
+                        errorMessage = "Models endpoint not found (HTTP 404 at $nextUrl). $redactedError".trim(),
+                        isLive = false
                     )
                 } else {
+                    val redactedError = parseErrorDetail(responseBody, knownSecrets)
+                    val errStatus = when (statusCode) {
+                        401, 403 -> DiscoveryStatus.AUTH_ERROR
+                        404, 405, 501 -> DiscoveryStatus.UNSUPPORTED_ENDPOINT
+                        429 -> DiscoveryStatus.RATE_LIMITED
+                        else -> DiscoveryStatus.NETWORK_ERROR
+                    }
                     val fallbackModels = when {
                         isChatGptOAuth -> getCodexDefaultModels(nowMs)
                         isGrok -> getGrokDefaultModels(nowMs)
@@ -327,38 +437,45 @@ class ModelDiscoveryService(
                     }
                     if (fallbackModels.isNotEmpty()) {
                         return@withContext ModelDiscoveryResult(
-                            status = DiscoveryStatus.SUCCESS,
+                            status = errStatus,
                             models = fallbackModels,
-                            httpStatusCode = 200,
+                            httpStatusCode = statusCode,
                             latencyMs = System.currentTimeMillis() - startMs,
-                            pagesFetched = 1
+                            errorMessage = "HTTP $statusCode at $nextUrl: $redactedError",
+                            pagesFetched = 0,
+                            isLive = false,
+                            usedFallback = true,
+                            fallbackReason = "HTTP $statusCode"
                         )
                     }
-                    val redactedError = parseErrorDetail(responseBody, knownSecrets)
                     return@withContext when (statusCode) {
                         401, 403 -> ModelDiscoveryResult(
                             status = DiscoveryStatus.AUTH_ERROR,
                             httpStatusCode = statusCode,
                             latencyMs = System.currentTimeMillis() - startMs,
-                            errorMessage = "Authentication failed (HTTP $statusCode at $nextUrl): $redactedError"
+                            errorMessage = "Authentication failed (HTTP $statusCode at $nextUrl): $redactedError",
+                            isLive = false
                         )
                         404, 405, 501 -> ModelDiscoveryResult(
                             status = DiscoveryStatus.UNSUPPORTED_ENDPOINT,
                             httpStatusCode = statusCode,
                             latencyMs = System.currentTimeMillis() - startMs,
-                            errorMessage = "Model discovery endpoint not supported by ${profile.displayName} (HTTP $statusCode at $nextUrl). Enter a model ID manually."
+                            errorMessage = "Model discovery endpoint not supported by ${profile.displayName} (HTTP $statusCode at $nextUrl). Enter a model ID manually.",
+                            isLive = false
                         )
                         429 -> ModelDiscoveryResult(
                             status = DiscoveryStatus.RATE_LIMITED,
                             httpStatusCode = statusCode,
                             latencyMs = System.currentTimeMillis() - startMs,
-                            errorMessage = "Rate limit exceeded while fetching models (HTTP 429 at $nextUrl): $redactedError"
+                            errorMessage = "Rate limit exceeded while fetching models (HTTP 429 at $nextUrl): $redactedError",
+                            isLive = false
                         )
                         else -> ModelDiscoveryResult(
                             status = DiscoveryStatus.NETWORK_ERROR,
                             httpStatusCode = statusCode,
                             latencyMs = System.currentTimeMillis() - startMs,
-                            errorMessage = "HTTP $statusCode from $nextUrl: $redactedError"
+                            errorMessage = "HTTP $statusCode from $nextUrl: $redactedError",
+                            isLive = false
                         )
                     }
                 }
@@ -377,7 +494,17 @@ class ModelDiscoveryService(
                     else -> emptyList()
                 }
                 if (fallbacks.isNotEmpty()) {
-                    allModels.addAll(fallbacks)
+                    return@withContext ModelDiscoveryResult(
+                        status = DiscoveryStatus.EMPTY,
+                        models = fallbacks,
+                        httpStatusCode = lastStatusCode,
+                        latencyMs = System.currentTimeMillis() - startMs,
+                        errorMessage = "Live endpoint returned 0 models",
+                        pagesFetched = pagesFetched,
+                        isLive = false,
+                        usedFallback = true,
+                        fallbackReason = "0 live models returned"
+                    )
                 }
             }
             val finalStatus = if (allModels.isEmpty()) DiscoveryStatus.EMPTY else DiscoveryStatus.SUCCESS
@@ -386,44 +513,52 @@ class ModelDiscoveryService(
                 models = allModels,
                 httpStatusCode = lastStatusCode,
                 latencyMs = System.currentTimeMillis() - startMs,
-                pagesFetched = pagesFetched
+                pagesFetched = pagesFetched,
+                isLive = allModels.isNotEmpty(),
+                usedFallback = false
             )
         } catch (e: InsecureEndpointException) {
             ModelDiscoveryResult(
                 status = DiscoveryStatus.NETWORK_ERROR,
                 httpStatusCode = -1,
                 latencyMs = System.currentTimeMillis() - startMs,
-                errorMessage = SecretRedactor.redact(e.message, knownSecrets)
+                errorMessage = SecretRedactor.redact(e.message, knownSecrets),
+                isLive = false
             )
         } catch (e: UnsafeUrlException) {
             ModelDiscoveryResult(
                 status = DiscoveryStatus.NETWORK_ERROR,
                 httpStatusCode = -1,
                 latencyMs = System.currentTimeMillis() - startMs,
-                errorMessage = SecretRedactor.redact(e.message, knownSecrets)
+                errorMessage = SecretRedactor.redact(e.message, knownSecrets),
+                isLive = false
             )
         } catch (e: MalformedApiResponseException) {
             ModelDiscoveryResult(
                 status = DiscoveryStatus.PARSE_ERROR,
                 httpStatusCode = 200,
                 latencyMs = System.currentTimeMillis() - startMs,
-                errorMessage = SecretRedactor.redact(e.message, knownSecrets)
+                errorMessage = SecretRedactor.redact(e.message, knownSecrets),
+                isLive = false
             )
         } catch (e: SocketTimeoutException) {
             ModelDiscoveryResult(
                 status = DiscoveryStatus.NETWORK_ERROR,
                 httpStatusCode = 408,
                 latencyMs = System.currentTimeMillis() - startMs,
-                errorMessage = "Connection timed out while fetching models from ${profile.displayName}."
+                errorMessage = "Connection timed out while fetching models from ${profile.displayName}.",
+                isLive = false
             )
         } catch (e: Exception) {
-            val isCustomProfile = !profile.isBuiltInPreset
+            val safeErr = SecretRedactor.safeErrorMessage(e, knownSecrets)
             val errHost = runCatching { URL(UrlNormalizer.normalizeBaseUrl(profile.baseUrl)).host.lowercase(java.util.Locale.ROOT) }.getOrDefault("")
-            val isChatGptOAuth = !isCustomProfile && (profile.id.equals("openai", ignoreCase = true) || errHost == "api.openai.com" || errHost == "chatgpt.com") &&
-                    (cleanKey.startsWith("ey") || cleanKey.length > 200)
-            val isGrok = !isCustomProfile && (profile.id.equals("grok", ignoreCase = true) || errHost == "api.x.ai" || errHost == "cli-chat-proxy.grok.com" || errHost == "grok.com")
-            val isKimi = !isCustomProfile && (profile.id.equals("kimi", ignoreCase = true) || errHost == "api.kimi.ai" || errHost == "api.moonshot.cn")
-            val isAntigravity = !isCustomProfile && (profile.id.equals("antigravity", ignoreCase = true) || profile.id.equals("agy", ignoreCase = true))
+            val lowerId = profile.id.trim().lowercase(java.util.Locale.ROOT)
+            val isBuiltInMatch = profile.isBuiltInPreset || lowerId in setOf("openai", "grok", "kimi", "antigravity", "agy", "opencode")
+            val isChatGptOAuth = isBuiltInMatch && (lowerId == "openai" || errHost == "api.openai.com" || errHost == "chatgpt.com") &&
+                    (cleanKey.startsWith("ey") || cleanKey.length > 200 || cleanKey.isBlank())
+            val isGrok = isBuiltInMatch && (lowerId == "grok" || errHost == "api.x.ai" || errHost == "cli-chat-proxy.grok.com" || errHost == "grok.com")
+            val isKimi = isBuiltInMatch && (lowerId == "kimi" || errHost == "api.kimi.ai" || errHost == "api.moonshot.cn")
+            val isAntigravity = isBuiltInMatch && (lowerId == "antigravity" || lowerId == "agy")
 
             val fallbacks = when {
                 isChatGptOAuth -> getCodexDefaultModels(System.currentTimeMillis())
@@ -434,18 +569,23 @@ class ModelDiscoveryService(
             }
             if (fallbacks.isNotEmpty()) {
                 ModelDiscoveryResult(
-                    status = DiscoveryStatus.SUCCESS,
+                    status = DiscoveryStatus.NETWORK_ERROR,
                     models = fallbacks,
-                    httpStatusCode = 200,
+                    httpStatusCode = -1,
                     latencyMs = System.currentTimeMillis() - startMs,
-                    pagesFetched = 1
+                    errorMessage = "Discovery failed: $safeErr",
+                    pagesFetched = 0,
+                    isLive = false,
+                    usedFallback = true,
+                    fallbackReason = safeErr.take(60)
                 )
             } else {
                 ModelDiscoveryResult(
                     status = DiscoveryStatus.NETWORK_ERROR,
                     httpStatusCode = -1,
                     latencyMs = System.currentTimeMillis() - startMs,
-                    errorMessage = "Discovery failed: ${SecretRedactor.safeErrorMessage(e, knownSecrets)}"
+                    errorMessage = "Discovery failed: $safeErr",
+                    isLive = false
                 )
             }
         }
@@ -459,7 +599,8 @@ class ModelDiscoveryService(
         client: OkHttpClient,
         initialUrlString: String,
         profile: ProviderProfile,
-        apiKey: String
+        apiKey: String,
+        accountId: String? = null
     ): Pair<Int, String> {
         var currentUrl = EndpointSecurityValidator.validateEndpointUrl(initialUrlString, profile.allowCleartextHttp)
         val originalUrl = currentUrl
@@ -486,28 +627,37 @@ class ModelDiscoveryService(
             }
 
             val reqHost = currentUrl.host.lowercase(java.util.Locale.ROOT)
-            val isCustom = !profile.isBuiltInPreset
-            if (!isCustom && (reqHost == "chatgpt.com" ||
-                ((profile.id.equals("openai", ignoreCase = true) || reqHost == "api.openai.com") && (apiKey.startsWith("ey") || apiKey.length > 200)))) {
+            val lowerId = profile.id.trim().lowercase(java.util.Locale.ROOT)
+            val isBuiltIn = profile.isBuiltInPreset || lowerId in setOf("openai", "grok", "kimi", "antigravity", "agy", "github")
+            if (isBuiltIn && (reqHost == "chatgpt.com" ||
+                ((lowerId == "openai" || reqHost == "api.openai.com") && (apiKey.startsWith("ey") || apiKey.length > 200)))) {
                 reqBuilder.header("originator", "kelivo")
                 reqBuilder.header("version", "0.159.0")
                 reqBuilder.header("User-Agent", "Kelivo")
                 reqBuilder.header("OpenAI-Beta", "responses=experimental")
+                val jwtMeta = extractChatGptJwtMeta(apiKey)
+                val acctId = accountId?.takeIf { it.isNotBlank() && !it.startsWith("auth0|") } ?: jwtMeta.first
+                if (!acctId.isNullOrBlank()) {
+                    reqBuilder.header("chatgpt-account-id", acctId)
+                }
+                jwtMeta.second?.let { res ->
+                    reqBuilder.header("x-openai-internal-codex-residency", res)
+                }
             }
-            if (!isCustom && (profile.id.equals("grok", ignoreCase = true) || reqHost == "api.x.ai" || reqHost == "cli-chat-proxy.grok.com" || reqHost == "grok.com")) {
+            if (isBuiltIn && (lowerId == "grok" || reqHost == "api.x.ai" || reqHost == "cli-chat-proxy.grok.com" || reqHost == "grok.com")) {
                 reqBuilder.header("X-XAI-Token-Auth", "xai-grok-cli")
                 reqBuilder.header("User-Agent", "GrokCLI/1.0")
             }
-            if (!isCustom && (profile.id.equals("kimi", ignoreCase = true) || reqHost == "api.kimi.ai" || reqHost == "api.moonshot.cn")) {
+            if (isBuiltIn && (lowerId == "kimi" || reqHost == "api.kimi.ai" || reqHost == "api.moonshot.cn")) {
                 reqBuilder.header("User-Agent", "KimiCLI/1.0")
                 reqBuilder.header("X-Msh-Platform", "kimi_code_cli")
                 reqBuilder.header("X-Msh-Version", "1.0.0")
                 reqBuilder.header("Accept", "application/json")
             }
-            if (!isCustom && (profile.id.equals("antigravity", ignoreCase = true) || profile.id.equals("agy", ignoreCase = true))) {
+            if (isBuiltIn && (lowerId == "antigravity" || lowerId == "agy")) {
                 reqBuilder.header("User-Agent", "AntigravityCLI/1.0")
             }
-            if (!isCustom && (profile.id.equals("github", ignoreCase = true) || reqHost == "api.githubcopilot.com")) {
+            if (isBuiltIn && (lowerId == "github" || reqHost == "api.githubcopilot.com")) {
                 reqBuilder.header("Copilot-Integration-Id", "vscode-chat")
                 reqBuilder.header("Editor-Version", "vscode/1.95.0")
                 reqBuilder.header("Editor-Plugin-Version", "copilot-chat/0.22.4")
@@ -552,6 +702,28 @@ class ModelDiscoveryService(
                 builder.header(hName, apiKey)
             }
             AuthStyle.NONE -> {}
+        }
+    }
+
+    private fun extractChatGptJwtMeta(token: String): Pair<String?, String?> {
+        return try {
+            val parts = token.trim().split(".")
+            if (parts.size < 2) return Pair(null, null)
+            val decoded = String(
+                android.util.Base64.decode(parts[1], android.util.Base64.URL_SAFE or android.util.Base64.NO_PADDING),
+                Charsets.UTF_8
+            )
+            val json = JSONObject(decoded)
+            val auth = json.optJSONObject("https://api.openai.com/auth")
+            val profileObj = json.optJSONObject("https://api.openai.com/profile")
+            val accId = auth?.optString("chatgpt_account_id")?.takeIf { it.isNotBlank() && !it.startsWith("auth0|") }
+                ?: profileObj?.optString("chatgpt_account_id")?.takeIf { it.isNotBlank() && !it.startsWith("auth0|") }
+                ?: json.optString("chatgpt_account_id")?.takeIf { it.isNotBlank() && !it.startsWith("auth0|") }
+            val residency = auth?.optString("chatgpt_data_residency")?.takeIf { it.isNotBlank() }
+                ?: auth?.optString("chatgpt_compute_residency")?.takeIf { it.isNotBlank() }
+            Pair(accId, residency)
+        } catch (_: Throwable) {
+            Pair(null, null)
         }
     }
 

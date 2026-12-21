@@ -112,6 +112,7 @@ object ProviderOAuthManager {
             "kimi", "kimi code", "moonshot" -> showKimiDeviceLogin(context, scope, onSuccess)
             "gemini", "google" -> showGeminiLogin(context, scope, onSuccess)
             "antigravity", "agy" -> showAntigravityLogin(context, scope, onSuccess)
+            "opencode", "opencode_zen", "opencode-zen" -> showOpenCodeLoginDialog(context, scope, onSuccess)
             else -> showOAuthAccountsHubDialog(context, scope) { onSuccess("") }
         }
     }
@@ -1336,76 +1337,90 @@ object ProviderOAuthManager {
         CoroutineScope(Dispatchers.IO).launch {
             val modelsFound = mutableListOf<com.tom.rv2ide.artificial.providers.DiscoveredModel>()
             val catalog = ModelCatalogManager.getInstance(context)
+            val oauthReg = OAuthAccountRegistry.getInstance(context)
+            var matchedAcc = oauthReg.getAccounts("openai").firstOrNull { it.accessToken == token }
+                ?: oauthReg.getActiveAccount("openai")
+            var effectiveToken = if (matchedAcc != null) {
+                refreshOAuthTokenIfNeeded(context, matchedAcc)?.also { matchedAcc = it }?.accessToken ?: token
+            } else {
+                token
+            }
 
-            try {
-                val req = Request.Builder()
+            fun buildCodexRequest(bearer: String): Request {
+                val b = Request.Builder()
                     .url("https://chatgpt.com/backend-api/codex/models?client_version=0.159.0")
-                    .header("Authorization", "Bearer $token")
+                    .header("Authorization", "Bearer $bearer")
                     .header("originator", "kelivo")
                     .header("version", "0.159.0")
                     .header("User-Agent", "Kelivo")
-                    .get()
-                    .build()
-                val resp = httpClient.newCall(req).execute()
-                val body = resp.body?.string().orEmpty()
-                if (resp.isSuccessful && body.isNotBlank()) {
-                    val json = JSONObject(body)
-                    val data = json.optJSONArray("data") ?: json.optJSONArray("models")
-                    if (data != null) {
-                        for (i in 0 until data.length()) {
-                            val m = data.getJSONObject(i)
-                            val id = m.optString("id").ifBlank { m.optString("slug") }
-                            val name = m.optString("name", id)
-                            if (id.isNotBlank()) {
-                                catalog.registerModel("openai", id, name)
-                                val caps = catalog.inferCapabilities("openai", id)
-                                modelsFound.add(
-                                    com.tom.rv2ide.artificial.providers.DiscoveredModel(
-                                        providerId = "openai",
-                                        id = id,
-                                        displayName = name,
-                                        capabilities = caps,
-                                        discoveredAtMs = System.currentTimeMillis()
+                    .header("OpenAI-Beta", "responses=experimental")
+                    .header("Accept", "application/json")
+                val acctId = matchedAcc?.accountId?.takeIf { it.isNotBlank() && !it.startsWith("auth0|") }
+                    ?: runCatching {
+                        val parts = bearer.split(".")
+                        if (parts.size >= 2) {
+                            val decoded = String(android.util.Base64.decode(parts[1], android.util.Base64.URL_SAFE or android.util.Base64.NO_PADDING), Charsets.UTF_8)
+                            val j = JSONObject(decoded)
+                            j.optJSONObject("https://api.openai.com/auth")?.optString("chatgpt_account_id")?.takeIf { it.isNotBlank() && !it.startsWith("auth0|") }
+                        } else null
+                    }.getOrNull()
+                if (!acctId.isNullOrBlank()) {
+                    b.header("chatgpt-account-id", acctId)
+                }
+                return b.get().build()
+            }
+
+            try {
+                var resp = httpClient.newCall(buildCodexRequest(effectiveToken)).execute()
+                var body = resp.body?.string().orEmpty()
+                if ((resp.code == 401 || resp.code == 403) && matchedAcc != null) {
+                    resp.close()
+                    val forced = refreshOAuthTokenIfNeeded(context, matchedAcc!!, forceRefresh = true)
+                    if (forced != null && forced.accessToken.isNotBlank()) {
+                        matchedAcc = forced
+                        effectiveToken = forced.accessToken
+                        resp = httpClient.newCall(buildCodexRequest(effectiveToken)).execute()
+                        body = resp.body?.string().orEmpty()
+                    }
+                }
+                resp.use { r ->
+                    if (r.isSuccessful && body.isNotBlank()) {
+                        val json = JSONObject(body)
+                        val data = json.optJSONArray("data") ?: json.optJSONArray("models")
+                        if (data != null) {
+                            for (i in 0 until data.length()) {
+                                val m = data.optJSONObject(i) ?: continue
+                                val id = m.optString("slug").ifBlank { m.optString("id") }.trim()
+                                val name = m.optString("title")
+                                    .ifBlank { m.optString("display_name") }
+                                    .ifBlank { m.optString("displayName") }
+                                    .ifBlank { m.optString("name", id) }
+                                    .ifBlank { id }
+                                if (id.isNotBlank()) {
+                                    catalog.registerModel("openai", id, name)
+                                    val caps = catalog.inferCapabilities("openai", id)
+                                    modelsFound.add(
+                                        com.tom.rv2ide.artificial.providers.DiscoveredModel(
+                                            providerId = "openai",
+                                            id = id,
+                                            displayName = name,
+                                            capabilities = caps,
+                                            discoveredAtMs = System.currentTimeMillis()
+                                        )
                                     )
-                                )
+                                }
                             }
                         }
                     }
                 }
             } catch (_: Exception) {}
 
-            if (modelsFound.isEmpty()) {
-                val freeIds = setOf("gpt-4o-mini", "gpt-4o", "o4-mini", "gpt-5-mini", "gpt-5-nano")
-                val defaults = listOf(
-                    "gpt-4o-mini" to "GPT-4o Mini (Free / Included)",
-                    "gpt-4o" to "GPT-4o (Omni Multimodal & Vision)",
-                    "chatgpt-4o-latest" to "ChatGPT-4o Latest",
-                    "o4-mini" to "OpenAI o4-mini (Fast Reasoning)",
-                    "o3-mini" to "OpenAI o3-mini (High-Speed Reasoning)",
-                    "o1" to "OpenAI o1 (Advanced Reasoning)",
-                    "gpt-4-turbo" to "GPT-4 Turbo"
-                )
-                for ((id, name) in defaults) {
-                    catalog.registerModel("openai", id, name)
-                    val baseCaps = catalog.inferCapabilities("openai", id)
-                    val caps = if (id in freeIds) {
-                        baseCaps.copy(pricingPromptPerToken = "0", pricingCompletionPerToken = "0")
-                    } else baseCaps
-                    modelsFound.add(
-                        com.tom.rv2ide.artificial.providers.DiscoveredModel(
-                            providerId = "openai",
-                            id = id,
-                            displayName = name,
-                            capabilities = caps,
-                            discoveredAtMs = nowMsFallback()
-                        )
-                    )
-                }
+            // Never poison cache with hardcoded fallback models when live discovery fails.
+            if (modelsFound.isNotEmpty()) {
+                val distinct = modelsFound.distinctBy { it.id }
+                val reg = ProviderRegistryManager.getInstance(context)
+                reg.cacheDiscoveredModels("openai", distinct)
             }
-
-            val distinct = modelsFound.distinctBy { it.id }
-            val reg = ProviderRegistryManager.getInstance(context)
-            reg.cacheDiscoveredModels("openai", distinct)
         }
     }
 
@@ -2566,46 +2581,18 @@ object ProviderOAuthManager {
 
     private fun fetchAndRegisterAntigravityModels(context: Context, key: String) {
         val catalog = ModelCatalogManager.getInstance(context)
-        val defaults = listOf(
-            "gemini-3.8-flash-high" to "Gemini 3.8 Flash (High Reasoning)",
-            "gemini-3.8-flash-medium" to "Gemini 3.8 Flash (Medium)",
-            "gemini-3.8-flash-low" to "Gemini 3.8 Flash (Low Latency)",
-            "claude-sonnet-4-6" to "Claude Sonnet 4.6 (Thinking)",
-            "claude-opus-4-6-thinking" to "Claude Opus 4.6 (Deep Thinking)",
-            "gpt-oss-120b-medium" to "GPT-OSS 120B (Medium)",
-            "gemini-2.5-pro" to "Gemini 2.5 Pro (Antigravity Thinking)",
-            "gemini-2.5-flash" to "Gemini 2.5 Flash (Ultra Fast)"
-        )
-        val modelsFound = mutableListOf<com.tom.rv2ide.artificial.providers.DiscoveredModel>()
-        for ((id, name) in defaults) {
-            catalog.registerModel("antigravity", id, name)
-            val caps = catalog.inferCapabilities("antigravity", id).copy(
-                pricingPromptPerToken = "0",
-                pricingCompletionPerToken = "0"
-            )
-            modelsFound.add(
-                com.tom.rv2ide.artificial.providers.DiscoveredModel(
-                    providerId = "antigravity",
-                    id = id,
-                    displayName = name,
-                    capabilities = caps,
-                    discoveredAtMs = System.currentTimeMillis()
-                )
-            )
-        }
         val reg = ProviderRegistryManager.getInstance(context)
-        reg.cacheDiscoveredModels("antigravity", modelsFound)
 
-        // Asynchronously discover live models from Antigravity companion endpoint (zero quota polling)
+        // Asynchronously discover live models from Antigravity companion endpoint (never poison cache with defaults)
         CoroutineScope(Dispatchers.IO).launch {
             try {
                 AntigravityManager.loadCodeAssist(key, context)
-                val live = AntigravityManager.fetchAvailableModels(key, context)
-                if (live.isNotEmpty()) {
-                    live.forEach { m ->
+                val liveResult = AntigravityManager.fetchAvailableModelsResult(key, context)
+                if (liveResult.isLive && liveResult.models.isNotEmpty()) {
+                    liveResult.models.forEach { m ->
                         catalog.registerModel("antigravity", m.id, m.displayName)
                     }
-                    reg.cacheDiscoveredModels("antigravity", live)
+                    reg.cacheDiscoveredModels("antigravity", liveResult.models)
                 }
                 val oauthReg = OAuthAccountRegistry.getInstance(context)
                 val accMatch = oauthReg.getAccounts("antigravity").firstOrNull { it.accessToken == key }
@@ -2798,14 +2785,24 @@ object ProviderOAuthManager {
         // 1. ChatGPT Codex OAuth Session (/wham/usage)
         if (token.startsWith("ey") || token.length > 100) {
             try {
-                val req = Request.Builder()
+                val reqBuilder = Request.Builder()
                     .url("https://chatgpt.com/backend-api/wham/usage")
                     .header("Authorization", "Bearer $token")
                     .header("originator", "kelivo")
                     .header("User-Agent", "Kelivo")
+                    .header("OpenAI-Beta", "responses=experimental")
                     .header("Accept", "application/json")
                     .get()
-                    .build()
+                runCatching {
+                    val parts = token.split(".")
+                    if (parts.size >= 2) {
+                        val decoded = String(android.util.Base64.decode(parts[1], android.util.Base64.URL_SAFE or android.util.Base64.NO_PADDING), Charsets.UTF_8)
+                        val acctId = JSONObject(decoded).optJSONObject("https://api.openai.com/auth")
+                            ?.optString("chatgpt_account_id")?.takeIf { it.isNotBlank() && !it.startsWith("auth0|") }
+                        if (!acctId.isNullOrBlank()) reqBuilder.header("chatgpt-account-id", acctId)
+                    }
+                }
+                val req = reqBuilder.build()
 
                 val resp = httpClient.newCall(req).execute()
                 val body = resp.body?.string().orEmpty()
@@ -2947,5 +2944,437 @@ object ProviderOAuthManager {
         }
 
         return@withContext ChatGptQuotaResult(null, "Live quota check not reported by provider", false)
+    }
+
+    /**
+     * Real OpenCode native & 3rd-party OAuth / device-code login hub backed by `opencode serve`
+     * (`/api/integration`, `/api/credential`, `/api/model`), matching AntiGem's integration flow.
+     * Built-in OpenCode free models work immediately without any API key; optional API keys remain
+     * available via the secondary "Paste API Key (Optional)" action.
+     */
+    fun showOpenCodeLoginDialog(
+        context: Context,
+        scope: CoroutineScope,
+        onSuccess: (String) -> Unit
+    ) {
+        val helper = com.tom.rv2ide.artificial.dialogs.ObsidianDialogHelper
+        val engineMgr = com.tom.rv2ide.artificial.opencode.OpenCodeEngineManager.getInstance(context)
+        val authClient = com.tom.rv2ide.artificial.opencode.OpenCodeAuthClient.getInstance(context)
+        val shell = helper.createDialogShell(context, 16)
+        var dRef: androidx.appcompat.app.AlertDialog? = null
+
+        shell.addView(
+            helper.createHeader(
+                ctx = context,
+                title = "OpenCode Account & Free Models",
+                subtitle = "OpenCode Sign-In · Built-in Free Models (Zero Key Needed)",
+                onClose = { dRef?.dismiss() }
+            )
+        )
+
+        val scroll = ScrollView(context).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                helper.dp(context, 380)
+            ).apply { topMargin = helper.dp(context, 8) }
+        }
+        val body = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
+        scroll.addView(body)
+        shell.addView(scroll)
+
+        fun openUrlInChrome(url: String) {
+            if (url.isBlank()) return
+            val uri = Uri.parse(url)
+            runCatching {
+                context.startActivity(Intent(Intent.ACTION_VIEW, uri).apply {
+                    setPackage("com.android.chrome")
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                })
+            }.onFailure {
+                runCatching {
+                    context.startActivity(Intent(Intent.ACTION_VIEW, uri).apply {
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    })
+                }
+            }
+        }
+
+        fun launchOAuthFlow(
+            integration: com.tom.rv2ide.artificial.opencode.OpenCodeAuthClient.IntegrationInfo,
+            method: com.tom.rv2ide.artificial.opencode.OpenCodeAuthClient.OAuthMethod
+        ) {
+            var pollJob: Job? = null
+            var flowDialog: androidx.appcompat.app.AlertDialog? = null
+            val fShell = helper.createDialogShell(context, 16)
+            fShell.addView(
+                helper.createHeader(
+                    ctx = context,
+                    title = "Sign in to ${integration.name}",
+                    subtitle = method.label,
+                    onClose = {
+                        pollJob?.cancel()
+                        flowDialog?.dismiss()
+                    }
+                )
+            )
+            val statusTv = TextView(context).apply {
+                text = "Starting OpenCode OAuth session..."
+                textSize = 12.5f
+                setTextColor(helper.TEXT_PRIMARY)
+                setPadding(0, helper.dp(context, 8), 0, helper.dp(context, 8))
+            }
+            fShell.addView(statusTv)
+
+            val codeInput = helper.createInput(context, "Paste authorization code (if requested)", initialText = "").apply {
+                visibility = View.GONE
+            }
+            fShell.addView(codeInput)
+
+            val btnRow = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.END
+                setPadding(0, helper.dp(context, 10), 0, 0)
+            }
+            val openBrowserBtn = helper.createButton(context, "Open Browser", heightDp = 34) {}.apply {
+                visibility = View.GONE
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    helper.dp(context, 34)
+                ).apply { marginEnd = helper.dp(context, 6) }
+            }
+            val submitCodeBtn = helper.createButton(context, "Complete Sign-In", primary = true, heightDp = 34) {}.apply {
+                visibility = View.GONE
+            }
+            btnRow.addView(openBrowserBtn)
+            btnRow.addView(submitCodeBtn)
+            fShell.addView(btnRow)
+            flowDialog = helper.showCustomDialog(context, fShell, 0.90f)
+
+            pollJob = scope.launch {
+                val startRes = authClient.startOAuth(integration.id, method.id)
+                val attempt = startRes.getOrElse { err ->
+                    statusTv.setTextColor(helper.STATUS_ERROR)
+                    statusTv.text = "Could not start ${integration.name} OAuth: ${err.message}"
+                    return@launch
+                }
+                statusTv.text = buildString {
+                    if (attempt.instructions.isNotBlank()) appendLine(attempt.instructions)
+                    if (attempt.url.isNotBlank()) appendLine("\nAuth URL:\n${attempt.url}")
+                }.ifBlank { "Complete authorization in the opened browser tab..." }
+
+                if (attempt.url.isNotBlank()) {
+                    openBrowserBtn.visibility = View.VISIBLE
+                    openBrowserBtn.setOnClickListener { openUrlInChrome(attempt.url) }
+                    openUrlInChrome(attempt.url)
+                }
+                if (attempt.paste) {
+                    codeInput.visibility = View.VISIBLE
+                    submitCodeBtn.visibility = View.VISIBLE
+                    submitCodeBtn.setOnClickListener {
+                        val code = codeInput.text?.toString()?.trim().orEmpty()
+                        if (code.isEmpty()) {
+                            Toast.makeText(context, "Enter authorization code first", Toast.LENGTH_SHORT).show()
+                            return@setOnClickListener
+                        }
+                        submitCodeBtn.isEnabled = false
+                        scope.launch {
+                            val done = authClient.completeOAuth(integration.id, attempt.attemptId, code)
+                            withContext(Dispatchers.Main) {
+                                if (done.isSuccess) {
+                                    flowDialog?.dismiss()
+                                    dRef?.dismiss()
+                                    ProviderRegistryManager.getInstance(context).fetchAndCacheModels("opencode")
+                                    Toast.makeText(context, "Connected ${integration.name}", Toast.LENGTH_SHORT).show()
+                                    onSuccess("${integration.name} (OpenCode)")
+                                } else {
+                                    submitCodeBtn.isEnabled = true
+                                    Toast.makeText(context, done.exceptionOrNull()?.message ?: "Code verification failed", Toast.LENGTH_LONG).show()
+                                }
+                            }
+                        }
+                    }
+                }
+
+                for (tick in 0 until 150) {
+                    delay(1200)
+                    val st = authClient.pollOAuthStatus(integration.id, attempt.attemptId).getOrNull() ?: continue
+                    when (st) {
+                        is com.tom.rv2ide.artificial.opencode.OpenCodeAuthClient.OAuthAttemptStatus.Complete -> {
+                            flowDialog?.dismiss()
+                            dRef?.dismiss()
+                            ProviderRegistryManager.getInstance(context).fetchAndCacheModels("opencode")
+                            Toast.makeText(context, "Connected ${integration.name}", Toast.LENGTH_SHORT).show()
+                            onSuccess("${integration.name} (OpenCode)")
+                            return@launch
+                        }
+                        is com.tom.rv2ide.artificial.opencode.OpenCodeAuthClient.OAuthAttemptStatus.Failed -> {
+                            statusTv.setTextColor(helper.STATUS_ERROR)
+                            statusTv.text = "Sign-in failed: ${st.message}"
+                            return@launch
+                        }
+                        com.tom.rv2ide.artificial.opencode.OpenCodeAuthClient.OAuthAttemptStatus.Pending -> Unit
+                    }
+                }
+            }
+        }
+
+        fun loadOpenCodeHub() {
+            body.removeAllViews()
+            val freeCard = LinearLayout(context).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(helper.dp(context, 12), helper.dp(context, 10), helper.dp(context, 12), helper.dp(context, 10))
+                background = helper.roundedSurface(context, android.graphics.Color.parseColor("#112419"), android.graphics.Color.parseColor("#1F4A2E"), 8)
+                layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                    bottomMargin = helper.dp(context, 10)
+                }
+            }
+            freeCard.addView(TextView(context).apply {
+                text = "OpenCode Built-in Free Models"
+                textSize = 13.5f
+                typeface = android.graphics.Typeface.DEFAULT_BOLD
+                setTextColor(android.graphics.Color.parseColor("#3FB950"))
+            })
+            freeCard.addView(TextView(context).apply {
+                text = if (engineMgr.isReady()) {
+                    "Ready natively inside OpenCode (big-pickle, deepseek-v4.1-flash-free, nemo/mimo & more) — No API key required."
+                } else {
+                    "OpenCode binary not installed yet. Switch to OpenCode engine pill in Chat to download (~zero PRoot bloat) or connect keys below."
+                }
+                textSize = 11.5f
+                setTextColor(helper.TEXT_SECONDARY)
+                setPadding(0, helper.dp(context, 3), 0, 0)
+            })
+            body.addView(freeCard)
+
+            if (!engineMgr.isReady()) return
+
+            val loadingTv = TextView(context).apply {
+                text = "Loading OpenCode integrations & saved accounts..."
+                textSize = 12f
+                setTextColor(helper.TEXT_MUTED)
+                setPadding(0, helper.dp(context, 6), 0, helper.dp(context, 6))
+            }
+            body.addView(loadingTv)
+
+            scope.launch {
+                val credsRes = authClient.fetchCredentials()
+                val intsRes = authClient.fetchIntegrations()
+                withContext(Dispatchers.Main) {
+                    body.removeView(loadingTv)
+                    val creds = credsRes.getOrNull().orEmpty()
+                        .filter { it.integrationId.equals("opencode", ignoreCase = true) }
+                    if (creds.isNotEmpty()) {
+                        body.addView(TextView(context).apply {
+                            text = "Connected OpenCode Accounts"
+                            textSize = 12.5f
+                            typeface = android.graphics.Typeface.DEFAULT_BOLD
+                            setTextColor(helper.TEXT_PRIMARY)
+                            setPadding(0, helper.dp(context, 4), 0, helper.dp(context, 6))
+                        })
+                        for (cred in creds) {
+                            val row = LinearLayout(context).apply {
+                                orientation = LinearLayout.HORIZONTAL
+                                gravity = Gravity.CENTER_VERTICAL
+                                setPadding(helper.dp(context, 10), helper.dp(context, 8), helper.dp(context, 10), helper.dp(context, 8))
+                                background = helper.roundedSurface(
+                                    context,
+                                    helper.BG_SURFACE,
+                                    if (cred.active) helper.STROKE_INDIGO else helper.STROKE_HAIRLINE,
+                                    8
+                                )
+                                layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                                    bottomMargin = helper.dp(context, 6)
+                                }
+                            }
+                            val col = LinearLayout(context).apply {
+                                orientation = LinearLayout.VERTICAL
+                                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                            }
+                            col.addView(TextView(context).apply {
+                                text = "${cred.integrationId}: ${cred.label}" + if (cred.active) " (Active)" else ""
+                                textSize = 12.5f
+                                typeface = android.graphics.Typeface.DEFAULT_BOLD
+                                setTextColor(helper.TEXT_PRIMARY)
+                            })
+                            col.addView(TextView(context).apply {
+                                text = "Auth type: ${cred.type}"
+                                textSize = 11f
+                                setTextColor(helper.TEXT_MUTED)
+                            })
+                            row.addView(col)
+                            if (!cred.active) {
+                                row.addView(helper.createButton(context, "Use", heightDp = 28) {
+                                    scope.launch {
+                                        authClient.activateCredential(cred.id)
+                                        withContext(Dispatchers.Main) { loadOpenCodeHub() }
+                                    }
+                                }.apply {
+                                    layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, helper.dp(context, 28)).apply { marginEnd = helper.dp(context, 6) }
+                                })
+                            }
+                            row.addView(helper.createButton(context, "Remove", heightDp = 28) {
+                                scope.launch {
+                                    authClient.removeCredential(cred.id)
+                                    withContext(Dispatchers.Main) { loadOpenCodeHub() }
+                                }
+                            })
+                            body.addView(row)
+                        }
+                    }
+
+                    val oauthIntegrations = intsRes.getOrNull().orEmpty()
+                        .filter {
+                            it.id.equals("opencode", ignoreCase = true) &&
+                                it.preferredOAuthMethod != null &&
+                                !it.preferredOAuthMethod!!.hasRequiredFormFields
+                        }
+                    if (oauthIntegrations.isNotEmpty()) {
+                        body.addView(TextView(context).apply {
+                            text = "OpenCode Account Sign-In"
+                            textSize = 12.5f
+                            typeface = android.graphics.Typeface.DEFAULT_BOLD
+                            setTextColor(helper.TEXT_PRIMARY)
+                            setPadding(0, helper.dp(context, 8), 0, helper.dp(context, 6))
+                        })
+                        for (item in oauthIntegrations) {
+                            val m = item.preferredOAuthMethod ?: continue
+                            val row = LinearLayout(context).apply {
+                                orientation = LinearLayout.HORIZONTAL
+                                gravity = Gravity.CENTER_VERTICAL
+                                setPadding(helper.dp(context, 12), helper.dp(context, 10), helper.dp(context, 12), helper.dp(context, 10))
+                                background = helper.rippleSurface(context, helper.BG_SURFACE, helper.STROKE_HAIRLINE, 8)
+                                layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                                    bottomMargin = helper.dp(context, 6)
+                                }
+                                isClickable = true
+                                isFocusable = true
+                            }
+                            val col = LinearLayout(context).apply {
+                                orientation = LinearLayout.VERTICAL
+                                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                            }
+                            col.addView(TextView(context).apply {
+                                text = item.name
+                                textSize = 13f
+                                typeface = android.graphics.Typeface.DEFAULT_BOLD
+                                setTextColor(helper.TEXT_PRIMARY)
+                            })
+                            col.addView(TextView(context).apply {
+                                text = "${m.label} (${item.connectedCount} connected)"
+                                textSize = 11f
+                                setTextColor(helper.TEXT_MUTED)
+                            })
+                            row.addView(col)
+                            row.addView(TextView(context).apply {
+                                text = "Sign In →"
+                                textSize = 12f
+                                typeface = android.graphics.Typeface.DEFAULT_BOLD
+                                setTextColor(helper.ACCENT_INDIGO)
+                            })
+                            row.setOnClickListener { launchOAuthFlow(item, m) }
+                            body.addView(row)
+                        }
+                    } else if (intsRes.isFailure) {
+                        body.addView(TextView(context).apply {
+                            text = "OpenCode OAuth integrations unavailable: ${intsRes.exceptionOrNull()?.message ?: "server offline"}"
+                            textSize = 11.5f
+                            setTextColor(helper.STATUS_WARNING)
+                        })
+                    }
+                }
+            }
+        }
+
+        loadOpenCodeHub()
+
+        val footer = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.END
+            setPadding(0, helper.dp(context, 10), 0, 0)
+        }
+        footer.addView(helper.createButton(context, "Paste OpenCode API Key (Optional)", primary = false, heightDp = 32) {
+            dRef?.dismiss()
+            showOpenCodePoolDialog(context, scope, onSuccess)
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, helper.dp(context, 32)).apply {
+                marginEnd = helper.dp(context, 8)
+            }
+        })
+        footer.addView(helper.createButton(context, "Close", heightDp = 32) {
+            dRef?.dismiss()
+        })
+        shell.addView(footer)
+        dRef = helper.showCustomDialog(context, shell, 0.94f)
+    }
+
+    /**
+     * Secondary optional dialog to add one or multiple OpenCode / Zen API keys (`oc_sk_...` or custom keys)
+     * into the AES-256-GCM encrypted [com.tom.rv2ide.artificial.providers.ProviderKeyPoolManager]
+     * with request-driven HTTP 429-only switching (zero aggressive remote polling).
+     */
+    fun showOpenCodePoolDialog(
+        context: Context,
+        scope: CoroutineScope,
+        onSuccess: (String) -> Unit
+    ) {
+        val helper = com.tom.rv2ide.artificial.dialogs.ObsidianDialogHelper
+        val shell = helper.createDialogShell(context, 16)
+        var dRef: androidx.appcompat.app.AlertDialog? = null
+        shell.addView(
+            helper.createHeader(
+                ctx = context,
+                title = "Add OpenCode / Zen Keys",
+                subtitle = "AES-256-GCM Encrypted Pool · Switches only on HTTP 429",
+                onClose = { dRef?.dismiss() }
+            )
+        )
+        shell.addView(TextView(context).apply {
+            text = "Paste one or more OpenCode Zen API keys (one per line, e.g. oc_sk_...). Free-tier public fallback works automatically when no key is added. Zero background quota polling."
+            textSize = 12f
+            setTextColor(helper.TEXT_SECONDARY)
+            setPadding(0, helper.dp(context, 6), 0, helper.dp(context, 10))
+        })
+        val input = helper.createInput(
+            context,
+            "oc_sk_...\n(one key per line for multi-key rotation)",
+            initialText = "",
+            minLines = 3,
+            maxLines = 6
+        )
+        shell.addView(input)
+
+        val row = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.END
+            setPadding(0, helper.dp(context, 12), 0, 0)
+        }
+        row.addView(helper.createButton(context, "Get Key", heightDp = 36) {
+            runCatching {
+                context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://opencode.ai/zen")))
+            }
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                helper.dp(context, 36)
+            ).apply { marginEnd = helper.dp(context, 8) }
+        })
+        row.addView(helper.createButton(context, "Save to Pool", primary = true, heightDp = 36) {
+            val raw = input.text?.toString()?.trim().orEmpty()
+            if (raw.isEmpty()) {
+                Toast.makeText(context, "Paste at least one OpenCode / Zen key", Toast.LENGTH_SHORT).show()
+                return@createButton
+            }
+            val pool = com.tom.rv2ide.artificial.providers.ProviderKeyPoolManager.getInstance(context)
+            val res = pool.addKeysBulk("opencode", raw)
+            dRef?.dismiss()
+            if (res.added.isNotEmpty()) {
+                Toast.makeText(context, "Added ${res.added.size} OpenCode key(s) to pool", Toast.LENGTH_SHORT).show()
+                onSuccess("OpenCode Pool (+${res.added.size})")
+            } else {
+                Toast.makeText(context, "No new keys added (duplicates skipped)", Toast.LENGTH_SHORT).show()
+            }
+        })
+        shell.addView(row)
+        dRef = helper.showCustomDialog(context, shell, 0.92f)
     }
 }

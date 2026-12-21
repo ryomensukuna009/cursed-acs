@@ -89,7 +89,12 @@ object ProviderQuotaEngine {
             )
 
         val summary = buildHeaderSummary(telemetry)
-        snapshotCache.keys.removeAll { it.startsWith("$canonical:") }
+        if (!credentialKey.isNullOrBlank()) {
+            val prefix = "$canonical:${credentialKey.hashCode()}:"
+            snapshotCache.keys.removeAll { it.startsWith(prefix) }
+        } else {
+            snapshotCache.keys.removeAll { it.startsWith("$canonical:") }
+        }
 
         if (context == null || credentialKey.isNullOrBlank()) return
 
@@ -190,6 +195,21 @@ object ProviderQuotaEngine {
 
         if (result != null) {
             snapshotCache[cacheKey] = result
+            if (force && keyEntry != null && !result.isExhausted && !result.isUnauthorized && !result.isError) {
+                ProviderKeyPoolManager.getInstance(context).updateKeyQuota(
+                    providerId = canonical,
+                    keyId = keyEntry.id,
+                    usedAmount = result.usedAmount,
+                    limitAmount = result.limitAmount,
+                    remainingAmount = result.remainingAmount,
+                    usedPercent = result.usedPercent,
+                    quotaSummary = result.headline,
+                    isExhausted = false,
+                    isInvalid = false,
+                    resetAtMs = result.resetAtMs,
+                    forceClearRateLimitCooldown = true
+                )
+            }
         }
         result
     }
@@ -208,7 +228,13 @@ object ProviderQuotaEngine {
         val now = System.currentTimeMillis()
         val keyEntry = apiKeyOrToken?.let { findMatchingKeyEntry(context, canonical, providerId, it) }
         val oauthAccount = runCatching {
-            OAuthAccountRegistry.getInstance(context).getActiveAccount(canonical)
+            val reg = OAuthAccountRegistry.getInstance(context)
+            val all = reg.getAccounts(canonical)
+            if (!apiKeyOrToken.isNullOrBlank()) {
+                all.firstOrNull { it.accessToken == apiKeyOrToken }
+            } else {
+                reg.getActiveAccount(canonical)
+            }
         }.getOrNull()
 
         // Sticky exhaustion check first (429 daily limit / 402 credits)
@@ -229,6 +255,26 @@ object ProviderQuotaEngine {
                     isExhausted = true,
                     usedPercent = 1f,
                     resetAtMs = resetAt.takeIf { it > 0L }
+                )
+            }
+        }
+
+        if (keyEntry != null && keyEntry.status == KeyEntryStatus.RATE_LIMITED && keyEntry.cooldownUntilMs > now) {
+            val liveHeaders = UnifiedTransportClient.getRateLimitTelemetry(canonical, apiKeyOrToken)
+            val headersShowHealthy = liveHeaders != null &&
+                ((liveHeaders.remainingRequests ?: -1L) > 0L || (liveHeaders.remainingTokens ?: -1L) > 0L)
+            if (headersShowHealthy) {
+                ProviderKeyPoolManager.getInstance(context).clearCooldownIfHealthy(canonical, apiKeyOrToken)
+            } else {
+                return ProviderQuotaSnapshot(
+                    providerId = providerId,
+                    headline = "429 Cooldown · ${formatResetRelative(keyEntry.cooldownUntilMs)}",
+                    detailText = keyEntry.quotaSummary ?: "Key temporarily rate-limited; pool uses other healthy keys",
+                    remainingPercent = 0,
+                    isSupported = true,
+                    isExhausted = false,
+                    usedPercent = 1f,
+                    resetAtMs = keyEntry.cooldownUntilMs
                 )
             }
         }
@@ -286,9 +332,8 @@ object ProviderQuotaEngine {
             }
         }
 
-        // Strategy 2: Live HTTP rate-limit header telemetry (per-key preferred, provider fallback)
+        // Strategy 2: Live HTTP rate-limit header telemetry (strictly per-key when credential is supplied)
         val telemetry = UnifiedTransportClient.getRateLimitTelemetry(canonical, apiKeyOrToken)
-            ?: UnifiedTransportClient.getRateLimitTelemetry(canonical)
         if (telemetry != null && (now - telemetry.capturedAtMs) < 30 * 60_000L) {
             val reqUsed = computeUsedFraction(telemetry.remainingRequests, telemetry.limitRequests)
             val tokUsed = computeUsedFraction(telemetry.remainingTokens, telemetry.limitTokens)

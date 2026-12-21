@@ -1011,7 +1011,6 @@ class ChatFragment : Fragment() {
         activeModelChipBtn = view.findViewById(R.id.activeModelChipBtn)
         ivActiveModelLogo = view.findViewById(R.id.ivActiveModelLogo)
         tvActiveModelName = view.findViewById(R.id.tvActiveModelName)
-        injectAgentSwitcherPill()
 
         webSearchToggleBtn = view.findViewById(R.id.webSearchToggleBtn)
         ivWebSearchIcon = view.findViewById(R.id.ivWebSearchIcon)
@@ -1476,8 +1475,13 @@ class ChatFragment : Fragment() {
             onPerformManualCompaction = { onDone ->
                 performManualContextCompaction { onDone() }
             },
-            onShowSnackbar = { msg -> showSnackbar(msg) }
+            onShowSnackbar = { msg -> showSnackbar(msg) },
+            onOpenAiSettings = { tabIndex ->
+                (parentFragment as? com.tom.rv2ide.fragments.sidebar.ArtificialFragment)
+                    ?.openAIPreferences(tabIndex)
+            }
         )
+        injectAgentSwitcherPill()
 
         aiRequestHandler.onSteeringQueueChanged = { queued ->
             if (isAdded && view != null) {

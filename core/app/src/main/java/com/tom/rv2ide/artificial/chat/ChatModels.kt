@@ -1043,7 +1043,8 @@ data class ChatMessageItem(
 
 enum class AgentEngineType {
     CURSED,
-    HERMES
+    HERMES,
+    OPENCODE
 }
 
 data class ChatConversation(

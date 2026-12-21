@@ -433,14 +433,21 @@ class AIPreferencesFragment(
                 if (!isAdded) return@launch
                 fetchModelsBtn.isEnabled = true
                 modelFetchProgress?.visibility = View.GONE
-                if (result.models.isNotEmpty()) {
+                if (result.isSuccess && result.isLive && !result.usedFallback && result.models.isNotEmpty()) {
                     updateModelDropdown()
                     updateCurrentStatus()
                     modelDiscoveryStatusText.setTextColor(
                         androidx.core.content.ContextCompat.getColor(requireContext(), R.color.ai_status_success)
                     )
-                    modelDiscoveryStatusText.text = "✅ Discovered ${result.models.size} live models from ${profile.displayName}"
-                    showSnackbar("Fetched ${result.models.size} models")
+                    modelDiscoveryStatusText.text = "✅ Fetched ${result.models.size} live models from ${profile.displayName}"
+                    showSnackbar("Fetched ${result.models.size} live models")
+                } else if (result.models.isNotEmpty()) {
+                    val reason = result.fallbackReason ?: result.errorMessage ?: if (result.httpStatusCode > 0) "HTTP ${result.httpStatusCode}" else "unavailable"
+                    modelDiscoveryStatusText.setTextColor(
+                        androidx.core.content.ContextCompat.getColor(requireContext(), R.color.ai_status_warning)
+                    )
+                    modelDiscoveryStatusText.text = "⚠️ Live fetch failed ($reason) · Showing ${result.models.size} fallback/cached"
+                    showSnackbar("Live fetch failed ($reason) — showing fallback/cached models")
                 } else {
                     val err = result.errorMessage ?: "No models returned by endpoint"
                     modelDiscoveryStatusText.setTextColor(
@@ -1101,20 +1108,34 @@ class AIPreferencesFragment(
         }
         privacyRow.addView(hubTitle)
 
-        val refreshAllBtn = com.tom.rv2ide.artificial.dialogs.ObsidianDialogHelper.createButton(
+        lateinit var refreshAllBtn: MaterialButton
+        refreshAllBtn = com.tom.rv2ide.artificial.dialogs.ObsidianDialogHelper.createButton(
             ctx,
             "Refresh Quotas",
             indigo = true,
             heightDp = 32
         ) {
+            refreshAllBtn.isEnabled = false
+            refreshAllBtn.text = "Refreshing..."
             viewLifecycleOwner.lifecycleScope.launch(Dispatchers.IO) {
                 val allAccs = registry.getAllAccounts()
+                registry.expireRateLimitCooldowns()
+                // Explicit user tap only (zero background Antigravity polling): resets Antigravity ready state cleanly
                 registry.resetAntigravityAccountsToReady()
+
+                var probedCount = 0
+                var failedCount = 0
+                var lastErr: String? = null
+
                 for (acc in allAccs) {
                     val canon = OAuthAccountRegistry.canonicalProvider(acc.provider)
-                    if (canon == "openai") {
-                        try {
-                            val refreshedAcc = ProviderOAuthManager.refreshOAuthTokenIfNeeded(ctx, acc) ?: acc
+                    if (canon == "antigravity") {
+                        probedCount++
+                        continue
+                    }
+                    try {
+                        val refreshedAcc = ProviderOAuthManager.refreshOAuthTokenIfNeeded(ctx, acc) ?: acc
+                        if (canon == "openai") {
                             val gpt = ProviderOAuthManager.fetchChatGptQuota(refreshedAcc.accessToken)
                             if (gpt.remainingFraction != null) {
                                 val usedFrac = (1.0 - gpt.remainingFraction).toFloat().coerceIn(0f, 1f)
@@ -1125,16 +1146,94 @@ class AIPreferencesFragment(
                                     isExhausted = gpt.isExhausted,
                                     clearRateLimitCooldown = true
                                 )
-                            } else if (refreshedAcc.usedPercent == null && !refreshedAcc.isQuotaExhausted) {
-                                registry.markQuotaUnknown(refreshedAcc.id, "Quota unavailable · Tap Refresh")
+                            } else if (refreshedAcc.usageSummary.isBlank()) {
+                                registry.updateAccountQuota(
+                                    accountId = refreshedAcc.id,
+                                    usedPercent = refreshedAcc.usedPercent,
+                                    usageSummary = "Ready · Quota checked on request",
+                                    isExhausted = refreshedAcc.isQuotaExhausted,
+                                    clearRateLimitCooldown = true
+                                )
                             }
-                        } catch (_: Throwable) {}
+                            probedCount++
+                        } else {
+                            if (refreshedAcc.usageSummary.isBlank()) {
+                                registry.updateAccountQuota(
+                                    accountId = refreshedAcc.id,
+                                    usedPercent = refreshedAcc.usedPercent,
+                                    usageSummary = "Ready · Quota checked on request",
+                                    isExhausted = refreshedAcc.isQuotaExhausted,
+                                    clearRateLimitCooldown = true
+                                )
+                            }
+                            probedCount++
+                        }
+                    } catch (t: Throwable) {
+                        failedCount++
+                        lastErr = t.message
                     }
                 }
+
+                val keyPoolMgr = ProviderKeyPoolManager.getInstance(ctx)
+                val openCodeKeyCount = keyPoolMgr.getKeys("opencode").size
+                var clearedKeyCooldowns = 0
+                for (prof in registryManager.getAllProfiles()) {
+                    val poolEntries = keyPoolMgr.getKeys(prof.id)
+                    if (poolEntries.isEmpty()) continue
+                    for (entry in poolEntries) {
+                        if (entry.status != com.tom.rv2ide.artificial.providers.KeyEntryStatus.RATE_LIMITED) continue
+                        val plain = keyPoolMgr.getPlaintextKey(prof.id, entry.id) ?: continue
+                        val snap = runCatching {
+                            registryManager.fetchProviderQuota(
+                                providerId = prof.id,
+                                apiKeyOrToken = plain,
+                                modelId = prof.selectedModelId,
+                                force = true
+                            )
+                        }.getOrNull()
+                        if (snap != null && !snap.isExhausted && !snap.isUnauthorized && !snap.isError) {
+                            keyPoolMgr.updateKeyQuota(
+                                providerId = prof.id,
+                                keyId = entry.id,
+                                usedAmount = snap.usedAmount,
+                                limitAmount = snap.limitAmount,
+                                remainingAmount = snap.remainingAmount,
+                                usedPercent = snap.usedPercent,
+                                quotaSummary = snap.headline,
+                                isExhausted = false,
+                                isInvalid = false,
+                                resetAtMs = snap.resetAtMs,
+                                forceClearRateLimitCooldown = true
+                            )
+                            clearedKeyCooldowns++
+                        }
+                    }
+                }
+                var openCodeCredCount = 0
+                val ocMgr = com.tom.rv2ide.artificial.opencode.OpenCodeEngineManager.getInstance(ctx)
+                if (ocMgr.isReady()) {
+                    openCodeCredCount = com.tom.rv2ide.artificial.opencode.OpenCodeAuthClient.getInstance(ctx)
+                        .fetchCredentials().getOrNull()?.size ?: 0
+                }
+
                 withContext(Dispatchers.Main) {
                     if (isAdded) {
+                        refreshAllBtn.isEnabled = true
+                        refreshAllBtn.text = "Refresh Quotas"
                         renderAccountCards()
-                        showSnackbar("Refreshed ${allAccs.size} account(s)")
+                        val summaryMsg = buildString {
+                            append("Refreshed $probedCount account(s)")
+                            if (clearedKeyCooldowns > 0) {
+                                append(" · Reset $clearedKeyCooldowns key cooldown(s)")
+                            }
+                            if (openCodeCredCount > 0 || openCodeKeyCount > 0) {
+                                append(" · OpenCode: ${openCodeCredCount + openCodeKeyCount}")
+                            }
+                            if (failedCount > 0) {
+                                append(" ($failedCount failed${lastErr?.let { ": ${it.take(40)}" }.orEmpty()})")
+                            }
+                        }
+                        showSnackbar(summaryMsg)
                     }
                 }
             }
@@ -1175,10 +1274,14 @@ class AIPreferencesFragment(
         data class ProviderMeta(val id: String, val name: String, val icon: String, val subtitle: String)
         val providers = listOf(
             ProviderMeta("antigravity", "Google Antigravity", "⚡", "1-Tap Chrome OAuth • Multi-Account Pool"),
-            ProviderMeta("openai", "OpenAI / ChatGPT", "🤖", "1-Tap Chrome OAuth • Multi-Account Pool")
+            ProviderMeta("openai", "OpenAI / ChatGPT", "🤖", "1-Tap Chrome OAuth • Multi-Account Pool"),
+            ProviderMeta("opencode", "OpenCode / Zen", "⌘", "Built-in Free Models & OpenCode Account · Multi-Account")
         )
 
         for (p in providers) {
+            val isOpenCodeHub = p.id == "opencode"
+            val keyPoolMgr = com.tom.rv2ide.artificial.providers.ProviderKeyPoolManager.getInstance(ctx)
+            val openCodeKeys = if (isOpenCodeHub) keyPoolMgr.getKeys("opencode") else emptyList()
             val accounts = registry.getAccounts(p.id)
 
             val card = MaterialCardView(ctx).apply {
@@ -1235,7 +1338,11 @@ class AIPreferencesFragment(
             headerRow.addView(titleCol)
 
             val addBtn = MaterialButton(ctx, null, com.google.android.material.R.attr.materialButtonOutlinedStyle).apply {
-                text = if (accounts.isEmpty()) "+ Add" else "+ Add Account"
+                text = if (isOpenCodeHub) {
+                    "+ Sign In"
+                } else {
+                    if (accounts.isEmpty()) "+ Add" else "+ Add Account"
+                }
                 textSize = 11.5f
                 cornerRadius = (6 * density).toInt()
                 insetTop = 0
@@ -1251,6 +1358,341 @@ class AIPreferencesFragment(
             }
             headerRow.addView(addBtn)
             cardContent.addView(headerRow)
+
+            // OpenCode / Zen Native Free Tier + Connected OpenCode OAuth Credentials + Optional Key Pool
+            if (isOpenCodeHub) {
+                fun openOpenCodeModelPicker() {
+                    ProviderProfileDialogs.showSearchableModelPickerDialog(
+                        context = ctx,
+                        scope = viewLifecycleOwner.lifecycleScope,
+                        providerId = "opencode"
+                    ) { selectedModel ->
+                        agents.setProvider("opencode")
+                        agents.setAgent(selectedModel)
+                        aiAgent.setProvider("opencode")
+                        aiAgent.reinitializeWithSelectedModel()
+                        registryManager.setActiveProviderAndModel("opencode", selectedModel)
+                        showSnackbar("Selected model: $selectedModel on OpenCode / Zen")
+                    }
+                }
+
+                val freeRow = LinearLayout(ctx).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    setPadding(0, (10 * density).toInt(), 0, (4 * density).toInt())
+                }
+                freeRow.addView(QuotaRingView(ctx).apply {
+                    layoutParams = LinearLayout.LayoutParams((22 * density).toInt(), (22 * density).toInt()).apply {
+                        marginEnd = (10 * density).toInt()
+                    }
+                    bindFromUsage(usedPercent = 0f, isExhausted = false, isRateLimited = false, isHealthyUnknown = false)
+                })
+                freeRow.addView(TextView(ctx).apply {
+                    val isOcReady = com.tom.rv2ide.artificial.opencode.OpenCodeEngineManager.getInstance(ctx).isReady()
+                    text = if (isOcReady) {
+                        "OpenCode Built-in Free Models Active · No API key required. Tap '+ Sign In' to connect an OpenCode account."
+                    } else {
+                        "Install OpenCode in Chat engine bar or tap '+ Sign In' to connect your OpenCode account."
+                    }
+                    textSize = 12f
+                    setTextColor(resolveThemeColor(ctx, com.google.android.material.R.attr.colorOnSurfaceVariant, android.graphics.Color.LTGRAY))
+                    layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                })
+                freeRow.addView(MaterialButton(ctx, null, com.google.android.material.R.attr.materialButtonOutlinedStyle).apply {
+                    text = "Models"
+                    textSize = 11f
+                    cornerRadius = (8 * density).toInt()
+                    insetTop = 0
+                    insetBottom = 0
+                    minWidth = 0
+                    minimumWidth = 0
+                    setPadding((10 * density).toInt(), 0, (10 * density).toInt(), 0)
+                    layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, (30 * density).toInt()).apply {
+                        marginStart = (6 * density).toInt()
+                    }
+                    setOnClickListener { openOpenCodeModelPicker() }
+                })
+                cardContent.addView(freeRow)
+
+                val ocCredsHost = LinearLayout(ctx).apply { orientation = LinearLayout.VERTICAL }
+                cardContent.addView(ocCredsHost)
+                if (com.tom.rv2ide.artificial.opencode.OpenCodeEngineManager.getInstance(ctx).isReady()) {
+                    viewLifecycleOwner.lifecycleScope.launch(Dispatchers.IO) {
+                        val creds = com.tom.rv2ide.artificial.opencode.OpenCodeAuthClient.getInstance(ctx)
+                            .fetchCredentials().getOrNull().orEmpty()
+                            .filter { it.integrationId.equals("opencode", ignoreCase = true) }
+                        withContext(Dispatchers.Main) {
+                            if (!isAdded || creds.isEmpty()) return@withContext
+                            for (cred in creds) {
+                                val cCard = MaterialCardView(ctx).apply {
+                                    radius = 8 * density
+                                    strokeWidth = (1 * density).toInt()
+                                    strokeColor = if (cred.active) android.graphics.Color.parseColor("#1F4A2E") else android.graphics.Color.parseColor("#282E3A")
+                                    setCardBackgroundColor(android.graphics.Color.parseColor("#0D0F12"))
+                                    cardElevation = 0f
+                                    layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                                        topMargin = (6 * density).toInt()
+                                        bottomMargin = (6 * density).toInt()
+                                    }
+                                }
+                                val innerCred = LinearLayout(ctx).apply {
+                                    orientation = LinearLayout.VERTICAL
+                                    setPadding((12 * density).toInt(), (10 * density).toInt(), (12 * density).toInt(), (10 * density).toInt())
+                                }
+                                val topCredRow = LinearLayout(ctx).apply {
+                                    orientation = LinearLayout.HORIZONTAL
+                                    gravity = Gravity.CENTER_VERTICAL
+                                    layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
+                                }
+                                topCredRow.addView(QuotaRingView(ctx).apply {
+                                    layoutParams = LinearLayout.LayoutParams((24 * density).toInt(), (24 * density).toInt()).apply { marginEnd = (10 * density).toInt() }
+                                    bindFromUsage(usedPercent = null, isExhausted = false, isRateLimited = false, isHealthyUnknown = true)
+                                })
+                                val credTitle = if (cred.email.isNotBlank()) {
+                                    "${cred.integrationId} · ${EmailMasker.formatEmailForDisplay(ctx, cred.email)}"
+                                } else {
+                                    "${cred.integrationId} · ${cred.label}"
+                                }
+                                topCredRow.addView(TextView(ctx).apply {
+                                    text = credTitle
+                                    textSize = 13.5f
+                                    typeface = android.graphics.Typeface.DEFAULT_BOLD
+                                    setTextColor(resolveThemeColor(ctx, com.google.android.material.R.attr.colorOnSurface, android.graphics.Color.WHITE))
+                                    maxLines = 1
+                                    ellipsize = android.text.TextUtils.TruncateAt.MIDDLE
+                                    layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                                })
+                                topCredRow.addView(TextView(ctx).apply {
+                                    text = "${cred.integrationId.uppercase()} ${cred.type.uppercase()}"
+                                    textSize = 10f
+                                    typeface = android.graphics.Typeface.DEFAULT_BOLD
+                                    setTextColor(android.graphics.Color.parseColor("#10B981"))
+                                    setPadding((6 * density).toInt(), (2 * density).toInt(), (6 * density).toInt(), (2 * density).toInt())
+                                    setBackgroundResource(R.drawable.bg_code_tag)
+                                    layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                                        marginStart = (6 * density).toInt()
+                                    }
+                                })
+                                innerCred.addView(topCredRow)
+
+                                val bottomCredRow = LinearLayout(ctx).apply {
+                                    orientation = LinearLayout.HORIZONTAL
+                                    gravity = Gravity.CENTER_VERTICAL
+                                    layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                                        topMargin = (6 * density).toInt()
+                                    }
+                                }
+                                bottomCredRow.addView(TextView(ctx).apply {
+                                    text = if (cred.active) {
+                                        "● Active · ${cred.label} · Ready"
+                                    } else {
+                                        "○ Standby · ${cred.label} · Ready"
+                                    }
+                                    textSize = 11.5f
+                                    setTextColor(
+                                        if (cred.active) android.graphics.Color.parseColor("#3FB950")
+                                        else android.graphics.Color.parseColor("#9AA3B2")
+                                    )
+                                    layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                                })
+
+                                val credBtns = LinearLayout(ctx).apply {
+                                    orientation = LinearLayout.HORIZONTAL
+                                    gravity = Gravity.CENTER_VERTICAL
+                                }
+                                credBtns.addView(MaterialButton(ctx, null, com.google.android.material.R.attr.materialButtonOutlinedStyle).apply {
+                                    text = "Models"
+                                    textSize = 11f
+                                    cornerRadius = (8 * density).toInt()
+                                    insetTop = 0
+                                    insetBottom = 0
+                                    minWidth = 0
+                                    minimumWidth = 0
+                                    setPadding((10 * density).toInt(), 0, (10 * density).toInt(), 0)
+                                    layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, (30 * density).toInt())
+                                    setOnClickListener { openOpenCodeModelPicker() }
+                                })
+                                if (!cred.active) {
+                                    credBtns.addView(MaterialButton(ctx, null, com.google.android.material.R.attr.materialButtonTonalStyle).apply {
+                                        text = "Set Active"
+                                        textSize = 11f
+                                        cornerRadius = (8 * density).toInt()
+                                        insetTop = 0
+                                        insetBottom = 0
+                                        minWidth = 0
+                                        minimumWidth = 0
+                                        setPadding((10 * density).toInt(), 0, (10 * density).toInt(), 0)
+                                        layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, (30 * density).toInt()).apply {
+                                            marginStart = (6 * density).toInt()
+                                        }
+                                        setOnClickListener {
+                                            viewLifecycleOwner.lifecycleScope.launch(Dispatchers.IO) {
+                                                com.tom.rv2ide.artificial.opencode.OpenCodeAuthClient.getInstance(ctx).activateCredential(cred.id)
+                                                withContext(Dispatchers.Main) {
+                                                    if (isAdded) {
+                                                        renderAccountCards()
+                                                        showSnackbar("Active OpenCode account set to ${cred.label}")
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    })
+                                }
+                                credBtns.addView(MaterialButton(ctx, null, com.google.android.material.R.attr.materialButtonOutlinedStyle).apply {
+                                    text = "✕"
+                                    textSize = 11f
+                                    cornerRadius = (8 * density).toInt()
+                                    insetTop = 0
+                                    insetBottom = 0
+                                    minWidth = 0
+                                    minimumWidth = 0
+                                    setPadding((8 * density).toInt(), 0, (8 * density).toInt(), 0)
+                                    strokeColor = android.content.res.ColorStateList.valueOf(android.graphics.Color.parseColor("#44EF4444"))
+                                    setTextColor(android.graphics.Color.parseColor("#EF4444"))
+                                    layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, (30 * density).toInt()).apply {
+                                        marginStart = (6 * density).toInt()
+                                    }
+                                    setOnClickListener {
+                                        var rmDlg: androidx.appcompat.app.AlertDialog? = null
+                                        val rShell = com.tom.rv2ide.artificial.dialogs.ObsidianDialogHelper.createDialogShell(ctx, 16)
+                                        rShell.addView(com.tom.rv2ide.artificial.dialogs.ObsidianDialogHelper.createHeader(
+                                            ctx,
+                                            "Remove Account?",
+                                            "Disconnect $credTitle from OpenCode"
+                                        ) { rmDlg?.dismiss() })
+                                        val rBtns = LinearLayout(ctx).apply {
+                                            orientation = LinearLayout.HORIZONTAL
+                                            gravity = Gravity.END
+                                            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                                                topMargin = (14 * density).toInt()
+                                            }
+                                        }
+                                        val rCancel = com.tom.rv2ide.artificial.dialogs.ObsidianDialogHelper.createButton(ctx, "Cancel") { rmDlg?.dismiss() }
+                                        rCancel.layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, (38 * density).toInt()).apply {
+                                            marginEnd = (8 * density).toInt()
+                                        }
+                                        val rOut = com.tom.rv2ide.artificial.dialogs.ObsidianDialogHelper.createButton(ctx, "Remove", danger = true) {
+                                            rmDlg?.dismiss()
+                                            viewLifecycleOwner.lifecycleScope.launch(Dispatchers.IO) {
+                                                com.tom.rv2ide.artificial.opencode.OpenCodeAuthClient.getInstance(ctx).removeCredential(cred.id)
+                                                withContext(Dispatchers.Main) {
+                                                    if (isAdded) {
+                                                        renderAccountCards()
+                                                        showSnackbar("Removed $credTitle from OpenCode")
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        rBtns.addView(rCancel)
+                                        rBtns.addView(rOut)
+                                        rShell.addView(rBtns)
+                                        rmDlg = com.tom.rv2ide.artificial.dialogs.ObsidianDialogHelper.showCustomDialog(ctx, rShell, 0.88f)
+                                    }
+                                })
+                                bottomCredRow.addView(credBtns)
+                                innerCred.addView(bottomCredRow)
+                                cCard.addView(innerCred)
+                                ocCredsHost.addView(cCard)
+                            }
+                        }
+                    }
+                }
+
+                if (openCodeKeys.isNotEmpty()) {
+                    val nowMs = System.currentTimeMillis()
+                    for ((idx, entry) in openCodeKeys.withIndex()) {
+                        val isCooldown = entry.status == com.tom.rv2ide.artificial.providers.KeyEntryStatus.RATE_LIMITED && entry.cooldownUntilMs > nowMs
+                        val isBad = entry.status == com.tom.rv2ide.artificial.providers.KeyEntryStatus.INVALID || entry.status == com.tom.rv2ide.artificial.providers.KeyEntryStatus.EXHAUSTED
+                        val kCard = MaterialCardView(ctx).apply {
+                            radius = 8 * density
+                            strokeWidth = (1 * density).toInt()
+                            strokeColor = if (entry.isActive) android.graphics.Color.parseColor("#1F4A2E") else android.graphics.Color.parseColor("#282E3A")
+                            setCardBackgroundColor(android.graphics.Color.parseColor("#0D0F12"))
+                            cardElevation = 0f
+                            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                                topMargin = (6 * density).toInt()
+                                bottomMargin = (4 * density).toInt()
+                            }
+                        }
+                        val kCol = LinearLayout(ctx).apply {
+                            orientation = LinearLayout.VERTICAL
+                            setPadding((12 * density).toInt(), (10 * density).toInt(), (12 * density).toInt(), (10 * density).toInt())
+                        }
+                        val top = LinearLayout(ctx).apply {
+                            orientation = LinearLayout.HORIZONTAL
+                            gravity = Gravity.CENTER_VERTICAL
+                        }
+                        top.addView(QuotaRingView(ctx).apply {
+                            layoutParams = LinearLayout.LayoutParams((22 * density).toInt(), (22 * density).toInt()).apply { marginEnd = (10 * density).toInt() }
+                            bindFromUsage(usedPercent = null, isExhausted = isBad, isRateLimited = isCooldown, isHealthyUnknown = !isBad && !isCooldown)
+                        })
+                        val labelCol = LinearLayout(ctx).apply {
+                            orientation = LinearLayout.VERTICAL
+                            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                        }
+                        labelCol.addView(TextView(ctx).apply {
+                            text = "Key ${idx + 1} · ${entry.maskedPreview}" + if (entry.isActive) " (Active)" else ""
+                            textSize = 13f
+                            typeface = android.graphics.Typeface.DEFAULT_BOLD
+                            setTextColor(resolveThemeColor(ctx, com.google.android.material.R.attr.colorOnSurface, android.graphics.Color.WHITE))
+                        })
+                        labelCol.addView(TextView(ctx).apply {
+                            text = when {
+                                isBad -> "Invalid / Exhausted"
+                                isCooldown -> "HTTP 429 cooldown · ${keyPoolMgr.formatCooldownRemaining(entry.cooldownUntilMs)}"
+                                else -> "Ready · Switches only on HTTP 429"
+                            }
+                            textSize = 11f
+                            setTextColor(if (isBad || isCooldown) android.graphics.Color.parseColor("#F85149") else android.graphics.Color.parseColor("#3FB950"))
+                        })
+                        top.addView(labelCol)
+                        kCol.addView(top)
+
+                        val actions = LinearLayout(ctx).apply {
+                            orientation = LinearLayout.HORIZONTAL
+                            gravity = Gravity.END
+                            setPadding(0, (6 * density).toInt(), 0, 0)
+                        }
+                        if (!entry.isActive) {
+                            actions.addView(com.tom.rv2ide.artificial.dialogs.ObsidianDialogHelper.createButton(ctx, "Set Active", heightDp = 28) {
+                                keyPoolMgr.setActiveKey("opencode", entry.id)
+                                renderAccountCards()
+                            }.apply {
+                                layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, (28 * density).toInt()).apply { marginEnd = (6 * density).toInt() }
+                            })
+                        }
+                        actions.addView(com.tom.rv2ide.artificial.dialogs.ObsidianDialogHelper.createButton(ctx, "Models", heightDp = 28) {
+                            openOpenCodeModelPicker()
+                        }.apply {
+                            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, (28 * density).toInt()).apply { marginEnd = (6 * density).toInt() }
+                        })
+                        actions.addView(com.tom.rv2ide.artificial.dialogs.ObsidianDialogHelper.createButton(ctx, "Remove", heightDp = 28) {
+                            keyPoolMgr.removeKey("opencode", entry.id)
+                            renderAccountCards()
+                        })
+                        kCol.addView(actions)
+                        kCard.addView(kCol)
+                        cardContent.addView(kCard)
+                    }
+                }
+
+                val bottomActionRow = LinearLayout(ctx).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.END
+                    setPadding(0, (8 * density).toInt(), 0, 0)
+                }
+                val selectOcModelsBtn = MaterialButton(ctx, null, com.google.android.material.R.attr.materialButtonTonalStyle).apply {
+                    text = "Select ${p.name} Models"
+                    textSize = 11.5f
+                    setOnClickListener { openOpenCodeModelPicker() }
+                }
+                bottomActionRow.addView(selectOcModelsBtn)
+                cardContent.addView(bottomActionRow)
+
+                card.addView(cardContent)
+                accountCardsContainer.addView(card)
+                continue
+            }
 
             // Accounts list inside card
             if (accounts.isEmpty()) {
@@ -1461,6 +1903,7 @@ class AIPreferencesFragment(
                                 agents.setAgent(selectedModel)
                                 aiAgent.setProvider(p.id)
                                 aiAgent.reinitializeWithSelectedModel()
+                                registryManager.setActiveProviderAndModel(p.id, selectedModel)
                                 showSnackbar("Selected model: $selectedModel on ${p.name}")
                             }
                         }
@@ -1566,6 +2009,7 @@ class AIPreferencesFragment(
                             agents.setAgent(selectedModel)
                             aiAgent.setProvider(p.id)
                             aiAgent.reinitializeWithSelectedModel()
+                            registryManager.setActiveProviderAndModel(p.id, selectedModel)
                             showSnackbar("Selected model: $selectedModel on ${p.name}")
                         }
                     }

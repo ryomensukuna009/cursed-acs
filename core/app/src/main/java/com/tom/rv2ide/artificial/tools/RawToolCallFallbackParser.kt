@@ -18,10 +18,13 @@ object RawToolCallFallbackParser {
         val hadRawMarkup: Boolean
     )
 
+    // Matches any pipe variant models emit inside DSML delimiters (ASCII, escaped, fullwidth, box drawing, broken bar)
+    private const val PIPE_CLASS = """(?:\\?[|\uFF5C\u2502\u2503\u00A6])"""
+
     // Matches opening/closing DSML wrapper tags like:
     //   < | DSML | calls>, <｜DSML｜function_calls>, </ | DSML | calls>, <|DSML|function_calls>
     private val DSML_WRAPPER_REGEX = Regex(
-        """<\s*/?\s*[|\uFF5C]\s*DSML\s*[|\uFF5C]\s*(?:function_)?calls\s*>""",
+        """<\s*/?\s*$PIPE_CLASS\s*DSML\s*$PIPE_CLASS\s*(?:function_)?calls\s*>""",
         setOf(RegexOption.IGNORE_CASE)
     )
 
@@ -29,18 +32,31 @@ object RawToolCallFallbackParser {
     //   < | DSML | invoke name="foo"> ... </ | DSML | invoke>
     //   <invoke name="foo"> ... </invoke>
     private val INVOKE_BLOCK_REGEX = Regex(
-        """<\s*(?:[|\uFF5C]\s*DSML\s*[|\uFF5C]\s*)?invoke\s+[^>]*?name\s*=\s*["']([^"']+)["'][^>]*>(.*?)</\s*(?:[|\uFF5C]\s*DSML\s*[|\uFF5C]\s*)?invoke\s*>""",
+        """<\s*(?:$PIPE_CLASS\s*DSML\s*$PIPE_CLASS\s*)?invoke\s+[^>]*?name\s*=\s*["']([^"']+)["'][^>]*>(.*?)</\s*(?:$PIPE_CLASS\s*DSML\s*$PIPE_CLASS\s*)?invoke\s*>""",
+        setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)
+    )
+
+    // Matches an unclosed/truncated trailing < | DSML | invoke name="foo"> ... (end of text or next invoke)
+    private val UNCLOSED_DSML_INVOKE_REGEX = Regex(
+        """<\s*$PIPE_CLASS\s*DSML\s*$PIPE_CLASS\s*invoke\s+[^>]*?name\s*=\s*["']([^"']+)["'][^>]*>(.*?)(?=<\s*$PIPE_CLASS\s*DSML\s*$PIPE_CLASS\s*(?:invoke\b|/\s*(?:function_)?calls)|$)""",
         setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)
     )
 
     // Matches < | DSML | parameter name="x" string="true">val</ | DSML | parameter>
     // or <parameter name="x">val</parameter>
     private val PARAMETER_REGEX = Regex(
-        """<\s*(?:[|\uFF5C]\s*DSML\s*[|\uFF5C]\s*)?parameter\s+([^>]*)>(.*?)</\s*(?:[|\uFF5C]\s*DSML\s*[|\uFF5C]\s*)?parameter\s*>""",
+        """<\s*(?:$PIPE_CLASS\s*DSML\s*$PIPE_CLASS\s*)?parameter\s+([^>]*)>(.*?)</\s*(?:$PIPE_CLASS\s*DSML\s*$PIPE_CLASS\s*)?parameter\s*>""",
         setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)
     )
 
+    // Matches self-closing parameter tags like < | DSML | parameter name="x" value="y" />
+    private val SELF_CLOSING_PARAM_REGEX = Regex(
+        """<\s*(?:$PIPE_CLASS\s*DSML\s*$PIPE_CLASS\s*)?parameter\s+([^>]*)/\s*>""",
+        setOf(RegexOption.IGNORE_CASE)
+    )
+
     private val NAME_ATTR_REGEX = Regex("""\bname\s*=\s*["']([^"']+)["']""", RegexOption.IGNORE_CASE)
+    private val VALUE_ATTR_REGEX = Regex("""\bvalue\s*=\s*["']([^"']*)["']""", RegexOption.IGNORE_CASE)
     private val STRING_ATTR_REGEX = Regex("""\bstring\s*=\s*["'](true|false)["']""", RegexOption.IGNORE_CASE)
 
     private val GENERIC_FUNCTION_CALLS_WRAPPER_REGEX = Regex(
@@ -56,23 +72,37 @@ object RawToolCallFallbackParser {
 
     // Detects partial/unclosed trailing markup during streaming so UI never flashes raw DSML/XML
     private val PARTIAL_MARKUP_START_REGEX = Regex(
-        """<\s*(?:[|\uFF5C]\s*DSML|/?\s*tool_call\b|/?\s*(?:antml:)?function_calls\b|invoke\s+name\s*=)""",
+        """<\s*(?:/?\s*$PIPE_CLASS\s*DSML|/?\s*tool_call\b|/?\s*tool_calls\b|/?\s*(?:antml:)?function_calls\b|invoke\s+[^>]*?name\s*=)""",
         RegexOption.IGNORE_CASE
     )
 
     private val STRAY_DSML_TAG_REGEX = Regex(
-        """<\s*/?\s*[|\uFF5C]\s*DSML\s*[|\uFF5C][^>]*>?""",
+        """<\s*/?\s*$PIPE_CLASS\s*DSML\s*$PIPE_CLASS[^>]*>?""",
         setOf(RegexOption.IGNORE_CASE)
     )
 
     private val STRAY_INVOKE_PARAM_REGEX = Regex(
-        """<\s*/?\s*(?:invoke|parameter|tool_call|function_calls)\b[^>]*>?""",
+        """<\s*/?\s*(?:invoke|parameter|tool_call|tool_calls|function_calls)\b[^>]*>?""",
         setOf(RegexOption.IGNORE_CASE)
     )
 
+    private fun normalizePossibleEscapedMarkup(text: String): String {
+        if (!text.contains("&lt;", ignoreCase = true) && !text.contains("&#124;") && !text.contains("&#xFF5C;", ignoreCase = true)) {
+            return text
+        }
+        return if (text.contains("DSML", ignoreCase = true) || text.contains("tool_call", ignoreCase = true) || text.contains("invoke", ignoreCase = true)) {
+            text.replace("&lt;", "<", ignoreCase = true)
+                .replace("&gt;", ">", ignoreCase = true)
+                .replace("&#124;", "|")
+                .replace("&#xFF5C;", "|", ignoreCase = true)
+        } else text
+    }
+
     fun hasPotentialMarkup(text: String): Boolean {
-        if (text.isEmpty() || !text.contains('<')) return false
-        return PARTIAL_MARKUP_START_REGEX.containsMatchIn(text)
+        if (text.isEmpty()) return false
+        val normalized = normalizePossibleEscapedMarkup(text)
+        if (!normalized.contains('<')) return false
+        return PARTIAL_MARKUP_START_REGEX.containsMatchIn(normalized)
     }
 
     /**
@@ -91,15 +121,40 @@ object RawToolCallFallbackParser {
         rawText: String,
         mapToolName: (String) -> String = { it }
     ): ParseResult {
-        if (rawText.isBlank() || !rawText.contains('<')) {
+        if (rawText.isBlank()) {
+            return ParseResult(cleanedText = rawText, toolCalls = emptyList(), hadRawMarkup = false)
+        }
+        val normalizedInput = normalizePossibleEscapedMarkup(rawText)
+        if (!normalizedInput.contains('<')) {
             return ParseResult(cleanedText = rawText, toolCalls = emptyList(), hadRawMarkup = false)
         }
 
         val extracted = mutableListOf<ToolCall>()
-        var working = rawText
+        var working = normalizedInput
         var hadMarkup = false
 
-        // 1. Parse DSML / XML <invoke name="...">...</invoke> blocks
+        // 1. Parse DSML / XML <invoke name="...">...</invoke> blocks (and any truncated/unclosed DSML invoke blocks)
+        fun extractArgsFromBody(body: String): JSONObject {
+            val argsObj = JSONObject()
+            for (pm in PARAMETER_REGEX.findAll(body)) {
+                val attrs = pm.groupValues[1]
+                val paramName = NAME_ATTR_REGEX.find(attrs)?.groupValues?.get(1)?.trim().orEmpty()
+                if (paramName.isEmpty()) continue
+                val forceString = STRING_ATTR_REGEX.find(attrs)?.groupValues?.get(1)?.equals("true", ignoreCase = true)
+                val rawValue = unescapeXml(pm.groupValues[2])
+                putCoercedArg(argsObj, paramName, rawValue, forceString)
+            }
+            for (spm in SELF_CLOSING_PARAM_REGEX.findAll(body)) {
+                val attrs = spm.groupValues[1]
+                val paramName = NAME_ATTR_REGEX.find(attrs)?.groupValues?.get(1)?.trim().orEmpty()
+                if (paramName.isEmpty() || argsObj.has(paramName)) continue
+                val forceString = STRING_ATTR_REGEX.find(attrs)?.groupValues?.get(1)?.equals("true", ignoreCase = true)
+                val attrVal = VALUE_ATTR_REGEX.find(attrs)?.groupValues?.get(1).orEmpty()
+                putCoercedArg(argsObj, paramName, unescapeXml(attrVal), forceString)
+            }
+            return argsObj
+        }
+
         val invokeMatches = INVOKE_BLOCK_REGEX.findAll(working).toList()
         if (invokeMatches.isNotEmpty()) {
             hadMarkup = true
@@ -107,28 +162,43 @@ object RawToolCallFallbackParser {
                 val rawName = match.groupValues[1].trim()
                 val body = match.groupValues[2]
                 if (rawName.isBlank()) continue
-                val argsObj = JSONObject()
-                val paramMatches = PARAMETER_REGEX.findAll(body).toList()
-                for (pm in paramMatches) {
-                    val attrs = pm.groupValues[1]
-                    val paramName = NAME_ATTR_REGEX.find(attrs)?.groupValues?.get(1)?.trim().orEmpty()
-                    if (paramName.isEmpty()) continue
-                    val forceString = STRING_ATTR_REGEX.find(attrs)?.groupValues?.get(1)?.equals("true", ignoreCase = true)
-                    val rawValue = unescapeXml(pm.groupValues[2])
-                    putCoercedArg(argsObj, paramName, rawValue, forceString)
-                }
                 val finalName = mapToolName(rawName)
                 if (finalName.isNotBlank()) {
                     extracted.add(
                         ToolCall(
                             id = "call_raw_${UUID.randomUUID().toString().replace("-", "").take(12)}",
                             name = finalName,
-                            argumentsJson = argsObj.toString()
+                            argumentsJson = extractArgsFromBody(body).toString()
                         )
                     )
                 }
             }
             working = INVOKE_BLOCK_REGEX.replace(working, "")
+        }
+
+        // 1b. Handle truncated/unclosed DSML invoke blocks where output stopped before </ | DSML | invoke>
+        val unclosedMatches = UNCLOSED_DSML_INVOKE_REGEX.findAll(working).toList()
+        if (unclosedMatches.isNotEmpty()) {
+            hadMarkup = true
+            for (match in unclosedMatches) {
+                val rawName = match.groupValues[1].trim()
+                val body = match.groupValues[2]
+                if (rawName.isBlank()) continue
+                val finalName = mapToolName(rawName)
+                if (finalName.isNotBlank()) {
+                    val argsObj = extractArgsFromBody(body)
+                    if (argsObj.length() > 0 || !body.contains('<')) {
+                        extracted.add(
+                            ToolCall(
+                                id = "call_raw_${UUID.randomUUID().toString().replace("-", "").take(12)}",
+                                name = finalName,
+                                argumentsJson = argsObj.toString()
+                            )
+                        )
+                    }
+                }
+            }
+            working = UNCLOSED_DSML_INVOKE_REGEX.replace(working, "")
         }
 
         // 2. Parse <tool_call>{...}</tool_call> blocks

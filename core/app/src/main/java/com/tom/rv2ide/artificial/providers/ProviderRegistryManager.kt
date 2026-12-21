@@ -114,7 +114,10 @@ class ProviderRegistryManager(
             instance?.let { return it }
             SecureKeyStore.init(context.applicationContext)
             val prefs = PreferenceManager.getDefaultSharedPreferences(context.applicationContext)
-            return ProviderRegistryManager(SharedPrefsKeyValueStore(prefs)).also {
+            return ProviderRegistryManager(
+                store = SharedPrefsKeyValueStore(prefs),
+                context = context.applicationContext
+            ).also {
                 instance = it
             }
         }
@@ -163,7 +166,7 @@ class ProviderRegistryManager(
             val retiredBuiltInIds = setOf(
                 "github", "github_oauth", "github_copilot",
                 "gemini_native", "together", "grok", "kimi",
-                "xkiro", "xkrio", "opencode", "opencode_zen",
+                "xkiro", "xkrio",
                 "qwen", "qwen_oauth", "qwen-code", "dashscope",
                 "localllm"
             )
@@ -178,7 +181,7 @@ class ProviderRegistryManager(
             val legacyLocalUrl = store.getString(LEGACY_LOCAL_URL_KEY, null)
             val legacyLocalModel = store.getString(LEGACY_LOCAL_MODEL_KEY, null)
             var changed = removedRetired
-            for (preset in ProviderTemplates.allDefaultProfiles(legacyLocalUrl, legacyLocalModel)) {
+            for (preset in ProviderTemplates.allDefaultProfiles(legacyLocalUrl, legacyLocalModel) + ProviderTemplates.defaultOpenCode()) {
                 if (preset.id.lowercase() !in existingIds) {
                     current.add(preset)
                     changed = true
@@ -284,7 +287,13 @@ class ProviderRegistryManager(
             "qwen_oauth", "qwen-code", "dashscope" -> "qwen"
             else -> providerId
         }
-        return getAllProfiles().firstOrNull { it.id.equals(canonicalId, ignoreCase = true) }
+        val found = getAllProfiles().firstOrNull { it.id.equals(canonicalId, ignoreCase = true) }
+        if (found == null && canonicalId.equals("opencode", ignoreCase = true)) {
+            val builtInOpenCode = ProviderTemplates.defaultOpenCode()
+            saveProfile(builtInOpenCode)
+            return builtInOpenCode
+        }
+        return found
     }
 
     @Synchronized
@@ -579,23 +588,41 @@ class ProviderRegistryManager(
      */
     private fun resolveProfileApiKey(profileId: String): String? {
         val appCtx = context ?: try { com.tom.rv2ide.app.IDEApplication.instance.applicationContext } catch (_: Throwable) { null }
+        val lower = profileId.trim().lowercase(java.util.Locale.ROOT)
+        // Prioritize active OAuth account token for OAuth providers (Antigravity, OpenAI/ChatGPT OAuth, etc.)
+        if (lower in setOf("antigravity", "agy", "openai", "grok", "kimi", "qwen")) {
+            val oauthToken = appCtx?.let {
+                runCatching {
+                    val reg = com.tom.rv2ide.artificial.auth.OAuthAccountRegistry.getInstance(it)
+                    val acc = reg.getActiveAccount(profileId) ?: reg.getActiveAccount(if (lower == "agy") "antigravity" else lower)
+                    acc?.accessToken?.takeIf { tok -> tok.isNotBlank() && !tok.equals("public", ignoreCase = true) }
+                }.getOrNull()
+            }
+            if (!oauthToken.isNullOrBlank()) return oauthToken
+        }
         val poolKey = appCtx?.let {
-            runCatching { ProviderKeyPoolManager.getInstance(it).getActiveHealthyKey(profileId)?.second }.getOrNull()
-        }?.takeIf { it.isNotBlank() }
-        return poolKey ?: SecureKeyStore.getProviderApiKey(profileId)?.takeIf { it.isNotBlank() }
+            runCatching {
+                ProviderKeyPoolManager.getInstance(it).getActiveHealthyKey(profileId)?.second
+                    ?.takeIf { tok -> tok.isNotBlank() && !tok.equals("public", ignoreCase = true) }
+            }.getOrNull()
+        }
+        if (!poolKey.isNullOrBlank()) return poolKey
+        return SecureKeyStore.getProviderApiKey(profileId)?.takeIf { it.isNotBlank() && !it.equals("public", ignoreCase = true) }
     }
 
     suspend fun refreshModelsForProfile(profileId: String): ModelDiscoveryResult {
         val profile = getProfile(profileId)
             ?: return ModelDiscoveryResult(
                 status = DiscoveryStatus.NETWORK_ERROR,
-                errorMessage = "Provider profile '$profileId' not found."
+                errorMessage = "Provider profile '$profileId' not found.",
+                isLive = false
             )
         val apiKey = resolveProfileApiKey(profile.id)
         val result = discoveryService.discoverModels(profile, apiKey)
 
         val now = System.currentTimeMillis()
-        val updatedProfile = if (result.isSuccess) {
+        val isGenuineLiveSuccess = result.isSuccess && result.isLive && !result.usedFallback && result.models.isNotEmpty()
+        val updatedProfile = if (isGenuineLiveSuccess) {
             saveCachedModelsForProfile(profile, result.models)
             val currentSelected = profile.selectedModelId.trim()
             val newSelected = when {
@@ -611,32 +638,48 @@ class ProviderRegistryManager(
                 lastDiscoveryError = null
             )
         } else {
+            // Auto-bust stale poisoned fallback cache so UI cannot mistake fallback defaults for live models
+            val cached = getCachedModels(profile.id)
+            if (isLikelyPoisonedFallbackCache(profile.id, cached)) {
+                clearCachedModels(profile.id, profile)
+            }
             profile.copy(
                 lastDiscoveryStatus = result.status,
                 lastDiscoveryTimeMs = now,
-                lastDiscoveryError = result.errorMessage
+                lastDiscoveryError = result.fallbackReason ?: result.errorMessage
             )
         }
         saveProfile(updatedProfile)
         return result
     }
 
+    private fun isLikelyPoisonedFallbackCache(providerId: String, cached: List<DiscoveredModel>): Boolean {
+        if (cached.isEmpty()) return false
+        val canonical = providerId.trim().lowercase()
+        val ids = cached.map { it.id.trim() }.toSet()
+        return when (canonical) {
+            "openai" -> ids.size <= 7 && ids.contains("chatgpt-4o-latest") && ids.contains("gpt-4-turbo")
+            "antigravity", "agy" -> (ids.size == 8 || ids.size == 11) && ids.contains("gemini-3.8-flash-high") && !ids.any { it.contains("hydrogen", ignoreCase = true) }
+            else -> false
+        }
+    }
+
     suspend fun testProfileConnection(profile: ProviderProfile, overrideApiKey: String? = null): ConnectionTestResult {
         val key = overrideApiKey ?: resolveProfileApiKey(profile.id)
         val now = System.currentTimeMillis()
         val disc = discoveryService.discoverModels(profile, key, maxPages = 1)
-        if (disc.isSuccess && disc.models.isNotEmpty()) {
+        if (disc.isSuccess && disc.isLive && !disc.usedFallback && disc.models.isNotEmpty()) {
             saveCachedModelsForProfile(profile, disc.models)
         }
-        val result = when (disc.status) {
-            DiscoveryStatus.SUCCESS, DiscoveryStatus.EMPTY -> ConnectionTestResult(
+        val result = when {
+            disc.isSuccess && !disc.usedFallback && (disc.status == DiscoveryStatus.SUCCESS || disc.status == DiscoveryStatus.EMPTY) -> ConnectionTestResult(
                 success = true,
                 httpStatusCode = disc.httpStatusCode,
                 latencyMs = disc.latencyMs,
                 message = "Connected successfully (${disc.models.size} models discovered in ${disc.latencyMs}ms).",
                 discoveredModelCount = disc.models.size
             )
-            DiscoveryStatus.UNSUPPORTED_ENDPOINT -> ConnectionTestResult(
+            disc.status == DiscoveryStatus.UNSUPPORTED_ENDPOINT -> ConnectionTestResult(
                 success = false,
                 httpStatusCode = disc.httpStatusCode,
                 latencyMs = disc.latencyMs,
@@ -905,18 +948,22 @@ class ProviderRegistryManager(
                     appCtx, canonical, rawKey, modelId
                 )
             }
-            else -> buildHeaderOrUnsupportedSnapshot(canonical, "Quota not exposed by provider (make a request for rate limits)")
+            else -> buildHeaderOrUnsupportedSnapshot(canonical, "Quota not exposed by provider (make a request for rate limits)", rawKey)
         }
 
+        if (force && appCtx != null && !result.isExhausted && !result.isUnauthorized && !result.isError) {
+            ProviderKeyPoolManager.getInstance(appCtx).clearCooldownIfHealthy(canonical, rawKey.takeIf { it.isNotBlank() })
+        }
         quotaSnapshotCache[cacheKey] = result
         result
     }
 
     private fun buildHeaderOrUnsupportedSnapshot(
         providerId: String,
-        fallbackMsg: String
+        fallbackMsg: String,
+        credentialKey: String? = null
     ): ProviderQuotaSnapshot {
-        val headers = com.tom.rv2ide.artificial.transport.UnifiedTransportClient.getRateLimitTelemetry(providerId)
+        val headers = com.tom.rv2ide.artificial.transport.UnifiedTransportClient.getRateLimitTelemetry(providerId, credentialKey)
         if (headers != null) {
             val summary = headers.formatSummary()
             if (summary.isNotBlank()) {
@@ -991,7 +1038,7 @@ class ProviderRegistryManager(
                     .get()
                     .build()
                 quotaHttpClient.newCall(req).execute().use { resp ->
-                    com.tom.rv2ide.artificial.transport.UnifiedTransportClient.captureRateLimitHeaders(providerId, resp)
+                    com.tom.rv2ide.artificial.transport.UnifiedTransportClient.captureRateLimitHeaders(providerId, resp, apiKey, this.context)
                     val body = resp.body?.string().orEmpty()
                     if (resp.isSuccessful && body.isNotBlank()) {
                         val data = JSONObject(body).optJSONObject("data")
@@ -1043,7 +1090,7 @@ class ProviderRegistryManager(
                     .get()
                     .build()
                 quotaHttpClient.newCall(req).execute().use { resp ->
-                    com.tom.rv2ide.artificial.transport.UnifiedTransportClient.captureRateLimitHeaders(providerId, resp)
+                    com.tom.rv2ide.artificial.transport.UnifiedTransportClient.captureRateLimitHeaders(providerId, resp, apiKey, this.context)
                     val body = resp.body?.string().orEmpty()
                     if (resp.isSuccessful && body.isNotBlank()) {
                         val data = JSONObject(body).optJSONObject("data")
@@ -1192,7 +1239,7 @@ class ProviderRegistryManager(
                 .get()
                 .build()
             quotaHttpClient.newCall(req).execute().use { resp ->
-                com.tom.rv2ide.artificial.transport.UnifiedTransportClient.captureRateLimitHeaders(providerId, resp)
+                com.tom.rv2ide.artificial.transport.UnifiedTransportClient.captureRateLimitHeaders(providerId, resp, apiKey, this.context)
                 val body = resp.body?.string().orEmpty()
                 if (resp.isSuccessful && body.isNotBlank()) {
                     val json = JSONObject(body)

@@ -153,6 +153,15 @@ class IDEConfigurations : EdgeToEdgeIDEActivity() {
   private var hermesUninstallBtn: MaterialButton? = null
   private var hermesInstallJob: Job? = null
   private var hermesCancelSignal: AtomicBoolean? = null
+  private var openCodeStatusTv: android.widget.TextView? = null
+  private var openCodeProgressBar: android.widget.ProgressBar? = null
+  private var openCodeProgressLabel: android.widget.TextView? = null
+  private var openCodeInstallBtn: MaterialButton? = null
+  private var openCodeTestBtn: MaterialButton? = null
+  private var openCodeUninstallBtn: MaterialButton? = null
+  private var openCodeInstallJob: Job? = null
+  private var openCodeCancelSignal: AtomicBoolean? = null
+  private var openCodeHasFilesCached: Boolean = false
 
   val importNdkLauncher =
       registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
@@ -193,6 +202,7 @@ class IDEConfigurations : EdgeToEdgeIDEActivity() {
     refreshMiscJob?.cancel()
     hermesCancelSignal?.set(true)
     hermesInstallJob?.cancel()
+    openCodeInstallJob?.cancel()
     hermesCleanCacheBtn = null
     networkMonitorJob?.cancel()
     btnDeleteGit = null
@@ -1958,9 +1968,205 @@ class IDEConfigurations : EdgeToEdgeIDEActivity() {
 
     card.addView(col)
     binding.tabContentMisc.addView(card, 0)
+    // Add OpenCode Agent (Native Option A) card right below Hermes
+    setupOpenCodeEngineCard()
     // Show instant placeholder/cached status without blocking main thread
     val cachedMb = hermesMgr.getCachedInstallSizeMb()
     refreshAgentEnginesStatus(sizeMb = cachedMb, hasFiles = hermesHasFilesCached, hasCache = hermesHasCacheCached)
+  }
+
+  private fun setupOpenCodeEngineCard() {
+    if (openCodeStatusTv != null) return
+    val d = resources.displayMetrics.density
+    fun px(v: Int) = (v * d).toInt()
+    val ocMgr = com.tom.rv2ide.artificial.opencode.OpenCodeEngineManager.getInstance(this)
+
+    val card = com.google.android.material.card.MaterialCardView(this).apply {
+      radius = 8 * d
+      strokeWidth = px(1)
+      strokeColor = Color.parseColor(COLOR_STROKE)
+      setCardBackgroundColor(Color.parseColor(COLOR_CARD))
+      cardElevation = 0f
+      layoutParams = android.widget.LinearLayout.LayoutParams(
+          android.widget.LinearLayout.LayoutParams.MATCH_PARENT,
+          android.widget.LinearLayout.LayoutParams.WRAP_CONTENT
+      ).apply { bottomMargin = px(12) }
+    }
+    val col = android.widget.LinearLayout(this).apply {
+      orientation = android.widget.LinearLayout.VERTICAL
+      setPadding(px(16), px(16), px(16), px(16))
+    }
+    col.addView(android.widget.TextView(this).apply {
+      text = "Agent Engines · OpenCode Agent (Native)"
+      textSize = 15f
+      setTypeface(typeface, android.graphics.Typeface.BOLD)
+      setTextColor(Color.parseColor(COLOR_TEXT_PRIMARY))
+    })
+    val statusTv = android.widget.TextView(this).apply {
+      text = "Checking OpenCode status..."
+      textSize = 12f
+      setTextColor(Color.parseColor(COLOR_TEXT_SECONDARY))
+      setPadding(0, px(4), 0, px(6))
+    }
+    openCodeStatusTv = statusTv
+    col.addView(statusTv)
+    col.addView(android.widget.TextView(this).apply {
+      text = "Option A Native On-Demand (0 MB APK bloat, NO 2.5 GB Ubuntu PRoot). Installs into ~/.acs/engines/opencode/ and routes through CURSED ACS's 127.0.0.1 proxy + /mcp bridge."
+      textSize = 12f
+      setTextColor(Color.parseColor(COLOR_TEXT_SECONDARY))
+      setPadding(0, 0, 0, px(10))
+    })
+    val progBar = android.widget.ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+      max = 100
+      progress = 0
+      visibility = View.GONE
+      layoutParams = android.widget.LinearLayout.LayoutParams(
+          android.widget.LinearLayout.LayoutParams.MATCH_PARENT,
+          android.widget.LinearLayout.LayoutParams.WRAP_CONTENT
+      ).apply { bottomMargin = px(4) }
+    }
+    openCodeProgressBar = progBar
+    col.addView(progBar)
+    val progLabel = android.widget.TextView(this).apply {
+      textSize = 11f
+      setTextColor(Color.parseColor(COLOR_INDIGO))
+      visibility = View.GONE
+      setPadding(0, 0, 0, px(8))
+    }
+    openCodeProgressLabel = progLabel
+    col.addView(progLabel)
+
+    val row = android.widget.LinearLayout(this).apply { orientation = android.widget.LinearLayout.HORIZONTAL }
+    val installBtn = MaterialButton(this).apply {
+      text = "Download & Setup"
+      textSize = 11.5f
+      cornerRadius = px(6)
+      insetTop = 0; insetBottom = 0
+      setTextColor(Color.parseColor(COLOR_BG))
+      backgroundTintList = android.content.res.ColorStateList.valueOf(Color.parseColor(COLOR_INDIGO))
+      layoutParams = android.widget.LinearLayout.LayoutParams(0, px(36), 1.3f).apply { marginEnd = px(6) }
+      setOnClickListener {
+        if (ocMgr.isInstalling) {
+          openCodeCancelSignal?.set(true)
+          flashInfo("Cancelling OpenCode installation...")
+          return@setOnClickListener
+        }
+        if (!isOnline(this@IDEConfigurations)) {
+          flashError(getString(R.string.no_internet))
+          return@setOnClickListener
+        }
+        val cancelSig = AtomicBoolean(false)
+        openCodeCancelSignal = cancelSig
+        val isUpdate = ocMgr.isReady()
+        progBar.visibility = View.VISIBLE; progBar.progress = 5
+        progLabel.visibility = View.VISIBLE; progLabel.text = "Starting..."
+        text = "Cancel"
+        openCodeInstallJob = lifecycleScope.launch {
+          val res = ocMgr.installOrUpdate(isUpdate = isUpdate, cancelSignal = cancelSig) { p ->
+            runOnUiThread {
+              if (!isFinishing && !isDestroyed) {
+                progBar.progress = p.percent
+                progLabel.text = "${p.percent}% · ${p.phase}" + if (p.detail.isNotBlank()) " (${p.detail})" else ""
+              }
+            }
+          }
+          if (!isFinishing && !isDestroyed) {
+            progBar.visibility = View.GONE
+            progLabel.visibility = View.GONE
+            if (res.success) flashSuccess(res.message) else flashError(res.message)
+            openCodeHasFilesCached = ocMgr.hasFiles()
+            refreshOpenCodeStatus(sizeMb = if (openCodeHasFilesCached) ocMgr.getCachedInstallSizeMb() else 0.0)
+          }
+        }
+      }
+    }
+    openCodeInstallBtn = installBtn
+    row.addView(installBtn)
+
+    val testBtn = MaterialButton(this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle).apply {
+      text = "Test"
+      textSize = 11.5f
+      cornerRadius = px(6)
+      insetTop = 0; insetBottom = 0
+      layoutParams = android.widget.LinearLayout.LayoutParams(0, px(36), 0.7f).apply { marginEnd = px(6) }
+      setOnClickListener {
+        flashInfo("Testing OpenCode serve...")
+        lifecycleScope.launch {
+          val proj = runCatching { com.tom.rv2ide.builder.SharedBuildOrchestrator.getActiveProjectDir() }.getOrNull()
+          val res = ocMgr.testServer(proj)
+          if (!isFinishing && !isDestroyed) {
+            showObsidianInfoDialog(
+                if (res.success) "OpenCode Ready (${res.latencyMs}ms)" else "OpenCode Test Failed",
+                res.message
+            )
+          }
+        }
+      }
+    }
+    openCodeTestBtn = testBtn
+    row.addView(testBtn)
+
+    val uninstallBtn = MaterialButton(this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle).apply {
+      text = "Uninstall"
+      textSize = 11.5f
+      cornerRadius = px(6)
+      insetTop = 0; insetBottom = 0
+      layoutParams = android.widget.LinearLayout.LayoutParams(0, px(36), 0.9f)
+      setOnClickListener {
+        lifecycleScope.launch {
+          val res = ocMgr.uninstall()
+          if (!isFinishing && !isDestroyed) {
+            flashSuccess(res.message)
+            openCodeHasFilesCached = false
+            refreshOpenCodeStatus(sizeMb = 0.0)
+          }
+        }
+      }
+    }
+    openCodeUninstallBtn = uninstallBtn
+    row.addView(uninstallBtn)
+
+    col.addView(row)
+    card.addView(col)
+    binding.tabContentMisc.addView(card, 1)
+    refreshOpenCodeStatus(sizeMb = ocMgr.getCachedInstallSizeMb())
+  }
+
+  private fun refreshOpenCodeStatus(sizeMb: Double? = null) {
+    val ocMgr = com.tom.rv2ide.artificial.opencode.OpenCodeEngineManager.getInstance(this)
+    val st = ocMgr.getStatus()
+    val ver = ocMgr.getInstalledVersion()
+    val variant = ocMgr.getInstalledVariant()
+    val green = Color.parseColor(COLOR_EMERALD)
+    val amber = Color.parseColor(COLOR_AMBER)
+    val muted = Color.parseColor(COLOR_TEXT_SECONDARY)
+    when (st) {
+      com.tom.rv2ide.artificial.opencode.OpenCodeInstallStatus.DOWNLOADING -> {
+        openCodeStatusTv?.text = "Downloading / Installing..."
+        openCodeStatusTv?.setTextColor(amber)
+        openCodeInstallBtn?.text = "Cancel"
+      }
+      com.tom.rv2ide.artificial.opencode.OpenCodeInstallStatus.INSTALLED_READY -> {
+        val verSuffix = if (ver.isNotBlank()) " · v$ver ($variant)" else ""
+        val sizeSuffix = when {
+          sizeMb != null && sizeMb > 0.1 -> String.format(java.util.Locale.US, " · %.1f MB", sizeMb)
+          sizeMb == null -> " · Checking..."
+          else -> ""
+        }
+        openCodeStatusTv?.text = "● Installed & Ready$verSuffix$sizeSuffix"
+        openCodeStatusTv?.setTextColor(green)
+        openCodeInstallBtn?.text = "Update"
+      }
+      com.tom.rv2ide.artificial.opencode.OpenCodeInstallStatus.NOT_INSTALLED -> {
+        openCodeStatusTv?.text = "Not Installed (0 MB in APK · No PRoot needed)"
+        openCodeStatusTv?.setTextColor(muted)
+        openCodeInstallBtn?.text = "Download & Setup"
+      }
+    }
+    openCodeTestBtn?.isEnabled = ocMgr.isReady()
+    openCodeTestBtn?.alpha = if (ocMgr.isReady()) 1f else 0.45f
+    openCodeUninstallBtn?.isEnabled = openCodeHasFilesCached && !ocMgr.isInstalling
+    openCodeUninstallBtn?.alpha = if (openCodeHasFilesCached && !ocMgr.isInstalling) 1f else 0.45f
   }
 
   private fun refreshAgentEnginesStatus(
@@ -2093,12 +2299,22 @@ class IDEConfigurations : EdgeToEdgeIDEActivity() {
             binding.btnPkgAndroidTools.text = if (isAdb) "✓ android-tools" else "android-tools"
           }
 
-          // Compute exact Hermes directory size asynchronously via cached du -sk (never blocks UI thread)
+          // Compute exact Hermes & OpenCode directory sizes asynchronously via cached du -sk (never blocks UI thread)
           if (hermesHasFiles && isActive && activeTabIndex == 3) {
             val sizeMb = hermesMgr.getInstallSizeMb()
             withContext(Dispatchers.Main) {
               if (isFinishing || isDestroyed || activeTabIndex != 3) return@withContext
               refreshAgentEnginesStatus(sizeMb = sizeMb, hasFiles = hermesHasFiles, hasCache = hermesHasCache)
+            }
+          }
+          val ocMgr = com.tom.rv2ide.artificial.opencode.OpenCodeEngineManager.getInstance(this@IDEConfigurations)
+          val ocHasFiles = ocMgr.hasFiles()
+          val ocSizeMb = if (ocHasFiles) ocMgr.getInstallSizeMb() else 0.0
+          if (isActive && activeTabIndex == 3) {
+            withContext(Dispatchers.Main) {
+              if (isFinishing || isDestroyed || activeTabIndex != 3) return@withContext
+              openCodeHasFilesCached = ocHasFiles
+              refreshOpenCodeStatus(sizeMb = ocSizeMb)
             }
           }
         }

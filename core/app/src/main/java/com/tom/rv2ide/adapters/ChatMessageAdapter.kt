@@ -3723,7 +3723,7 @@ class ChatMessageAdapter(
                         }
                     }
                 }
-                if (!item.isStreaming && renderedInterleavedChars == 0 && cleanBody.isNotBlank()) {
+                if (!item.isStreaming && !item.isError && renderedInterleavedChars == 0 && cleanBody.isNotBlank()) {
                     renderMarkdownBodyInto(ctx, inner, cleanBody, item.id, tlTheme, onSurfaceColor)
                 }
             } else {
@@ -4196,8 +4196,13 @@ class ChatMessageAdapter(
                 inner.addView(telemTv)
                 streamingTelemetryView = telemTv
                 lastTelemetryUiUpdateMs = System.currentTimeMillis()
-            } else if (item.isError && item.completionReport == null) {
-                inner.addView(createSubtleErrorBanner(ctx, cleanBody, tlTheme, onSurfaceColor))
+            } else if (item.isError) {
+                val errorBannerBody = if (useInterleavedBlocks && cleanBody.contains("\n\n---\n")) {
+                    cleanBody.substringAfterLast("\n\n---\n").trim().ifBlank { cleanBody }
+                } else {
+                    cleanBody
+                }
+                inner.addView(createSubtleErrorBanner(ctx, errorBannerBody, tlTheme, onSurfaceColor))
             } else if (!useInterleavedBlocks && cleanBody.isNotEmpty()) {
                 renderMarkdownBodyInto(ctx, inner, cleanBody, item.id, tlTheme, onSurfaceColor)
             }

@@ -387,11 +387,22 @@ internal class ChatQueueAndEditController(
         aiRequestHandler.clearSteeringQueue()
 
         val sid = activeSessionIdProvider()
-        if (sessionManager.getConversationEngine(sid) == AgentEngineType.HERMES) {
-            Thread({ runCatching { AcpAgentClient.shutdownDaemon() } }, "hermes-rebranch").apply {
-                isDaemon = true
-                start()
+        when (sessionManager.getConversationEngine(sid)) {
+            AgentEngineType.HERMES -> {
+                Thread({ runCatching { AcpAgentClient.shutdownDaemon() } }, "hermes-rebranch").apply {
+                    isDaemon = true
+                    start()
+                }
             }
+            AgentEngineType.OPENCODE -> {
+                promptInput?.context?.applicationContext?.let { ctx ->
+                    Thread({ runCatching { com.tom.rv2ide.artificial.opencode.OpenCodeEngineManager.getInstance(ctx).stopDaemon() } }, "opencode-rebranch").apply {
+                        isDaemon = true
+                        start()
+                    }
+                }
+            }
+            else -> {}
         }
 
         val removedItem = sessionManager.truncateConversationFromMessage(item.id, userRootProjectProvider())

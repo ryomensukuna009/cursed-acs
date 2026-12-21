@@ -66,7 +66,9 @@ class AIRequestHandler(
         val modelId: String,
         val isolatedAgent: AIAgent?,
         @Volatile var isHermes: Boolean = false,
+        @Volatile var isOpenCode: Boolean = false,
         @Volatile var acpClient: com.tom.rv2ide.artificial.hermes.AcpAgentClient? = null,
+        @Volatile var openCodeClient: com.tom.rv2ide.artificial.opencode.OpenCodeClient? = null,
         @Volatile var hermesCompletionReport: AgentCompletionReport? = null,
         var job: Job? = null,
         @Volatile var userMessageId: String? = null,
@@ -79,6 +81,11 @@ class AIRequestHandler(
         @Volatile var turnRequestStartMs: Long = System.currentTimeMillis(),
         @Volatile var turnFirstTokenMs: Long = 0L,
         @Volatile var lastTokRateFlushMs: Long = 0L,
+        @Volatile var activeStreamStartMs: Long = 0L,
+        @Volatile var activeStreamLastTokenMs: Long = 0L,
+        @Volatile var completedStreamDurationMs: Long = 0L,
+        @Volatile var retrySleepStartedMs: Long = 0L,
+        @Volatile var accumulatedRetrySleepMs: Long = 0L,
         @Volatile var streamedReasoningChars: Int = 0,
         @Volatile var streamedOutputChars: Int = 0,
         val failedEventIdsInTurn: MutableSet<String> = ConcurrentHashMap.newKeySet(),
@@ -435,7 +442,9 @@ class AIRequestHandler(
                     run.isHermes -> 0L
                     else -> run.turnFirstTokenMs
                 }
-                val shouldUpdateTelemetry = (nowMs - run.lastTokRateFlushMs) >= 450L && effectiveFirstTokenMs > 0L
+                val shouldUpdateTelemetry = (nowMs - run.lastTokRateFlushMs) >= 450L &&
+                    effectiveFirstTokenMs > 0L &&
+                    (run.isHermes || run.retrySleepStartedMs == 0L)
                 val estTokens = if (shouldUpdateTelemetry) {
                     if (run.isHermes) {
                         hermesSnap?.liveOutputTokens?.takeIf { it > 0 }
@@ -447,8 +456,8 @@ class AIRequestHandler(
                     val computed = if (run.isHermes) {
                         hermesSnap?.liveTokensPerSecond?.takeIf { it > 0.0 }
                     } else {
-                        val genSec = ((nowMs - effectiveFirstTokenMs).coerceAtLeast(250L)) / 1000.0
-                        estTokens / genSec
+                        val activeStreamMs = computeActiveStreamMs(run)
+                        if (activeStreamMs > 0L) estTokens / (activeStreamMs.coerceAtLeast(100L) / 1000.0) else null
                     }
                     if (computed != null && computed > 0.0) {
                         run.lastTokRateFlushMs = nowMs
@@ -477,7 +486,10 @@ class AIRequestHandler(
                     run.isHermes -> 0L
                     else -> run.turnFirstTokenMs
                 }
-                if ((nowMs - run.lastTokRateFlushMs) >= 450L && effectiveFirstTokenMs > 0L) {
+                if ((nowMs - run.lastTokRateFlushMs) >= 450L &&
+                    effectiveFirstTokenMs > 0L &&
+                    (run.isHermes || run.retrySleepStartedMs == 0L)
+                ) {
                     val estTokens = if (run.isHermes) {
                         hermesSnap?.liveOutputTokens ?: 0
                     } else {
@@ -486,8 +498,8 @@ class AIRequestHandler(
                     val tokRate = if (run.isHermes) {
                         hermesSnap?.liveTokensPerSecond ?: 0.0
                     } else if (estTokens > 0) {
-                        val genSec = ((nowMs - effectiveFirstTokenMs).coerceAtLeast(250L)) / 1000.0
-                        estTokens / genSec
+                        val activeStreamMs = computeActiveStreamMs(run)
+                        if (activeStreamMs > 0L) estTokens / (activeStreamMs.coerceAtLeast(100L) / 1000.0) else 0.0
                     } else 0.0
                     if (estTokens > 0 && tokRate > 0.0) {
                         run.lastTokRateFlushMs = nowMs
@@ -550,6 +562,31 @@ class AIRequestHandler(
         jobToCancel?.cancel()
     }
 
+    private fun recordStreamTokenTick(run: ActiveSessionRun) {
+        val now = System.currentTimeMillis()
+        if (run.activeStreamStartMs == 0L) {
+            run.activeStreamStartMs = now
+        }
+        run.activeStreamLastTokenMs = now
+    }
+
+    private fun pauseActiveStreamWindow(run: ActiveSessionRun) {
+        val start = run.activeStreamStartMs
+        if (start > 0L) {
+            val end = run.activeStreamLastTokenMs.coerceAtLeast(start)
+            run.completedStreamDurationMs += (end - start).coerceAtLeast(25L)
+            run.activeStreamStartMs = 0L
+            run.activeStreamLastTokenMs = 0L
+        }
+    }
+
+    private fun computeActiveStreamMs(run: ActiveSessionRun): Long {
+        val openMs = if (run.activeStreamStartMs > 0L) {
+            (run.activeStreamLastTokenMs - run.activeStreamStartMs).coerceAtLeast(25L)
+        } else 0L
+        return run.completedStreamDurationMs + openMs
+    }
+
     private fun computeEstimatedOutputTokens(run: ActiveSessionRun): Int {
         val totalChars = run.streamedOutputChars + run.streamedReasoningChars
         return if (totalChars <= 0) 0 else ((totalChars + 3) / 4).coerceAtLeast(1)
@@ -586,14 +623,13 @@ class AIRequestHandler(
 
         val realUsageOut = (run.isolatedAgent as? StreamingToolCapableAgent)?.getLastTokenUsage()?.completionTokens?.takeIf { it > 0 }
             ?: aiAgent.getLastTokenUsage()?.completionTokens?.takeIf { it > 0 }
-        val finalOut = realUsageOut ?: computeEstimatedOutputTokens(run)
-        val genStart = when {
-            run.turnFirstTokenMs > 0L -> run.turnFirstTokenMs
-            run.turnRequestStartMs > 0L -> run.turnRequestStartMs
-            else -> nowMs
-        }
-        val genSec = ((nowMs - genStart).coerceAtLeast(100L)) / 1000.0
-        val tokPerSec = if (finalOut > 0) finalOut / genSec else 0.0
+        val streamEstOut = computeEstimatedOutputTokens(run)
+        val finalOut = realUsageOut ?: streamEstOut
+        val activeStreamMs = computeActiveStreamMs(run)
+        val rateTokens = if (streamEstOut > 0 && finalOut > streamEstOut * 2) streamEstOut else finalOut
+        val tokPerSec = if (rateTokens > 0 && activeStreamMs > 0L) {
+            rateTokens / (activeStreamMs.coerceAtLeast(100L) / 1000.0)
+        } else 0.0
         val ttftMs = if (run.turnRequestStartMs > 0L && run.turnFirstTokenMs > run.turnRequestStartMs) {
             run.turnFirstTokenMs - run.turnRequestStartMs
         } else 0L
@@ -781,10 +817,10 @@ class AIRequestHandler(
         val terminalCallbackDispatched = AtomicBoolean(false)
         ActionPolicyGate.initForegroundTracking(appContext)
         AgentExecutionService.onStopRequestedListener = { cancel() }
-        val engineTag = if (sessionManager?.getConversationEngine(resolvedSessionId) == com.tom.rv2ide.artificial.chat.AgentEngineType.HERMES) {
-            "CURSED ACS · Hermes working..."
-        } else {
-            "CURSED ACS · Agent working..."
+        val engineTag = when (sessionManager?.getConversationEngine(resolvedSessionId)) {
+            com.tom.rv2ide.artificial.chat.AgentEngineType.HERMES -> "CURSED ACS · Hermes working..."
+            com.tom.rv2ide.artificial.chat.AgentEngineType.OPENCODE -> "CURSED ACS · OpenCode working..."
+            else -> "CURSED ACS · Agent working..."
         }
         AgentExecutionService.start(appContext, engineTag)
 
@@ -960,6 +996,10 @@ class AIRequestHandler(
             executeHermesRequest(run, terminalCallbackDispatched)
             return
         }
+        if (engine == com.tom.rv2ide.artificial.chat.AgentEngineType.OPENCODE) {
+            executeOpenCodeRequest(run, terminalCallbackDispatched)
+            return
+        }
         aiAgent.executeRequest(
             userRequest = run.submittedUserRequest,
             explicitWebSearch = run.explicitWebSearch,
@@ -970,6 +1010,7 @@ class AIRequestHandler(
             callback = object : AIAgentManager.AIAgentCallback {
                 override fun onProcessing(message: String) {
                     if (!isRunStillActive(run)) return
+                    pauseActiveStreamWindow(run)
                     AgentExecutionService.updateProgress(appContext, message)
                     run.lastToolBannerSnapshot = message
                     synchronized(run.streamCoalesceLock) {
@@ -982,6 +1023,22 @@ class AIRequestHandler(
 
                 override fun onToolStatus(statusMessage: String) {
                     if (!isRunStillActive(run)) return
+                    pauseActiveStreamWindow(run)
+                    val lowerStatus = statusMessage.lowercase()
+                    val isRetryOrWaitStatus = lowerStatus.contains("rate limit") ||
+                        lowerStatus.contains("retrying") ||
+                        lowerStatus.contains("retry") ||
+                        lowerStatus.contains("http 429") ||
+                        lowerStatus.contains("cooldown") ||
+                        lowerStatus.contains("rotated to")
+                    if (isRetryOrWaitStatus) {
+                        if (run.retrySleepStartedMs == 0L) {
+                            run.retrySleepStartedMs = System.currentTimeMillis()
+                        }
+                    } else if (run.retrySleepStartedMs > 0L) {
+                        run.accumulatedRetrySleepMs += (System.currentTimeMillis() - run.retrySleepStartedMs).coerceAtLeast(0L)
+                        run.retrySleepStartedMs = 0L
+                    }
                     AgentExecutionService.updateProgress(appContext, statusMessage)
                     run.lastToolBannerSnapshot = "🔎 $statusMessage"
                     synchronized(run.streamCoalesceLock) {
@@ -997,8 +1054,15 @@ class AIRequestHandler(
 
                 override fun onStreamTextDelta(delta: String, fullTextSoFar: String) {
                     if (!isRunStillActive(run)) return
+                    if (run.retrySleepStartedMs > 0L) {
+                        run.accumulatedRetrySleepMs += (System.currentTimeMillis() - run.retrySleepStartedMs).coerceAtLeast(0L)
+                        run.retrySleepStartedMs = 0L
+                    }
                     if (run.turnFirstTokenMs == 0L && (delta.isNotEmpty() || fullTextSoFar.isNotEmpty())) {
                         run.turnFirstTokenMs = System.currentTimeMillis()
+                    }
+                    if (delta.isNotEmpty() || fullTextSoFar.isNotEmpty()) {
+                        recordStreamTokenTick(run)
                     }
                     run.streamedOutputChars = maxOf(run.streamedOutputChars + delta.length, fullTextSoFar.length)
                     val safeText = com.tom.rv2ide.artificial.tools.RawToolCallFallbackParser.stripRawToolMarkupForDisplay(fullTextSoFar)
@@ -1021,13 +1085,20 @@ class AIRequestHandler(
                 override fun onActivityEvent(event: AgentActivityEvent) {
                     if (!isRunStillActive(run)) return
                     if (event.eventType == ActivityEventType.THINKING && !event.content.isNullOrBlank()) {
+                        if (run.retrySleepStartedMs > 0L) {
+                            run.accumulatedRetrySleepMs += (System.currentTimeMillis() - run.retrySleepStartedMs).coerceAtLeast(0L)
+                            run.retrySleepStartedMs = 0L
+                        }
                         if (run.turnFirstTokenMs == 0L) {
                             run.turnFirstTokenMs = System.currentTimeMillis()
                         }
+                        recordStreamTokenTick(run)
                         val prevLen = run.reasoningCharsByEventId.put(event.id, event.content.length) ?: 0
                         if (event.content.length > prevLen) {
                             run.streamedReasoningChars += (event.content.length - prevLen)
                         }
+                    } else if (event.eventType != ActivityEventType.THINKING) {
+                        pauseActiveStreamWindow(run)
                     }
                     if (event.status == ActivityEventStatus.FAILED &&
                         event.eventType != ActivityEventType.THINKING &&
@@ -1197,6 +1268,10 @@ class AIRequestHandler(
 
                 override fun onRetry(attemptNumber: Int, message: String) {
                     if (!isRunStillActive(run)) return
+                    pauseActiveStreamWindow(run)
+                    if (run.retrySleepStartedMs == 0L) {
+                        run.retrySleepStartedMs = System.currentTimeMillis()
+                    }
                     AgentExecutionService.updateProgress(appContext, "Retry #$attemptNumber: $message")
                     val retryStatus = "Retry #$attemptNumber: $message"
                     run.lastToolBannerSnapshot = "🔄 $retryStatus"
@@ -1243,7 +1318,7 @@ class AIRequestHandler(
                 val names = modifications.take(6).joinToString(", ") { File(it.filePath).name }
                 "Done — updated ${modifications.size} file${if (modifications.size == 1) "" else "s"}: $names."
             } else {
-                "Done."
+                "No changes applied — model returned an empty response without executing any tool calls."
             }
         }
         run.assistantMessageId?.let { msgId ->
@@ -1389,7 +1464,9 @@ class AIRequestHandler(
         val (compMs, finalOut, tokPerSec) = computeFinalTurnMetrics(run)
         restorePrimaryModelIfBackupOverride(run)
 
-        val safeResponse = response.ifBlank { "Done." }
+        val safeResponse = response.ifBlank {
+            "No changes applied — model returned an empty response without executing any tool calls."
+        }
         val report = getRunCompletionReport(run)
         run.assistantMessageId?.let { msgId ->
             sessionManager?.completeAssistantMessage(
@@ -1554,6 +1631,7 @@ class AIRequestHandler(
         val callback = object : AIAgentManager.AIAgentCallback {
             override fun onProcessing(message: String) {
                 if (!isRunStillActive(run)) return
+                pauseActiveStreamWindow(run)
                 AgentExecutionService.updateProgress(appContext, message)
                 run.lastToolBannerSnapshot = message
                 synchronized(run.streamCoalesceLock) {
@@ -1566,6 +1644,7 @@ class AIRequestHandler(
 
             override fun onToolStatus(statusMessage: String) {
                 if (!isRunStillActive(run)) return
+                pauseActiveStreamWindow(run)
                 AgentExecutionService.updateProgress(appContext, statusMessage)
                 run.lastToolBannerSnapshot = "🔎 $statusMessage"
                 synchronized(run.streamCoalesceLock) {
@@ -1584,6 +1663,9 @@ class AIRequestHandler(
                 if (run.turnFirstTokenMs == 0L && (delta.isNotEmpty() || fullTextSoFar.isNotEmpty())) {
                     run.turnFirstTokenMs = System.currentTimeMillis()
                 }
+                if (delta.isNotEmpty() || fullTextSoFar.isNotEmpty()) {
+                    recordStreamTokenTick(run)
+                }
                 run.streamedOutputChars = maxOf(run.streamedOutputChars + delta.length, fullTextSoFar.length)
                 val safeText = com.tom.rv2ide.artificial.tools.RawToolCallFallbackParser.stripRawToolMarkupForDisplay(fullTextSoFar)
                 synchronized(run.streamCoalesceLock) {
@@ -1599,6 +1681,7 @@ class AIRequestHandler(
                 if (!isRunStillActive(run)) return
                 if (event.eventType == ActivityEventType.THINKING && !event.content.isNullOrBlank()) {
                     if (run.turnFirstTokenMs == 0L) run.turnFirstTokenMs = System.currentTimeMillis()
+                    recordStreamTokenTick(run)
                     val prevLen = run.reasoningCharsByEventId.put(event.id, event.content.length) ?: 0
                     if (event.content.length > prevLen) {
                         run.streamedReasoningChars += (event.content.length - prevLen)
@@ -1697,12 +1780,171 @@ class AIRequestHandler(
         }
     }
 
+    private suspend fun executeOpenCodeRequest(
+        run: ActiveSessionRun,
+        terminalCallbackDispatched: AtomicBoolean
+    ) {
+        run.isOpenCode = true
+        val projectRoot = try {
+            com.tom.rv2ide.builder.SharedBuildOrchestrator.getActiveProjectDir()
+        } catch (_: Throwable) {
+            null
+        }
+        val client = com.tom.rv2ide.artificial.opencode.OpenCodeClient(appContext)
+        run.openCodeClient = client
+        val callback = object : AIAgentManager.AIAgentCallback {
+            override fun onProcessing(message: String) {
+                if (!isRunStillActive(run)) return
+                pauseActiveStreamWindow(run)
+                AgentExecutionService.updateProgress(appContext, message)
+                run.lastToolBannerSnapshot = message
+                synchronized(run.streamCoalesceLock) {
+                    if (!isRunStillActive(run)) return
+                    run.pendingToolBannerText = message
+                    run.pendingToolStatus = message
+                }
+                ensureCoalesceTicker(run)
+            }
+            override fun onToolStatus(statusMessage: String) {
+                if (!isRunStillActive(run)) return
+                pauseActiveStreamWindow(run)
+                AgentExecutionService.updateProgress(appContext, statusMessage)
+                run.lastToolBannerSnapshot = "⌘ $statusMessage"
+                synchronized(run.streamCoalesceLock) {
+                    if (!isRunStillActive(run)) return
+                    run.pendingToolBannerText = "⌘ $statusMessage"
+                    run.pendingToolStatus = statusMessage
+                    if (run.pendingToolHistoryEntries.lastOrNull() != statusMessage) {
+                        run.pendingToolHistoryEntries.add(statusMessage)
+                    }
+                }
+                ensureCoalesceTicker(run)
+            }
+            override fun onStreamTextDelta(delta: String, fullTextSoFar: String) {
+                if (!isRunStillActive(run)) return
+                if (run.turnFirstTokenMs == 0L && (delta.isNotEmpty() || fullTextSoFar.isNotEmpty())) {
+                    run.turnFirstTokenMs = System.currentTimeMillis()
+                }
+                if (delta.isNotEmpty() || fullTextSoFar.isNotEmpty()) {
+                    recordStreamTokenTick(run)
+                }
+                run.streamedOutputChars = maxOf(run.streamedOutputChars + delta.length, fullTextSoFar.length)
+                val safeText = com.tom.rv2ide.artificial.tools.RawToolCallFallbackParser.stripRawToolMarkupForDisplay(fullTextSoFar)
+                synchronized(run.streamCoalesceLock) {
+                    if (!isRunStillActive(run)) return
+                    run.pendingStreamText = safeText
+                }
+                ensureCoalesceTicker(run)
+            }
+            override fun onCitationsUpdated(citations: List<CitationItem>) {}
+            override fun onActivityEvent(event: AgentActivityEvent) {
+                if (!isRunStillActive(run)) return
+                if (event.eventType == ActivityEventType.THINKING && !event.content.isNullOrBlank()) {
+                    if (run.turnFirstTokenMs == 0L) run.turnFirstTokenMs = System.currentTimeMillis()
+                    recordStreamTokenTick(run)
+                    val prevLen = run.reasoningCharsByEventId.put(event.id, event.content.length) ?: 0
+                    if (event.content.length > prevLen) {
+                        run.streamedReasoningChars += (event.content.length - prevLen)
+                    }
+                }
+                synchronized(run.streamCoalesceLock) {
+                    if (!isRunStillActive(run)) return
+                    run.pendingActivityEvents[event.id] = event
+                }
+                ensureCoalesceTicker(run)
+            }
+            override fun onSteeringApplied(instructions: List<String>) {}
+            override fun onContextCompacted(beforePct: Int, afterPct: Int, beforeTokens: Int, afterTokens: Int, notice: String) {}
+            override fun onFileModifying(filePath: String, fileName: String) {}
+            override fun onFileModified(filePath: String, fileName: String, success: Boolean) {
+                if (!isRunStillActive(run)) return
+                run.inFlightFileMods[filePath] = ChatFileModification(
+                    filePath = filePath,
+                    fileName = fileName.ifBlank { File(filePath).name },
+                    isNewFile = false,
+                    success = success,
+                    statusMessage = if (success) "Modified" else "Failed"
+                )
+            }
+            override fun onSuccess(response: String, modifications: List<AIAgentManager.ModificationResult>, summary: AIAgentManager.ModificationSummary) {}
+            override fun onTextResponse(response: String, summary: AIAgentManager.ModificationSummary) {}
+            override fun onError(message: String) {}
+            override fun onRetry(attemptNumber: Int, message: String) {}
+        }
+
+        val result = client.executePrompt(
+            userPrompt = run.submittedUserRequest,
+            attachmentContext = run.submittedAttachmentContext,
+            projectRoot = projectRoot,
+            chatSessionId = run.sessionId,
+            providerId = run.providerId,
+            modelId = run.modelId,
+            callback = callback
+        )
+
+        if (!result.rollbackSessionId.isNullOrBlank() && result.modifiedFiles.isNotEmpty()) {
+            val checks = mutableListOf("OpenCode Native Execution")
+            if (result.hookWarnings.isNotEmpty()) checks.addAll(result.hookWarnings.take(3))
+            run.hermesCompletionReport = AgentCompletionReport(
+                goalOrRootCause = run.submittedUserRequest.take(200),
+                filesModified = result.modifiedFiles.map { it.filePath },
+                mainChangesSummary = "Completed by OpenCode Native (${result.modifiedFiles.size} file(s) changed).",
+                validationChecksRun = checks,
+                validationPassed = true,
+                verificationLevel = com.tom.rv2ide.artificial.chat.VerificationLevel.EDITED_UNVERIFIED,
+                rollbackSessionId = result.rollbackSessionId
+            )
+        }
+
+        if (!isRunStillActive(run)) return
+        terminalCallbackDispatched.set(true)
+        withContext(Dispatchers.Main) {
+            if (activeRunsBySession.remove(run.sessionId, run)) {
+                sessionManager?.markSessionRunning(run.sessionId, false)
+                if (!result.success && !result.errorMessage.isNullOrBlank()) {
+                    handleError(run, result.errorMessage)
+                } else if (result.modifiedFiles.isNotEmpty()) {
+                    val activeFile = getCurrentFile()
+                    if (activeFile != null && result.modifiedFiles.any { File(it.filePath).name == activeFile.name }) {
+                        runCatching { refreshEditor() }
+                    }
+                    val details = result.modifiedFiles.map {
+                        AIAgentManager.FileDetail(
+                            fileName = File(it.filePath).name,
+                            filePath = it.filePath,
+                            status = if (it.success) AIAgentManager.FileStatus.SUCCESS else AIAgentManager.FileStatus.FAILED,
+                            changeType = AIAgentManager.ChangeType.MODIFIED
+                        )
+                    }
+                    val summary = AIAgentManager.ModificationSummary(
+                        totalFiles = result.modifiedFiles.size,
+                        successfulFiles = result.modifiedFiles.count { it.success },
+                        failedFiles = result.modifiedFiles.count { !it.success },
+                        newFiles = 0,
+                        modifiedFiles = result.modifiedFiles.size,
+                        fileDetails = details
+                    )
+                    handleSuccess(run, result.finalText, result.modifiedFiles, summary)
+                } else {
+                    handleTextResponse(run, result.finalText)
+                }
+            }
+        }
+    }
+
     private fun cancelSingleRun(run: ActiveSessionRun, updateUi: Boolean) {
         sessionManager?.markSessionRunning(run.sessionId, false)
         run.pendingSteerTexts.clear()
         val acpToCancel = run.acpClient
         if (acpToCancel != null) {
             Thread({ runCatching { acpToCancel.cancel() } }, "hermes-cancel").apply {
+                isDaemon = true
+                start()
+            }
+        }
+        val ocToCancel = run.openCodeClient
+        if (ocToCancel != null) {
+            Thread({ runCatching { ocToCancel.cancel() } }, "opencode-cancel").apply {
                 isDaemon = true
                 start()
             }

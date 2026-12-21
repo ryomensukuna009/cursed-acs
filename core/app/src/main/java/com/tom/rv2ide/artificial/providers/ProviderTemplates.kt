@@ -190,9 +190,9 @@ object ProviderTemplates {
 
     fun defaultOpenCode(): ProviderProfile = ProviderProfile(
         id = "opencode",
-        displayName = "OpenCode Zen",
+        displayName = "OpenCode / Console",
         protocol = ApiProtocol.OPENAI_COMPATIBLE,
-        baseUrl = "https://opencode.ai/zen/v1",
+        baseUrl = "https://opencode.ai/inference/v1",
         authStyle = AuthStyle.BEARER_HEADER,
         modelsEndpointPath = "/models",
         chatEndpointPath = "/chat/completions",

@@ -711,12 +711,28 @@ class OAuthAccountRegistry private constructor(private val appContext: Context) 
                 }
                 var acc = OAuthAccount.fromJson(obj, appContext)
                 val canonProv = canonicalProvider(acc.provider)
-                // Remove OpenRouter OAuth & non-OAuth / broken entries from the Accounts Hub
-                if (canonProv == "openrouter" || canonProv == "opencode" || canonProv == "qwen") {
+                // Remove non-OAuth / broken OpenRouter or Qwen entries from the Accounts Hub (keep OpenCode!)
+                if (canonProv == "openrouter" || canonProv == "qwen") {
                     SecureKeyStore.removeEncryptedSecret("oauth_acc_access_${acc.id}", appContext)
                     SecureKeyStore.removeEncryptedSecret("oauth_acc_refresh_${acc.id}", appContext)
                     migrated = true
                     continue
+                }
+                // Auto-recover OpenCode accounts from any stale local cooldown/error traps (429-only switching)
+                if (canonProv == "opencode") {
+                    val now = System.currentTimeMillis()
+                    if (acc.isQuotaExhausted || acc.status == OAuthAccountStatus.EXHAUSTED ||
+                        (acc.status == OAuthAccountStatus.RATE_LIMITED && acc.cooldownUntilMs <= now)
+                    ) {
+                        acc = acc.copy(
+                            isQuotaExhausted = false,
+                            quotaExhaustedAt = 0L,
+                            cooldownUntilMs = 0L,
+                            status = OAuthAccountStatus.HEALTHY,
+                            usageSummary = "Ready · Switches only on HTTP 429"
+                        )
+                        migrated = true
+                    }
                 }
                 // Auto-recover Antigravity accounts from any stale persisted quota/exhausted/unknown/0% state
                 if (canonProv == "antigravity") {
@@ -783,5 +799,23 @@ class OAuthAccountRegistry private constructor(private val appContext: Context) 
             }
             accountsFile.writeText(arr.toString(2))
         } catch (_: Exception) {}
+    }
+
+    @Synchronized
+    fun expireRateLimitCooldowns(): Int {
+        val now = System.currentTimeMillis()
+        var cleared = 0
+        for (i in accounts.indices) {
+            val acc = accounts[i]
+            if (acc.status == OAuthAccountStatus.RATE_LIMITED && (acc.cooldownUntilMs <= 0L || now >= acc.cooldownUntilMs)) {
+                accounts[i] = acc.copy(
+                    status = OAuthAccountStatus.HEALTHY,
+                    cooldownUntilMs = 0L
+                )
+                cleared++
+            }
+        }
+        if (cleared > 0) saveToDisk()
+        return cleared
     }
 }

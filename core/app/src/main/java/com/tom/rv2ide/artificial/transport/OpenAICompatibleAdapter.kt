@@ -22,37 +22,55 @@ class OpenAICompatibleAdapter : ProtocolAdapter {
         apiKey: String?
     ): BuiltHttpRequest {
         val cleanKey = apiKey?.trim().orEmpty()
-        val isChatGptOAuth = (request.profile.id.equals("openai", ignoreCase = true) ||
+        val parsedHost = runCatching {
+            java.net.URI(request.profile.baseUrl.trim()).host?.lowercase(java.util.Locale.ROOT)
+        }.getOrNull().orEmpty()
+        val isCustomProfile = request.profile.id.startsWith("custom_", ignoreCase = true)
+
+        fun hostMatches(vararg exactOrSuffixHosts: String): Boolean {
+            if (parsedHost.isEmpty()) return false
+            return exactOrSuffixHosts.any { target ->
+                parsedHost == target || parsedHost.endsWith(".$target")
+            }
+        }
+
+        val isChatGptHost = hostMatches("openai.com", "chatgpt.com")
+        val isChatGptOAuth = (!isCustomProfile && (
+            request.profile.id.equals("openai", ignoreCase = true) ||
                 request.profile.id.equals("chatgpt", ignoreCase = true) ||
-                request.profile.baseUrl.contains("openai.com") ||
-                request.profile.baseUrl.contains("chatgpt.com")) &&
-                (cleanKey.startsWith("ey") || cleanKey.length > 150 ||
-                 request.modelId.contains("terra", ignoreCase = true) ||
-                 request.modelId.contains("codex", ignoreCase = true) ||
-                 request.modelId.startsWith("gpt-5", ignoreCase = true))
+                isChatGptHost
+            ) || isChatGptHost) &&
+            (cleanKey.startsWith("ey") || cleanKey.length > 150 ||
+                request.modelId.contains("terra", ignoreCase = true) ||
+                request.modelId.contains("codex", ignoreCase = true) ||
+                request.modelId.startsWith("gpt-5", ignoreCase = true))
 
-        val isGrokOAuth = (request.profile.id.equals("grok", ignoreCase = true) ||
-                request.profile.baseUrl.contains("grok") ||
-                request.profile.baseUrl.contains("x.ai")) &&
-                cleanKey.isNotBlank() && !cleanKey.startsWith("xai-")
+        val isStrictGrokHost = hostMatches("grok.com", "api.x.ai", "cli-chat-proxy.grok.com")
+        val isGrokProfile = isStrictGrokHost || (!isCustomProfile && (
+            request.profile.id.equals("grok", ignoreCase = true) ||
+                request.profile.id.equals("xai", ignoreCase = true)
+            ))
+        val isGrokOAuth = isGrokProfile && cleanKey.isNotBlank() && !cleanKey.startsWith("xai-")
 
-        val isKimi = request.profile.id.equals("kimi", ignoreCase = true) ||
-                request.profile.baseUrl.contains("kimi") ||
-                request.profile.baseUrl.contains("moonshot")
+        val isKimi = hostMatches("kimi.ai", "moonshot.cn", "moonshot.ai") || (!isCustomProfile &&
+            request.profile.id.equals("kimi", ignoreCase = true))
 
-        val isAntigravity = request.profile.id.equals("antigravity", ignoreCase = true) ||
-                request.profile.id.equals("agy", ignoreCase = true) ||
-                request.profile.baseUrl.contains("cloudcode-pa")
+        val isAntigravity = hostMatches("daily-cloudcode-pa.googleapis.com", "cloudcode-pa.googleapis.com") || (!isCustomProfile && (
+            request.profile.id.equals("antigravity", ignoreCase = true) ||
+                request.profile.id.equals("agy", ignoreCase = true)
+            ))
 
-        val isOpenCode = request.profile.id.equals("opencode", ignoreCase = true) ||
-                request.profile.baseUrl.contains("opencode.ai")
+        val isOpenCode = hostMatches("opencode.ai") || (!isCustomProfile && (
+            request.profile.id.equals("opencode", ignoreCase = true) ||
+                request.profile.id.equals("opencode_zen", ignoreCase = true) ||
+                request.profile.id.equals("opencode-zen", ignoreCase = true)
+            ))
 
-        val isQwen = request.profile.id.equals("qwen", ignoreCase = true) ||
-                request.profile.baseUrl.contains("qwen.ai") ||
-                request.profile.baseUrl.contains("dashscope")
+        val isQwen = hostMatches("qwen.ai", "dashscope-intl.aliyuncs.com", "dashscope.aliyuncs.com") || (!isCustomProfile &&
+            request.profile.id.equals("qwen", ignoreCase = true))
 
-        val isGitHubCopilot = request.profile.id.equals("github", ignoreCase = true) ||
-                request.profile.baseUrl.contains("githubcopilot.com")
+        val isGitHubCopilot = hostMatches("githubcopilot.com") || (!isCustomProfile &&
+            request.profile.id.equals("github", ignoreCase = true))
 
         val url = when {
             isChatGptOAuth -> "https://chatgpt.com/backend-api/codex/responses"
@@ -93,9 +111,15 @@ class OpenAICompatibleAdapter : ProtocolAdapter {
 
         val headers = ProtocolAdapterHelper.buildCommonHeaders(
             profile = request.profile,
-            apiKey = if (isOpenCode && cleanKey.isBlank()) "public" else apiKey,
+            apiKey = if (isOpenCode && cleanKey.isBlank()) "public" else cleanKey.ifBlank { null },
             acceptSse = request.stream
         )
+        if (isOpenCode) {
+            headers["User-Agent"] = "opencode/1.0"
+            headers["x-opencode-client"] = "acs-mobile"
+            headers["Origin"] = "https://opencode.ai"
+            headers["Referer"] = "https://opencode.ai/"
+        }
         if (isGitHubCopilot) {
             headers["Copilot-Integration-Id"] = "vscode-chat"
             headers["Editor-Version"] = "vscode/1.95.0"
@@ -537,28 +561,35 @@ class OpenAICompatibleAdapter : ProtocolAdapter {
                     }
                     put("generationConfig", JSONObject().apply {
                         val isClaude = request.modelId.contains("claude", ignoreCase = true)
-                        val isThinking = request.modelId.contains("thinking", ignoreCase = true) ||
-                            request.modelId.contains("flash-high", ignoreCase = true) ||
-                            request.modelId.contains("flash-medium", ignoreCase = true) ||
-                            request.modelId.contains("tiered", ignoreCase = true) ||
-                            request.modelId.contains("pro", ignoreCase = true) ||
-                            targetAntigravityModel.contains("hydrogen", ignoreCase = true) ||
-                            request.modelId.contains("argon", ignoreCase = true) ||
-                            request.modelId.contains("gemini-4", ignoreCase = true) ||
-                            (request.reasoningEffort != null &&
-                             request.reasoningEffort != com.tom.rv2ide.artificial.models.ReasoningEffort.OFF)
+                        val isSimpleNoToolTurn = request.tools.isEmpty() && !request.enableGeminiNativeGrounding
+                        val explicitEffort = request.reasoningEffort
+                        val isThinking = !isSimpleNoToolTurn && (
+                            request.modelId.contains("thinking", ignoreCase = true) ||
+                                request.modelId.contains("flash-high", ignoreCase = true) ||
+                                request.modelId.contains("flash-medium", ignoreCase = true) ||
+                                request.modelId.contains("tiered", ignoreCase = true) ||
+                                request.modelId.contains("pro", ignoreCase = true) ||
+                                targetAntigravityModel.contains("hydrogen", ignoreCase = true) ||
+                                request.modelId.contains("argon", ignoreCase = true) ||
+                                request.modelId.contains("gemini-4", ignoreCase = true) ||
+                                (explicitEffort != null && explicitEffort != com.tom.rv2ide.artificial.models.ReasoningEffort.OFF)
+                            )
 
-                        val tBudget = when (request.reasoningEffort) {
+                        val tBudget = when (explicitEffort) {
                             com.tom.rv2ide.artificial.models.ReasoningEffort.LOW -> 2048
                             com.tom.rv2ide.artificial.models.ReasoningEffort.MEDIUM -> 4096
                             com.tom.rv2ide.artificial.models.ReasoningEffort.HIGH -> 8192
                             com.tom.rv2ide.artificial.models.ReasoningEffort.MAXIMUM -> 16384
-                            else -> 4096
+                            else -> if (isClaude) 2048 else 4096
                         }
-                        val maxTok = (request.maxTokens ?: 8192).coerceAtLeast(if (isThinking) 16384 else 8192)
+                        val maxTok = if (isSimpleNoToolTurn) {
+                            (request.maxTokens ?: 2048).coerceIn(512, 4096)
+                        } else {
+                            (request.maxTokens ?: 8192).coerceAtLeast(if (isThinking) 16384 else 8192)
+                        }
                         put("maxOutputTokens", maxTok)
 
-                        if (isThinking && request.reasoningEffort != com.tom.rv2ide.artificial.models.ReasoningEffort.OFF) {
+                        if (isThinking && explicitEffort != com.tom.rv2ide.artificial.models.ReasoningEffort.OFF) {
                             if (isClaude) {
                                 put("thinkingConfig", JSONObject().apply {
                                     put("include_thoughts", true)
@@ -579,7 +610,7 @@ class OpenAICompatibleAdapter : ProtocolAdapter {
                 put("model", request.modelId)
                 put("messages", messagesArray)
                 put("stream", request.stream)
-                if (request.profile.id.equals("grok", ignoreCase = true)) {
+                if (isGrokProfile) {
                     put("store", false)
                 }
                 if (request.stream) {
@@ -691,11 +722,25 @@ class OpenAICompatibleAdapter : ProtocolAdapter {
                 }
                 val reasoning = extractReasoningFromJson(message).takeIf { it.isNotBlank() }
                 val explicitToolCalls = parseToolCallsArray(message.optJSONArray("tool_calls"))
-                val toolCalls = explicitToolCalls.ifEmpty { extractInlineToolCalls(content) }
-                val finalContent = stripToolCallMarkup(content)
+                val rawParsedDsml = if (explicitToolCalls.isEmpty() && com.tom.rv2ide.artificial.tools.RawToolCallFallbackParser.hasPotentialMarkup(content)) {
+                    com.tom.rv2ide.artificial.tools.RawToolCallFallbackParser.parse(content)
+                } else null
+                val rawReasoningDsml = if (explicitToolCalls.isEmpty() && (rawParsedDsml == null || rawParsedDsml.toolCalls.isEmpty()) &&
+                    !reasoning.isNullOrBlank() && com.tom.rv2ide.artificial.tools.RawToolCallFallbackParser.hasPotentialMarkup(reasoning)
+                ) {
+                    com.tom.rv2ide.artificial.tools.RawToolCallFallbackParser.parse(reasoning)
+                } else null
+                val toolCalls = explicitToolCalls
+                    .ifEmpty { rawParsedDsml?.toolCalls.orEmpty() }
+                    .ifEmpty { extractInlineToolCalls(content) }
+                    .ifEmpty { rawReasoningDsml?.toolCalls.orEmpty() }
+                val finalContent = stripToolCallMarkup(rawParsedDsml?.takeIf { it.hadRawMarkup }?.cleanedText ?: content)
+                val finalReasoning = if (rawReasoningDsml?.hadRawMarkup == true) {
+                    rawReasoningDsml.cleanedText.takeIf { it.isNotBlank() }
+                } else reasoning
                 return UnifiedChatResponse(
                     text = finalContent,
-                    reasoningText = reasoning,
+                    reasoningText = finalReasoning,
                     toolCalls = toolCalls,
                     citations = citations,
                     finishReason = finishReason,
@@ -1328,26 +1373,60 @@ class OpenAICompatibleAdapter : ProtocolAdapter {
             tc
         }.filter { it.name.isNotEmpty() }
 
+        val rawFullText = fullText.toString()
+        val rawFullReasoning = fullReasoning.toString()
+        val rawParsedDsml = if (completedToolCalls.isEmpty() && com.tom.rv2ide.artificial.tools.RawToolCallFallbackParser.hasPotentialMarkup(rawFullText)) {
+            com.tom.rv2ide.artificial.tools.RawToolCallFallbackParser.parse(rawFullText)
+        } else null
+        val rawReasoningDsml = if (completedToolCalls.isEmpty() && (rawParsedDsml == null || rawParsedDsml.toolCalls.isEmpty()) &&
+            rawFullReasoning.isNotBlank() && com.tom.rv2ide.artificial.tools.RawToolCallFallbackParser.hasPotentialMarkup(rawFullReasoning)
+        ) {
+            com.tom.rv2ide.artificial.tools.RawToolCallFallbackParser.parse(rawFullReasoning)
+        } else null
         val effectiveToolCalls = completedToolCalls.ifEmpty {
-            val inline = extractInlineToolCalls(fullText.toString())
-            inline.forEach { onEvent(StreamEvent.ToolCallCompleted(it)) }
-            inline
+            val recovered = rawParsedDsml?.toolCalls.orEmpty()
+                .ifEmpty { extractInlineToolCalls(rawFullText) }
+                .ifEmpty { rawReasoningDsml?.toolCalls.orEmpty() }
+            recovered.forEach { onEvent(StreamEvent.ToolCallCompleted(it)) }
+            recovered
         }
 
-        val cleanedFullText = stripToolCallMarkup(fullText.toString())
+        val cleanedFullText = stripToolCallMarkup(rawParsedDsml?.takeIf { it.hadRawMarkup }?.cleanedText ?: rawFullText)
+        val cleanedReasoning = if (rawReasoningDsml?.hadRawMarkup == true) {
+            rawReasoningDsml.cleanedText.takeIf { it.isNotBlank() }
+        } else rawFullReasoning.takeIf { it.isNotBlank() }
 
+        if (effectiveToolCalls.isEmpty() && com.tom.rv2ide.BuildConfig.DEBUG) {
+            val suspectText = rawFullText.contains('<') ||
+                rawFullText.contains("invoke", ignoreCase = true) ||
+                rawFullText.contains("DSML", ignoreCase = true) ||
+                rawFullText.contains("tool_call", ignoreCase = true)
+            val suspectReason = rawFullReasoning.contains('<') ||
+                rawFullReasoning.contains("invoke", ignoreCase = true) ||
+                rawFullReasoning.contains("DSML", ignoreCase = true)
+            if (suspectText || suspectReason) {
+                val tagSig = Regex("""<[^\s>]{1,32}""").findAll(rawFullText + " " + rawFullReasoning)
+                    .map { it.value }.distinct().take(6).joinToString(",")
+                try {
+                    android.util.Log.d(
+                        "OpenAICompatAdapter",
+                        "Zero toolCalls with markup clue (model=$modelUsed, finish=$finishReason, textLen=${rawFullText.length}, reasonLen=${rawFullReasoning.length}, dsmlText=${rawParsedDsml?.hadRawMarkup}, dsmlReason=${rawReasoningDsml?.hadRawMarkup}, tags=[$tagSig])"
+                    )
+                } catch (_: Throwable) {}
+            }
+        }
         if (cleanedFullText.isBlank() && effectiveToolCalls.isEmpty()) {
             try {
                 android.util.Log.w(
                     "OpenAICompatAdapter",
-                    "Empty streaming response (model=$modelUsed, finishReason=$finishReason, hasReasoning=${fullReasoning.isNotEmpty()})"
+                    "Empty streaming response (model=$modelUsed, finishReason=$finishReason, hasReasoning=${!cleanedReasoning.isNullOrBlank()})"
                 )
             } catch (_: Throwable) {}
         }
 
         val response = UnifiedChatResponse(
             text = cleanedFullText,
-            reasoningText = fullReasoning.toString().takeIf { it.isNotBlank() },
+            reasoningText = cleanedReasoning,
             toolCalls = effectiveToolCalls,
             citations = citations,
             finishReason = finishReason,

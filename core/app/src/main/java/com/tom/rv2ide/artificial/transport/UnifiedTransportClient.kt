@@ -216,17 +216,35 @@ open class UnifiedTransportClient(
             } catch (e: RateLimitException) {
                 lastException = e
                 val waitSec = e.retryAfterSeconds
-                val effective429Max = if (isAntigravity) minOf(maxRetries, 1) else maxRetries
-                if (attempt < effective429Max && isAntigravity) {
-                    // Cap same-account 429 retry to 1 short retry (<= 2s); do not waste seconds refreshing OAuth/loadCodeAssist on 429
-                    val shortDelayMs = ((waitSec ?: 1L).coerceIn(1L, 2L)) * 1000L
-                    delay(shortDelayMs)
-                    attempt++
-                } else if (attempt < effective429Max && waitSec != null && waitSec in 1..4) {
-                    delay(waitSec * 1000L)
-                    attempt++
+                val isOpenCodeReq = request.profile.id.equals("opencode", ignoreCase = true) ||
+                    request.profile.baseUrl.contains("opencode.ai", ignoreCase = true)
+                val isUpstreamCongestion = isUpstreamCongestion429(e)
+                if (isUpstreamCongestion) {
+                    if (attempt == 0 && maxRetries > 0) {
+                        onEvent(StreamEvent.StatusUpdate("Upstream provider congested (HTTP 429) — retrying once in 1.5s..."))
+                        delay(1_500L)
+                        attempt++
+                    } else {
+                        throw RateLimitException(
+                            "Upstream provider for ${request.modelId} is temporarily congested (HTTP 429). Your API keys are still healthy and NOT in cooldown — retry in a moment or switch to another model.",
+                            retryAfterSeconds = null
+                        )
+                    }
                 } else {
-                    throw e
+                    val effective429Max = if (isAntigravity) minOf(maxRetries, 1) else if (isOpenCodeReq) 0 else maxRetries
+                    if (attempt < effective429Max && isAntigravity) {
+                        // Cap same-account 429 retry to 1 short retry (<= 2s); do not waste seconds refreshing OAuth/loadCodeAssist on 429
+                        val shortDelayMs = ((waitSec ?: 1L).coerceIn(1L, 2L)) * 1000L
+                        onEvent(StreamEvent.StatusUpdate("Rate limit (HTTP 429) — retrying in ${shortDelayMs / 1000L}s..."))
+                        delay(shortDelayMs)
+                        attempt++
+                    } else if (attempt < effective429Max && waitSec != null && waitSec in 1..4) {
+                        onEvent(StreamEvent.StatusUpdate("Rate limit (HTTP 429) — retrying in ${waitSec}s..."))
+                        delay(waitSec * 1000L)
+                        attempt++
+                    } else {
+                        throw e
+                    }
                 }
             } catch (e: InvalidApiKeyException) {
                 lastException = e
@@ -338,6 +356,8 @@ open class UnifiedTransportClient(
         var response: Response? = null
         var lastErrCode = 0
         var lastRetryAfter: String? = null
+        var lastRateLimitRemaining: Long? = null
+        var lastRateLimitReset: String? = null
         var lastRawErr = ""
         var lastTraceId: String? = null
         var lastTargetUrl = targetUrls.first()
@@ -393,6 +413,11 @@ open class UnifiedTransportClient(
                 captureRateLimitHeaders(request.profile.id, resp, secrets.firstOrNull { it.isNotBlank() })
                 lastErrCode = resp.code
                 lastRetryAfter = resp.header("Retry-After")
+                lastRateLimitRemaining = (resp.header("X-RateLimit-Remaining")
+                    ?: resp.header("x-ratelimit-remaining-requests"))
+                    ?.trim()?.toLongOrNull()
+                lastRateLimitReset = resp.header("X-RateLimit-Reset")
+                    ?: resp.header("x-ratelimit-reset-requests")
                 lastTraceId = resp.header("x-cloudaicompanion-trace-id")?.takeIf { it.isNotBlank() }
                     ?: resp.header("x-request-id")?.takeIf { it.isNotBlank() }
                 lastRawErr = try { resp.body?.string().orEmpty() } catch (_: Exception) { "" }
@@ -473,8 +498,11 @@ open class UnifiedTransportClient(
             throw mapHttpError(
                 statusCode = lastErrCode,
                 retryAfterHeader = lastRetryAfter,
+                rateLimitRemainingHeader = lastRateLimitRemaining,
+                rateLimitResetHeader = lastRateLimitReset,
                 rawErrorBody = lastRawErr,
                 secrets = secrets,
+                modelId = request.modelId,
                 payloadChars = built.bodyJson.length,
                 toolCount = request.tools.size,
                 traceId = lastTraceId,
@@ -728,8 +756,11 @@ open class UnifiedTransportClient(
     private fun mapHttpError(
         statusCode: Int,
         retryAfterHeader: String?,
+        rateLimitRemainingHeader: Long? = null,
+        rateLimitResetHeader: String? = null,
         rawErrorBody: String,
         secrets: List<String>,
+        modelId: String? = null,
         payloadChars: Int? = null,
         toolCount: Int? = null,
         traceId: String? = null,
@@ -764,11 +795,27 @@ open class UnifiedTransportClient(
                 "Endpoint or model not found (HTTP 404): ${safeDetail.ifBlank { "Verify Base URL, protocol, and Model ID" }}$diagSuffix"
             )
             429 -> {
-                val retrySec = retryAfterHeader?.trim()?.toLongOrNull() ?: errInfo.retryDelaySeconds
-                RateLimitException(
-                    message = "Rate limit exceeded (HTTP 429): ${safeDetail.ifBlank { "Too many requests or quota exhausted" }}$diagSuffix",
-                    retryAfterSeconds = retrySec
+                val isUpstream = classify429IsUpstreamCongestion(
+                    rawErrorBody = "$rawErrorBody ${errInfo.message} ${errInfo.detailsSummary.orEmpty()}",
+                    remainingRequestsHeader = rateLimitRemainingHeader
                 )
+                if (isUpstream) {
+                    val modelLabel = modelId?.takeIf { it.isNotBlank() } ?: "this model"
+                    RateLimitException(
+                        message = "Upstream provider for $modelLabel is temporarily congested (HTTP 429). Your API keys are still healthy and NOT in cooldown — retry in a moment or switch to another model.$diagSuffix",
+                        retryAfterSeconds = null
+                    )
+                } else {
+                    val parsedResetSec = parseResetHeaderToSeconds(rateLimitResetHeader)
+                    val rawRetrySec = retryAfterHeader?.trim()?.toLongOrNull()
+                        ?: parsedResetSec
+                        ?: errInfo.retryDelaySeconds
+                    val clampedRetrySec = rawRetrySec?.coerceIn(15L, 300L)
+                    RateLimitException(
+                        message = "Rate limit exceeded (HTTP 429): ${safeDetail.ifBlank { "Too many requests or quota exhausted" }}$diagSuffix",
+                        retryAfterSeconds = clampedRetrySec
+                    )
+                }
             }
             else -> ProviderRequestException(
                 statusCode = statusCode,
@@ -777,6 +824,18 @@ open class UnifiedTransportClient(
                 errorType = errInfo.type
             )
         }
+    }
+
+    private fun parseResetHeaderToSeconds(raw: String?): Long? {
+        val trimmed = raw?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        val numeric = trimmed.toLongOrNull() ?: return parseRetryDelaySeconds(trimmed)
+        val nowMs = System.currentTimeMillis()
+        val deltaSec = when {
+            numeric > 1_000_000_000_000L -> (numeric - nowMs) / 1000L
+            numeric > 1_000_000_000L -> numeric - (nowMs / 1000L)
+            else -> numeric
+        }
+        return deltaSec.takeIf { it > 0L }
     }
 
     private fun parseRetryDelaySeconds(raw: String?): Long? {
@@ -803,6 +862,13 @@ open class UnifiedTransportClient(
             val detailsArr = errObj?.optJSONArray("details") ?: obj.optJSONArray("details")
             val detailTokens = mutableListOf<String>()
             var parsedRetrySec: Long? = null
+            val metaObj = errObj?.optJSONObject("metadata") ?: obj.optJSONObject("metadata")
+            if (metaObj != null) {
+                val providerName = metaObj.optString("provider_name", "").trim()
+                if (providerName.isNotEmpty()) detailTokens.add("provider=$providerName")
+                val rawMeta = metaObj.optString("raw", "").trim()
+                if (rawMeta.isNotEmpty()) detailTokens.add("raw=${rawMeta.take(200)}")
+            }
             if (detailsArr != null) {
                 for (i in 0 until detailsArr.length()) {
                     val d = detailsArr.optJSONObject(i) ?: continue
@@ -938,6 +1004,35 @@ open class UnifiedTransportClient(
 
         private val rateLimitCache = java.util.concurrent.ConcurrentHashMap<String, RateLimitHeaderTelemetry>()
 
+        fun classify429IsUpstreamCongestion(
+            rawErrorBody: String?,
+            remainingRequestsHeader: Long? = null
+        ): Boolean {
+            val lower = rawErrorBody.orEmpty().lowercase(java.util.Locale.ROOT)
+            val hasKeyQuotaMarker = lower.contains("free-models-per-day") ||
+                lower.contains("free-models-per-min") ||
+                lower.contains("insufficient_quota") ||
+                lower.contains("credits") ||
+                lower.contains("billing") ||
+                (lower.contains("account") && !lower.contains("upstream"))
+            if (hasKeyQuotaMarker) return false
+            if (remainingRequestsHeader != null && remainingRequestsHeader > 0L) return true
+            return lower.contains("provider returned error") ||
+                lower.contains("temporarily rate-limited upstream") ||
+                lower.contains("upstream") ||
+                lower.contains("overloaded") ||
+                lower.contains("no capacity") ||
+                lower.contains("model is busy")
+        }
+
+        fun isUpstreamCongestion429(e: Throwable?): Boolean {
+            if (e !is RateLimitException) return false
+            val msg = e.message.orEmpty().lowercase(java.util.Locale.ROOT)
+            return msg.contains("temporarily congested (http 429)") ||
+                msg.contains("keys are still healthy and not in cooldown") ||
+                classify429IsUpstreamCongestion(msg, null)
+        }
+
         fun attachAppContext(context: android.content.Context) {
             if (appContext == null) {
                 appContext = context.applicationContext
@@ -956,7 +1051,8 @@ open class UnifiedTransportClient(
         fun getRateLimitTelemetry(providerId: String, credentialKey: String? = null): RateLimitHeaderTelemetry? {
             val canonical = canonicalProviderKey(providerId)
             if (!credentialKey.isNullOrBlank()) {
-                rateLimitCache["$canonical:${credentialKey.hashCode()}"]?.let { return it }
+                // Strictly isolate per-key / per-account telemetry: never bleed Key #1's 429 headers onto Key #2.
+                return rateLimitCache["$canonical:${credentialKey.hashCode()}"]
             }
             return rateLimitCache[canonical]
         }
