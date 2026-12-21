@@ -23,6 +23,92 @@ class PluginManager private constructor(context: Context) {
 
     private val appContext = context.applicationContext ?: context
     private val plugins = mutableListOf<AcsPlugin>()
+    private val hookLog = java.util.ArrayDeque<HookExecutionLogEntry>(60)
+
+    @Synchronized
+    fun getHookExecutionLog(): List<HookExecutionLogEntry> = hookLog.toList().reversed()
+
+    @Synchronized
+    fun clearHookExecutionLog() {
+        hookLog.clear()
+    }
+
+    private fun appendHookLog(entry: HookExecutionLogEntry) {
+        synchronized(this) {
+            if (hookLog.size >= 50) hookLog.removeFirst()
+            hookLog.addLast(entry)
+        }
+    }
+
+    fun buildPermissionPreview(plugin: AcsPlugin): String = buildString {
+        appendLine("Plugin: ${plugin.displayName} v${plugin.version}")
+        appendLine("Author: ${plugin.author}")
+        appendLine("• Rules injected: ${if (plugin.rulesMarkdown.isBlank()) "None" else "${plugin.rulesMarkdown.length} chars (CURSED + Hermes AGENTS.md)"}")
+        appendLine("• Bundled slash skills: ${if (plugin.skills.isEmpty()) "None" else plugin.skills.joinToString(", ") { "/${it.id}" }}")
+        appendLine("• MCP servers toggled: ${if (plugin.mcpServerIds.isEmpty()) "None" else plugin.mcpServerIds.joinToString(", ")}")
+        appendLine("• Lifecycle hooks: ${if (plugin.hooks.isEmpty()) "None" else plugin.hooks.joinToString(", ") { "${it.name} (${it.event.name})" }}")
+    }.trim()
+
+    suspend fun installPluginFromUrl(rawUrl: String): AcsPlugin = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+        val url = rawUrl.trim()
+        if (!url.startsWith("https://", true) && !url.startsWith("http://", true)) {
+            throw IllegalArgumentException("URL must start with https:// or http://")
+        }
+        val client = okhttp3.OkHttpClient.Builder()
+            .connectTimeout(20, java.util.concurrent.TimeUnit.SECONDS)
+            .readTimeout(60, java.util.concurrent.TimeUnit.SECONDS)
+            .followRedirects(true)
+            .build()
+
+        val resolvedUrl = if (url.contains("github.com") && !url.contains("raw.githubusercontent.com") && !url.endsWith(".zip", true) && !url.endsWith(".json", true)) {
+            val parts = url.removePrefix("https://").removePrefix("http://").split('/').filter { it.isNotBlank() }
+            if (parts.size >= 3) "https://codeload.github.com/${parts[1]}/${parts[2].removeSuffix(".git")}/zip/refs/heads/main" else url
+        } else url
+
+        val req = okhttp3.Request.Builder().url(resolvedUrl).get().build()
+        client.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) throw java.io.IOException("HTTP ${resp.code} downloading plugin from $resolvedUrl")
+            val contentType = resp.header("Content-Type").orEmpty().lowercase(Locale.ROOT)
+            val isZip = resolvedUrl.endsWith(".zip", true) || resolvedUrl.contains("/zip/") || contentType.contains("zip")
+            val plugin: AcsPlugin = if (isZip) {
+                val stage = File(appContext.cacheDir, "plugin_zip_${System.currentTimeMillis()}").apply { mkdirs() }
+                try {
+                    val stageCanon = stage.canonicalPath
+                    resp.body?.byteStream()?.let { stream ->
+                        java.util.zip.ZipInputStream(stream).use { zis ->
+                            var entry = zis.nextEntry
+                            while (entry != null) {
+                                val outFile = File(stage, entry.name)
+                                if (outFile.canonicalPath.startsWith(stageCanon + File.separator)) {
+                                    if (entry.isDirectory) outFile.mkdirs() else {
+                                        outFile.parentFile?.mkdirs()
+                                        java.io.FileOutputStream(outFile).use { fos -> zis.copyTo(fos) }
+                                    }
+                                }
+                                zis.closeEntry()
+                                entry = zis.nextEntry
+                            }
+                        }
+                    }
+                    val manifestFile = stage.walkTopDown().maxDepth(4)
+                        .firstOrNull { it.isFile && (it.name == "plugin.json" || it.name == "manifest.json") }
+                        ?: throw IllegalArgumentException("No plugin.json or manifest.json found in archive.")
+                    val parsed = AcsPlugin.fromJson(JSONObject(manifestFile.readText(Charsets.UTF_8)))
+                        ?: throw IllegalArgumentException("Invalid plugin.json manifest.")
+                    parsed.copy(enabled = false, isBuiltInPack = false)
+                } finally {
+                    runCatching { stage.deleteRecursively() }
+                }
+            } else {
+                val body = resp.body?.string().orEmpty()
+                val parsed = AcsPlugin.fromJson(JSONObject(body))
+                    ?: throw IllegalArgumentException("Invalid plugin.json manifest.")
+                parsed.copy(enabled = false, isBuiltInPack = false)
+            }
+            saveCustomPlugin(plugin)
+            plugin
+        }
+    }
 
     fun getPluginsDir(): File {
         val envHome = try { Environment.HOME } catch (_: Throwable) { null }
@@ -97,6 +183,15 @@ class PluginManager private constructor(context: Context) {
     fun deletePlugin(pluginId: String): Boolean {
         val target = plugins.firstOrNull { it.id == pluginId } ?: return false
         if (target.isBuiltInPack) return false
+        // Disable first so bundled skills & plugin-owned MCP servers are cleaned cleanly (zero orphans)
+        runCatching { setPluginEnabled(pluginId, false) }
+        val skillMgr = runCatching { SkillManager.getInstance(appContext) }.getOrNull()
+        target.skills.forEach { sk ->
+            skillMgr?.let { sm ->
+                runCatching { File(sm.getGlobalSkillsDir(), sk.id).deleteRecursively() }
+                sm.setSkillEnabled(sk.id, false)
+            }
+        }
         plugins.removeAll { it.id == pluginId }
         runCatching { File(getPluginsDir(), pluginId).deleteRecursively() }
         return true
@@ -168,6 +263,17 @@ class PluginManager private constructor(context: Context) {
         for (plugin in getEnabledPlugins()) {
             for (hook in plugin.hooks.filter { it.event == event }) {
                 val res = executeHookCheck(hook, projectRoot, editedFile)
+                appendHookLog(
+                    HookExecutionLogEntry(
+                        timestampMs = System.currentTimeMillis(),
+                        pluginId = plugin.id,
+                        pluginName = plugin.displayName,
+                        event = event,
+                        hookName = hook.name,
+                        passed = res.first,
+                        message = res.second
+                    )
+                )
                 if (!res.first && res.second.isNotBlank()) {
                     warnings.add("[${plugin.displayName} · ${hook.name}] ${res.second}")
                 }

@@ -25,7 +25,8 @@ data class McpServerRuntimeState(
     val stderrLog: String = "",
     val protocolVersion: String? = null,
     val serverNameInfo: String? = null,
-    val lastConnectedAtMs: Long = 0L
+    val lastConnectedAtMs: Long = 0L,
+    val latencyMs: Long = 0L
 )
 
 data class McpConnectionTestResult(

@@ -559,7 +559,10 @@ abstract class BaseEditorActivity :
                     }
 
                 if (saveSuccess) {
-                  withContext(Dispatchers.Main) { showAutoSaveIndicator(file.name) }
+                  withContext(Dispatchers.Main) {
+                    editor.markAsSaved()
+                    showAutoSaveIndicator(file.name)
+                  }
                 }
               }
             }
@@ -578,7 +581,10 @@ abstract class BaseEditorActivity :
       if (file != null && file.exists() && file.canWrite()) {
         file.writeText(content)
         log.debug("Fallback save successful for: ${file.absolutePath}")
-        showAutoSaveIndicator(file.name)
+        runOnUiThread {
+          editor.markAsSaved()
+          showAutoSaveIndicator(file.name)
+        }
       }
     } catch (e: Exception) {
       log.error("Fallback save failed for: ${editor.file?.absolutePath}", e)

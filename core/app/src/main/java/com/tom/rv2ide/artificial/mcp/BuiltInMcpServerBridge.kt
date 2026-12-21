@@ -1450,7 +1450,7 @@ object BuiltInMcpServerBridge {
     const val TOOL_GET_IDE_DIAGNOSTICS = "get_ide_diagnostics"
 
     private const val ANDROID_HOST_BUILD_SCHEMA =
-        """{"type":"object","properties":{"mode":{"type":"string","enum":["offline_ndk","gradle","auto"],"description":"Build mode: offline_ndk, gradle, or auto."},"project_path":{"type":"string","description":"Optional project root directory path."},"ndk_project_path":{"type":"string","description":"Optional NDK_PROJECT_PATH for offline_ndk."},"abi":{"type":"string","description":"Optional APP_ABI filter (e.g. arm64-v8a)."},"clean":{"type":"boolean","description":"Run clean before building."},"dry_run":{"type":"boolean","description":"Dry-run without compiling."},"tasks":{"type":"array","items":{"type":"string"},"description":"Optional Gradle tasks (default assembleDebug)."}},"required":[]}"""
+        """{"type":"object","properties":{"mode":{"type":"string","enum":["auto","offline_apk","offline_ndk","gradle","ndk_only"],"description":"Build mode: auto (default; runs the active IDE Build button pipeline for full APK + NDK), offline_apk/offline_ndk (full Offline NDK .so + APK packaging), gradle (full Gradle APK build), or ndk_only (.so compile only, no APK)."},"project_path":{"type":"string","description":"Optional project root directory path."},"ndk_project_path":{"type":"string","description":"Optional NDK_PROJECT_PATH (only used for mode=ndk_only)."},"abi":{"type":"string","description":"Optional APP_ABI filter (only used for mode=ndk_only)."},"clean":{"type":"boolean","description":"Run clean before building."},"dry_run":{"type":"boolean","description":"Dry-run without compiling."},"tasks":{"type":"array","items":{"type":"string"},"description":"Optional Gradle tasks (default assembleDebug)."}},"required":[]}"""
 
     private const val GET_IDE_DIAGNOSTICS_SCHEMA =
         """{"type":"object","properties":{"max_items":{"type":"integer","description":"Max diagnostics to return (default 40)."},"severity_filter":{"type":"string","enum":["all","error","warning"],"description":"Filter by severity: all, error, or warning."},"file_filter":{"type":"string","description":"Optional filename or path substring filter."}},"required":[]}"""
@@ -1458,7 +1458,7 @@ object BuiltInMcpServerBridge {
     fun androidHostBuildToolDef(server: McpServerConfig? = null): McpDiscoveredTool {
         return McpDiscoveredTool(
             name = TOOL_ANDROID_HOST_BUILD,
-            description = "Run Android host Offline NDK or Gradle build (asks approval).",
+            description = "Run the exact IDE Build button pipeline (full APK + NDK in auto/offline_apk/offline_ndk/gradle; or .so-only with ndk_only). Always asks user approval.",
             inputSchemaJson = ANDROID_HOST_BUILD_SCHEMA,
             serverId = server?.id ?: "cursed-acs-host-build",
             serverName = server?.name ?: "CURSED ACS Host Build",
@@ -1604,8 +1604,9 @@ object BuiltInMcpServerBridge {
         }
 
         val modeArg = arguments.optString("mode", "auto").trim().lowercase(Locale.ROOT)
+        val isNdkOnly = modeArg in setOf("ndk_only", "ndk-only", "ndk_so", "so_only", "ndk-build")
         val effectiveMode = when (modeArg) {
-            "offline_ndk", "ndk", "ndk-build", "offline" -> BuildMode.OFFLINE_NDK
+            "offline_apk", "offline_ndk", "ndk", "offline", "ndk_only", "ndk-only", "ndk_so", "so_only", "ndk-build" -> BuildMode.OFFLINE_NDK
             "gradle", "online", "gradlew" -> BuildMode.GRADLE
             else -> SharedBuildOrchestrator.getCurrentBuildMode()
         }
@@ -1627,16 +1628,22 @@ object BuiltInMcpServerBridge {
             gradleTasks.add(0, "clean")
         }
 
-        val modeLabel = when (effectiveMode) {
-            BuildMode.OFFLINE_NDK -> buildString {
-                append("Host Offline NDK (ndk-build")
+        val modeLabel = when {
+            isNdkOnly -> buildString {
+                append("Host Offline NDK (.so only: ndk-build")
                 if (clean) append(" + clean")
                 if (dryRun) append(" --dry-run")
                 if (requestedAbi.isNotBlank()) append(", ABI=$requestedAbi")
                 append(")")
             }
-            BuildMode.GRADLE -> buildString {
-                append("Host Gradle (${gradleTasks.joinToString(" ")}")
+            effectiveMode == BuildMode.OFFLINE_NDK -> buildString {
+                append("IDE Build — Offline NDK (Full .so + APK")
+                if (clean) append(" + clean")
+                if (dryRun) append(" --dry-run")
+                append(")")
+            }
+            else -> buildString {
+                append("IDE Build — Gradle (${gradleTasks.joinToString(" ")}")
                 if (dryRun) append(" --dry-run")
                 append(")")
             }
@@ -1653,15 +1660,25 @@ object BuiltInMcpServerBridge {
             return "Build cancelled by user."
         }
 
-        return when (effectiveMode) {
-            BuildMode.OFFLINE_NDK -> runHostOfflineNdkBuild(
+        return when {
+            isNdkOnly -> runHostOfflineNdkOnlyBuild(
                 projectDir = resolvedProjectDir,
                 rawNdkProjectPath = rawNdkProjectPath,
                 requestedAbi = requestedAbi,
                 clean = clean,
                 dryRun = dryRun
             )
-            BuildMode.GRADLE -> runHostGradleBuild(
+            effectiveMode == BuildMode.OFFLINE_NDK -> runHostUnifiedIdeBuild(
+                context = context,
+                projectDir = resolvedProjectDir,
+                requestedMode = BuildMode.OFFLINE_NDK,
+                gradleTasks = gradleTasks,
+                clean = clean,
+                dryRun = dryRun,
+                rawNdkProjectPath = rawNdkProjectPath,
+                requestedAbi = requestedAbi
+            )
+            else -> runHostGradleBuild(
                 projectDir = resolvedProjectDir,
                 tasks = gradleTasks,
                 dryRun = dryRun
@@ -1669,7 +1686,59 @@ object BuiltInMcpServerBridge {
         }
     }
 
-    private fun runHostOfflineNdkBuild(
+    private fun runHostUnifiedIdeBuild(
+        context: Context,
+        projectDir: File,
+        requestedMode: BuildMode,
+        gradleTasks: List<String>,
+        clean: Boolean,
+        dryRun: Boolean,
+        rawNdkProjectPath: String,
+        requestedAbi: String
+    ): String {
+        if (dryRun) {
+            return runHostOfflineNdkOnlyBuild(
+                projectDir = projectDir,
+                rawNdkProjectPath = rawNdkProjectPath,
+                requestedAbi = requestedAbi,
+                clean = clean,
+                dryRun = true
+            )
+        }
+        if (clean) {
+            runCatching {
+                File(projectDir, "app/bin").deleteRecursively()
+                File(projectDir, "bin").deleteRecursively()
+                File(projectDir, "obj").deleteRecursively()
+            }
+        }
+        val customTmp = runCatching { File(context.cacheDir, "offline_build_tmp") }.getOrNull()
+        val res = runBlocking {
+            SharedBuildOrchestrator.executeBuild(
+                projectDir = projectDir,
+                customTmpDir = customTmp,
+                requestedMode = requestedMode,
+                gradleTasks = gradleTasks
+            )
+        }
+        val tail = res.rawLog.takeLast(4500).trim()
+        val relApk = res.apkFile?.let { apk ->
+            runCatching { apk.relativeTo(projectDir).path.replace('\\', '/') }.getOrDefault(apk.absolutePath)
+        }
+        return buildString {
+            appendLine(res.formatSummary())
+            if (relApk != null && res.apkFile != null) {
+                appendLine("APK Relative Path: $relApk")
+            }
+            if (!res.isSuccess && tail.isNotBlank()) {
+                appendLine()
+                appendLine("=== Build Output Tail ===")
+                append(tail)
+            }
+        }.trim()
+    }
+
+    private fun runHostOfflineNdkOnlyBuild(
         projectDir: File,
         rawNdkProjectPath: String,
         requestedAbi: String,
@@ -1764,7 +1833,8 @@ object BuiltInMcpServerBridge {
         combinedLog.appendLine(buildOut)
 
         return buildString {
-            appendLine("Status: ${if (exitCode == 0) "SUCCESS" else "FAILED"} (exit=$exitCode, mode=OFFLINE_NDK, duration=${durationMs}ms)")
+            appendLine("Status: ${if (exitCode == 0) "SUCCESS" else "FAILED"} (exit=$exitCode, mode=NDK_ONLY (.so only, no APK packaged), duration=${durationMs}ms)")
+            appendLine("Note: Use android_host_build with mode=\"auto\" (default) to build & package the full APK.")
             appendLine("NDK: ${activeNdk.absolutePath}")
             appendLine("NDK_PROJECT_PATH: ${ndkProjectDir.absolutePath}")
             if (requestedAbi.isNotBlank()) appendLine("APP_ABI: $requestedAbi")
@@ -1802,11 +1872,20 @@ object BuiltInMcpServerBridge {
             )
         }
         val tail = res.rawLog.takeLast(4500).trim()
-        return if (tail.isNotBlank() && !res.isSuccess) {
-            "${res.formatSummary()}\n\n=== Build Output Tail ===\n$tail"
-        } else {
-            res.formatSummary()
+        val relApk = res.apkFile?.let { apk ->
+            runCatching { apk.relativeTo(projectDir).path.replace('\\', '/') }.getOrDefault(apk.absolutePath)
         }
+        return buildString {
+            appendLine(res.formatSummary())
+            if (relApk != null && res.apkFile != null) {
+                appendLine("APK Relative Path: $relApk")
+            }
+            if (!res.isSuccess && tail.isNotBlank()) {
+                appendLine()
+                appendLine("=== Build Output Tail ===")
+                append(tail)
+            }
+        }.trim()
     }
 
     private fun executeHostProcess(

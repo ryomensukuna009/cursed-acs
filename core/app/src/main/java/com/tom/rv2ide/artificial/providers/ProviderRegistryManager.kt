@@ -88,7 +88,11 @@ class ProviderRegistryManager(
 
     companion object {
         private const val KEY_PROFILES_JSON = "roxum_ai_provider_profiles_v1"
+        private const val KEY_FAVORITES_JSON = "roxum_ai_favorite_providers_v1"
         private const val KEY_MODEL_CACHE_PREFIX = "roxum_ai_models_cache_v1_"
+
+        @Volatile
+        private var cachedCatalogEntries: List<CatalogProviderEntry>? = null
         private const val KEY_MIGRATED_V1 = "roxum_ai_migrated_v1"
         private const val KEY_FIX21_PROVIDERS_CLEANUP = "roxum_ai_fix21_providers_cleanup_v1"
         private const val LEGACY_PROVIDER_KEY = "ai_provider_name"
@@ -544,10 +548,19 @@ class ProviderRegistryManager(
 
     @Synchronized
     fun saveCachedModels(providerId: String, models: List<DiscoveredModel>) {
+        saveCachedModelsForProfile(providerId, getProfile(providerId), models)
+    }
+
+    @Synchronized
+    fun saveCachedModelsForProfile(profile: ProviderProfile, models: List<DiscoveredModel>) {
+        saveCachedModelsForProfile(profile.id, profile, models)
+    }
+
+    private fun saveCachedModelsForProfile(providerId: String, profile: ProviderProfile?, models: List<DiscoveredModel>) {
         val canonical = if (providerId == "anthropic") "claude" else providerId
         val arr = JSONArray()
         models.forEach { arr.put(it.toJson()) }
-        store.putString(buildModelCacheKey(canonical), arr.toString())
+        store.putString(buildModelCacheKey(canonical, profile), arr.toString())
     }
 
     @Synchronized
@@ -564,18 +577,26 @@ class ProviderRegistryManager(
     /**
      * Refreshes the provider's model catalogue from its configured live endpoint and updates cache & status.
      */
+    private fun resolveProfileApiKey(profileId: String): String? {
+        val appCtx = context ?: try { com.tom.rv2ide.app.IDEApplication.instance.applicationContext } catch (_: Throwable) { null }
+        val poolKey = appCtx?.let {
+            runCatching { ProviderKeyPoolManager.getInstance(it).getActiveHealthyKey(profileId)?.second }.getOrNull()
+        }?.takeIf { it.isNotBlank() }
+        return poolKey ?: SecureKeyStore.getProviderApiKey(profileId)?.takeIf { it.isNotBlank() }
+    }
+
     suspend fun refreshModelsForProfile(profileId: String): ModelDiscoveryResult {
         val profile = getProfile(profileId)
             ?: return ModelDiscoveryResult(
                 status = DiscoveryStatus.NETWORK_ERROR,
                 errorMessage = "Provider profile '$profileId' not found."
             )
-        val apiKey = SecureKeyStore.getProviderApiKey(profile.id)
+        val apiKey = resolveProfileApiKey(profile.id)
         val result = discoveryService.discoverModels(profile, apiKey)
 
         val now = System.currentTimeMillis()
         val updatedProfile = if (result.isSuccess) {
-            saveCachedModels(profile.id, result.models)
+            saveCachedModelsForProfile(profile, result.models)
             val currentSelected = profile.selectedModelId.trim()
             val newSelected = when {
                 currentSelected.isNotEmpty() && result.models.any { it.id == currentSelected } -> currentSelected
@@ -601,11 +622,11 @@ class ProviderRegistryManager(
     }
 
     suspend fun testProfileConnection(profile: ProviderProfile, overrideApiKey: String? = null): ConnectionTestResult {
-        val key = overrideApiKey ?: SecureKeyStore.getProviderApiKey(profile.id)
+        val key = overrideApiKey ?: resolveProfileApiKey(profile.id)
         val now = System.currentTimeMillis()
         val disc = discoveryService.discoverModels(profile, key, maxPages = 1)
-        if (disc.isSuccess && disc.models.isNotEmpty() && getProfile(profile.id) != null) {
-            saveCachedModels(profile.id, disc.models)
+        if (disc.isSuccess && disc.models.isNotEmpty()) {
+            saveCachedModelsForProfile(profile, disc.models)
         }
         val result = when (disc.status) {
             DiscoveryStatus.SUCCESS, DiscoveryStatus.EMPTY -> ConnectionTestResult(
@@ -1230,6 +1251,127 @@ class ProviderRegistryManager(
                 isError = true
             )
         }
+    }
+
+    data class CatalogProviderEntry(
+        val id: String,
+        val name: String,
+        val category: String,
+        val protocol: ApiProtocol,
+        val baseUrl: String,
+        val authStyle: AuthStyle,
+        val freeTier: Boolean,
+        val modelsEndpointPath: String,
+        val chatEndpointPath: String,
+        val defaultModels: List<String>,
+        val docUrl: String
+    )
+
+    fun loadCatalogEntries(ctx: Context? = context): List<CatalogProviderEntry> {
+        cachedCatalogEntries?.let { return it }
+        val appCtx = ctx?.applicationContext ?: runCatching {
+            com.tom.rv2ide.app.IDEApplication.instance.applicationContext
+        }.getOrNull() ?: return emptyList()
+        return synchronized(Companion) {
+            cachedCatalogEntries?.let { return@synchronized it }
+            val parsed = runCatching {
+                val raw = appCtx.assets.open("providers_catalog.json").bufferedReader(Charsets.UTF_8).use { it.readText() }
+                val root = JSONObject(raw)
+                val arr = root.optJSONArray("providers") ?: JSONArray()
+                val out = ArrayList<CatalogProviderEntry>(arr.length())
+                for (i in 0 until arr.length()) {
+                    val o = arr.optJSONObject(i) ?: continue
+                    val id = o.optString("id", "").trim()
+                    val baseUrl = o.optString("baseUrl", "").trim()
+                    if (id.isEmpty() || baseUrl.isEmpty()) continue
+                    val defArr = o.optJSONArray("defaultModels")
+                    val defs = if (defArr != null) {
+                        (0 until defArr.length()).mapNotNull { defArr.optString(it).takeIf { s -> s.isNotBlank() } }
+                    } else emptyList()
+                    out.add(
+                        CatalogProviderEntry(
+                            id = id,
+                            name = o.optString("name", id).ifBlank { id },
+                            category = o.optString("category", "OpenAI-Compat"),
+                            protocol = ApiProtocol.fromNameOrDefault(o.optString("protocol")),
+                            baseUrl = baseUrl,
+                            authStyle = AuthStyle.fromNameOrDefault(o.optString("authStyle")),
+                            freeTier = o.optBoolean("freeTier", false),
+                            modelsEndpointPath = o.optString("modelsEndpointPath", "/models").ifBlank { "/models" },
+                            chatEndpointPath = o.optString("chatEndpointPath", "/chat/completions").ifBlank { "/chat/completions" },
+                            defaultModels = defs,
+                            docUrl = o.optString("docUrl", "")
+                        )
+                    )
+                }
+                out
+            }.getOrDefault(emptyList())
+            if (parsed.isNotEmpty()) cachedCatalogEntries = parsed
+            parsed
+        }
+    }
+
+    @Synchronized
+    fun getFavoriteProviderIds(): Set<String> {
+        val raw = store.getString(KEY_FAVORITES_JSON, null) ?: return emptySet()
+        return runCatching {
+            val arr = JSONArray(raw)
+            (0 until arr.length()).mapNotNull { arr.optString(it).trim().lowercase().takeIf { s -> s.isNotEmpty() } }.toSet()
+        }.getOrDefault(emptySet())
+    }
+
+    fun isFavoriteProvider(providerId: String): Boolean {
+        return providerId.trim().lowercase() in getFavoriteProviderIds()
+    }
+
+    @Synchronized
+    fun toggleFavoriteProvider(providerId: String): Boolean {
+        val key = providerId.trim().lowercase()
+        if (key.isEmpty()) return false
+        val favs = getFavoriteProviderIds().toMutableSet()
+        val nowFav = if (key in favs) {
+            favs.remove(key)
+            false
+        } else {
+            favs.add(key)
+            true
+        }
+        val arr = JSONArray()
+        favs.sorted().forEach { arr.put(it) }
+        store.putString(KEY_FAVORITES_JSON, arr.toString())
+        notifyProviderOrModelChanged()
+        return nowFav
+    }
+
+    fun getSortedProfilesWithFavoritesFirst(onlyEnabled: Boolean = false): List<ProviderProfile> {
+        val favs = getFavoriteProviderIds()
+        val base = if (onlyEnabled) getAllProfiles().filter { it.enabled } else getAllProfiles()
+        return base.sortedWith(
+            compareByDescending<ProviderProfile> { it.id.lowercase() in favs }
+                .thenByDescending { hasValidCredentials(it) || it.authStyle == AuthStyle.NONE }
+                .thenBy { it.displayName.lowercase() }
+        )
+    }
+
+    @Synchronized
+    fun createOrGetProfileFromCatalog(entry: CatalogProviderEntry): Pair<ProviderProfile, Boolean> {
+        val existing = getProfile(entry.id)
+        if (existing != null) return existing to false
+        val profile = ProviderProfile(
+            id = entry.id,
+            displayName = entry.name,
+            protocol = entry.protocol,
+            baseUrl = entry.baseUrl,
+            authStyle = entry.authStyle,
+            modelsEndpointPath = entry.modelsEndpointPath,
+            chatEndpointPath = entry.chatEndpointPath,
+            selectedModelId = entry.defaultModels.firstOrNull().orEmpty(),
+            allowCleartextHttp = entry.baseUrl.startsWith("http://", ignoreCase = true),
+            enabled = true,
+            isPresetTemplate = false,
+            isBuiltInPreset = false
+        )
+        return profile to true
     }
 
     private fun saveProfilesInternal(profiles: List<ProviderProfile>) {

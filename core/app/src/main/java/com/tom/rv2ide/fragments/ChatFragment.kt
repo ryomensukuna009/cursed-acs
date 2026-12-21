@@ -303,6 +303,11 @@ class ChatFragment : Fragment() {
     private var steeringQueueBanner: LinearLayout? = null
     private var tvSteeringQueueText: TextView? = null
     private var btnCancelQueuedSteer: View? = null
+    private var editingMessageBanner: View? = null
+    private var tvEditingMessagePreview: TextView? = null
+    private var btnCancelEditMessage: View? = null
+    private var editingTargetMessage: ChatMessageItem? = null
+    private var savedDraftBeforeEdit: String? = null
 
     private var slashAutocompletePopup: View? = null
     private var slashCommandRecyclerView: RecyclerView? = null
@@ -1055,6 +1060,9 @@ class ChatFragment : Fragment() {
         steeringQueueBanner = view.findViewById(R.id.steeringQueueBanner)
         tvSteeringQueueText = view.findViewById(R.id.tvSteeringQueueText)
         btnCancelQueuedSteer = view.findViewById(R.id.btnCancelQueuedSteer)
+        editingMessageBanner = view.findViewById(R.id.editingMessageBanner)
+        tvEditingMessagePreview = view.findViewById(R.id.tvEditingMessagePreview)
+        btnCancelEditMessage = view.findViewById(R.id.btnCancelEditMessage)
 
         slashAutocompletePopup = view.findViewById(R.id.slashAutocompletePopup)
         slashCommandRecyclerView = view.findViewById(R.id.slashCommandRecyclerView)
@@ -1607,6 +1615,10 @@ class ChatFragment : Fragment() {
             aiRequestHandler.clearSteeringQueue()
         }
 
+        btnCancelEditMessage?.setOnClickListener {
+            exitInlineEditMode(restoreDraft = true)
+        }
+
         btnComposerSend.setOnClickListener {
             if (aiRequestHandler.isGenerating()) {
                 com.tom.rv2ide.artificial.policy.ActionPolicyGate.cancelHold()
@@ -1614,6 +1626,15 @@ class ChatFragment : Fragment() {
                 showSnackbar("Stopped generation")
             } else {
                 val rawRequest = promptInput.text?.toString()?.trim() ?: ""
+                val pendingEdit = editingTargetMessage
+                if (pendingEdit != null) {
+                    if (rawRequest.isBlank()) {
+                        showSnackbar("Prompt cannot be empty")
+                        return@setOnClickListener
+                    }
+                    commitInlineEditAndResend(pendingEdit, rawRequest)
+                    return@setOnClickListener
+                }
                 val armed = armedSkillRecord
                 if (rawRequest.isBlank() && armed == null && attachedMentions.isEmpty() && currentAttachedFile == null && currentPendingImageBase64 == null) {
                     showSnackbar("Please enter a message")
@@ -1643,6 +1664,7 @@ class ChatFragment : Fragment() {
 
 
     private fun resetToNewChatCleanly() {
+        exitInlineEditMode(restoreDraft = false)
         com.tom.rv2ide.artificial.policy.ActionPolicyGate.cancelHold()
         clearAttachedImage()
         clearAttachedFile()
@@ -2608,7 +2630,7 @@ class ChatFragment : Fragment() {
             }
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
-                px(28)
+                px(30)
             ).apply { marginEnd = px(6) }
         }
 
@@ -3026,6 +3048,132 @@ class ChatFragment : Fragment() {
     }
 
     private fun showEditMessageDialog(item: ChatMessageItem) {
+        if (editingTargetMessage == null) {
+            savedDraftBeforeEdit = promptInput.text?.toString().orEmpty()
+        }
+        editingTargetMessage = item
+        val previewLabel = if (!item.imageBase64.isNullOrBlank()) {
+            "Editing message (image attached)"
+        } else {
+            "Editing message"
+        }
+        tvEditingMessagePreview?.text = previewLabel
+        editingMessageBanner?.visibility = View.VISIBLE
+
+        isRestoringDraft = true
+        promptInput.setText(item.content)
+        promptInput.setSelection(promptInput.text?.length ?: 0)
+        isRestoringDraft = false
+        promptInput.requestFocus()
+        applyComposerSendStopState(aiRequestHandler.isGenerating())
+        val imm = context?.getSystemService(android.content.Context.INPUT_METHOD_SERVICE) as? android.view.inputmethod.InputMethodManager
+        promptInput.post {
+            if (isAdded) {
+                imm?.showSoftInput(promptInput, android.view.inputmethod.InputMethodManager.SHOW_IMPLICIT)
+            }
+        }
+    }
+
+    private fun exitInlineEditMode(restoreDraft: Boolean) {
+        val prevDraft = savedDraftBeforeEdit
+        editingTargetMessage = null
+        savedDraftBeforeEdit = null
+        editingMessageBanner?.visibility = View.GONE
+        if (restoreDraft) {
+            isRestoringDraft = true
+            promptInput.setText(prevDraft.orEmpty())
+            promptInput.setSelection(promptInput.text?.length ?: 0)
+            isRestoringDraft = false
+        }
+        applyComposerSendStopState(if (::aiRequestHandler.isInitialized) aiRequestHandler.isGenerating() else false)
+    }
+
+    private fun commitInlineEditAndResend(item: ChatMessageItem, edited: String) {
+        exitInlineEditMode(restoreDraft = false)
+        slashAutocompletePopup?.visibility = View.GONE
+        isRestoringDraft = true
+        promptInput.text?.clear()
+        isRestoringDraft = false
+        sessionManager.saveDraftText("", userRootProject)
+
+        if (aiRequestHandler.isGenerating()) {
+            com.tom.rv2ide.artificial.policy.ActionPolicyGate.cancelHold()
+            aiRequestHandler.cancel()
+        }
+        aiRequestHandler.clearSteeringQueue()
+
+        // Reset warm Hermes ACP daemon so truncated turns don't remain in Hermes's internal context
+        val sid = currentDisplayedSessionId.ifBlank { sessionManager.getActiveConversation(userRootProject).id }
+        if (sessionManager.getConversationEngine(sid) == com.tom.rv2ide.artificial.chat.AgentEngineType.HERMES) {
+            Thread({ runCatching { com.tom.rv2ide.artificial.hermes.AcpAgentClient.shutdownDaemon() } }, "hermes-rebranch").apply {
+                isDaemon = true
+                start()
+            }
+        }
+
+        val removedItem = sessionManager.truncateConversationFromMessage(item.id, userRootProject)
+        val preservedImg = removedItem?.imageBase64 ?: item.imageBase64
+        val preservedMime = removedItem?.imageMimeType ?: item.imageMimeType
+        val preservedMentions = removedItem?.attachedMentions ?: item.attachedMentions
+        userScrolledUp = false
+        maybeRequestNotificationPermissionOnce()
+
+        if (preservedMentions.isEmpty()) {
+            aiRequestHandler.execute(
+                userRequest = edited,
+                explicitWebSearch = explicitWebSearchActive,
+                appendUserTurn = true,
+                imageBase64 = preservedImg,
+                imageMimeType = preservedMime
+            )
+            scrollToLatest(smooth = true, force = true)
+        } else {
+            val activeEditorFile = getCurrentFile()
+            val activeEditorCursorLine = try {
+                getCurrentEditor()?.cursor?.leftLine?.plus(1)
+            } catch (_: Throwable) { null }
+            val chips = preservedMentions.map { ref ->
+                val kind = when (ref.type.uppercase(Locale.ROOT)) {
+                    "ACTIVE" -> MentionKind.ACTIVE
+                    "ERRORS" -> MentionKind.ERRORS
+                    "LOGCAT" -> MentionKind.LOGCAT
+                    else -> MentionKind.FILE
+                }
+                MentionChip(
+                    id = "${ref.type}:${ref.relativePath ?: ref.label}",
+                    kind = kind,
+                    label = ref.label,
+                    relativePath = ref.relativePath
+                )
+            }
+            lifecycleScope.launch {
+                val contextBlock = withContext(Dispatchers.IO) {
+                    val rootDir = userRootProject.takeIf { it.isNotBlank() }?.let { File(it) }
+                    resolveMentionsContextBlock(
+                        mentions = chips,
+                        rawPrompt = edited,
+                        projectRoot = rootDir,
+                        activeFile = activeEditorFile,
+                        activeCursorLine = activeEditorCursorLine
+                    )
+                }
+                if (!isAdded) return@launch
+                aiRequestHandler.execute(
+                    userRequest = edited,
+                    explicitWebSearch = explicitWebSearchActive,
+                    appendUserTurn = true,
+                    imageBase64 = preservedImg,
+                    imageMimeType = preservedMime,
+                    llmContextPrefix = contextBlock.takeIf { it.isNotBlank() },
+                    attachedMentions = preservedMentions
+                )
+                scrollToLatest(smooth = true, force = true)
+            }
+        }
+    }
+
+    @Suppress("UNUSED_PARAMETER")
+    private fun showEditMessageDialogLegacyUnused(item: ChatMessageItem) {
         val ctx = requireContext()
         val d = resources.displayMetrics.density
         fun px(v: Int) = (v * d).toInt()
@@ -4420,6 +4568,7 @@ $detail
         val switchedSession = currentDisplayedSessionId != conversation.id
         currentDisplayedSessionId = conversation.id
         if (switchedSession) {
+            exitInlineEditMode(restoreDraft = false)
             visibleMessageLimit = CHAT_PAGE_SIZE
             isLoadingEarlierMessages = false
             userScrolledUp = false
@@ -6320,10 +6469,33 @@ $detail
             }
             scroll.addView(list)
 
-            val profiles = registryManager.getAllProfiles().filter { it.enabled }
+            val favIds = registryManager.getFavoriteProviderIds()
+            val profiles = registryManager.getSortedProfilesWithFavoritesFirst(onlyEnabled = true)
             val currentProv = agentsHelper.getProvider()
+            var addedFavHeader = false
+            var addedRestHeader = false
 
             for (p in profiles) {
+                val isFav = p.id.lowercase() in favIds
+                if (isFav && !addedFavHeader) {
+                    addedFavHeader = true
+                    list.addView(TextView(context).apply {
+                        text = "★ FAVORITES"
+                        textSize = 10.5f
+                        typeface = Typeface.DEFAULT_BOLD
+                        setTextColor(Color.parseColor("#FBBF24"))
+                        setPadding((4 * density).toInt(), (2 * density).toInt(), 0, (6 * density).toInt())
+                    })
+                } else if (!isFav && addedFavHeader && !addedRestHeader) {
+                    addedRestHeader = true
+                    list.addView(TextView(context).apply {
+                        text = "ALL PROVIDERS"
+                        textSize = 10.5f
+                        typeface = Typeface.DEFAULT_BOLD
+                        setTextColor(Color.parseColor("#6B7280"))
+                        setPadding((4 * density).toInt(), (8 * density).toInt(), 0, (6 * density).toInt())
+                    })
+                }
                 val hasKey = registryManager.hasValidCredentials(p) || p.authStyle.name == "NONE"
                 val connState = registryManager.getConnectionState(p)
                 val isActive = p.id.equals(currentProv, ignoreCase = true)

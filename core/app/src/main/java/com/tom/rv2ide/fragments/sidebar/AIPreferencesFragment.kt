@@ -258,7 +258,8 @@ class AIPreferencesFragment(
             ProviderConnectionStatus.KEY_REQUIRED -> "○ Key Needed"
         }
         val cleanName = profile.displayName.replace(" (Native + Grounding)", " (Grounding)")
-        return "$cleanName • $badge"
+        val starPrefix = if (registryManager.isFavoriteProvider(profile.id)) "★ " else ""
+        return "$starPrefix$cleanName • $badge"
     }
 
     private var removeFailedCustomBtn: MaterialButton? = null
@@ -302,7 +303,7 @@ class AIPreferencesFragment(
 
     private fun setupProviderDropdown() {
         viewLifecycleOwner.lifecycleScope.launch(Dispatchers.IO) {
-            val profiles = registryManager.getAllProfiles()
+            val profiles = registryManager.getSortedProfilesWithFavoritesFirst()
             val labels = profiles.map { formatProviderLabel(it) }
             withContext(Dispatchers.Main) {
                 if (!isAdded) return@withContext
@@ -370,14 +371,7 @@ class AIPreferencesFragment(
         }
 
         addProviderBtn.setOnClickListener {
-            ProviderProfileDialogs.showAddFromTemplateDialog(
-                context = requireContext(),
-                scope = viewLifecycleOwner.lifecycleScope
-            ) { created ->
-                aiAgent.refreshRegisteredProfiles()
-                setupProviderDropdown()
-                handleProviderChange(created.id, created.displayName)
-            }
+            showProviderCatalogBrowserDialog()
         }
 
         testProviderBtn.setOnClickListener {
@@ -1689,7 +1683,10 @@ class AIPreferencesFragment(
                 infoCol.addView(subTv)
 
                 val statusTextStr = when (state.status) {
-                    com.tom.rv2ide.artificial.mcp.McpServerStatus.CONNECTED -> "Connected · ${state.toolCount} tool${if (state.toolCount == 1) "" else "s"}"
+                    com.tom.rv2ide.artificial.mcp.McpServerStatus.CONNECTED -> {
+                        val lat = if (state.latencyMs > 0L) " · ${state.latencyMs}ms" else ""
+                        "Connected · ${state.toolCount} tool${if (state.toolCount == 1) "" else "s"}$lat"
+                    }
                     com.tom.rv2ide.artificial.mcp.McpServerStatus.CONNECTING -> "Connecting..."
                     com.tom.rv2ide.artificial.mcp.McpServerStatus.ERROR -> "Error: ${state.lastError ?: "Connection failed"}"
                     com.tom.rv2ide.artificial.mcp.McpServerStatus.DISABLED -> "Disabled"
@@ -1751,12 +1748,14 @@ class AIPreferencesFragment(
                 }
                 actionsRow.addView(testBtn)
 
+                val allRawTools = mcpManager.getAllRawToolsForServer(srv.id)
+                val enabledToolCount = allRawTools.count { mcpManager.isToolEnabled(srv.id, it.name) }
                 val toolsBtn = com.tom.rv2ide.artificial.dialogs.ObsidianDialogHelper.createButton(
                     ctx,
-                    "Tools (${tools.size})",
+                    "Tools ($enabledToolCount/${allRawTools.size})",
                     heightDp = 30
                 ) {
-                    showMcpServerToolsDrawer(srv, tools, state)
+                    showMcpServerToolsDrawer(srv, allRawTools, state)
                 }.apply {
                     layoutParams = LinearLayout.LayoutParams(
                         LinearLayout.LayoutParams.WRAP_CONTENT,
@@ -2091,11 +2090,13 @@ class AIPreferencesFragment(
 
         var dialog: androidx.appcompat.app.AlertDialog? = null
         val root = com.tom.rv2ide.artificial.dialogs.ObsidianDialogHelper.createDialogShell(ctx)
+        val latSuffix = if (state.latencyMs > 0L) " · ${state.latencyMs}ms" else ""
+        val headerSub = (state.serverNameInfo ?: if (server.transportType == McpTransportType.STDIO) server.command else server.endpointUrl) + latSuffix
         root.addView(
             com.tom.rv2ide.artificial.dialogs.ObsidianDialogHelper.createHeader(
                 ctx,
                 "${server.name} · Tools (${tools.size})",
-                state.serverNameInfo ?: if (server.transportType == McpTransportType.STDIO) server.command else server.endpointUrl,
+                headerSub,
                 onClose = { dialog?.dismiss() }
             )
         )
@@ -2153,6 +2154,10 @@ class AIPreferencesFragment(
                         textSize = 9.5f
                         setTextColor(com.tom.rv2ide.artificial.dialogs.ObsidianDialogHelper.STATUS_SUCCESS)
                         setPadding(px(6), px(2), px(6), px(2))
+                        layoutParams = LinearLayout.LayoutParams(
+                            LinearLayout.LayoutParams.WRAP_CONTENT,
+                            LinearLayout.LayoutParams.WRAP_CONTENT
+                        ).apply { marginEnd = px(6) }
                         background = com.tom.rv2ide.artificial.dialogs.ObsidianDialogHelper.roundedSurface(
                             ctx,
                             android.graphics.Color.parseColor("#112419"),
@@ -2161,6 +2166,15 @@ class AIPreferencesFragment(
                         )
                     })
                 }
+                headRow.addView(com.google.android.material.materialswitch.MaterialSwitch(ctx).apply {
+                    isChecked = McpClientManager.getInstance(ctx).isToolEnabled(server.id, t.name)
+                    scaleX = 0.8f
+                    scaleY = 0.8f
+                    setOnCheckedChangeListener { _, checked ->
+                        McpClientManager.getInstance(ctx).setToolEnabled(server.id, t.name, checked)
+                        renderMcpServers()
+                    }
+                })
                 itemBox.addView(headRow)
                 itemBox.addView(TextView(ctx).apply {
                     text = "ID: $exposed"
@@ -2535,11 +2549,9 @@ class AIPreferencesFragment(
                         return@setPositiveButton
                     }
                     val mgr = McpClientManager.getInstance(ctx)
-                    for (srv in parsed) {
-                        mgr.saveServer(srv)
-                    }
+                    mgr.importMcpConfigJsonMerge(raw)
                     renderMcpServers()
-                    showSnackbar("✅ Successfully imported ${parsed.size} MCP server(s)!")
+                    showSnackbar("✅ Merged ${parsed.size} MCP server(s) (synced to CURSED & Hermes)!")
                 } catch (e: Exception) {
                     showSnackbar("❌ JSON parse error: ${e.message}")
                 }
@@ -2612,8 +2624,33 @@ class AIPreferencesFragment(
 
         if (selectedSkillsSubTab == 1) {
             // -------------------------------------------------------------
-            // PLUGINS VIEW: ONLY 3 clean, non-duplicate Plugin Packs (OFF by default)
+            // PLUGINS VIEW: Permission Preview, URL Install, Hook Log
             // -------------------------------------------------------------
+            val topActions = LinearLayout(ctx).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { bottomMargin = (8 * density).toInt() }
+            }
+            topActions.addView(
+                com.tom.rv2ide.artificial.dialogs.ObsidianDialogHelper.createButton(ctx, "+ Install URL", indigo = true, heightDp = 30) {
+                    showInstallPluginFromUrlDialog()
+                }.apply {
+                    layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, (30 * density).toInt()).apply {
+                        marginEnd = (6 * density).toInt()
+                    }
+                }
+            )
+            val hookLogCount = pluginManager.getHookExecutionLog().size
+            topActions.addView(
+                com.tom.rv2ide.artificial.dialogs.ObsidianDialogHelper.createButton(ctx, "Hook Log ($hookLogCount)", heightDp = 30) {
+                    showPluginHookLogDialog()
+                }
+            )
+            skillsListContainer.addView(topActions)
+
             for (pack in pluginPacks) {
                 val card = MaterialCardView(ctx).apply {
                     radius = 8 * density
@@ -2659,11 +2696,27 @@ class AIPreferencesFragment(
                 top.addView(info)
                 top.addView(com.google.android.material.materialswitch.MaterialSwitch(ctx).apply {
                     isChecked = pack.enabled
-                    setOnCheckedChangeListener { _, checked ->
-                        pluginManager.setPluginEnabled(pack.id, checked)
-                        renderSkills()
-                        renderMcpServers()
-                        showSnackbar("Plugin '${pack.displayName}' ${if (checked) "enabled" else "disabled"}")
+                    setOnCheckedChangeListener { buttonView, checked ->
+                        if (checked && !pack.enabled) {
+                            buttonView.isChecked = false
+                            val preview = pluginManager.buildPermissionPreview(pack)
+                            MaterialAlertDialogBuilder(ctx)
+                                .setTitle("Enable ${pack.displayName}?")
+                                .setMessage(preview)
+                                .setPositiveButton("Enable") { _, _ ->
+                                    pluginManager.setPluginEnabled(pack.id, true)
+                                    renderSkills()
+                                    renderMcpServers()
+                                    showSnackbar("Plugin '${pack.displayName}' enabled")
+                                }
+                                .setNegativeButton(android.R.string.cancel, null)
+                                .show()
+                        } else if (!checked) {
+                            pluginManager.setPluginEnabled(pack.id, false)
+                            renderSkills()
+                            renderMcpServers()
+                            showSnackbar("Plugin '${pack.displayName}' disabled")
+                        }
                     }
                 })
                 col.addView(top)
@@ -2703,6 +2756,28 @@ class AIPreferencesFragment(
                         dRef = helper.showCustomDialog(ctx, shell)
                     }
                 )
+                if (!pack.isBuiltInPack) {
+                    metaRow.addView(
+                        com.tom.rv2ide.artificial.dialogs.ObsidianDialogHelper.createButton(ctx, "Remove", danger = true, heightDp = 28) {
+                            MaterialAlertDialogBuilder(ctx)
+                                .setTitle("Remove Plugin")
+                                .setMessage("Remove '${pack.displayName}' and clean up bundled skills/hooks?")
+                                .setPositiveButton("Remove") { _, _ ->
+                                    pluginManager.deletePlugin(pack.id)
+                                    renderSkills()
+                                    renderMcpServers()
+                                    showSnackbar("Removed plugin '${pack.displayName}'")
+                                }
+                                .setNegativeButton(android.R.string.cancel, null)
+                                .show()
+                        }.apply {
+                            layoutParams = LinearLayout.LayoutParams(
+                                LinearLayout.LayoutParams.WRAP_CONTENT,
+                                (28 * density).toInt()
+                            ).apply { marginStart = (6 * density).toInt() }
+                        }
+                    )
+                }
                 col.addView(metaRow)
                 card.addView(col)
                 skillsListContainer.addView(card)
@@ -2711,8 +2786,23 @@ class AIPreferencesFragment(
         }
 
         // -------------------------------------------------------------
-        // SKILLS VIEW: Installed Skills + Collapsible Templates (5)
+        // SKILLS VIEW: GitHub URL Pack Installer + Installed Skills + Templates
         // -------------------------------------------------------------
+        val skillActionBar = LinearLayout(ctx).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = (8 * density).toInt() }
+        }
+        skillActionBar.addView(
+            com.tom.rv2ide.artificial.dialogs.ObsidianDialogHelper.createButton(ctx, "Install from GitHub / URL", indigo = true, heightDp = 30) {
+                showInstallSkillFromUrlDialog()
+            }
+        )
+        skillsListContainer.addView(skillActionBar)
+
         if (allSkills.isNotEmpty()) {
             val filterScrollView = android.widget.HorizontalScrollView(ctx).apply {
                 isFillViewport = true
@@ -3425,6 +3515,457 @@ class AIPreferencesFragment(
             }
             .setNegativeButton("Cancel", null)
             .show()
+    }
+
+    private fun showProviderCatalogBrowserDialog() {
+        val ctx = context ?: return
+        val d = resources.displayMetrics.density
+        fun px(v: Int) = (v * d).toInt()
+        val helper = com.tom.rv2ide.artificial.dialogs.ObsidianDialogHelper
+
+        var dialog: androidx.appcompat.app.AlertDialog? = null
+        val shell = helper.createDialogShell(ctx, 14)
+        shell.addView(
+            helper.createHeader(
+                ctx = ctx,
+                title = "AI Providers Catalog",
+                subtitle = "★ Favorites pinned first · Tap any row to add/configure",
+                onClose = { dialog?.dismiss() }
+            )
+        )
+
+        val searchInput = helper.createInput(ctx, "Search 300+ providers (name, id, url)...").apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = px(10); bottomMargin = px(8) }
+        }
+        shell.addView(searchInput)
+
+        val chips = listOf("All 300+", "★ Favorites", "Configured", "Free Tier", "OpenAI-Compat", "Local/Self-Host")
+        var activeFilter = "All 300+"
+        val chipViews = mutableMapOf<String, TextView>()
+        val chipScroll = android.widget.HorizontalScrollView(ctx).apply {
+            isHorizontalScrollBarEnabled = false
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = px(8) }
+        }
+        val chipRow = LinearLayout(ctx).apply { orientation = LinearLayout.HORIZONTAL }
+        chipScroll.addView(chipRow)
+        shell.addView(chipScroll)
+
+        val loadingTv = TextView(ctx).apply {
+            text = "Loading providers catalog..."
+            textSize = 12f
+            setTextColor(helper.TEXT_MUTED)
+            gravity = Gravity.CENTER
+            setPadding(0, px(18), 0, px(18))
+        }
+        shell.addView(loadingTv)
+
+        val recycler = androidx.recyclerview.widget.RecyclerView(ctx).apply {
+            layoutManager = androidx.recyclerview.widget.LinearLayoutManager(ctx)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                px(360)
+            )
+            visibility = View.GONE
+        }
+        shell.addView(recycler)
+
+        val footerRow = LinearLayout(ctx).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.END
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = px(8) }
+        }
+        footerRow.addView(helper.createButton(ctx, "+ Custom Endpoint", primary = false, heightDp = 34) {
+            dialog?.dismiss()
+            ProviderProfileDialogs.showAddFromTemplateDialog(
+                context = ctx,
+                scope = viewLifecycleOwner.lifecycleScope
+            ) { created ->
+                aiAgent.refreshRegisteredProfiles()
+                setupProviderDropdown()
+                handleProviderChange(created.id, created.displayName)
+            }
+        })
+        shell.addView(footerRow)
+
+        var allCatalog: List<ProviderRegistryManager.CatalogProviderEntry> = emptyList()
+        var displayed: List<ProviderRegistryManager.CatalogProviderEntry> = emptyList()
+        var applyFilterFn: () -> Unit = {}
+
+        val rvAdapter = object : androidx.recyclerview.widget.RecyclerView.Adapter<androidx.recyclerview.widget.RecyclerView.ViewHolder>() {
+            override fun getItemCount(): Int = displayed.size
+            override fun onCreateViewHolder(parent: android.view.ViewGroup, viewType: Int): androidx.recyclerview.widget.RecyclerView.ViewHolder {
+                val row = LinearLayout(parent.context).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    setPadding(px(10), px(9), px(8), px(9))
+                    background = helper.rippleSurface(parent.context, helper.BG_SURFACE, helper.STROKE_HAIRLINE, 8)
+                    layoutParams = androidx.recyclerview.widget.RecyclerView.LayoutParams(
+                        androidx.recyclerview.widget.RecyclerView.LayoutParams.MATCH_PARENT,
+                        androidx.recyclerview.widget.RecyclerView.LayoutParams.WRAP_CONTENT
+                    ).apply { bottomMargin = px(6) }
+                }
+                val star = TextView(parent.context).apply {
+                    tag = "star"
+                    textSize = 18f
+                    gravity = Gravity.CENTER
+                    layoutParams = LinearLayout.LayoutParams(px(34), px(34)).apply { marginEnd = px(4) }
+                    isClickable = true
+                    isFocusable = true
+                }
+                val col = LinearLayout(parent.context).apply {
+                    orientation = LinearLayout.VERTICAL
+                    layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                }
+                val title = TextView(parent.context).apply {
+                    tag = "title"
+                    textSize = 13f
+                    typeface = android.graphics.Typeface.DEFAULT_BOLD
+                    setTextColor(helper.TEXT_PRIMARY)
+                    maxLines = 1
+                    ellipsize = android.text.TextUtils.TruncateAt.END
+                }
+                val sub = TextView(parent.context).apply {
+                    tag = "sub"
+                    textSize = 10.5f
+                    typeface = android.graphics.Typeface.MONOSPACE
+                    setTextColor(helper.TEXT_MUTED)
+                    maxLines = 1
+                    ellipsize = android.text.TextUtils.TruncateAt.MIDDLE
+                }
+                val badge = TextView(parent.context).apply {
+                    tag = "badge"
+                    textSize = 10f
+                    setPadding(px(6), px(2), px(6), px(2))
+                    layoutParams = LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.WRAP_CONTENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT
+                    ).apply { marginStart = px(6) }
+                }
+                col.addView(title)
+                col.addView(sub)
+                row.addView(star)
+                row.addView(col)
+                row.addView(badge)
+                return object : androidx.recyclerview.widget.RecyclerView.ViewHolder(row) {}
+            }
+
+            override fun onBindViewHolder(holder: androidx.recyclerview.widget.RecyclerView.ViewHolder, position: Int) {
+                val entry = displayed[position]
+                val row = holder.itemView as LinearLayout
+                val star = row.findViewWithTag<TextView>("star")
+                val title = row.findViewWithTag<TextView>("title")
+                val sub = row.findViewWithTag<TextView>("sub")
+                val badge = row.findViewWithTag<TextView>("badge")
+
+                val isFav = registryManager.isFavoriteProvider(entry.id)
+                val existing = registryManager.getProfile(entry.id)
+                val isConfigured = existing != null && (registryManager.hasValidCredentials(existing) || existing.authStyle == com.tom.rv2ide.artificial.providers.AuthStyle.NONE)
+
+                star.text = if (isFav) "★" else "☆"
+                star.setTextColor(if (isFav) android.graphics.Color.parseColor("#FBBF24") else helper.TEXT_MUTED)
+                title.text = entry.name
+                sub.text = entry.baseUrl
+
+                badge.text = when {
+                    isConfigured -> "ACTIVE"
+                    entry.freeTier -> "FREE"
+                    entry.category == "Local/Self-Host" -> "LOCAL"
+                    else -> entry.category.take(10).uppercase()
+                }
+                badge.setTextColor(
+                    when {
+                        isConfigured -> helper.STATUS_SUCCESS
+                        entry.freeTier -> android.graphics.Color.parseColor("#38BDF8")
+                        else -> helper.TEXT_SECONDARY
+                    }
+                )
+                badge.background = helper.roundedSurface(
+                    row.context,
+                    android.graphics.Color.parseColor(if (isConfigured) "#112419" else "#1D212A"),
+                    android.graphics.Color.parseColor(if (isConfigured) "#1F4A2E" else "#282E3A"),
+                    4
+                )
+
+                star.setOnClickListener {
+                    registryManager.toggleFavoriteProvider(entry.id)
+                    setupProviderDropdown()
+                    applyFilterFn()
+                }
+                row.setOnClickListener {
+                    val (prof, isNew) = registryManager.createOrGetProfileFromCatalog(entry)
+                    dialog?.dismiss()
+                    ProviderProfileDialogs.showEditProfileDialog(
+                        context = ctx,
+                        scope = viewLifecycleOwner.lifecycleScope,
+                        profile = prof,
+                        isNew = isNew,
+                        onProfileSaved = { saved ->
+                            aiAgent.refreshRegisteredProfiles()
+                            setupProviderDropdown()
+                            handleProviderChange(saved.id, saved.displayName)
+                        },
+                        onProfileDeleted = {
+                            aiAgent.refreshRegisteredProfiles()
+                            setupProviderDropdown()
+                        }
+                    )
+                }
+            }
+        }
+        recycler.adapter = rvAdapter
+
+        fun styleChips() {
+            for ((label, tv) in chipViews) {
+                val on = label == activeFilter
+                tv.setTextColor(if (on) android.graphics.Color.WHITE else helper.TEXT_SECONDARY)
+                tv.background = helper.roundedSurface(
+                    ctx,
+                    if (on) helper.BG_INDIGO_FILL else helper.BG_CHIP,
+                    if (on) helper.STROKE_INDIGO else helper.STROKE_HAIRLINE,
+                    6
+                )
+            }
+        }
+
+        fun applyFilter() {
+            val q = searchInput.text?.toString()?.trim()?.lowercase().orEmpty()
+            val favs = registryManager.getFavoriteProviderIds()
+            val configuredIds = registryManager.getAllProfiles()
+                .filter { registryManager.hasValidCredentials(it) || it.authStyle == com.tom.rv2ide.artificial.providers.AuthStyle.NONE }
+                .map { it.id.lowercase() }.toSet()
+
+            displayed = allCatalog.filter { entry ->
+                val matchesCat = when (activeFilter) {
+                    "★ Favorites" -> entry.id.lowercase() in favs
+                    "Configured" -> entry.id.lowercase() in configuredIds
+                    "Free Tier" -> entry.freeTier
+                    "OpenAI-Compat" -> entry.protocol == ApiProtocol.OPENAI_COMPATIBLE
+                    "Local/Self-Host" -> entry.category == "Local/Self-Host"
+                    else -> true
+                }
+                val matchesQuery = q.isEmpty() ||
+                    entry.name.lowercase().contains(q) ||
+                    entry.id.lowercase().contains(q) ||
+                    entry.baseUrl.lowercase().contains(q) ||
+                    entry.category.lowercase().contains(q)
+                matchesCat && matchesQuery
+            }.sortedWith(
+                compareByDescending<ProviderRegistryManager.CatalogProviderEntry> { it.id.lowercase() in favs }
+                    .thenByDescending { it.id.lowercase() in configuredIds }
+                    .thenBy { it.name.lowercase() }
+            )
+            rvAdapter.notifyDataSetChanged()
+            loadingTv.visibility = if (displayed.isEmpty()) View.VISIBLE else View.GONE
+            recycler.visibility = if (displayed.isEmpty()) View.GONE else View.VISIBLE
+            if (displayed.isEmpty()) {
+                loadingTv.text = "No providers match '$activeFilter'" + if (q.isNotEmpty()) " / '$q'" else ""
+            }
+        }
+
+        applyFilterFn = ::applyFilter
+
+        for (label in chips) {
+            val tv = TextView(ctx).apply {
+                text = label
+                textSize = 11.5f
+                typeface = android.graphics.Typeface.DEFAULT_BOLD
+                setPadding(px(10), px(5), px(10), px(5))
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { marginEnd = px(6) }
+                isClickable = true
+                isFocusable = true
+                setOnClickListener {
+                    activeFilter = label
+                    styleChips()
+                    applyFilter()
+                }
+            }
+            chipViews[label] = tv
+            chipRow.addView(tv)
+        }
+        styleChips()
+
+        searchInput.addTextChangedListener(object : android.text.TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) { applyFilter() }
+            override fun afterTextChanged(s: android.text.Editable?) {}
+        })
+
+        dialog = helper.showCustomDialog(ctx, shell, 0.94f, softInputAdjustResize = true)
+
+        viewLifecycleOwner.lifecycleScope.launch {
+            val loaded = withContext(Dispatchers.IO) {
+                val fromAsset = registryManager.loadCatalogEntries(ctx)
+                val existingExtras = registryManager.getAllProfiles()
+                    .filter { p -> fromAsset.none { it.id.equals(p.id, ignoreCase = true) } }
+                    .map { p ->
+                        ProviderRegistryManager.CatalogProviderEntry(
+                            id = p.id,
+                            name = p.displayName,
+                            category = if (p.isBuiltInPreset) "Built-in" else "Custom",
+                            protocol = p.protocol,
+                            baseUrl = p.baseUrl,
+                            authStyle = p.authStyle,
+                            freeTier = false,
+                            modelsEndpointPath = p.modelsEndpointPath,
+                            chatEndpointPath = p.chatEndpointPath,
+                            defaultModels = listOfNotNull(p.selectedModelId.takeIf { it.isNotBlank() }),
+                            docUrl = ""
+                        )
+                    }
+                existingExtras + fromAsset
+            }
+            if (!isAdded || dialog?.isShowing != true) return@launch
+            allCatalog = loaded
+            applyFilter()
+        }
+    }
+
+    private fun showInstallSkillFromUrlDialog() {
+        val ctx = context ?: return
+        val helper = com.tom.rv2ide.artificial.dialogs.ObsidianDialogHelper
+        val d = resources.displayMetrics.density
+        fun px(v: Int) = (v * d).toInt()
+        var dialog: androidx.appcompat.app.AlertDialog? = null
+        val shell = helper.createDialogShell(ctx)
+        shell.addView(helper.createHeader(ctx, "Install Skill / Pack", "GitHub repo URL, blob URL, or raw SKILL.md URL") { dialog?.dismiss() })
+        val urlInput = helper.createInput(ctx, "https://github.com/owner/repo or raw SKILL.md URL").apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = px(10); bottomMargin = px(10) }
+        }
+        shell.addView(urlInput)
+        val statusTv = TextView(ctx).apply {
+            textSize = 11.5f
+            setTextColor(helper.TEXT_SECONDARY)
+            visibility = View.GONE
+            setPadding(0, 0, 0, px(8))
+        }
+        shell.addView(statusTv)
+        shell.addView(helper.createButton(ctx, "Install", primary = true, heightDp = 36) {
+            val url = urlInput.text?.toString()?.trim().orEmpty()
+            if (url.isBlank()) return@createButton
+            statusTv.visibility = View.VISIBLE
+            statusTv.text = "Fetching..."
+            viewLifecycleOwner.lifecycleScope.launch {
+                try {
+                    val installed = SkillManager.getInstance(ctx).importSkillsFromGitHubPack(url) { msg ->
+                        viewLifecycleOwner.lifecycleScope.launch(Dispatchers.Main) { statusTv.text = msg }
+                    }
+                    if (!isAdded) return@launch
+                    renderSkills()
+                    if (installed.isNotEmpty()) {
+                        dialog?.dismiss()
+                        showSnackbar("✅ Installed ${installed.size} skill(s) (synced to CURSED & Hermes)")
+                    } else {
+                        statusTv.text = "No SKILL.md found at that URL."
+                    }
+                } catch (e: Exception) {
+                    statusTv.text = "❌ ${e.message}"
+                }
+            }
+        })
+        dialog = helper.showCustomDialog(ctx, shell, softInputAdjustResize = true)
+    }
+
+    private fun showInstallPluginFromUrlDialog() {
+        val ctx = context ?: return
+        val helper = com.tom.rv2ide.artificial.dialogs.ObsidianDialogHelper
+        val d = resources.displayMetrics.density
+        fun px(v: Int) = (v * d).toInt()
+        var dialog: androidx.appcompat.app.AlertDialog? = null
+        val shell = helper.createDialogShell(ctx)
+        shell.addView(helper.createHeader(ctx, "Install Plugin from URL", "plugin.json, .zip archive, or GitHub repo URL") { dialog?.dismiss() })
+        val urlInput = helper.createInput(ctx, "https://... (plugin.json / .zip / GitHub repo)").apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = px(10); bottomMargin = px(10) }
+        }
+        shell.addView(urlInput)
+        val statusTv = TextView(ctx).apply {
+            textSize = 11.5f
+            setTextColor(helper.TEXT_SECONDARY)
+            visibility = View.GONE
+            setPadding(0, 0, 0, px(8))
+        }
+        shell.addView(statusTv)
+        shell.addView(helper.createButton(ctx, "Download & Inspect", primary = true, heightDp = 36) {
+            val url = urlInput.text?.toString()?.trim().orEmpty()
+            if (url.isBlank()) return@createButton
+            statusTv.visibility = View.VISIBLE
+            statusTv.text = "Downloading plugin..."
+            viewLifecycleOwner.lifecycleScope.launch {
+                try {
+                    val installed = com.tom.rv2ide.artificial.plugins.PluginManager.getInstance(ctx).installPluginFromUrl(url)
+                    if (!isAdded) return@launch
+                    dialog?.dismiss()
+                    renderSkills()
+                    showSnackbar("✅ Installed '${installed.displayName}' (disabled until you approve)")
+                } catch (e: Exception) {
+                    statusTv.text = "❌ ${e.message}"
+                }
+            }
+        })
+        dialog = helper.showCustomDialog(ctx, shell, softInputAdjustResize = true)
+    }
+
+    private fun showPluginHookLogDialog() {
+        val ctx = context ?: return
+        val helper = com.tom.rv2ide.artificial.dialogs.ObsidianDialogHelper
+        val d = resources.displayMetrics.density
+        fun px(v: Int) = (v * d).toInt()
+        val pluginMgr = com.tom.rv2ide.artificial.plugins.PluginManager.getInstance(ctx)
+        val entries = pluginMgr.getHookExecutionLog()
+        var dialog: androidx.appcompat.app.AlertDialog? = null
+        val shell = helper.createDialogShell(ctx)
+        shell.addView(helper.createHeader(ctx, "Plugin Hook Log (${entries.size})", "Last 50 deterministic hook executions") { dialog?.dismiss() })
+        val scroll = android.widget.ScrollView(ctx).apply {
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, px(280)).apply {
+                topMargin = px(8); bottomMargin = px(10)
+            }
+        }
+        val body = TextView(ctx).apply {
+            textSize = 11f
+            typeface = android.graphics.Typeface.MONOSPACE
+            setTextColor(helper.TEXT_SECONDARY)
+            text = if (entries.isEmpty()) {
+                "No hooks executed yet in this session."
+            } else {
+                val fmt = java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.US)
+                entries.joinToString("\n\n") { e ->
+                    "[${fmt.format(java.util.Date(e.timestampMs))}] ${if (e.passed) "✅" else "⚠️"} ${e.pluginName} · ${e.hookName} (${e.event.name})\n${e.message}"
+                }
+            }
+        }
+        scroll.addView(body)
+        shell.addView(scroll)
+        val btnRow = LinearLayout(ctx).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.END
+        }
+        btnRow.addView(helper.createButton(ctx, "Clear Log", danger = true, heightDp = 32) {
+            pluginMgr.clearHookExecutionLog()
+            dialog?.dismiss()
+            renderSkills()
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, px(32)).apply { marginEnd = px(8) }
+        })
+        btnRow.addView(helper.createButton(ctx, "Close", primary = true, heightDp = 32) { dialog?.dismiss() })
+        shell.addView(btnRow)
+        dialog = helper.showCustomDialog(ctx, shell)
     }
 
     override fun onDestroyView() {

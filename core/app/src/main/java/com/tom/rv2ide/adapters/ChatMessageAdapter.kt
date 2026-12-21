@@ -3342,7 +3342,7 @@ class ChatMessageAdapter(
                     ViewGroup.LayoutParams.WRAP_CONTENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT
                 ).apply {
-                    topMargin = dp(ctx, 3)
+                    topMargin = dp(ctx, 4)
                     gravity = Gravity.END or Gravity.RIGHT
                 }
             }
@@ -3350,7 +3350,7 @@ class ChatMessageAdapter(
                 text = timeFormatter.format(Date(item.timestamp))
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
                 setTextColor(mutedTextColor)
-                setPadding(0, 0, dp(ctx, 4), 0)
+                setPadding(0, 0, dp(ctx, 8), 0)
             }
             actionRow.addView(timeTv)
             if (onRevertToBeforeMessage != null && revertibleUserMessageIds.contains(item.id)) {
@@ -4268,7 +4268,7 @@ class ChatMessageAdapter(
                         ViewGroup.LayoutParams.MATCH_PARENT,
                         ViewGroup.LayoutParams.WRAP_CONTENT
                     ).apply {
-                        topMargin = dp(ctx, 6)
+                        topMargin = dp(ctx, 8)
                         bottomMargin = dp(ctx, 2)
                     }
                 }
@@ -5117,8 +5117,8 @@ class ChatMessageAdapter(
             val headerRow = LinearLayout(ctx).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
-                minimumHeight = dp(ctx, 40)
-                setPadding(dp(ctx, 12), dp(ctx, 7), dp(ctx, 10), dp(ctx, 7))
+                minimumHeight = dp(ctx, 42)
+                setPadding(dp(ctx, 12), dp(ctx, 8), dp(ctx, 10), dp(ctx, 8))
                 isClickable = true
                 isFocusable = true
                 setBackgroundResource(R.drawable.bg_ai_icon_flat_6dp)
@@ -5181,8 +5181,8 @@ class ChatMessageAdapter(
                 val reviewBtn = LinearLayout(ctx).apply {
                     orientation = LinearLayout.HORIZONTAL
                     gravity = Gravity.CENTER_VERTICAL
-                    minimumHeight = dp(ctx, 28)
-                    setPadding(dp(ctx, 9), dp(ctx, 4), dp(ctx, 10), dp(ctx, 4))
+                    minimumHeight = dp(ctx, 30)
+                    setPadding(dp(ctx, 10), dp(ctx, 5), dp(ctx, 10), dp(ctx, 5))
                     background = GradientDrawable().apply {
                         shape = GradientDrawable.RECTANGLE
                         cornerRadius = dp(ctx, 6).toFloat()
@@ -5238,8 +5238,8 @@ class ChatMessageAdapter(
                     setTextColor(Color.parseColor("#F85149"))
                     setTypeface(typeface, Typeface.BOLD)
                     gravity = Gravity.CENTER
-                    minHeight = dp(ctx, 28)
-                    setPadding(dp(ctx, 9), dp(ctx, 4), dp(ctx, 9), dp(ctx, 4))
+                    minHeight = dp(ctx, 30)
+                    setPadding(dp(ctx, 10), dp(ctx, 5), dp(ctx, 10), dp(ctx, 5))
                     background = GradientDrawable().apply {
                         shape = GradientDrawable.RECTANGLE
                         cornerRadius = dp(ctx, 6).toFloat()
@@ -5628,13 +5628,13 @@ class ChatMessageAdapter(
             tooltip: String,
             onClick: () -> Unit
         ): View {
-            val sizePx = dp(ctx, 28)
+            val sizePx = dp(ctx, 32)
             return ImageView(ctx).apply {
                 layoutParams = LinearLayout.LayoutParams(sizePx, sizePx).apply {
-                    marginEnd = dp(ctx, 4)
+                    marginEnd = dp(ctx, 6)
                 }
                 setImageResource(iconRes)
-                val iconPadding = dp(ctx, 6)
+                val iconPadding = dp(ctx, 7)
                 setPadding(iconPadding, iconPadding, iconPadding, iconPadding)
                 scaleType = ImageView.ScaleType.FIT_CENTER
                 imageTintList = android.content.res.ColorStateList.valueOf(Color.parseColor("#6B7280"))

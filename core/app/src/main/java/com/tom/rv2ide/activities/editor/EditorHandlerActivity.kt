@@ -407,6 +407,7 @@ open class EditorHandlerActivity : ProjectHandlerActivity(), IEditorHandler {
       }
 
       if (!editor.isModified) {
+        editor.file?.let { f -> runOnUiThread { refreshTabModifiedState(f) } }
         return true
       }
 
@@ -416,11 +417,14 @@ open class EditorHandlerActivity : ProjectHandlerActivity(), IEditorHandler {
 
         if (result) {
           runOnUiThread {
-            val tab = content.tabs.getTabAt(index)
-            if (tab?.text?.startsWith('*') == true) {
-              tab.text = tab.text!!.substring(startIndex = 1)
+            editor.file?.let { f -> refreshTabModifiedState(f) } ?: run {
+              val tab = content.tabs.getTabAt(index)
+              val cur = tab?.text?.toString()
+              if (tab != null && cur != null && cur.startsWith('*')) {
+                tab.text = cur.trimStart('*')
+              }
+              editorViewModel.areFilesModified = hasUnsavedFiles()
             }
-            editorViewModel.areFilesModified = hasUnsavedFiles()
           }
         }
 
@@ -502,6 +506,9 @@ open class EditorHandlerActivity : ProjectHandlerActivity(), IEditorHandler {
       // Otherwise, it'll always return false
       val modified = frag.isModified
       if (!frag.save()) {
+        withContext(Dispatchers.Main) {
+          frag.file?.let { refreshTabModifiedState(it) }
+        }
         return false
       }
 
@@ -523,8 +530,9 @@ open class EditorHandlerActivity : ProjectHandlerActivity(), IEditorHandler {
 
       // set tab as unmodified
       val tab = content.tabs.getTabAt(index) ?: return@withContext
-      if (tab.text!!.startsWith('*')) {
-        tab.text = tab.text!!.substring(startIndex = 1)
+      val cur = tab.text?.toString()
+      if (cur != null && cur.startsWith('*')) {
+        tab.text = cur.trimStart('*')
       }
     }
 
@@ -711,13 +719,17 @@ open class EditorHandlerActivity : ProjectHandlerActivity(), IEditorHandler {
 
   @Subscribe(threadMode = ThreadMode.MAIN)
   fun onDocumentChange(event: DocumentChangeEvent) {
-    // update content modification status
-    editorViewModel.areFilesModified = true
-
     val index = findIndexOfEditorByFile(event.file.toFile())
     if (index == -1) {
       return
     }
+    val editorView = getEditorAtIndex(index)
+    if (editorView?.editor?.isSuppressingContentEvents == true || editorView?.isModified == false) {
+      return
+    }
+
+    // update content modification status
+    editorViewModel.areFilesModified = true
 
     val tab = content.tabs.getTabAt(index) ?: return
     if (tab.text?.startsWith('*') == true) {
@@ -730,20 +742,28 @@ open class EditorHandlerActivity : ProjectHandlerActivity(), IEditorHandler {
 
   fun refreshTabModifiedState(file: File) {
     if (isFinishing || isDestroyed) return
-    val index = findIndexOfEditorByFile(file)
-    if (index < 0 || index >= content.tabs.tabCount) return
-    val tab = content.tabs.getTabAt(index) ?: return
-    val isMod = getEditorAtIndex(index)?.isModified == true
-    val curText = tab.text?.toString() ?: return
-    if (!isMod && curText.startsWith("*")) {
-      tab.text = curText.removePrefix("*")
-    } else if (isMod && !curText.startsWith("*")) {
-      tab.text = "*$curText"
+    val action = Runnable {
+      if (isFinishing || isDestroyed) return@Runnable
+      val index = findIndexOfEditorByFile(file)
+      if (index < 0 || index >= content.tabs.tabCount) return@Runnable
+      val tab = content.tabs.getTabAt(index) ?: return@Runnable
+      val isMod = getEditorAtIndex(index)?.isModified == true
+      val curText = tab.text?.toString() ?: return@Runnable
+      if (!isMod && curText.startsWith("*")) {
+        tab.text = curText.trimStart('*')
+      } else if (isMod && !curText.startsWith("*")) {
+        tab.text = "*$curText"
+      }
+      editorViewModel.areFilesModified =
+          (0 until editorViewModel.getOpenedFileCount()).any { i ->
+            getEditorAtIndex(i)?.isModified == true
+          }
     }
-    editorViewModel.areFilesModified =
-        (0 until editorViewModel.getOpenedFileCount()).any { i ->
-          getEditorAtIndex(i)?.isModified == true
-        }
+    if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
+      action.run()
+    } else {
+      runOnUiThread(action)
+    }
   }
 
   private fun updateTabs() {

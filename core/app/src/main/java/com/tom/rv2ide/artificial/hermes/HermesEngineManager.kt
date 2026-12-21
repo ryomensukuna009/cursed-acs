@@ -532,7 +532,7 @@ class HermesEngineManager private constructor(context: Context) {
             appendLine("Execution & Build Rules:")
             appendLine("- For comment-only, formatting, or single-line text edits: verify by reading back edited lines with read_file; do NOT run compilers, ndk-build, or /tmp/hermes-verify-* scripts.")
             appendLine("- Give ONE concise final summary after all tool steps finish; never repeat the same summary block multiple times.")
-            appendLine("- Android NDK/Gradle binaries use Android Bionic and CANNOT run inside PRoot's terminal (causes exit code 127). Only build when asked or after substantive code edits, using `android_host_build` (cursed_acs_mcp). Use `get_ide_diagnostics` (cursed_acs_mcp) to read IDE Error Tab/LSP/build errors.")
+            appendLine("- Android NDK/Gradle binaries use Android Bionic and CANNOT run inside PRoot's terminal (causes exit code 127). Only build when asked or after substantive code edits, using `android_host_build` (cursed_acs_mcp) with default `mode=\"auto\"` — it runs the exact IDE Build button pipeline (full Offline NDK .so + APK packaging OR full Gradle APK build automatically, streaming to Build Output). Use `mode=\"ndk_only\"` only when asked for .so-only compile. Use `get_ide_diagnostics` (cursed_acs_mcp) to read IDE Error Tab/LSP/build errors.")
         }.trim()
         val rulesBundle = RulesManager.getInstance(appContext).resolveActiveRules(projectRoot, activeAndReferencedPaths)
         val pluginRules = runCatching { PluginManager.getInstance(appContext).buildEnabledPluginRulesBlock() }.getOrDefault("")

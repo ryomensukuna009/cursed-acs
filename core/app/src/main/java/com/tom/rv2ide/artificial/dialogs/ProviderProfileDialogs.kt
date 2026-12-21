@@ -612,16 +612,23 @@ object ProviderProfileDialogs {
                 testStatusView.text = "Testing connection to ${draft.baseUrl}..."
                 isEnabled = false
                 scope.launch {
-                    val res = discoveryService.testConnection(draft, effectiveKey)
-                    if (res.success) {
-                        val disc = discoveryService.discoverModels(draft, effectiveKey)
-                        if (disc.models.isNotEmpty()) {
-                            registry.cacheDiscoveredModels(draft.id, disc.models)
-                        }
+                    val disc = discoveryService.discoverModels(draft, effectiveKey)
+                    if (disc.isSuccess && disc.models.isNotEmpty()) {
+                        registry.saveCachedModelsForProfile(draft, disc.models)
                     }
                     withContext(Dispatchers.Main) {
                         isEnabled = true
-                        testStatusView.text = if (res.success) "✅ ${res.message}" else "❌ ${res.message}"
+                        if (disc.isSuccess) {
+                            val preview = disc.models.take(5).joinToString(", ") { it.id }
+                            val suffix = if (disc.models.size > 5) " (+${disc.models.size - 5} more)" else ""
+                            testStatusView.text = if (disc.models.isNotEmpty()) {
+                                "✅ Connected (${disc.models.size} model${if (disc.models.size == 1) "" else "s"} in ${disc.latencyMs}ms): $preview$suffix"
+                            } else {
+                                "✅ Connected in ${disc.latencyMs}ms (endpoint returned 0 models — enter Model ID manually)"
+                            }
+                        } else {
+                            testStatusView.text = "❌ ${disc.errorMessage ?: "Connection failed (${disc.status})"}"
+                        }
                     }
                 }
             }

@@ -144,6 +144,16 @@ data class AcsPlugin(
     }
 }
 
+data class HookExecutionLogEntry(
+    val timestampMs: Long,
+    val pluginId: String,
+    val pluginName: String,
+    val event: PluginHookEvent,
+    val hookName: String,
+    val passed: Boolean,
+    val message: String
+)
+
 data class PluginDiagnosticResult(
     val pluginId: String,
     val pluginName: String,

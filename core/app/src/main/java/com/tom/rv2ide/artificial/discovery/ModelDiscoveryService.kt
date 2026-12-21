@@ -117,7 +117,16 @@ class ModelDiscoveryService(
         val knownSecrets = if (cleanKey.isNotBlank()) listOf(cleanKey) else emptyList()
 
         try {
-            val isAntigravity = profile.id.equals("antigravity", ignoreCase = true) || profile.id.equals("agy", ignoreCase = true) || profile.baseUrl.contains("cloudcode-pa")
+            val isCustomProfile = !profile.isBuiltInPreset
+            val normalizedBase = UrlNormalizer.normalizeBaseUrl(profile.baseUrl)
+            val parsedHost = runCatching { URL(normalizedBase).host.lowercase(java.util.Locale.ROOT) }.getOrDefault("")
+
+            val isAntigravity = !isCustomProfile && (
+                profile.id.equals("antigravity", ignoreCase = true) ||
+                    profile.id.equals("agy", ignoreCase = true) ||
+                    parsedHost == "daily-cloudcode-pa.googleapis.com" ||
+                    parsedHost == "cloudcode-pa.googleapis.com"
+                )
             val appCtx = try { com.tom.rv2ide.app.IDEApplication.instance.applicationContext } catch (_: Throwable) { null }
             val effectiveKey = if (isAntigravity) {
                 com.tom.rv2ide.artificial.auth.AntigravityManager.resolveValidTokenSync(cleanKey, appCtx)
@@ -125,11 +134,15 @@ class ModelDiscoveryService(
                 cleanKey
             }
 
-            val isOpenCodeProfile = profile.id.equals("opencode", ignoreCase = true) || profile.baseUrl.contains("opencode.ai")
+            val isOpenCodeProfile = !isCustomProfile && (
+                profile.id.equals("opencode", ignoreCase = true) ||
+                    parsedHost == "opencode.ai" ||
+                    parsedHost.endsWith(".opencode.ai")
+                )
             val resolvedKey = if (isOpenCodeProfile && effectiveKey.isBlank()) "public" else effectiveKey
 
-            // Check if auth is required (OpenCode supports Bearer public for free models)
-            if (profile.authStyle != AuthStyle.NONE && resolvedKey.isBlank()) {
+            // Check if auth is required (OpenCode supports Bearer public; custom tunnels like Ollama/llama.cpp/ngrok may allow empty key)
+            if (!isCustomProfile && profile.authStyle != AuthStyle.NONE && resolvedKey.isBlank()) {
                 return@withContext ModelDiscoveryResult(
                     status = DiscoveryStatus.AUTH_ERROR,
                     httpStatusCode = 401,
@@ -138,15 +151,40 @@ class ModelDiscoveryService(
                 )
             }
 
-            val isChatGptOAuth = (profile.id.equals("openai", ignoreCase = true) || profile.baseUrl.contains("openai.com")) &&
-                    (cleanKey.startsWith("ey") || cleanKey.length > 200)
-            val isGrok = profile.id.equals("grok", ignoreCase = true) || profile.baseUrl.contains("grok") || profile.baseUrl.contains("x.ai")
+            // Strictly match built-in providers by profile flag/ID or exact hostname so custom URLs
+            // (e.g. *.ngrok-free.app containing "grok") are NEVER hijacked by built-in presets!
+            val isChatGptOAuth = !isCustomProfile &&
+                (profile.id.equals("openai", ignoreCase = true) || parsedHost == "api.openai.com" || parsedHost == "chatgpt.com") &&
+                (cleanKey.startsWith("ey") || cleanKey.length > 200)
+            val isGrok = !isCustomProfile && (
+                profile.id.equals("grok", ignoreCase = true) ||
+                    parsedHost == "api.x.ai" ||
+                    parsedHost == "cli-chat-proxy.grok.com" ||
+                    parsedHost == "grok.com" ||
+                    parsedHost.endsWith(".grok.com")
+                )
             val isGrokOAuth = isGrok && !cleanKey.startsWith("xai-")
-            val isKimi = profile.id.equals("kimi", ignoreCase = true) || profile.baseUrl.contains("kimi") || profile.baseUrl.contains("moonshot")
-            val isOpenCode = profile.id.equals("opencode", ignoreCase = true) || profile.baseUrl.contains("opencode.ai")
-            val isQwen = profile.id.equals("qwen", ignoreCase = true) || profile.baseUrl.contains("qwen.ai") || profile.baseUrl.contains("dashscope")
-            val isGitHubCopilot = profile.id.equals("github", ignoreCase = true) || profile.baseUrl.contains("githubcopilot.com")
-            val isCerebras = profile.id.equals("cerebras", ignoreCase = true) || profile.baseUrl.contains("cerebras.ai")
+            val isKimi = !isCustomProfile && (
+                profile.id.equals("kimi", ignoreCase = true) ||
+                    parsedHost == "api.kimi.ai" ||
+                    parsedHost == "api.moonshot.cn" ||
+                    parsedHost.endsWith(".moonshot.cn")
+                )
+            val isOpenCode = isOpenCodeProfile
+            val isQwen = !isCustomProfile && (
+                profile.id.equals("qwen", ignoreCase = true) ||
+                    parsedHost == "portal.qwen.ai" ||
+                    parsedHost == "dashscope-intl.aliyuncs.com" ||
+                    parsedHost.endsWith(".aliyuncs.com")
+                )
+            val isGitHubCopilot = !isCustomProfile && (
+                profile.id.equals("github", ignoreCase = true) ||
+                    parsedHost == "api.githubcopilot.com"
+                )
+            val isCerebras = !isCustomProfile && (
+                profile.id.equals("cerebras", ignoreCase = true) ||
+                    parsedHost == "api.cerebras.ai"
+                )
 
             if (isAntigravity) {
                 val antigravityModels = com.tom.rv2ide.artificial.auth.AntigravityManager.fetchAvailableModels(effectiveKey, appCtx)
@@ -165,13 +203,16 @@ class ModelDiscoveryService(
                 isChatGptOAuth -> "https://chatgpt.com/backend-api/codex/models?client_version=0.159.0"
                 isGrokOAuth -> "https://cli-chat-proxy.grok.com/v1/models-v2"
                 isKimi -> "https://api.kimi.ai/coding/v1/models"
-                isOpenCode -> "${profile.baseUrl.ifBlank { "https://opencode.ai/zen/v1" }.trimEnd('/')}/models"
+                isOpenCode -> "${normalizedBase.ifBlank { "https://opencode.ai/zen/v1" }}/models"
                 isGitHubCopilot -> "https://api.githubcopilot.com/models"
-                isQwen && cleanKey.startsWith("sk-") && profile.baseUrl.contains("portal.qwen.ai") ->
+                isQwen && cleanKey.startsWith("sk-") && parsedHost == "portal.qwen.ai" ->
                     "https://dashscope-intl.aliyuncs.com/compatible-mode/v1/models"
-                isQwen && !cleanKey.startsWith("sk-") && (profile.baseUrl.contains("dashscope") || profile.baseUrl.isBlank()) ->
+                isQwen && !cleanKey.startsWith("sk-") && (parsedHost.contains("dashscope") || normalizedBase.isBlank()) ->
                     "https://portal.qwen.ai/v1/models"
-                else -> UrlNormalizer.resolveEndpoint(profile.baseUrl, profile.modelsEndpointPath)
+                isCustomProfile && (profile.modelsEndpointPath.isBlank() || profile.modelsEndpointPath.trim() == "/models") -> {
+                    UrlNormalizer.resolveModelsEndpoint(normalizedBase, "", profile.protocol)
+                }
+                else -> UrlNormalizer.resolveEndpoint(normalizedBase, profile.modelsEndpointPath)
             }
             EndpointSecurityValidator.validateEndpointUrl(baseDiscoveryUrl, profile.allowCleartextHttp)
 
@@ -270,7 +311,7 @@ class ModelDiscoveryService(
                         status = DiscoveryStatus.UNSUPPORTED_ENDPOINT,
                         httpStatusCode = 404,
                         latencyMs = System.currentTimeMillis() - startMs,
-                        errorMessage = "Models endpoint not found (404). $redactedError"
+                        errorMessage = "Models endpoint not found (HTTP 404 at $nextUrl). $redactedError".trim()
                     )
                 } else {
                     val fallbackModels = when {
@@ -299,25 +340,25 @@ class ModelDiscoveryService(
                             status = DiscoveryStatus.AUTH_ERROR,
                             httpStatusCode = statusCode,
                             latencyMs = System.currentTimeMillis() - startMs,
-                            errorMessage = "Authentication failed (HTTP $statusCode): $redactedError"
+                            errorMessage = "Authentication failed (HTTP $statusCode at $nextUrl): $redactedError"
                         )
                         404, 405, 501 -> ModelDiscoveryResult(
                             status = DiscoveryStatus.UNSUPPORTED_ENDPOINT,
                             httpStatusCode = statusCode,
                             latencyMs = System.currentTimeMillis() - startMs,
-                            errorMessage = "Model discovery endpoint not supported by ${profile.displayName} (HTTP $statusCode). Enter a model ID manually."
+                            errorMessage = "Model discovery endpoint not supported by ${profile.displayName} (HTTP $statusCode at $nextUrl). Enter a model ID manually."
                         )
                         429 -> ModelDiscoveryResult(
                             status = DiscoveryStatus.RATE_LIMITED,
                             httpStatusCode = statusCode,
                             latencyMs = System.currentTimeMillis() - startMs,
-                            errorMessage = "Rate limit exceeded while fetching models (HTTP 429): $redactedError"
+                            errorMessage = "Rate limit exceeded while fetching models (HTTP 429 at $nextUrl): $redactedError"
                         )
                         else -> ModelDiscoveryResult(
                             status = DiscoveryStatus.NETWORK_ERROR,
                             httpStatusCode = statusCode,
                             latencyMs = System.currentTimeMillis() - startMs,
-                            errorMessage = "HTTP $statusCode from ${profile.displayName}: $redactedError"
+                            errorMessage = "HTTP $statusCode from $nextUrl: $redactedError"
                         )
                     }
                 }
@@ -376,11 +417,13 @@ class ModelDiscoveryService(
                 errorMessage = "Connection timed out while fetching models from ${profile.displayName}."
             )
         } catch (e: Exception) {
-            val isChatGptOAuth = (profile.id.equals("openai", ignoreCase = true) || profile.baseUrl.contains("openai.com")) &&
+            val isCustomProfile = !profile.isBuiltInPreset
+            val errHost = runCatching { URL(UrlNormalizer.normalizeBaseUrl(profile.baseUrl)).host.lowercase(java.util.Locale.ROOT) }.getOrDefault("")
+            val isChatGptOAuth = !isCustomProfile && (profile.id.equals("openai", ignoreCase = true) || errHost == "api.openai.com" || errHost == "chatgpt.com") &&
                     (cleanKey.startsWith("ey") || cleanKey.length > 200)
-            val isGrok = profile.id.equals("grok", ignoreCase = true) || profile.baseUrl.contains("grok") || profile.baseUrl.contains("x.ai")
-            val isKimi = profile.id.equals("kimi", ignoreCase = true) || profile.baseUrl.contains("kimi") || profile.baseUrl.contains("moonshot")
-            val isAntigravity = profile.id.equals("antigravity", ignoreCase = true) || profile.id.equals("agy", ignoreCase = true)
+            val isGrok = !isCustomProfile && (profile.id.equals("grok", ignoreCase = true) || errHost == "api.x.ai" || errHost == "cli-chat-proxy.grok.com" || errHost == "grok.com")
+            val isKimi = !isCustomProfile && (profile.id.equals("kimi", ignoreCase = true) || errHost == "api.kimi.ai" || errHost == "api.moonshot.cn")
+            val isAntigravity = !isCustomProfile && (profile.id.equals("antigravity", ignoreCase = true) || profile.id.equals("agy", ignoreCase = true))
 
             val fallbacks = when {
                 isChatGptOAuth -> getCodexDefaultModels(System.currentTimeMillis())
@@ -442,27 +485,29 @@ class ModelDiscoveryService(
                 reqBuilder.header("anthropic-version", "2023-06-01")
             }
 
-            if (currentUrl.toString().contains("chatgpt.com") ||
-                ((profile.id.equals("openai", ignoreCase = true) || profile.baseUrl.contains("openai.com")) && (apiKey.startsWith("ey") || apiKey.length > 200))) {
+            val reqHost = currentUrl.host.lowercase(java.util.Locale.ROOT)
+            val isCustom = !profile.isBuiltInPreset
+            if (!isCustom && (reqHost == "chatgpt.com" ||
+                ((profile.id.equals("openai", ignoreCase = true) || reqHost == "api.openai.com") && (apiKey.startsWith("ey") || apiKey.length > 200)))) {
                 reqBuilder.header("originator", "kelivo")
                 reqBuilder.header("version", "0.159.0")
                 reqBuilder.header("User-Agent", "Kelivo")
                 reqBuilder.header("OpenAI-Beta", "responses=experimental")
             }
-            if (profile.id.equals("grok", ignoreCase = true) || profile.baseUrl.contains("x.ai") || profile.baseUrl.contains("grok.com")) {
+            if (!isCustom && (profile.id.equals("grok", ignoreCase = true) || reqHost == "api.x.ai" || reqHost == "cli-chat-proxy.grok.com" || reqHost == "grok.com")) {
                 reqBuilder.header("X-XAI-Token-Auth", "xai-grok-cli")
                 reqBuilder.header("User-Agent", "GrokCLI/1.0")
             }
-            if (profile.id.equals("kimi", ignoreCase = true) || profile.baseUrl.contains("kimi") || profile.baseUrl.contains("moonshot")) {
+            if (!isCustom && (profile.id.equals("kimi", ignoreCase = true) || reqHost == "api.kimi.ai" || reqHost == "api.moonshot.cn")) {
                 reqBuilder.header("User-Agent", "KimiCLI/1.0")
                 reqBuilder.header("X-Msh-Platform", "kimi_code_cli")
                 reqBuilder.header("X-Msh-Version", "1.0.0")
                 reqBuilder.header("Accept", "application/json")
             }
-            if (profile.id.equals("antigravity", ignoreCase = true) || profile.id.equals("agy", ignoreCase = true)) {
+            if (!isCustom && (profile.id.equals("antigravity", ignoreCase = true) || profile.id.equals("agy", ignoreCase = true))) {
                 reqBuilder.header("User-Agent", "AntigravityCLI/1.0")
             }
-            if (profile.id.equals("github", ignoreCase = true) || profile.baseUrl.contains("githubcopilot.com")) {
+            if (!isCustom && (profile.id.equals("github", ignoreCase = true) || reqHost == "api.githubcopilot.com")) {
                 reqBuilder.header("Copilot-Integration-Id", "vscode-chat")
                 reqBuilder.header("Editor-Version", "vscode/1.95.0")
                 reqBuilder.header("Editor-Plugin-Version", "copilot-chat/0.22.4")

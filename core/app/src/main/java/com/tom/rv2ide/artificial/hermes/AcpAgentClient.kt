@@ -369,7 +369,9 @@ class AcpAgentClient(private val appContext: Context) {
                             ?.optString("text", "")
                             ?.takeIf { it.isNotBlank() }
                             .orEmpty()
-                        val rawFinalText = turn.fullOutputText.toString().ifBlank { fallbackResultText }
+                        val rawFinalText = turn.fullOutputText.toString().ifBlank { fallbackResultText }.ifBlank {
+                            buildFallbackSummaryFromTurn(modifications, turn.deniedPaths, turn.toolMetaById.size)
+                        }
                         val finalText = if (hookWarnings.isNotEmpty() && rawFinalText.isNotBlank()) {
                             "$rawFinalText\n\n> **Plugin Hook Notice:** ${hookWarnings.distinct().joinToString(" | ")}"
                         } else {
@@ -1071,8 +1073,13 @@ class AcpAgentClient(private val appContext: Context) {
             } else if (file.lastModified() != prev.first) {
                 val nowContent = runCatching { file.readText(Charsets.UTF_8) }.getOrNull()
                 if (nowContent != null && nowContent != prev.second) {
-                    runCatching {
-                        AutonomousRollbackManager.recordFilePostWrite(rollbackSessionId, projectRoot, file, rel, nowContent)
+                    val hasPreState = runCatching {
+                        AutonomousRollbackManager.getJournal(rollbackSessionId, projectRoot)?.entries?.containsKey(rel) == true
+                    }.getOrDefault(false)
+                    if (hasPreState) {
+                        runCatching {
+                            AutonomousRollbackManager.recordFilePostWrite(rollbackSessionId, projectRoot, file, rel, nowContent)
+                        }
                     }
                     EditorSyncManager.notifyFileModified(file)
                     mods.add(
@@ -1434,7 +1441,7 @@ class AcpAgentClient(private val appContext: Context) {
             } else {
                 appendLine("toolchain_rule: GRADLE active (online_ndk=${activeNdk?.absolutePath ?: "\$ANDROID_HOME/ndk"}). Use ./gradlew and Online SDK/NDK only; NEVER mix with \$HOME/offline-ndk.")
             }
-            appendLine("host_build_tool: Android NDK/Gradle binaries use Android Bionic and CANNOT run inside PRoot terminal (causes exit code 127). Only build when asked or after substantive code changes, using `android_host_build` (via cursed_acs_mcp) instead of running ndk-build/clang++/gradlew in PRoot terminal. Use `get_ide_diagnostics` (via cursed_acs_mcp) to inspect live Error Tab/LSP/build diagnostics.")
+            appendLine("host_build_tool: Android NDK/Gradle binaries use Android Bionic and CANNOT run inside PRoot terminal (causes exit code 127). Only build when asked or after substantive code changes, using `android_host_build` (via cursed_acs_mcp, default `mode=\"auto\"`) — it triggers the exact IDE Build button pipeline (full Offline NDK .so + APK packaging OR full Gradle APK build automatically) and streams logs to the Build Output tab. Use `mode=\"ndk_only\"` only for .so-only compile. Use `get_ide_diagnostics` (via cursed_acs_mcp) to inspect live Error Tab/LSP/build diagnostics.")
             appendLine("verification_rule: For comment-only, formatting, or single-line text edits, verify by reading back edited lines with read_file only (do NOT run compilers, ndk-build, or /tmp/hermes-verify-* scripts). Give one concise final summary.")
             if (rulesLayers.isNotEmpty()) {
                 appendLine("active_rules: ${rulesLayers.joinToString(", ")}")
@@ -1445,6 +1452,26 @@ class AcpAgentClient(private val appContext: Context) {
                 appendLine(diagSnippet)
             }
         }.trim()
+    }
+
+    private fun buildFallbackSummaryFromTurn(
+        modifications: List<AIAgentManager.ModificationResult>,
+        deniedPaths: Set<String>,
+        toolCount: Int
+    ): String {
+        if (modifications.isNotEmpty()) {
+            val names = modifications.take(6).joinToString(", ") { File(it.filePath).name }
+            val extra = if (modifications.size > 6) " (+${modifications.size - 6} more)" else ""
+            return "Done — updated ${modifications.size} file${if (modifications.size == 1) "" else "s"}: $names$extra."
+        }
+        if (deniedPaths.isNotEmpty()) {
+            val names = deniedPaths.take(4).joinToString(", ") { File(it).name }
+            return "No changes applied — edit permission was denied for: $names."
+        }
+        if (toolCount > 0) {
+            return "Completed $toolCount tool step${if (toolCount == 1) "" else "s"}."
+        }
+        return "Done."
     }
 
     companion object {

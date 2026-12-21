@@ -98,23 +98,28 @@ class McpClientManager private constructor(context: Context) {
     @Synchronized
     fun getServers(projectRoot: File? = activeProjectRoot): List<McpServerConfig> {
         val globalList = servers.toList()
-        val projFile = getProjectMcpConfigFile(projectRoot) ?: return globalList
-        if (!projFile.exists() || !projFile.isFile) return globalList
-
-        return try {
-            val projServers = McpConfigImporter.parseMcpConfig(projFile.readText(), isProjectScoped = true)
-            if (projServers.isEmpty()) return globalList
-            val merged = LinkedHashMap<String, McpServerConfig>()
-            for (srv in globalList) {
-                merged[srv.name.lowercase()] = srv
+        val projFile = getProjectMcpConfigFile(projectRoot)
+        val mergedList = if (projFile != null && projFile.exists() && projFile.isFile) {
+            try {
+                val projServers = McpConfigImporter.parseMcpConfig(projFile.readText(), isProjectScoped = true)
+                if (projServers.isEmpty()) globalList else {
+                    val merged = LinkedHashMap<String, McpServerConfig>()
+                    for (srv in globalList) merged[srv.name.lowercase()] = srv
+                    for (srv in projServers) merged[srv.name.lowercase()] = srv
+                    merged.values.toList()
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "Failed to parse project mcp.json at ${projFile.absolutePath}", e)
+                globalList
             }
-            for (srv in projServers) {
-                merged[srv.name.lowercase()] = srv
-            }
-            merged.values.toList()
-        } catch (e: Exception) {
-            Log.w(TAG, "Failed to parse project mcp.json at ${projFile.absolutePath}", e)
+        } else {
             globalList
+        }
+        return mergedList.map { srv ->
+            val wsKey = getWorkspaceOverrideKey(projectRoot, srv.id)
+            if (wsKey != null && mcpPrefs.contains(wsKey)) {
+                srv.copy(enabled = mcpPrefs.getBoolean(wsKey, srv.enabled))
+            } else srv
         }
     }
 
@@ -199,11 +204,74 @@ class McpClientManager private constructor(context: Context) {
         return servers.toList()
     }
 
+    private val mcpPrefs by lazy {
+        appContext.getSharedPreferences("agent_mcp_prefs", Context.MODE_PRIVATE)
+    }
+
+    fun getDisabledTools(serverId: String): Set<String> {
+        return mcpPrefs.getStringSet("disabled_tools_$serverId", null)?.toSet().orEmpty()
+    }
+
+    fun isToolEnabled(serverId: String, toolName: String): Boolean {
+        return toolName !in getDisabledTools(serverId)
+    }
+
+    fun setToolEnabled(serverId: String, toolName: String, enabled: Boolean) {
+        val current = getDisabledTools(serverId).toMutableSet()
+        if (enabled) current.remove(toolName) else current.add(toolName)
+        mcpPrefs.edit().putStringSet("disabled_tools_$serverId", current).apply()
+        syncToolsToRegistry()
+    }
+
+    fun getWorkspaceOverrideKey(projectRoot: File?, serverId: String): String? {
+        val root = projectRoot?.takeIf { it.isDirectory } ?: return null
+        val hash = root.canonicalPath.hashCode().toUInt().toString(16)
+        return "ws_srv_${hash}_$serverId"
+    }
+
+    fun setServerEnabledForWorkspace(serverId: String, projectRoot: File?, enabled: Boolean) {
+        val key = getWorkspaceOverrideKey(projectRoot, serverId) ?: run {
+            getServer(serverId, projectRoot)?.let { saveServer(it.copy(enabled = enabled)) }
+            return
+        }
+        mcpPrefs.edit().putBoolean(key, enabled).apply()
+        if (!enabled) {
+            closeServerTransport(serverId)
+            discoveredToolsByServer.remove(serverId)
+        }
+        syncToolsToRegistry()
+    }
+
+    @Synchronized
+    fun importMcpConfigJsonMerge(rawJson: String): List<McpServerConfig> {
+        val parsed = McpConfigImporter.parseMcpConfig(rawJson, isProjectScoped = false)
+        for (srv in parsed) {
+            saveServer(srv)
+        }
+        return parsed
+    }
+
+    fun isDestructiveToolCall(tool: McpDiscoveredTool, args: JSONObject): Boolean {
+        if (tool.readOnlyHint) return false
+        val n = tool.name.lowercase()
+        val raw = args.toString().lowercase()
+        val destructiveWords = listOf("delete", "remove", "drop", "destroy", "wipe", "reset", "uninstall", "kill", "format", "rm -rf")
+        return destructiveWords.any { n.contains(it) || raw.contains(it) }
+    }
+
     fun getDiscoveredTools(): List<McpDiscoveredTool> {
-        return discoveredToolsByServer.values.flatten()
+        return discoveredToolsByServer.entries.flatMap { (srvId, tools) ->
+            val disabled = getDisabledTools(srvId)
+            tools.filterNot { it.name in disabled }
+        }
     }
 
     fun getToolsForServer(serverId: String): List<McpDiscoveredTool> {
+        val disabled = getDisabledTools(serverId)
+        return discoveredToolsByServer[serverId].orEmpty().filterNot { it.name in disabled }
+    }
+
+    fun getAllRawToolsForServer(serverId: String): List<McpDiscoveredTool> {
         return discoveredToolsByServer[serverId].orEmpty()
     }
 
@@ -292,15 +360,17 @@ class McpClientManager private constructor(context: Context) {
             }
 
             val prev = runtimeStates[server.id]
+            val elapsedMs = System.currentTimeMillis() - startMs
             runtimeStates[server.id] = McpServerRuntimeState(
                 serverId = server.id,
                 status = McpServerStatus.CONNECTED,
-                toolCount = tools.size,
+                toolCount = tools.count { it.name !in getDisabledTools(server.id) },
                 lastError = null,
                 stderrLog = stdioSessions[server.id]?.getStderrTail().orEmpty(),
                 protocolVersion = prev?.protocolVersion,
                 serverNameInfo = prev?.serverNameInfo,
-                lastConnectedAtMs = System.currentTimeMillis()
+                lastConnectedAtMs = System.currentTimeMillis(),
+                latencyMs = elapsedMs
             )
             McpConnectionTestResult(
                 serverId = server.id,

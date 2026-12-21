@@ -227,6 +227,12 @@ class CodeEditorView(context: Context, file: File, selection: Range) :
   /** Mark this files as saved. Even if it not saved. */
   fun markAsSaved() {
     editor?.markUnmodified()
+    val f = this.file
+    if (f != null) {
+      runOnUiThread {
+        (context as? com.tom.rv2ide.activities.editor.EditorHandlerActivity)?.refreshTabModifiedState(f)
+      }
+    }
   }
 
   /**
@@ -265,6 +271,9 @@ class CodeEditorView(context: Context, file: File, selection: Range) :
 
     markUnmodified()
     notifySaved()
+    runOnUiThread {
+      (context as? com.tom.rv2ide.activities.editor.EditorHandlerActivity)?.refreshTabModifiedState(file)
+    }
 
     return true
   }
@@ -416,11 +425,11 @@ class CodeEditorView(context: Context, file: File, selection: Range) :
                   startDiagnosticAnalysis(f)
                 }
                 (context as? com.tom.rv2ide.activities.editor.EditorHandlerActivity)?.let { handler ->
-                  handler.refreshTabModifiedState(f)
                   handler.breadcrumbCoordinator?.updateBreadcrumbs()
                   handler.stickyScrollCoordinator?.updateStickyHeader()
                 }
               }
+              (context as? com.tom.rv2ide.activities.editor.EditorHandlerActivity)?.refreshTabModifiedState(f)
 
               if (preserveCursor) {
                 try {
@@ -449,9 +458,13 @@ class CodeEditorView(context: Context, file: File, selection: Range) :
     ideEditor.postInLifecycle {
       val args = Bundle().apply { putString(IEditor.KEY_FILE, file.absolutePath) }
 
-      ideEditor.setText(content, args)
-
-      markUnmodified()
+      ideEditor.isSuppressingContentEvents = true
+      try {
+        ideEditor.setText(content, args)
+        markUnmodified()
+      } finally {
+        ideEditor.isSuppressingContentEvents = false
+      }
       postRead(file)
 
       ideEditor.validateRange(selection)

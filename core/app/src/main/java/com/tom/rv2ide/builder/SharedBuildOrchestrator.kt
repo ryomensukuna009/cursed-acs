@@ -708,6 +708,7 @@ object SharedBuildOrchestrator {
 
                     listener?.onStageCompleted("GRADLE_EXECUTION", isSuccess, totalDuration, if (isSuccess) "Build completed" else "Build failed")
 
+                    val discoveredApk = if (isSuccess) findGeneratedGradleApk(resolvedProjectDir) else null
                     val executionResult = BuildExecutionResult(
                         runId = runId,
                         projectDir = resolvedProjectDir,
@@ -718,8 +719,8 @@ object SharedBuildOrchestrator {
                         rawLog = finalRawLog,
                         failedStage = if (isSuccess) null else "GRADLE_TASKS",
                         errorMessage = if (isSuccess) null else "Gradle tasks execution failed.",
-                        apkFile = null, // Gradle APK is discovered via task execution listing
-                        apkSizeBytes = 0L,
+                        apkFile = discoveredApk,
+                        apkSizeBytes = discoveredApk?.length() ?: 0L,
                         diagnostics = parsedDiagnostics
                     )
 
@@ -772,6 +773,23 @@ object SharedBuildOrchestrator {
                 currentState = BuildState.FAILED
                 notifyStateChanged(runId, BuildState.FAILED, lastResultRef.get())
             }
+        }
+    }
+
+    private fun findGeneratedGradleApk(projectDir: File): File? {
+        return try {
+            val candidates = listOf(
+                File(projectDir, "app/build/outputs/apk"),
+                File(projectDir, "build/outputs/apk"),
+                File(projectDir, "app/bin")
+            ).filter { it.isDirectory }
+            candidates.flatMap { dir ->
+                dir.walkTopDown().maxDepth(5).filter {
+                    it.isFile && it.extension.equals("apk", ignoreCase = true)
+                }.toList()
+            }.maxByOrNull { it.lastModified() }
+        } catch (_: Throwable) {
+            null
         }
     }
 

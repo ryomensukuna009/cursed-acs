@@ -17,6 +17,7 @@ data class SkillFrontmatter(
     val description: String,
     val aliases: List<String> = emptyList(),
     val allowedTools: List<String> = emptyList(),
+    val tags: List<String> = emptyList(),
     val enabled: Boolean = true,
     val body: String
 ) {
@@ -29,6 +30,7 @@ data class SkillFrontmatter(
             var description = ""
             val aliases = mutableListOf<String>()
             val allowedTools = mutableListOf<String>()
+            val tags = mutableListOf<String>()
             var enabled = true
             var body = text
 
@@ -47,8 +49,9 @@ data class SkillFrontmatter(
                             val item = trimmed.removePrefix("- ").trim(' ', '"', '\'')
                             if (item.isNotEmpty()) {
                                 when (activeListKey) {
-                                    "aliases" -> aliases.add(item)
+                                    "aliases", "triggers" -> aliases.add(item)
                                     "allowed-tools" -> allowedTools.add(item)
+                                    "tags" -> tags.add(item)
                                 }
                             }
                             continue
@@ -64,11 +67,18 @@ data class SkillFrontmatter(
                             "name" -> name = rawVal.trim(' ', '"', '\'')
                             "description" -> description = rawVal.trim(' ', '"', '\'')
                             "enabled" -> enabled = !rawVal.equals("false", ignoreCase = true)
-                            "aliases" -> {
+                            "aliases", "triggers" -> {
                                 if (rawVal.isEmpty()) {
-                                    activeListKey = "aliases"
+                                    activeListKey = key
                                 } else {
                                     aliases.addAll(parseInlineList(rawVal))
+                                }
+                            }
+                            "tags" -> {
+                                if (rawVal.isEmpty()) {
+                                    activeListKey = "tags"
+                                } else {
+                                    tags.addAll(parseInlineList(rawVal))
                                 }
                             }
                             "allowed-tools", "allowedtools" -> {
@@ -93,6 +103,7 @@ data class SkillFrontmatter(
                 description = description,
                 aliases = aliases.distinct(),
                 allowedTools = allowedTools.distinct(),
+                tags = tags.distinct(),
                 enabled = enabled,
                 body = body
             )
@@ -119,7 +130,8 @@ data class SkillRecord(
     val pluginName: String? = null,
     val icon: String = "⚡",
     val aliases: List<String> = emptyList(),
-    val allowedTools: List<String> = emptyList()
+    val allowedTools: List<String> = emptyList(),
+    val tags: List<String> = emptyList()
 ) {
     fun toJson(): JSONObject = JSONObject().apply {
         put("id", id)

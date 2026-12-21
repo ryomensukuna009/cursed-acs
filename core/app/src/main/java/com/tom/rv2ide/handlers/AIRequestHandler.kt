@@ -1152,10 +1152,18 @@ class AIRequestHandler(
         val (compMs, finalOut, tokPerSec) = computeFinalTurnMetrics(run)
         restorePrimaryModelIfBackupOverride(run)
 
+        val safeResponse = response.ifBlank {
+            if (modifications.isNotEmpty()) {
+                val names = modifications.take(6).joinToString(", ") { File(it.filePath).name }
+                "Done — updated ${modifications.size} file${if (modifications.size == 1) "" else "s"}: $names."
+            } else {
+                "Done."
+            }
+        }
         run.assistantMessageId?.let { msgId ->
             sessionManager?.completeAssistantMessage(
                 messageId = msgId,
-                finalModelText = response,
+                finalModelText = safeResponse,
                 citations = getRunCitations(run),
                 fileModifications = chatMods,
                 completionReport = report,
@@ -1198,15 +1206,16 @@ class AIRequestHandler(
         } else {
             null
         }
+        val entries = journal?.entries?.values?.toList().orEmpty()
         return modifications.map { mod ->
             val fileObj = File(mod.filePath)
             val normPath = mod.filePath.replace('\\', '/')
-            val journalEntry = journal?.entries?.values?.firstOrNull { entry ->
-                entry.relativePath.replace('\\', '/') == normPath ||
-                    entry.canonicalPath.replace('\\', '/') == normPath ||
-                    normPath.endsWith("/" + entry.relativePath.replace('\\', '/')) ||
-                    File(entry.relativePath).name == fileObj.name
-            }
+            val canonicalMod = runCatching { fileObj.canonicalPath.replace('\\', '/') }.getOrDefault(normPath)
+            val journalEntry = entries.firstOrNull { entry ->
+                val rel = entry.relativePath.replace('\\', '/')
+                val canon = entry.canonicalPath.replace('\\', '/')
+                rel == normPath || canon == normPath || canon == canonicalMod || normPath.endsWith("/$rel")
+            } ?: entries.filter { File(it.relativePath).name == fileObj.name }.singleOrNull()
             if (journalEntry != null) {
                 val diff = com.tom.rv2ide.artificial.diff.DiffEngine.computeDiff(
                     relativePath = journalEntry.relativePath,
@@ -1267,11 +1276,12 @@ class AIRequestHandler(
         val (compMs, finalOut, tokPerSec) = computeFinalTurnMetrics(run)
         restorePrimaryModelIfBackupOverride(run)
 
+        val safeResponse = response.ifBlank { "Done." }
         val report = getRunCompletionReport(run)
         run.assistantMessageId?.let { msgId ->
             sessionManager?.completeAssistantMessage(
                 messageId = msgId,
-                finalModelText = response,
+                finalModelText = safeResponse,
                 citations = getRunCitations(run),
                 fileModifications = emptyList(),
                 completionReport = report,
@@ -1488,7 +1498,17 @@ class AIRequestHandler(
             override fun onSteeringApplied(instructions: List<String>) {}
             override fun onContextCompacted(beforePct: Int, afterPct: Int, beforeTokens: Int, afterTokens: Int, notice: String) {}
             override fun onFileModifying(filePath: String, fileName: String) {}
-            override fun onFileModified(filePath: String, fileName: String, success: Boolean) {}
+            override fun onFileModified(filePath: String, fileName: String, success: Boolean) {
+                if (!isRunStillActive(run)) return
+                val fMod = ChatFileModification(
+                    filePath = filePath,
+                    fileName = fileName.ifBlank { File(filePath).name },
+                    isNewFile = false,
+                    success = success,
+                    statusMessage = if (success) "Modified" else "Failed"
+                )
+                run.inFlightFileMods[filePath] = fMod
+            }
             override fun onSuccess(response: String, modifications: List<AIAgentManager.ModificationResult>, summary: AIAgentManager.ModificationSummary) {}
             override fun onTextResponse(response: String, summary: AIAgentManager.ModificationSummary) {}
             override fun onError(message: String) {}
@@ -1564,7 +1584,13 @@ class AIRequestHandler(
     private fun cancelSingleRun(run: ActiveSessionRun, updateUi: Boolean) {
         sessionManager?.markSessionRunning(run.sessionId, false)
         run.pendingSteerTexts.clear()
-        run.acpClient?.cancel()
+        val acpToCancel = run.acpClient
+        if (acpToCancel != null) {
+            Thread({ runCatching { acpToCancel.cancel() } }, "hermes-cancel").apply {
+                isDaemon = true
+                start()
+            }
+        }
         (run.isolatedAgent as? StreamingToolCapableAgent)?.clearSteeringQueue()
         (run.isolatedAgent as? StreamingToolCapableAgent)?.cancelActiveRequest()
         run.job?.cancel()

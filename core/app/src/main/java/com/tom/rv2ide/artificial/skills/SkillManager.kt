@@ -153,7 +153,8 @@ class SkillManager private constructor(context: Context) {
                             pluginName = findPluginNameForSkill(skillId),
                             icon = icon,
                             aliases = fm.aliases,
-                            allowedTools = fm.allowedTools
+                            allowedTools = fm.allowedTools,
+                            tags = fm.tags
                         )
                     )
                 } catch (e: Exception) {
@@ -304,6 +305,112 @@ $markdown"""
     /**
      * Imports a skill from GitHub (repo URL, tree/branch URL, or raw SKILL.md URL).
      */
+    /**
+     * Installs one or many AgentSkills (`SKILL.md`) from a GitHub repo pack URL,
+     * GitHub blob/tree URL, or raw `SKILL.md` URL (Zip-Slip protected, capped at 40 skills).
+     */
+    suspend fun importSkillsFromGitHubPack(
+        url: String,
+        onProgress: ((String) -> Unit)? = null
+    ): List<SkillRecord> = withContext(Dispatchers.IO) {
+        val trimmed = url.trim()
+        val ref = GitHubSkillRef.tryParse(trimmed)
+        if (ref == null) {
+            // Support direct raw HTTP(S) SKILL.md URL outside github.com
+            if (trimmed.startsWith("https://", true) || trimmed.startsWith("http://", true)) {
+                onProgress?.invoke("Downloading SKILL.md...")
+                val client = OkHttpClient.Builder()
+                    .connectTimeout(20, TimeUnit.SECONDS)
+                    .readTimeout(45, TimeUnit.SECONDS)
+                    .followRedirects(true)
+                    .build()
+                val req = Request.Builder().url(trimmed).get().build()
+                client.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) throw java.io.IOException("HTTP ${resp.code} fetching $trimmed")
+                    val body = resp.body?.string().orEmpty()
+                    val fallbackName = trimmed.substringBefore('?').substringAfterLast('/').removeSuffix(".md").ifBlank { "remote-skill" }
+                    return@withContext listOf(importFromMarkdown(body, fallbackName))
+                }
+            }
+            throw IllegalArgumentException("Invalid GitHub or SKILL.md URL: $trimmed")
+        }
+
+        if (ref.isRawMarkdown) {
+            return@withContext listOfNotNull(importFromGitHub(trimmed, onProgress))
+        }
+
+        val client = OkHttpClient.Builder()
+            .connectTimeout(20, TimeUnit.SECONDS)
+            .readTimeout(60, TimeUnit.SECONDS)
+            .followRedirects(true)
+            .build()
+
+        val branches = if (!ref.ref.isNullOrBlank()) listOf(ref.ref) else listOf("main", "master")
+        val installed = mutableListOf<SkillRecord>()
+        for (branch in branches) {
+            onProgress?.invoke("Downloading ${ref.owner}/${ref.repo}@$branch...")
+            val zipUrl = "https://codeload.github.com/${ref.owner}/${ref.repo}/zip/refs/heads/$branch"
+            val req = Request.Builder().url(zipUrl).get().build()
+            val resp = runCatching { client.newCall(req).execute() }.getOrNull() ?: continue
+            resp.use { r ->
+                if (!r.isSuccessful) return@use
+                val stageDir = File(appContext.cacheDir, "skill_pack_${System.currentTimeMillis()}").apply { mkdirs() }
+                try {
+                    val stageCanon = stageDir.canonicalPath
+                    r.body?.byteStream()?.let { stream ->
+                        ZipInputStream(stream).use { zis ->
+                            var entry = zis.nextEntry
+                            while (entry != null) {
+                                val outFile = File(stageDir, entry.name)
+                                if (outFile.canonicalPath.startsWith(stageCanon + File.separator)) {
+                                    if (entry.isDirectory) outFile.mkdirs() else {
+                                        outFile.parentFile?.mkdirs()
+                                        FileOutputStream(outFile).use { fos -> zis.copyTo(fos) }
+                                    }
+                                }
+                                zis.closeEntry()
+                                entry = zis.nextEntry
+                            }
+                        }
+                    }
+                    val subRoot = ref.subdir?.takeIf { it.isNotBlank() }
+                    val skillFiles = stageDir.walkTopDown()
+                        .maxDepth(6)
+                        .filter { it.isFile && it.name.equals("SKILL.md", ignoreCase = true) }
+                        .filter { f ->
+                            subRoot == null || f.path.replace('\\', '/').contains("/$subRoot/")
+                        }
+                        .take(40)
+                        .toList()
+                    for (mdFile in skillFiles) {
+                        val content = runCatching { mdFile.readText(Charsets.UTF_8) }.getOrNull() ?: continue
+                        val fm = SkillFrontmatter.parse(content)
+                        val folderSlug = (mdFile.parentFile?.name?.takeIf { it.isNotBlank() && it != stageDir.name }
+                            ?: fm.name.ifBlank { ref.repo })
+                            .lowercase().replace(Regex("[^a-z0-9_-]"), "-").trim('-')
+                        val rec = importFromMarkdown(content, folderSlug)
+                        runCatching {
+                            File(rec.dirPath, ".acs-source.json").writeText(
+                                JSONObject()
+                                    .put("repo", "${ref.owner}/${ref.repo}")
+                                    .put("ref", branch)
+                                    .put("url", trimmed)
+                                    .put("installedAt", System.currentTimeMillis())
+                                    .toString(2)
+                            )
+                        }
+                        installed.add(rec)
+                    }
+                } finally {
+                    runCatching { stageDir.deleteRecursively() }
+                }
+            }
+            if (installed.isNotEmpty()) break
+        }
+        onProgress?.invoke(if (installed.isEmpty()) "No SKILL.md found in repository." else "Installed ${installed.size} skill(s)!")
+        installed
+    }
+
     suspend fun importFromGitHub(url: String, onProgress: ((String) -> Unit)? = null): SkillRecord? = withContext(Dispatchers.IO) {
         val ref = GitHubSkillRef.tryParse(url) ?: throw IllegalArgumentException("Invalid GitHub URL: $url")
         onProgress?.invoke("Resolving GitHub repository...")

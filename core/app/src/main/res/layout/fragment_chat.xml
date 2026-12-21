@@ -148,7 +148,7 @@
             android:layout_height="match_parent"
             android:clipToPadding="false"
             android:paddingTop="12dp"
-            android:paddingBottom="12dp"
+            android:paddingBottom="52dp"
             android:scrollbars="vertical" />
 
         <!-- Minimal Obsidian Empty State -->
@@ -228,8 +228,9 @@
             android:id="@+id/jumpToLatestBtn"
             android:layout_width="wrap_content"
             android:layout_height="32dp"
-            android:layout_gravity="bottom|center_horizontal"
-            android:layout_marginBottom="10dp"
+            android:layout_gravity="bottom|end"
+            android:layout_marginEnd="12dp"
+            android:layout_marginBottom="12dp"
             android:background="@drawable/bg_ai_chip_6dp"
             android:clickable="true"
             android:elevation="0dp"
@@ -238,7 +239,8 @@
             android:paddingHorizontal="12dp"
             android:text="↓ Jump to latest"
             android:textColor="@color/ai_text_primary"
-            android:textSize="12sp"
+            android:textSize="11.5sp"
+            android:textStyle="bold"
             android:visibility="gone" />
 
     </FrameLayout>
@@ -470,12 +472,63 @@
 
         </LinearLayout>
 
-        <!-- Single Unified 8dp Rounded-Square Composer Container -->
+        <!-- Inline Editing Message Indicator Strip (Obsidian, 6dp radius, 0dp elevation) -->
+        <LinearLayout
+            android:id="@+id/editingMessageBanner"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginBottom="6dp"
+            android:background="@drawable/bg_ai_chip_indigo_6dp"
+            android:elevation="0dp"
+            android:gravity="center_vertical"
+            android:orientation="horizontal"
+            android:paddingStart="10dp"
+            android:paddingEnd="6dp"
+            android:paddingVertical="6dp"
+            android:visibility="gone">
+
+            <ImageView
+                android:layout_width="13dp"
+                android:layout_height="13dp"
+                android:layout_marginEnd="6dp"
+                android:src="@drawable/ic_edit"
+                app:tint="@color/ai_accent_indigo" />
+
+            <TextView
+                android:id="@+id/tvEditingMessagePreview"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:ellipsize="end"
+                android:singleLine="true"
+                android:text="Editing message"
+                android:textColor="@color/ai_accent_indigo"
+                android:textSize="11.5sp"
+                android:textStyle="bold" />
+
+            <TextView
+                android:id="@+id/btnCancelEditMessage"
+                android:layout_width="wrap_content"
+                android:layout_height="26dp"
+                android:layout_marginStart="8dp"
+                android:background="@drawable/bg_ai_chip_6dp"
+                android:clickable="true"
+                android:focusable="true"
+                android:gravity="center"
+                android:paddingHorizontal="8dp"
+                android:text="✕ Cancel"
+                android:textColor="@color/ai_text_primary"
+                android:textSize="11sp"
+                android:textStyle="bold" />
+        </LinearLayout>
+
+        <!-- Single Unified 8dp Rounded-Square Composer Container (Balanced 2-Tier Layout) -->
         <LinearLayout
             android:id="@+id/composerCard"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:background="@drawable/bg_ai_composer_box"
+            android:elevation="0dp"
             android:orientation="vertical">
 
             <!-- Subtle Removable 6dp Indigo Active-Skill Chip -->
@@ -641,195 +694,46 @@
 
             </LinearLayout>
 
-            <!-- Borderless Multiline Input -->
-            <com.tom.rv2ide.ui.ChatComposerEditText
-                android:id="@+id/anyText"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:background="@android:color/transparent"
-                android:gravity="top|start"
-                android:hint="Ask anything, edit files, or run builds..."
-                android:includeFontPadding="false"
-                android:inputType="textMultiLine|textCapSentences"
-                android:lineSpacingMultiplier="1.22"
-                android:maxLines="6"
-                android:minHeight="40dp"
-                android:minLines="1"
-                android:nestedScrollingEnabled="true"
-                android:overScrollMode="always"
-                android:paddingHorizontal="12dp"
-                android:paddingTop="10dp"
-                android:paddingBottom="6dp"
-                android:scrollbars="vertical"
-                android:textColor="@color/ai_text_primary"
-                android:textColorHint="@color/ai_text_muted"
-                android:textSize="14.5sp" />
-
-            <!-- Integrated Composer Toolbar (Single 40dp Row) -->
+            <!-- Tier 1: Auto-expanding Prompt Input + Crisp Right-Aligned Send/Stop Action -->
             <LinearLayout
                 android:layout_width="match_parent"
-                android:layout_height="40dp"
-                android:gravity="center_vertical"
+                android:layout_height="wrap_content"
+                android:gravity="bottom"
                 android:orientation="horizontal"
-                android:paddingHorizontal="8dp"
+                android:paddingStart="12dp"
+                android:paddingTop="8dp"
+                android:paddingEnd="8dp"
                 android:paddingBottom="6dp">
 
-                <HorizontalScrollView
+                <com.tom.rv2ide.ui.ChatComposerEditText
+                    android:id="@+id/anyText"
                     android:layout_width="0dp"
                     android:layout_height="wrap_content"
-                    android:layout_marginEnd="6dp"
+                    android:layout_marginEnd="8dp"
                     android:layout_weight="1"
-                    android:fadingEdge="horizontal"
-                    android:fadingEdgeLength="10dp"
-                    android:requiresFadingEdge="horizontal"
-                    android:scrollbars="none">
-
-                    <LinearLayout
-                        android:layout_width="wrap_content"
-                        android:layout_height="wrap_content"
-                        android:gravity="center_vertical"
-                        android:orientation="horizontal">
-
-                        <!-- 1. '+' Attach Button -->
-                        <FrameLayout
-                            android:id="@+id/btnComposerAttach"
-                            android:layout_width="30dp"
-                            android:layout_height="30dp"
-                            android:layout_marginEnd="6dp"
-                            android:background="@drawable/bg_ai_chip_6dp"
-                            android:clickable="true"
-                            android:contentDescription="Attach file, image, or folder"
-                            android:focusable="true">
-
-                            <ImageView
-                                android:layout_width="16dp"
-                                android:layout_height="16dp"
-                                android:layout_gravity="center"
-                                android:src="@drawable/ic_add"
-                                app:tint="@color/ai_text_secondary" />
-                        </FrameLayout>
-
-                        <!-- 2. Model Chip (6dp rounded square) -->
-                        <LinearLayout
-                            android:id="@+id/activeModelChipBtn"
-                            android:layout_width="wrap_content"
-                            android:layout_height="28dp"
-                            android:layout_marginEnd="6dp"
-                            android:background="@drawable/bg_ai_chip_6dp"
-                            android:clickable="true"
-                            android:focusable="true"
-                            android:gravity="center_vertical"
-                            android:orientation="horizontal"
-                            android:paddingHorizontal="8dp">
-
-                            <ImageView
-                                android:id="@+id/ivActiveModelLogo"
-                                android:layout_width="15dp"
-                                android:layout_height="15dp"
-                                android:layout_marginEnd="5dp"
-                                android:contentDescription="Model provider logo"
-                                android:src="@drawable/ic_logo_ai_default"
-                                app:tint="@null" />
-
-                            <TextView
-                                android:id="@+id/tvActiveModelName"
-                                android:layout_width="wrap_content"
-                                android:layout_height="wrap_content"
-                                android:ellipsize="end"
-                                android:maxWidth="130dp"
-                                android:singleLine="true"
-                                android:text="Gemini Flash"
-                                android:textColor="@color/ai_text_chip"
-                                android:textSize="11.5sp" />
-
-                            <ImageView
-                                android:layout_width="12dp"
-                                android:layout_height="12dp"
-                                android:layout_marginStart="3dp"
-                                android:src="@drawable/ic_chevron_down"
-                                app:tint="@color/ai_text_secondary" />
-                        </LinearLayout>
-
-                        <!-- 3. Mode Chip (6dp dot + Turbo / Approve / Plan) -->
-                        <LinearLayout
-                            android:id="@+id/modeSwitcherChipBtn"
-                            android:layout_width="wrap_content"
-                            android:layout_height="28dp"
-                            android:layout_marginEnd="6dp"
-                            android:background="@drawable/bg_ai_chip_6dp"
-                            android:clickable="true"
-                            android:focusable="true"
-                            android:gravity="center_vertical"
-                            android:orientation="horizontal"
-                            android:paddingHorizontal="8dp">
-
-                            <View
-                                android:id="@+id/modeStatusDot"
-                                android:layout_width="6dp"
-                                android:layout_height="6dp"
-                                android:layout_marginEnd="5dp"
-                                android:background="@drawable/bg_ai_dot_6dp" />
-
-                            <TextView
-                                android:id="@+id/tvModeName"
-                                android:layout_width="wrap_content"
-                                android:layout_height="wrap_content"
-                                android:singleLine="true"
-                                android:text="Turbo"
-                                android:textColor="@color/ai_text_chip"
-                                android:textSize="11.5sp" />
-                        </LinearLayout>
-
-                        <!-- 4. Reasoning Chip (Auto / Low / Med / High / Max) -->
-                        <LinearLayout
-                            android:id="@+id/btnReasoningEffort"
-                            android:layout_width="wrap_content"
-                            android:layout_height="28dp"
-                            android:layout_marginEnd="6dp"
-                            android:background="@drawable/bg_ai_chip_6dp"
-                            android:clickable="true"
-                            android:focusable="true"
-                            android:gravity="center_vertical"
-                            android:orientation="horizontal"
-                            android:paddingHorizontal="8dp">
-
-                            <TextView
-                                android:id="@+id/tvReasoningName"
-                                android:layout_width="wrap_content"
-                                android:layout_height="wrap_content"
-                                android:singleLine="true"
-                                android:text="Auto"
-                                android:textColor="@color/ai_text_secondary"
-                                android:textSize="11.5sp" />
-                        </LinearLayout>
-
-                        <!-- 5. Web Search Globe Icon Toggle (30x30dp, 6dp radius) -->
-                        <FrameLayout
-                            android:id="@+id/webSearchToggleBtn"
-                            android:layout_width="30dp"
-                            android:layout_height="30dp"
-                            android:background="@drawable/bg_ai_chip_6dp"
-                            android:clickable="true"
-                            android:contentDescription="Toggle Web Search"
-                            android:focusable="true">
-
-                            <ImageView
-                                android:id="@+id/ivWebSearchIcon"
-                                android:layout_width="16dp"
-                                android:layout_height="16dp"
-                                android:layout_gravity="center"
-                                android:src="@drawable/ic_website"
-                                app:tint="@color/ai_text_muted" />
-                        </FrameLayout>
-
-                    </LinearLayout>
-                </HorizontalScrollView>
+                    android:background="@android:color/transparent"
+                    android:gravity="top|start"
+                    android:hint="Ask anything, edit files, or run builds..."
+                    android:includeFontPadding="false"
+                    android:inputType="textMultiLine|textCapSentences"
+                    android:lineSpacingMultiplier="1.22"
+                    android:maxLines="6"
+                    android:minHeight="36dp"
+                    android:minLines="1"
+                    android:nestedScrollingEnabled="true"
+                    android:overScrollMode="always"
+                    android:paddingTop="6dp"
+                    android:paddingBottom="6dp"
+                    android:scrollbars="vertical"
+                    android:textColor="@color/ai_text_primary"
+                    android:textColorHint="@color/ai_text_muted"
+                    android:textSize="14.5sp" />
 
                 <!-- Mid-Flight Steer / Queue Button (ONLY visible when typing while generating) -->
                 <TextView
                     android:id="@+id/btnSteerQueue"
                     android:layout_width="wrap_content"
-                    android:layout_height="34dp"
+                    android:layout_height="36dp"
                     android:layout_marginEnd="6dp"
                     android:background="@drawable/bg_ai_chip_indigo_6dp"
                     android:clickable="true"
@@ -842,14 +746,15 @@
                     android:textStyle="bold"
                     android:visibility="gone" />
 
-                <!-- EXACTLY ONE 34x34dp 8dp Rounded-Square Send / Stop Button -->
+                <!-- EXACTLY ONE 36x36dp 8dp Rounded-Square Send / Stop Button -->
                 <FrameLayout
                     android:id="@+id/btnComposerSend"
-                    android:layout_width="34dp"
-                    android:layout_height="34dp"
+                    android:layout_width="36dp"
+                    android:layout_height="36dp"
                     android:background="@drawable/bg_ai_send_btn_disabled_8dp"
                     android:clickable="true"
                     android:contentDescription="Send message"
+                    android:elevation="0dp"
                     android:focusable="true">
 
                     <ImageView
@@ -862,6 +767,166 @@
                 </FrameLayout>
 
             </LinearLayout>
+
+            <!-- Subtle Hairline Divider separating Input Tier from Utility Toolbar -->
+            <View
+                android:layout_width="match_parent"
+                android:layout_height="1dp"
+                android:layout_marginHorizontal="8dp"
+                android:background="#1F242E" />
+
+            <!-- Tier 2: Utility Toolbar (Horizontally Scrollable, Zero Clipped Text) -->
+            <HorizontalScrollView
+                android:layout_width="match_parent"
+                android:layout_height="42dp"
+                android:fadingEdge="horizontal"
+                android:fadingEdgeLength="14dp"
+                android:fillViewport="false"
+                android:requiresFadingEdge="horizontal"
+                android:scrollbars="none">
+
+                <LinearLayout
+                    android:layout_width="wrap_content"
+                    android:layout_height="match_parent"
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal"
+                    android:paddingHorizontal="8dp">
+
+                    <!-- 1. '+' Attach Button -->
+                    <FrameLayout
+                        android:id="@+id/btnComposerAttach"
+                        android:layout_width="30dp"
+                        android:layout_height="30dp"
+                        android:layout_marginEnd="6dp"
+                        android:background="@drawable/bg_ai_chip_6dp"
+                        android:clickable="true"
+                        android:contentDescription="Attach file, image, or folder"
+                        android:focusable="true">
+
+                        <ImageView
+                            android:layout_width="16dp"
+                            android:layout_height="16dp"
+                            android:layout_gravity="center"
+                            android:src="@drawable/ic_add"
+                            app:tint="@color/ai_text_secondary" />
+                    </FrameLayout>
+
+                    <!-- 2. Compact Ellipsized Model Pill (6dp rounded square) -->
+                    <LinearLayout
+                        android:id="@+id/activeModelChipBtn"
+                        android:layout_width="wrap_content"
+                        android:layout_height="30dp"
+                        android:layout_marginEnd="6dp"
+                        android:background="@drawable/bg_ai_chip_6dp"
+                        android:clickable="true"
+                        android:focusable="true"
+                        android:gravity="center_vertical"
+                        android:orientation="horizontal"
+                        android:paddingHorizontal="8dp">
+
+                        <ImageView
+                            android:id="@+id/ivActiveModelLogo"
+                            android:layout_width="15dp"
+                            android:layout_height="15dp"
+                            android:layout_marginEnd="5dp"
+                            android:contentDescription="Model provider logo"
+                            android:src="@drawable/ic_logo_ai_default"
+                            app:tint="@null" />
+
+                        <TextView
+                            android:id="@+id/tvActiveModelName"
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:ellipsize="end"
+                            android:maxWidth="148dp"
+                            android:singleLine="true"
+                            android:text="Gemini Flash"
+                            android:textColor="@color/ai_text_chip"
+                            android:textSize="11.5sp" />
+
+                        <ImageView
+                            android:layout_width="12dp"
+                            android:layout_height="12dp"
+                            android:layout_marginStart="4dp"
+                            android:src="@drawable/ic_chevron_down"
+                            app:tint="@color/ai_text_secondary" />
+                    </LinearLayout>
+
+                    <!-- 3. Mode Chip (full unclipped dot + Turbo / Approve / Plan) -->
+                    <LinearLayout
+                        android:id="@+id/modeSwitcherChipBtn"
+                        android:layout_width="wrap_content"
+                        android:layout_height="30dp"
+                        android:layout_marginEnd="6dp"
+                        android:background="@drawable/bg_ai_chip_6dp"
+                        android:clickable="true"
+                        android:focusable="true"
+                        android:gravity="center_vertical"
+                        android:orientation="horizontal"
+                        android:paddingHorizontal="9dp">
+
+                        <View
+                            android:id="@+id/modeStatusDot"
+                            android:layout_width="6dp"
+                            android:layout_height="6dp"
+                            android:layout_marginEnd="5dp"
+                            android:background="@drawable/bg_ai_dot_6dp" />
+
+                        <TextView
+                            android:id="@+id/tvModeName"
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:ellipsize="none"
+                            android:singleLine="true"
+                            android:text="Turbo"
+                            android:textColor="@color/ai_text_chip"
+                            android:textSize="11.5sp" />
+                    </LinearLayout>
+
+                    <!-- 4. Reasoning Chip (Auto / Low / Med / High / Max) -->
+                    <LinearLayout
+                        android:id="@+id/btnReasoningEffort"
+                        android:layout_width="wrap_content"
+                        android:layout_height="30dp"
+                        android:layout_marginEnd="6dp"
+                        android:background="@drawable/bg_ai_chip_6dp"
+                        android:clickable="true"
+                        android:focusable="true"
+                        android:gravity="center_vertical"
+                        android:orientation="horizontal"
+                        android:paddingHorizontal="9dp">
+
+                        <TextView
+                            android:id="@+id/tvReasoningName"
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:singleLine="true"
+                            android:text="Auto"
+                            android:textColor="@color/ai_text_secondary"
+                            android:textSize="11.5sp" />
+                    </LinearLayout>
+
+                    <!-- 5. Web Search Globe Icon Toggle (30x30dp, 6dp radius) -->
+                    <FrameLayout
+                        android:id="@+id/webSearchToggleBtn"
+                        android:layout_width="30dp"
+                        android:layout_height="30dp"
+                        android:background="@drawable/bg_ai_chip_6dp"
+                        android:clickable="true"
+                        android:contentDescription="Toggle Web Search"
+                        android:focusable="true">
+
+                        <ImageView
+                            android:id="@+id/ivWebSearchIcon"
+                            android:layout_width="16dp"
+                            android:layout_height="16dp"
+                            android:layout_gravity="center"
+                            android:src="@drawable/ic_website"
+                            app:tint="@color/ai_text_muted" />
+                    </FrameLayout>
+
+                </LinearLayout>
+            </HorizontalScrollView>
 
         </LinearLayout>
 

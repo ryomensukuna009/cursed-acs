@@ -660,7 +660,7 @@ class LocalAgentLlmProxy private constructor(context: Context) {
                             put("type", "function")
                             put("function", JSONObject().apply {
                                 put("name", clientToolName)
-                                put("arguments", tc.argumentsJson.ifBlank { "{}" })
+                                put("arguments", normalizeToolArgumentsJson(tc.argumentsJson))
                             })
                         })
                     }
@@ -753,7 +753,7 @@ class LocalAgentLlmProxy private constructor(context: Context) {
                                     put("type", "function")
                                     put("function", JSONObject().apply {
                                         put("name", clientToolName)
-                                        put("arguments", tc.argumentsJson.ifBlank { "{}" })
+                                        put("arguments", normalizeToolArgumentsJson(tc.argumentsJson))
                                     })
                                 })
                             }
@@ -1143,8 +1143,11 @@ class LocalAgentLlmProxy private constructor(context: Context) {
                         })
                     }
                 }
+                val mcpMgr = McpClientManager.getInstance(appContext)
                 for (srv in enabledBuiltIns) {
+                    val disabled = mcpMgr.getDisabledTools(srv.id)
                     for (t in BuiltInMcpServerBridge.listTools(srv)) {
+                        if (t.name in disabled) continue
                         if (!seenNames.add(t.name)) continue
                         toolNames.add(t.name)
                         arr.put(JSONObject().apply {
@@ -2014,6 +2017,25 @@ class LocalAgentLlmProxy private constructor(context: Context) {
         val hdr = "HTTP/1.1 405 Method Not Allowed\r\nAllow: $allowMethods\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
         output.write(hdr.toByteArray(StandardCharsets.US_ASCII))
         output.flush()
+    }
+
+    private fun normalizeToolArgumentsJson(raw: String): String {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return "{}"
+        if (runCatching { JSONObject(trimmed) }.isSuccess) return trimmed
+        // Strip markdown fences if a model wrapped JSON arguments in ```json ... ```
+        val unfenced = trimmed
+            .removePrefix("```json").removePrefix("```JSON").removePrefix("```")
+            .removeSuffix("```").trim()
+        if (unfenced.startsWith("{") && runCatching { JSONObject(unfenced) }.isSuccess) {
+            return unfenced
+        }
+        // Repair simple trailing commas before } or ]
+        val cleaned = unfenced.replace(Regex(",\\s*([}\\]])"), "$1")
+        if (cleaned.startsWith("{") && runCatching { JSONObject(cleaned) }.isSuccess) {
+            return cleaned
+        }
+        return "{}"
     }
 
     private fun generateSecretToken(): String {
