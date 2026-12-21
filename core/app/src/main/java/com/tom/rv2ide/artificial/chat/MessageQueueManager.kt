@@ -50,6 +50,32 @@ class MessageQueueManager private constructor(appContext: Context) {
         }
     }
 
+    fun updateAt(sessionId: String, index: Int, newText: String): Boolean {
+        val clean = newText.trim()
+        if (sessionId.isBlank() || index < 0 || clean.isEmpty()) return false
+        synchronized(lock) {
+            val current = readListLocked(sessionId).toMutableList()
+            if (index >= current.size) return false
+            current[index] = clean
+            writeListLocked(sessionId, current)
+            return true
+        }
+    }
+
+    fun prepend(sessionId: String, text: String): Boolean {
+        val clean = text.trim()
+        if (sessionId.isBlank() || clean.isEmpty()) return false
+        synchronized(lock) {
+            val current = readListLocked(sessionId).toMutableList()
+            if (current.size >= MAX_QUEUE_PER_SESSION) {
+                current.removeAt(current.lastIndex)
+            }
+            current.add(0, clean)
+            writeListLocked(sessionId, current)
+            return true
+        }
+    }
+
     fun clear(sessionId: String) {
         if (sessionId.isBlank()) return
         synchronized(lock) {

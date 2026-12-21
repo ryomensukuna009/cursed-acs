@@ -137,6 +137,44 @@ class AIRequestHandler(
         return removed
     }
 
+    fun updateQueuedPromptAt(index: Int, newText: String, sessionId: String? = currentDisplayedSessionId): Boolean {
+        val targetId = sessionId?.takeIf { it.isNotBlank() } ?: return false
+        val updated = messageQueueManager.updateAt(targetId, index, newText)
+        if (updated) {
+            val snapshot = messageQueueManager.peekAll(targetId)
+            runOnMain { onMessageQueueChanged?.invoke(targetId, snapshot) }
+        }
+        return updated
+    }
+
+    /**
+     * Antigravity-style live interrupt/steering for both CURSED and Hermes:
+     * cancels the active run in [sessionId] (including any pending approval hold) and immediately
+     * dispatches [text] as the next live turn without discarding remaining queued follow-ups.
+     */
+    fun interruptAndSendNow(
+        text: String,
+        sessionId: String? = currentDisplayedSessionId,
+        explicitWebSearch: Boolean = false
+    ) {
+        val clean = text.trim()
+        if (clean.isEmpty()) return
+        val targetId = sessionId?.takeIf { it.isNotBlank() } ?: return
+        com.tom.rv2ide.artificial.policy.ActionPolicyGate.cancelHold()
+        if (isSessionGenerating(targetId)) {
+            cancel(targetId)
+        }
+        clearSteeringQueue(targetId)
+        runOnMain {
+            execute(
+                userRequest = clean,
+                explicitWebSearch = explicitWebSearch,
+                appendUserTurn = true,
+                targetSessionId = targetId
+            )
+        }
+    }
+
     fun clearQueuedPrompts(sessionId: String? = currentDisplayedSessionId) {
         val targetId = sessionId?.takeIf { it.isNotBlank() } ?: return
         messageQueueManager.clear(targetId)
@@ -963,9 +1001,10 @@ class AIRequestHandler(
                         run.turnFirstTokenMs = System.currentTimeMillis()
                     }
                     run.streamedOutputChars = maxOf(run.streamedOutputChars + delta.length, fullTextSoFar.length)
+                    val safeText = com.tom.rv2ide.artificial.tools.RawToolCallFallbackParser.stripRawToolMarkupForDisplay(fullTextSoFar)
                     synchronized(run.streamCoalesceLock) {
                         if (!isRunStillActive(run)) return
-                        run.pendingStreamText = fullTextSoFar
+                        run.pendingStreamText = safeText
                     }
                     ensureCoalesceTicker(run)
                 }
@@ -1546,9 +1585,10 @@ class AIRequestHandler(
                     run.turnFirstTokenMs = System.currentTimeMillis()
                 }
                 run.streamedOutputChars = maxOf(run.streamedOutputChars + delta.length, fullTextSoFar.length)
+                val safeText = com.tom.rv2ide.artificial.tools.RawToolCallFallbackParser.stripRawToolMarkupForDisplay(fullTextSoFar)
                 synchronized(run.streamCoalesceLock) {
                     if (!isRunStillActive(run)) return
-                    run.pendingStreamText = fullTextSoFar
+                    run.pendingStreamText = safeText
                 }
                 ensureCoalesceTicker(run)
             }

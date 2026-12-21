@@ -2431,52 +2431,8 @@ class ToolOrchestrator(
         return finalResp
     }
 
-    private fun extractThoughtContent(content: String): Pair<String?, String> {
-        var working = content
-        val extractedThoughts = mutableListOf<String>()
-
-        val tagPattern = Regex("""(?is)<(thought|think|thinking|reasoning|analysis|reflection|scratchpad|internal_monologue)>(.*?)(?:</\1>|$)""")
-        val tagMatches = tagPattern.findAll(working).toList()
-        if (tagMatches.isNotEmpty()) {
-            tagMatches.mapNotNull { it.groupValues[2].trim().takeIf { s -> s.isNotEmpty() } }
-                .forEach { extractedThoughts.add(it) }
-            working = tagPattern.replace(working, "")
-        }
-
-        val specialThoughtPattern = Regex("""(?is)<\|(?:thought|begin_of_thought)\|>(.*?)(?:<\|/(?:thought|end_of_thought)\|>|<\|end_of_thought\|>|$)""")
-        val specialMatches = specialThoughtPattern.findAll(working).toList()
-        if (specialMatches.isNotEmpty()) {
-            specialMatches.mapNotNull { it.groupValues[1].trim().takeIf { s -> s.isNotEmpty() } }
-                .forEach { extractedThoughts.add(it) }
-            working = specialThoughtPattern.replace(working, "")
-        }
-
-        // Handle orphan closing tag (e.g. model streamed reasoning without opening tag, followed by </think>)
-        val orphanCloseRegex = Regex("""(?is)^([\s\S]*?)</(?:thought|think|thinking|reasoning|analysis|scratchpad)>""")
-        val orphanMatch = orphanCloseRegex.find(working)
-        if (orphanMatch != null) {
-            val pre = orphanMatch.groupValues[1].trim()
-            if (pre.isNotEmpty()) extractedThoughts.add(pre)
-            working = working.substring(orphanMatch.range.last + 1)
-        }
-
-        val detailsPattern = Regex("""(?is)<details>\s*<summary>(.*?)</summary>(.*?)</details>""")
-        val detailMatches = detailsPattern.findAll(working).toList()
-        if (detailMatches.isNotEmpty()) {
-            detailMatches.forEach { m ->
-                extractedThoughts.add("${m.groupValues[1]}:\n${m.groupValues[2].trim()}")
-            }
-            working = detailsPattern.replace(working, "")
-        }
-
-        val cleanedProse = com.tom.rv2ide.artificial.transport.OpenAICompatibleAdapter.stripToolCallMarkup(working)
-            .replace(Regex("""(?i)</?(?:thought|think|thinking|reasoning|analysis|reflection|scratchpad|internal_monologue)>"""), "")
-            .trim()
-        val thoughtText = extractedThoughts.joinToString("\n\n")
-            .let { com.tom.rv2ide.artificial.transport.OpenAICompatibleAdapter.stripToolCallMarkup(it) }
-            .ifEmpty { null }
-        return Pair(thoughtText, cleanedProse)
-    }
+    private fun extractThoughtContent(content: String): Pair<String?, String> =
+        ToolHistoryCompactor.extractThoughtContent(content)
 
     private fun extractUserGoalFromMessages(messages: List<UnifiedChatMessage>): String {
         val lastUserMsg = messages.lastOrNull { it.role == ChatRole.USER }?.content.orEmpty()
@@ -2846,14 +2802,8 @@ class ToolOrchestrator(
         @Volatile var buildDeclinedForCurrentTurn: Boolean = false
     )
 
-    private fun formatBuildModeDisplay(rawMode: String?): String {
-        return when (rawMode.orEmpty().trim().uppercase()) {
-            "OFFLINE_NDK", "OFFLINE NDK" -> "Offline NDK"
-            "GRADLE" -> "Gradle"
-            "" -> if (SharedBuildOrchestrator.getCurrentBuildMode() == BuildMode.OFFLINE_NDK) "Offline NDK" else "Gradle"
-            else -> rawMode!!.trim()
-        }
-    }
+    private fun formatBuildModeDisplay(rawMode: String?): String =
+        ProjectBuildAndDiagnosticsTools.formatBuildModeDisplay(rawMode)
 
     private suspend fun executeSingleToolCall(
         toolCall: ToolCall,
@@ -3203,71 +3153,11 @@ class ToolOrchestrator(
             }
 
             AgentToolRegistry.TOOL_LIST_DIRECTORY,
-            AgentToolRegistry.TOOL_LIST_PROJECT_FILES -> {
-                val root = projectRootProvider()
-                if (root == null || !root.exists()) {
-                    return ToolResultMessage(
-                        toolCallId = toolCall.id,
-                        toolName = toolCall.name,
-                        content = "Error: No project open in editor.",
-                        isError = true,
-                        status = ToolExecutionStatus.EXECUTION_FAILURE,
-                        executionStarted = false,
-                        mutationOccurred = false
-                    )
-                }
-                val subDir = args.optString("subDirectory", args.optString("path", "")).takeIf { it.isNotBlank() }
-                val limit = if (args.has("limit")) args.optInt("limit", 120) else 120
-                onEvent(StreamEvent.StatusUpdate("Listing directory entries in ${subDir ?: root.name}..."))
-                val files = ProjectDependencyInspector.listDirectory(root, subDir, limit)
-                ToolResultMessage(
-                    toolCallId = toolCall.id,
-                    toolName = toolCall.name,
-                    content = if (files.isEmpty()) "No files or subdirectories found in '${subDir ?: "."}'." else "Directory contents (${files.size} items):\n" + files.joinToString("\n"),
-                    isError = false,
-                    status = ToolExecutionStatus.SUCCESS,
-                    executionStarted = true,
-                    mutationOccurred = false
-                )
-            }
+            AgentToolRegistry.TOOL_LIST_PROJECT_FILES ->
+                ProjectSearchAndRepoMapTools.executeListDirectory(toolCall, args, projectRootProvider(), onEvent)
 
-            AgentToolRegistry.TOOL_INSPECT_FILE_INFO -> {
-                val root = projectRootProvider()
-                if (root == null || !root.exists()) {
-                    return ToolResultMessage(
-                        toolCallId = toolCall.id,
-                        toolName = toolCall.name,
-                        content = "Error: No project open in editor.",
-                        isError = true,
-                        status = ToolExecutionStatus.EXECUTION_FAILURE,
-                        executionStarted = false,
-                        mutationOccurred = false
-                    )
-                }
-                val targetPath = args.optString("filePath", args.optString("path", "")).trim()
-                if (targetPath.isEmpty()) {
-                    return ToolResultMessage(
-                        toolCallId = toolCall.id,
-                        toolName = toolCall.name,
-                        content = "Error: 'filePath' parameter is required.",
-                        isError = true,
-                        status = ToolExecutionStatus.INVALID_ARGUMENTS,
-                        executionStarted = false,
-                        mutationOccurred = false
-                    )
-                }
-                onEvent(StreamEvent.StatusUpdate("Inspecting $targetPath..."))
-                val info = ProjectDependencyInspector.inspectFileInfo(root, targetPath)
-                ToolResultMessage(
-                    toolCallId = toolCall.id,
-                    toolName = toolCall.name,
-                    content = info,
-                    isError = info.startsWith("Error:"),
-                    status = if (info.startsWith("Error:")) ToolExecutionStatus.EXECUTION_FAILURE else ToolExecutionStatus.SUCCESS,
-                    executionStarted = true,
-                    mutationOccurred = false
-                )
-            }
+            AgentToolRegistry.TOOL_INSPECT_FILE_INFO ->
+                ProjectSearchAndRepoMapTools.executeInspectFileInfo(toolCall, args, projectRootProvider(), onEvent)
 
             AgentToolRegistry.TOOL_CREATE_FILE -> {
                 val root = projectRootProvider()
@@ -3452,53 +3342,8 @@ class ToolOrchestrator(
                 }
             }
 
-            AgentToolRegistry.TOOL_SEARCH_PROJECT -> {
-                val root = projectRootProvider()
-                if (root == null || !root.exists()) {
-                    return ToolResultMessage(
-                        toolCallId = toolCall.id,
-                        toolName = toolCall.name,
-                        content = "Error: No project open in editor.",
-                        isError = true,
-                        status = ToolExecutionStatus.EXECUTION_FAILURE,
-                        executionStarted = false,
-                        mutationOccurred = false
-                    )
-                }
-                val query = args.optString("query", "").trim()
-                val ext = args.optString("fileExtension", "").takeIf { it.isNotBlank() }
-                if (query.isEmpty()) {
-                    return ToolResultMessage(
-                        toolCallId = toolCall.id,
-                        toolName = toolCall.name,
-                        content = "Error: 'query' parameter is required.",
-                        isError = true,
-                        status = ToolExecutionStatus.INVALID_ARGUMENTS,
-                        executionStarted = false,
-                        mutationOccurred = false
-                    )
-                }
-                onEvent(StreamEvent.StatusUpdate("Searching project for '$query'..."))
-                val maxMatches = 50
-                val matches = fastPrunedSearchProject(root, query, ext, maxMatches)
-                val summaryLines = matches.map {
-                    val truncatedContent = if (it.lineContent.length > 160) it.lineContent.take(160) + "..." else it.lineContent
-                    "${it.relativePath}:${it.lineNumber}: $truncatedContent"
-                }
-                val truncationSuffix = if (matches.size >= maxMatches) {
-                    "\n... (capped at $maxMatches matches. Refine your query or specify fileExtension)"
-                } else ""
-                val summary = summaryLines.joinToString("\n") + truncationSuffix
-                ToolResultMessage(
-                    toolCallId = toolCall.id,
-                    toolName = toolCall.name,
-                    content = if (matches.isEmpty()) "No matches found for '$query'." else "Found ${matches.size} match(es):\n$summary",
-                    isError = false,
-                    status = ToolExecutionStatus.SUCCESS,
-                    executionStarted = true,
-                    mutationOccurred = false
-                )
-            }
+            AgentToolRegistry.TOOL_SEARCH_PROJECT ->
+                ProjectSearchAndRepoMapTools.executeSearchProject(toolCall, args, projectRootProvider(), onEvent)
 
             AgentToolRegistry.TOOL_READ_PROJECT_FILE -> {
                 val root = projectRootProvider()
@@ -3666,364 +3511,20 @@ class ToolOrchestrator(
                 )
             }
 
-            AgentToolRegistry.TOOL_INSPECT_SYMBOL_USAGES -> {
-                val root = projectRootProvider()
-                if (root == null || !root.exists()) {
-                    return ToolResultMessage(
-                        toolCallId = toolCall.id,
-                        toolName = toolCall.name,
-                        content = "Error: No project open in editor.",
-                        isError = true,
-                        status = ToolExecutionStatus.EXECUTION_FAILURE,
-                        executionStarted = false,
-                        mutationOccurred = false
-                    )
-                }
-                val symbol = args.optString("symbol", "").trim()
-                if (symbol.isEmpty()) {
-                    return ToolResultMessage(
-                        toolCallId = toolCall.id,
-                        toolName = toolCall.name,
-                        content = "Error: 'symbol' parameter is required.",
-                        isError = true,
-                        status = ToolExecutionStatus.INVALID_ARGUMENTS,
-                        executionStarted = false,
-                        mutationOccurred = false
-                    )
-                }
-                onEvent(StreamEvent.StatusUpdate("Finding usages of '$symbol'..."))
-                val usages = ProjectDependencyInspector.inspectSymbolUsages(root, symbol)
-                ToolResultMessage(
-                    toolCallId = toolCall.id,
-                    toolName = toolCall.name,
-                    content = if (usages.isEmpty()) "No usages found for '$symbol'." else usages.joinToString("\n") { "${it.relativePath}:${it.lineNumber}: ${it.lineContent}" },
-                    isError = false,
-                    status = ToolExecutionStatus.SUCCESS,
-                    executionStarted = true,
-                    mutationOccurred = false
-                )
-            }
+            AgentToolRegistry.TOOL_INSPECT_SYMBOL_USAGES ->
+                ProjectSearchAndRepoMapTools.executeInspectSymbolUsages(toolCall, args, projectRootProvider(), onEvent)
 
-            AgentToolRegistry.TOOL_FIND_SYMBOL_DEFINITION -> {
-                val root = projectRootProvider()
-                if (root == null || !root.exists()) {
-                    return ToolResultMessage(
-                        toolCallId = toolCall.id,
-                        toolName = toolCall.name,
-                        content = "Error: No project open in editor.",
-                        isError = true,
-                        status = ToolExecutionStatus.EXECUTION_FAILURE,
-                        executionStarted = false,
-                        mutationOccurred = false
-                    )
-                }
-                val symbol = args.optString("symbol", "").trim()
-                if (symbol.isEmpty()) {
-                    return ToolResultMessage(
-                        toolCallId = toolCall.id,
-                        toolName = toolCall.name,
-                        content = "Error: 'symbol' parameter is required.",
-                        isError = true,
-                        status = ToolExecutionStatus.INVALID_ARGUMENTS,
-                        executionStarted = false,
-                        mutationOccurred = false
-                    )
-                }
-                val kindStr = args.optString("kind", "").trim().lowercase()
-                val targetKind = when (kindStr) {
-                    "class" -> SymbolKind.CLASS
-                    "interface" -> SymbolKind.INTERFACE
-                    "struct" -> SymbolKind.STRUCT
-                    "enum" -> SymbolKind.ENUM
-                    "func", "function", "method" -> SymbolKind.FUNCTION
-                    "macro", "define" -> SymbolKind.MACRO
-                    else -> null
-                }
-                val exactMatch = args.optBoolean("exactMatch", true)
+            AgentToolRegistry.TOOL_FIND_SYMBOL_DEFINITION ->
+                ProjectSearchAndRepoMapTools.executeFindSymbolDefinition(toolCall, args, projectRootProvider(), onEvent)
 
-                onEvent(StreamEvent.StatusUpdate("Resolving definition of symbol '$symbol'..."))
-                val defs = AcsRepoMap.findSymbolDefinitions(
-                    projectRoot = root,
-                    symbolName = symbol,
-                    kind = targetKind,
-                    exactMatch = exactMatch
-                )
+            AgentToolRegistry.TOOL_FIND_SYMBOL_REFERENCES ->
+                ProjectSearchAndRepoMapTools.executeFindSymbolReferences(toolCall, args, projectRootProvider(), onEvent)
 
-                val content = if (defs.isEmpty()) {
-                    "No definitions found for symbol '$symbol' in project."
-                } else {
-                    buildString {
-                        appendLine("Found ${defs.size} definition(s) for symbol '$symbol':")
-                        for ((relPath, sym) in defs) {
-                            val sig = sym.signature ?: sym.name
-                            val qInfo = if (sym.qualifiedName != null && sym.qualifiedName != sym.name) " [qualified: ${sym.qualifiedName}]" else ""
-                            val scopeInfo = if (sym.enclosingScope != null) " (scope: ${sym.enclosingScope})" else ""
-                            val spanInfo = if (sym.endLine > sym.line) " L${sym.line}-L${sym.endLine}" else " L${sym.line}"
-                            appendLine("- $relPath:$spanInfo [${sym.kind.label}]$scopeInfo$qInfo $sig")
-                        }
-                    }.trim()
-                }
+            AgentToolRegistry.TOOL_GET_FILE_OUTLINE ->
+                ProjectSearchAndRepoMapTools.executeGetFileOutline(toolCall, args, projectRootProvider(), filesInspectedTracker, onEvent)
 
-                ToolResultMessage(
-                    toolCallId = toolCall.id,
-                    toolName = toolCall.name,
-                    content = content,
-                    isError = false,
-                    status = ToolExecutionStatus.SUCCESS,
-                    executionStarted = true,
-                    mutationOccurred = false
-                )
-            }
-
-            AgentToolRegistry.TOOL_FIND_SYMBOL_REFERENCES -> {
-                val root = projectRootProvider()
-                if (root == null || !root.exists()) {
-                    return ToolResultMessage(
-                        toolCallId = toolCall.id,
-                        toolName = toolCall.name,
-                        content = "Error: No project open in editor.",
-                        isError = true,
-                        status = ToolExecutionStatus.EXECUTION_FAILURE,
-                        executionStarted = false,
-                        mutationOccurred = false
-                    )
-                }
-                val symbol = args.optString("symbol", "").trim()
-                if (symbol.isEmpty()) {
-                    return ToolResultMessage(
-                        toolCallId = toolCall.id,
-                        toolName = toolCall.name,
-                        content = "Error: 'symbol' parameter is required.",
-                        isError = true,
-                        status = ToolExecutionStatus.INVALID_ARGUMENTS,
-                        executionStarted = false,
-                        mutationOccurred = false
-                    )
-                }
-                val fileHint = args.optString("fileHint", "").takeIf { it.isNotBlank() }
-                val limit = if (args.has("limit")) args.optInt("limit", 50) else 50
-
-                onEvent(StreamEvent.StatusUpdate("Finding references and usages of '$symbol'..."))
-                val refs = AcsRepoMap.findSymbolReferences(
-                    projectRoot = root,
-                    symbolName = symbol,
-                    fileHint = fileHint,
-                    maxReferences = limit
-                )
-
-                val content = if (refs.isEmpty()) {
-                    "No references or usages found for symbol '$symbol'."
-                } else {
-                    val defs = refs.filter { it.category == ReferenceCategory.DEFINITION }
-                    val activeCalls = refs.filter { it.category == ReferenceCategory.ACTIVE_REFERENCE }
-                    val comments = refs.filter { it.category == ReferenceCategory.COMMENT }
-                    val stringLiterals = refs.filter { it.category == ReferenceCategory.STRING_LITERAL }
-                    buildString {
-                        appendLine("Found ${refs.size} reference(s) for symbol '$symbol' (${defs.size} definitions, ${activeCalls.size} active usages/call-sites, ${comments.size} inactive/commented, ${stringLiterals.size} in strings):")
-                        if (defs.isNotEmpty()) {
-                            appendLine("\n--- Definitions ---")
-                            for (d in defs) {
-                                val scopeDesc = if (d.enclosingScope != null) " (in scope ${d.enclosingScope})" else ""
-                                val kindDesc = if (d.symbolKind != null) " [${d.symbolKind.label}]" else ""
-                                appendLine("- [DEF] ${d.relativePath}:${d.line}:${d.column}$scopeDesc$kindDesc ${d.lineContent}")
-                            }
-                        }
-                        if (activeCalls.isNotEmpty()) {
-                            appendLine("\n--- Usages / Call Sites ---")
-                            for (c in activeCalls) {
-                                val scopeDesc = if (c.enclosingScope != null) " (in scope ${c.enclosingScope})" else ""
-                                appendLine("- [CALL] ${c.relativePath}:${c.line}:${c.column}$scopeDesc: ${c.lineContent}")
-                            }
-                        }
-                        if (comments.isNotEmpty()) {
-                            appendLine("\n--- Commented Occurrences (Inactive) ---")
-                            for (c in comments) {
-                                val scopeDesc = if (c.enclosingScope != null) " (in scope ${c.enclosingScope})" else ""
-                                appendLine("- [COMMENT] ${c.relativePath}:${c.line}:${c.column}$scopeDesc: ${c.lineContent}")
-                            }
-                        }
-                        if (stringLiterals.isNotEmpty()) {
-                            appendLine("\n--- String Literals / Names ---")
-                            for (s in stringLiterals) {
-                                val scopeDesc = if (s.enclosingScope != null) " (in scope ${s.enclosingScope})" else ""
-                                appendLine("- [STRING] ${s.relativePath}:${s.line}:${s.column}$scopeDesc: ${s.lineContent}")
-                            }
-                        }
-                    }.trim()
-                }
-
-                ToolResultMessage(
-                    toolCallId = toolCall.id,
-                    toolName = toolCall.name,
-                    content = content,
-                    isError = false,
-                    status = ToolExecutionStatus.SUCCESS,
-                    executionStarted = true,
-                    mutationOccurred = false
-                )
-            }
-
-            AgentToolRegistry.TOOL_GET_FILE_OUTLINE -> {
-                val root = projectRootProvider()
-                if (root == null || !root.exists()) {
-                    return ToolResultMessage(
-                        toolCallId = toolCall.id,
-                        toolName = toolCall.name,
-                        content = "Error: No project open in editor.",
-                        isError = true,
-                        status = ToolExecutionStatus.EXECUTION_FAILURE,
-                        executionStarted = false,
-                        mutationOccurred = false
-                    )
-                }
-                val rawPath = args.optString("filePath", "").ifBlank {
-                    args.optString("path", "").ifBlank {
-                        args.optString("file", "")
-                    }
-                }.trim()
-                if (rawPath.isEmpty()) {
-                    return ToolResultMessage(
-                        toolCallId = toolCall.id,
-                        toolName = toolCall.name,
-                        content = "Error: 'filePath' parameter is required.",
-                        isError = true,
-                        status = ToolExecutionStatus.INVALID_ARGUMENTS,
-                        executionStarted = false,
-                        mutationOccurred = false
-                    )
-                }
-                val candidateFile = File(rawPath).let { if (it.isAbsolute) it else File(root, rawPath) }
-                val resolvedFile = if (candidateFile.exists() && candidateFile.isFile) {
-                    candidateFile
-                } else {
-                    val cleanRel = rawPath.replace('\\', '/').trimStart('/')
-                    root.walkTopDown().maxDepth(6).firstOrNull {
-                        it.isFile && (it.name == File(rawPath).name || it.relativeToOrNull(root)?.path?.replace('\\', '/') == cleanRel)
-                    }
-                }
-                if (resolvedFile == null || !resolvedFile.exists() || !resolvedFile.isFile) {
-                    return ToolResultMessage(
-                        toolCallId = toolCall.id,
-                        toolName = toolCall.name,
-                        content = "Error: File not found: '$rawPath'",
-                        isError = true,
-                        status = ToolExecutionStatus.EXECUTION_FAILURE,
-                        executionStarted = false,
-                        mutationOccurred = false
-                    )
-                }
-
-                val relPath = resolvedFile.relativeToOrNull(root)?.path?.replace('\\', '/') ?: resolvedFile.name
-                filesInspectedTracker?.add(relPath)
-                onEvent(StreamEvent.StatusUpdate("Generating symbol outline for '$relPath'..."))
-                val outline = AcsRepoMap.getFileOutline(root, resolvedFile)
-
-                val content = if (outline.isEmpty()) {
-                    "No declarations or symbols found in file: $relPath"
-                } else {
-                    buildString {
-                        appendLine("=== SYMBOL OUTLINE: $relPath (${outline.size} symbols) ===")
-                        for (sym in outline) {
-                            val sig = sym.signature ?: sym.name
-                            val span = if (sym.endLine > sym.line) "L${sym.line}-L${sym.endLine}" else "L${sym.line}"
-                            val scopeInfo = if (sym.enclosingScope != null) " (in ${sym.enclosingScope})" else ""
-                            appendLine("$span: [${sym.kind.label}]$scopeInfo $sig")
-                        }
-                    }.trim()
-                }
-
-                ToolResultMessage(
-                    toolCallId = toolCall.id,
-                    toolName = toolCall.name,
-                    content = content,
-                    isError = false,
-                    status = ToolExecutionStatus.SUCCESS,
-                    executionStarted = true,
-                    mutationOccurred = false
-                )
-            }
-
-            AgentToolRegistry.TOOL_GET_TYPE_HIERARCHY -> {
-                val root = projectRootProvider()
-                if (root == null || !root.exists()) {
-                    return ToolResultMessage(
-                        toolCallId = toolCall.id,
-                        toolName = toolCall.name,
-                        content = "Error: No project open in editor.",
-                        isError = true,
-                        status = ToolExecutionStatus.EXECUTION_FAILURE,
-                        executionStarted = false,
-                        mutationOccurred = false
-                    )
-                }
-                val typeName = args.optString("typeName", "").ifBlank {
-                    args.optString("type", "").ifBlank {
-                        args.optString("class", "").ifBlank {
-                            args.optString("name", "")
-                        }
-                    }
-                }.trim()
-                if (typeName.isEmpty()) {
-                    return ToolResultMessage(
-                        toolCallId = toolCall.id,
-                        toolName = toolCall.name,
-                        content = "Error: 'typeName' parameter is required.",
-                        isError = true,
-                        status = ToolExecutionStatus.INVALID_ARGUMENTS,
-                        executionStarted = false,
-                        mutationOccurred = false
-                    )
-                }
-
-                onEvent(StreamEvent.StatusUpdate("Analyzing type hierarchy for '$typeName'..."))
-                val hierarchy = AcsRepoMap.getTypeHierarchy(root, typeName)
-
-                val content = if (hierarchy == null) {
-                    "No type declaration or inheritance hierarchy found for '$typeName' in project."
-                } else {
-                    buildString {
-                        appendLine("=== TYPE HIERARCHY: ${hierarchy.typeName} [${hierarchy.kind.label}] ===")
-                        if (hierarchy.relativePath.isNotBlank()) {
-                            appendLine("Declared at: ${hierarchy.relativePath}")
-                        }
-                        if (hierarchy.superTypes.isNotEmpty()) {
-                            appendLine("\n--- Supertypes (Base Classes & Interfaces) ---")
-                            for (sup in hierarchy.superTypes) {
-                                appendLine("- $sup")
-                            }
-                        } else {
-                            appendLine("\n--- Supertypes ---")
-                            appendLine("(None declared or implicit root object)")
-                        }
-                        if (hierarchy.subTypes.isNotEmpty()) {
-                            appendLine("\n--- Subtypes & Implementers in Project (${hierarchy.subTypes.size}) ---")
-                            for (sub in hierarchy.subTypes) {
-                                appendLine("- $sub")
-                            }
-                        } else {
-                            appendLine("\n--- Subtypes in Project ---")
-                            appendLine("(No direct subclasses or implementers found)")
-                        }
-                        if (hierarchy.overrides.isNotEmpty()) {
-                            appendLine("\n--- Method Overrides (${hierarchy.overrides.size}) ---")
-                            for (ov in hierarchy.overrides) {
-                                val sig = ov.signature ?: ov.methodName
-                                appendLine("- ${ov.relativePath}:${ov.line} (in ${ov.enclosingType}): $sig")
-                            }
-                        }
-                    }.trim()
-                }
-
-                ToolResultMessage(
-                    toolCallId = toolCall.id,
-                    toolName = toolCall.name,
-                    content = content,
-                    isError = false,
-                    status = ToolExecutionStatus.SUCCESS,
-                    executionStarted = true,
-                    mutationOccurred = false
-                )
-            }
+            AgentToolRegistry.TOOL_GET_TYPE_HIERARCHY ->
+                ProjectSearchAndRepoMapTools.executeGetTypeHierarchy(toolCall, args, projectRootProvider(), onEvent)
 
             AgentToolRegistry.TOOL_RESOLVE_IMPORT -> {
                 val root = projectRootProvider()
@@ -4159,269 +3660,33 @@ class ToolOrchestrator(
                 )
             }
 
-            AgentToolRegistry.TOOL_GET_PROJECT_BUILD_CONFIGURATION -> {
-                val mode = SharedBuildOrchestrator.getCurrentBuildMode()
-                val ndkVer = try { IBuildSystemUtils.getNdkVersion() } catch (_: Throwable) { null }
-                val ndkPath = try {
-                    if (ndkVer != null) File(Environment.HOME, "android-sdk/ndk/$ndkVer").absolutePath
-                    else File(Environment.HOME, "android-sdk/ndk").absolutePath
-                } catch (_: Throwable) { "Not configured" }
-                ToolResultMessage(
-                    toolCallId = toolCall.id,
-                    toolName = toolCall.name,
-                    content = "Active Build Mode: $mode\nNDK Directory: $ndkPath\nIs Offline NDK Mode: ${mode == BuildMode.OFFLINE_NDK}",
-                    isError = false,
-                    status = ToolExecutionStatus.SUCCESS,
-                    executionStarted = true,
-                    mutationOccurred = false
+            AgentToolRegistry.TOOL_GET_PROJECT_BUILD_CONFIGURATION ->
+                ProjectBuildAndDiagnosticsTools.executeGetBuildConfiguration(toolCall)
+
+            AgentToolRegistry.TOOL_GET_CURRENT_BUILD_MODE ->
+                ProjectBuildAndDiagnosticsTools.executeGetCurrentBuildMode(toolCall)
+
+            AgentToolRegistry.TOOL_GET_LAST_BUILD_RESULT ->
+                ProjectBuildAndDiagnosticsTools.executeGetLastBuildResult(toolCall)
+
+            AgentToolRegistry.TOOL_GET_BUILD_DIAGNOSTICS, AgentToolRegistry.TOOL_GET_DIAGNOSTICS ->
+                ProjectBuildAndDiagnosticsTools.executeGetBuildDiagnostics(toolCall, args, projectRootProvider(), onEvent)
+
+            AgentToolRegistry.TOOL_READ_BUILD_LOG, AgentToolRegistry.TOOL_GET_BUILD_LOG ->
+                ProjectBuildAndDiagnosticsTools.executeReadBuildLog(toolCall, args, projectRootProvider())
+
+            AgentToolRegistry.TOOL_BUILD_CURRENT_PROJECT ->
+                ProjectBuildAndDiagnosticsTools.executeBuildCurrentProject(
+                    toolCall = toolCall,
+                    args = args,
+                    root = projectRootProvider(),
+                    isBuildDeclined = { turnBuildGate.buildDeclinedForCurrentTurn },
+                    isBuildApproved = { turnBuildGate.buildApprovedForCurrentTurn },
+                    onBuildDeclined = { turnBuildGate.buildDeclinedForCurrentTurn = true },
+                    onBuildApproved = { turnBuildGate.buildApprovedForCurrentTurn = true },
+                    modifiedFilesCount = modifiedFilesTracker?.size ?: 0,
+                    onEvent = onEvent
                 )
-            }
-
-            AgentToolRegistry.TOOL_GET_CURRENT_BUILD_MODE -> {
-                val mode = SharedBuildOrchestrator.getCurrentBuildMode()
-                ToolResultMessage(
-                    toolCallId = toolCall.id,
-                    toolName = toolCall.name,
-                    content = mode.name,
-                    isError = false,
-                    status = ToolExecutionStatus.SUCCESS,
-                    executionStarted = true,
-                    mutationOccurred = false
-                )
-            }
-
-            AgentToolRegistry.TOOL_GET_LAST_BUILD_RESULT -> {
-                val lastRes = SharedBuildOrchestrator.getLastResult()
-                ToolResultMessage(
-                    toolCallId = toolCall.id,
-                    toolName = toolCall.name,
-                    content = lastRes?.formatSummary() ?: "No builds executed yet in this session.",
-                    isError = false,
-                    status = ToolExecutionStatus.SUCCESS,
-                    executionStarted = true,
-                    mutationOccurred = false
-                )
-            }
-
-            AgentToolRegistry.TOOL_GET_BUILD_DIAGNOSTICS, AgentToolRegistry.TOOL_GET_DIAGNOSTICS -> {
-                onEvent(StreamEvent.StatusUpdate("Fetching build diagnostics..."))
-                val runId = args.optString("runId", "").takeIf { it.isNotBlank() }
-                val lastResult = SharedBuildOrchestrator.getLastResult()
-                val rawSharedDiags = SharedBuildOrchestrator.getDiagnostics(runId)
-                val sharedDiags = if (rawSharedDiags.isNotEmpty()) {
-                    rawSharedDiags
-                } else if (lastResult != null && !lastResult.isSuccess && (runId == null || lastResult.runId == runId)) {
-                    StructuredDiagnosticCollector.parseBuildOutput(
-                        rawOutput = lastResult.rawLog.ifBlank { lastResult.errorMessage.orEmpty() },
-                        projectRoot = projectRootProvider(),
-                        defaultStage = lastResult.failedStage ?: "BUILD"
-                    )
-                } else {
-                    emptyList()
-                }
-                val problemRegistryReport = kotlinx.coroutines.withTimeoutOrNull(2500L) {
-                    kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-                        com.tom.rv2ide.problems.ProjectProblemRegistry.getInstance().formatDiagnosticsForAgent()
-                    }
-                } ?: if (sharedDiags.isEmpty()) {
-                    if (lastResult != null && !lastResult.isSuccess) {
-                        lastResult.errorMessage?.takeIf { it.isNotBlank() } ?: "Build failed with no parsed problem entries."
-                    } else {
-                        "0 errors detected (live problem registry timed out; build status: ${lastResult?.state?.displayName ?: "Idle"})."
-                    }
-                } else {
-                    ""
-                }
-
-                val errCount = sharedDiags.count { it.severity == BuildDiagnostic.Severity.ERROR }
-                val firstErr = sharedDiags.firstOrNull { it.severity == BuildDiagnostic.Severity.ERROR }?.let { d ->
-                    val loc = d.filePath?.let { File(it).name } ?: "project"
-                    " — $loc: ${d.message.lines().firstOrNull()?.take(60).orEmpty()}"
-                }.orEmpty()
-                val isRunning = SharedBuildOrchestrator.isBuildRunning()
-                val statusMsg = when {
-                    isRunning -> "Build in progress; fetched $errCount error(s)$firstErr"
-                    errCount > 0 -> "Diagnostics: $errCount error(s)$firstErr"
-                    else -> "Diagnostics: 0 errors"
-                }
-                onEvent(StreamEvent.StatusUpdate(statusMsg))
-
-                val nativeDiagRaw = buildString {
-                    sharedDiags.forEach { appendLine(it.message) }
-                    lastResult?.rawLog?.takeLast(3000)?.let { appendLine(it) }
-                    lastResult?.errorMessage?.let { appendLine(it) }
-                    if (problemRegistryReport.isNotBlank()) appendLine(problemRegistryReport)
-                }
-                val jniAbiHints = try {
-                    com.tom.rv2ide.problems.ProjectProblemRegistry.getInstance()
-                        .buildNativeJniAndAbiHints(projectRootProvider(), nativeDiagRaw)
-                } catch (_: Throwable) {
-                    emptyList()
-                }
-
-                val content = buildString {
-                    if (isRunning) {
-                        appendLine("Note: A build is currently running; showing latest recorded diagnostics.")
-                    }
-                    if (sharedDiags.isNotEmpty()) {
-                        appendLine(formatBuildDiagnosticsConcise(sharedDiags))
-                        if (problemRegistryReport.isNotBlank()) {
-                            appendLine()
-                            append(problemRegistryReport)
-                        }
-                    } else if (lastResult != null && !lastResult.isSuccess && (runId == null || lastResult.runId == runId)) {
-                        appendLine("Latest Build (${lastResult.runId}) FAILED (${lastResult.failedStage ?: "BUILD"}): ${lastResult.errorMessage ?: "See build log."}")
-                        if (problemRegistryReport.isNotBlank()) {
-                            appendLine()
-                            append(problemRegistryReport)
-                        }
-                    } else {
-                        appendLine("0 errors detected (Build status: ${lastResult?.state?.displayName ?: "Idle"}).")
-                        if (problemRegistryReport.isNotBlank()) {
-                            append(problemRegistryReport)
-                        }
-                    }
-                    if (jniAbiHints.isNotEmpty()) {
-                        appendLine()
-                        appendLine("Smart JNI / ABI Hints:")
-                        jniAbiHints.forEach { appendLine("  • $it") }
-                    }
-                }.trim()
-
-                ToolResultMessage(
-                    toolCallId = toolCall.id,
-                    toolName = toolCall.name,
-                    content = content,
-                    isError = false,
-                    status = ToolExecutionStatus.SUCCESS,
-                    executionStarted = true,
-                    mutationOccurred = false
-                )
-            }
-
-            AgentToolRegistry.TOOL_READ_BUILD_LOG, AgentToolRegistry.TOOL_GET_BUILD_LOG -> {
-                val runId = args.optString("runId", "").takeIf { it.isNotBlank() }
-                val requestedLines = if (args.has("maxLines")) args.optInt("maxLines", 60) else 60
-                val boundedLines = requestedLines.coerceIn(10, 100)
-                val rawLog = SharedBuildOrchestrator.getRawLog(runId, boundedLines)
-                val content = if (rawLog.isBlank()) {
-                    "No build log available."
-                } else {
-                    val parsed = StructuredDiagnosticCollector.parseBuildOutput(rawLog, projectRootProvider())
-                    if (parsed.isNotEmpty()) {
-                        "${formatBuildDiagnosticsConcise(parsed)}\n\n[Log Tail]:\n$rawLog"
-                    } else {
-                        rawLog
-                    }
-                }
-                ToolResultMessage(
-                    toolCallId = toolCall.id,
-                    toolName = toolCall.name,
-                    content = content,
-                    isError = false,
-                    status = ToolExecutionStatus.SUCCESS,
-                    executionStarted = true,
-                    mutationOccurred = false
-                )
-            }
-
-            AgentToolRegistry.TOOL_BUILD_CURRENT_PROJECT -> {
-                val root = projectRootProvider()
-                if (root == null || !root.exists()) {
-                    return ToolResultMessage(
-                        toolCallId = toolCall.id,
-                        toolName = toolCall.name,
-                        content = "Error: No project open in editor.",
-                        isError = true,
-                        status = ToolExecutionStatus.EXECUTION_FAILURE,
-                        executionStarted = false,
-                        mutationOccurred = false
-                    )
-                }
-                val modeStr = args.optString("buildMode", "").trim()
-                val modeOverride = when (modeStr.uppercase()) {
-                    "OFFLINE_NDK" -> BuildMode.OFFLINE_NDK
-                    "GRADLE" -> BuildMode.GRADLE
-                    else -> null
-                }
-                val effectiveMode = modeOverride ?: SharedBuildOrchestrator.getCurrentBuildMode()
-                val modeDisplay = formatBuildModeDisplay(effectiveMode.name)
-
-                if (turnBuildGate.buildDeclinedForCurrentTurn) {
-                    return ToolResultMessage(
-                        toolCallId = toolCall.id,
-                        toolName = toolCall.name,
-                        content = "User declined to run the build. Do NOT call build_current_project again in this turn; summarize your changes and finish.",
-                        isError = false,
-                        status = ToolExecutionStatus.AUTHORIZATION_DENIED,
-                        executionStarted = false,
-                        mutationOccurred = false,
-                        isRecoverable = false
-                    )
-                }
-
-                if (!turnBuildGate.buildApprovedForCurrentTurn) {
-                    onEvent(StreamEvent.StatusUpdate("Waiting for build confirmation..."))
-                    val decision = ActionPolicyGate.requestPreBuildConfirmation(
-                        projectName = root.name,
-                        buildModeLabel = modeDisplay,
-                        modifiedFilesCount = modifiedFilesTracker?.size ?: 0
-                    )
-                    if (decision == com.tom.rv2ide.artificial.policy.BuildApprovalDecision.SKIP_BUILD) {
-                        turnBuildGate.buildDeclinedForCurrentTurn = true
-                        onEvent(StreamEvent.StatusUpdate("Build skipped by user"))
-                        return ToolResultMessage(
-                            toolCallId = toolCall.id,
-                            toolName = toolCall.name,
-                            content = "User declined to run the build. Do NOT call build_current_project again in this turn; summarize your changes and finish.",
-                            isError = false,
-                            status = ToolExecutionStatus.AUTHORIZATION_DENIED,
-                            executionStarted = false,
-                            mutationOccurred = false,
-                            isRecoverable = false
-                        )
-                    }
-                    turnBuildGate.buildApprovedForCurrentTurn = true
-                }
-                runCatching {
-                    val appCtx = com.tom.rv2ide.app.IDEApplication.instance.applicationContext
-                    val preWarnings = com.tom.rv2ide.artificial.plugins.PluginManager.getInstance(appCtx)
-                        .runHooksForEvent(com.tom.rv2ide.artificial.plugins.PluginHookEvent.ON_PRE_BUILD, root, null)
-                    if (preWarnings.isNotEmpty()) {
-                        onEvent(StreamEvent.StatusUpdate("Plugin pre-build check: ${preWarnings.first()}"))
-                    }
-                }
-
-                onEvent(StreamEvent.StatusUpdate("Building project ($modeDisplay)..."))
-                val res = SharedBuildOrchestrator.executeBuild(projectDir = root, requestedMode = modeOverride)
-                if (res.isSuccess) {
-                    onEvent(StreamEvent.StatusUpdate("Build succeeded · $modeDisplay"))
-                } else {
-                    val firstErr = res.diagnostics.firstOrNull { it.severity == BuildDiagnostic.Severity.ERROR }?.let { d ->
-                        val f = d.filePath?.let { File(it).name } ?: (res.failedStage ?: "build")
-                        "$f: ${d.message.lines().firstOrNull()?.take(70).orEmpty()}"
-                    } ?: res.errorMessage?.lines()?.firstOrNull()?.take(70) ?: "See diagnostics"
-                    onEvent(StreamEvent.StatusUpdate("Build failed: $firstErr"))
-                }
-                val summary = if (!res.isSuccess && res.diagnostics.isNotEmpty()) {
-                    buildString {
-                        appendLine("Status: FAILED (exit=${res.exitCode}, mode=$modeDisplay, stage=${res.failedStage ?: "Unknown"})")
-                        appendLine(formatBuildDiagnosticsConcise(res.diagnostics))
-                    }.trim()
-                } else {
-                    res.formatSummary()
-                }
-                ToolResultMessage(
-                    toolCallId = toolCall.id,
-                    toolName = toolCall.name,
-                    content = summary,
-                    isError = !res.isSuccess,
-                    status = if (res.isSuccess) ToolExecutionStatus.SUCCESS else ToolExecutionStatus.EXECUTION_FAILURE,
-                    executionStarted = true,
-                    mutationOccurred = false,
-                    exitCode = res.exitCode
-                )
-            }
 
             AgentToolRegistry.TOOL_APPLY_FILE_CHANGES -> {
                 val root = projectRootProvider()
@@ -5504,155 +4769,27 @@ class ToolOrchestrator(
         query: String,
         fileExtension: String? = null,
         maxMatches: Int = 50
-    ): List<ProjectDependencyInspector.SearchMatch> = coroutineScope {
-        val ignoredDirs = setOf(
-            "build", ".gradle", ".git", ".cxx", ".externalNativeBuild",
-            "obj", "intermediates", ".idea", "node_modules", "captures"
-        )
-        val binaryExts = setOf(
-            "so", "apk", "dex", "jar", "png", "jpg", "jpeg", "webp", "gif",
-            "o", "a", "ttf", "otf", "zip", "class", "bin", "pak", "ico", "mp3", "mp4"
-        )
-        val maxFileSizeBytes = 512L * 1024L
-        val extFilter = fileExtension?.trim()?.trimStart('.')?.lowercase()?.takeIf { it.isNotEmpty() }
-        val queryLower = query.lowercase()
-
-        val candidates = mutableListOf<File>()
-        try {
-            root.walkTopDown()
-                .onEnter { dir -> dir.name !in ignoredDirs }
-                .forEach { file ->
-                    if (!file.isFile) return@forEach
-                    if (file.length() > maxFileSizeBytes || file.length() == 0L) return@forEach
-                    val ext = file.extension.lowercase()
-                    if (ext in binaryExts) return@forEach
-                    if (extFilter != null && ext != extFilter) return@forEach
-                    candidates.add(file)
-                }
-        } catch (_: Throwable) {}
-
-        if (candidates.isEmpty()) return@coroutineScope emptyList()
-
-        val matchCount = AtomicInteger(0)
-        val collected = java.util.Collections.synchronizedList(mutableListOf<ProjectDependencyInspector.SearchMatch>())
-        val semaphore = Semaphore(4)
-
-        val chunks = candidates.chunked(24)
-        chunks.map { batch ->
-            async(Dispatchers.IO) {
-                semaphore.withPermit {
-                    for (file in batch) {
-                        if (matchCount.get() >= maxMatches) break
-                        val relPath = file.relativeToOrNull(root)?.path?.replace('\\', '/') ?: file.name
-                        try {
-                            file.bufferedReader(Charsets.UTF_8).useLines { lines ->
-                                var lineNum = 1
-                                for (line in lines) {
-                                    if (matchCount.get() >= maxMatches) break
-                                    if (line.lowercase().contains(queryLower)) {
-                                        if (matchCount.incrementAndGet() <= maxMatches) {
-                                            collected.add(
-                                                ProjectDependencyInspector.SearchMatch(
-                                                    relativePath = relPath,
-                                                    lineNumber = lineNum,
-                                                    lineContent = line.trim()
-                                                )
-                                            )
-                                        } else {
-                                            break
-                                        }
-                                    }
-                                    lineNum++
-                                }
-                            }
-                        } catch (_: Throwable) {}
-                    }
-                }
-            }
-        }.forEach { it.await() }
-
-        collected.take(maxMatches)
-    }
+    ): List<ProjectDependencyInspector.SearchMatch> =
+        ProjectSearchAndRepoMapTools.fastPrunedSearchProject(root, query, fileExtension, maxMatches)
 
     private fun pruneOlderToolOutputsInLoop(
         messages: MutableList<UnifiedChatMessage>,
         keepRecentCount: Int = 2,
         maxChars: Int = 700
-    ) {
-        val toolIndices = messages.indices.filter { messages[it].role == ChatRole.TOOL }
-        if (toolIndices.size <= keepRecentCount) return
-        val protected = toolIndices.takeLast(keepRecentCount).toSet()
-        // Build callId -> compact target label map from assistant toolCalls
-        val targetByCallId = HashMap<String, String>()
-        for (m in messages) {
-            if (m.role == ChatRole.ASSISTANT && m.toolCalls.isNotEmpty()) {
-                for (tc in m.toolCalls) {
-                    val obj = runCatching { tc.parseArgumentsObject() }.getOrNull() ?: continue
-                    val target = obj.optString("filePath").ifBlank {
-                        obj.optString("path").ifBlank {
-                            obj.optString("query").ifBlank {
-                                obj.optString("subDirectory").ifBlank {
-                                    obj.optString("command").take(36)
-                                }
-                            }
-                        }
-                    }.trim()
-                    if (target.isNotEmpty()) {
-                        targetByCallId[tc.id] = target.substringAfterLast('/').take(48)
-                    }
-                }
-            }
-        }
-        for (idx in toolIndices) {
-            if (idx in protected) continue
-            val msg = messages[idx]
-            val content = msg.content
-            if (content.length <= maxChars) continue
-            if (content.startsWith("[Compacted tool output:") || content.startsWith("[Compacted earlier") || content.startsWith("[Historical ")) continue
-            if (content.contains("error:", ignoreCase = true) && content.contains("BUILD FAILED", ignoreCase = true)) continue
-            val toolName = msg.toolResult?.toolName ?: "tool"
-            val callId = msg.toolResult?.toolCallId ?: "call"
-            val targetHint = targetByCallId[callId] ?: callId
-            val lineCount = content.count { it == '\n' } + 1
-            val stub = "[Compacted tool output: $toolName on $targetHint ($lineCount lines) — re-read if needed]"
-            val updatedTr = msg.toolResult?.copy(content = stub)
-                ?: ToolResultMessage(toolCallId = callId, toolName = toolName, content = stub)
-            messages[idx] = msg.copy(content = stub, toolResult = updatedTr)
-        }
-    }
+    ) = ToolHistoryCompactor.pruneOlderToolOutputsInLoop(messages, keepRecentCount, maxChars)
 
     private fun buildInLoopHandoffState(
         originalGoal: String,
         modifiedFiles: Set<String>,
         inspectedFiles: Set<String>,
         unrecoveredErrors: List<String>
-    ): String {
-        if (originalGoal.isBlank() && modifiedFiles.isEmpty() && inspectedFiles.isEmpty() && unrecoveredErrors.isEmpty()) {
-            return ""
-        }
-        return buildString {
-            appendLine("=== STRUCTURED TASK HANDOFF STATE ===")
-            if (originalGoal.isNotBlank()) appendLine("Original Goal: ${originalGoal.take(360)}")
-            if (modifiedFiles.isNotEmpty()) appendLine("Modified Files: ${modifiedFiles.joinToString(", ")}")
-            if (inspectedFiles.isNotEmpty()) appendLine("Inspected Files: ${inspectedFiles.take(12).joinToString(", ")}")
-            if (unrecoveredErrors.isNotEmpty()) appendLine("Latest Diagnostics: ${unrecoveredErrors.takeLast(4).joinToString(" | ")}")
-        }.trim()
-    }
+    ): String = ToolHistoryCompactor.buildInLoopHandoffState(originalGoal, modifiedFiles, inspectedFiles, unrecoveredErrors)
 
-    private fun normalizeProseForLoop(text: String): String {
-        return text.lowercase()
-            .replace(Regex("""\s+"""), " ")
-            .trim()
-    }
+    private fun normalizeProseForLoop(text: String): String =
+        ToolHistoryCompactor.normalizeProseForLoop(text)
 
-    private fun computeProseOverlap(a: String, b: String): Double {
-        if (a == b) return 1.0
-        val tokensA = a.split(' ').filter { it.length >= 2 }.toSet()
-        val tokensB = b.split(' ').filter { it.length >= 2 }.toSet()
-        if (tokensA.isEmpty() || tokensB.isEmpty()) return 0.0
-        val intersection = tokensA.count { it in tokensB }
-        return (2.0 * intersection) / (tokensA.size + tokensB.size).toDouble()
-    }
+    private fun computeProseOverlap(a: String, b: String): Double =
+        ToolHistoryCompactor.computeProseOverlap(a, b)
 
     private suspend fun executeTurnChat(
         request: UnifiedChatRequest,
@@ -5698,6 +4835,7 @@ class ToolOrchestrator(
                 keyPool.recordRequestAttempt(provider, currentKey)
             }
             try {
+                var holdingRawMarkup = false
                 val chatResp = transportClient.executeChat(
                     request = request,
                     apiKey = currentKey,
@@ -5705,21 +4843,43 @@ class ToolOrchestrator(
                 ) { event ->
                     when (event) {
                         is StreamEvent.CitationAdded -> recordCitation(event.citation)
+                        is StreamEvent.TextDelta -> {
+                            if (holdingRawMarkup) {
+                                // Suppress raw DSML/XML tool-call markup from streaming UI
+                            } else {
+                                val idx = RawToolCallFallbackParser.findMarkupStartIndex(event.text)
+                                if (idx >= 0) {
+                                    holdingRawMarkup = true
+                                    val safe = event.text.substring(0, idx)
+                                    if (safe.isNotEmpty()) onEvent(StreamEvent.TextDelta(safe))
+                                } else {
+                                    onEvent(event)
+                                }
+                            }
+                        }
                         is StreamEvent.Completed -> {
                             // Suppress intermediate Completed events until turn/loop finishes
                         }
                         else -> onEvent(event)
                     }
                 }
+                val recoveredResp = if (chatResp.toolCalls.isEmpty() && RawToolCallFallbackParser.hasPotentialMarkup(chatResp.text)) {
+                    val parsed = RawToolCallFallbackParser.parse(chatResp.text)
+                    if (parsed.hadRawMarkup) {
+                        chatResp.copy(text = parsed.cleanedText, toolCalls = parsed.toolCalls)
+                    } else chatResp
+                } else {
+                    chatResp
+                }
                 if (keyPool != null && !currentKey.isNullOrBlank()) {
-                    chatResp.usage?.let { u ->
+                    recoveredResp.usage?.let { u ->
                         val totalTok = (u.promptTokens + u.completionTokens).toLong()
                         if (totalTok > 0L) {
                             keyPool.recordTokenUsage(provider, currentKey, totalTok)
                         }
                     }
                 }
-                return chatResp
+                return recoveredResp
             } catch (e: Exception) {
                 if (cancellationToken.isCancelled() || e is CancellationException) throw e
                 onApiFailureAttempt?.invoke()
@@ -5879,87 +5039,18 @@ class ToolOrchestrator(
     private fun formatBuildDiagnosticsConcise(
         diagnostics: List<BuildDiagnostic>,
         maxItems: Int = 25
-    ): String {
-        val sorted = diagnostics.sortedWith(
-            compareBy<BuildDiagnostic> { it.severity != BuildDiagnostic.Severity.ERROR }
-                .thenBy { !it.isRootCauseCandidate }
-        )
-        val shown = sorted.take(maxItems)
-        val errorCount = diagnostics.count { it.severity == BuildDiagnostic.Severity.ERROR }
-        val warningCount = diagnostics.count { it.severity == BuildDiagnostic.Severity.WARNING }
-        return buildString {
-            appendLine("Structured Diagnostics ($errorCount error(s), $warningCount warning(s)):")
-            for (d in shown) {
-                val loc = buildString {
-                    append(d.filePath?.takeIf { it.isNotBlank() } ?: "<project>")
-                    if (d.line != null && d.line > 0) append(":${d.line}")
-                }
-                val sev = d.severity.name.lowercase()
-                val msg = d.message.lines().firstOrNull()?.trim().orEmpty().take(240)
-                appendLine("$loc: [$sev/${d.stage}] $msg")
-            }
-            if (diagnostics.size > maxItems) {
-                appendLine("... (${diagnostics.size - maxItems} additional diagnostic(s) omitted)")
-            }
-        }.trim()
-    }
+    ): String = ProjectBuildAndDiagnosticsTools.formatBuildDiagnosticsConcise(diagnostics, maxItems)
 
     private fun capToolOutput(
         content: String,
         maxBytes: Int = 8192,
         maxLines: Int = 150
-    ): String {
-        if (content.isEmpty()) return content
-        val totalBytes = content.toByteArray(Charsets.UTF_8).size
-        val lines = content.lines()
-        if (lines.size <= maxLines && totalBytes <= maxBytes) {
-            return content
-        }
-
-        val lineBounded = if (lines.size > maxLines) {
-            val headCount = (maxLines * 55) / 100
-            val tailCount = maxLines - headCount
-            val headPart = lines.take(headCount).joinToString("\n")
-            val tailPart = lines.takeLast(tailCount).joinToString("\n")
-            val omittedLines = (lines.size - headCount - tailCount).coerceAtLeast(0)
-            val keptBytes = headPart.toByteArray(Charsets.UTF_8).size + tailPart.toByteArray(Charsets.UTF_8).size
-            val omittedBytes = (totalBytes - keptBytes).coerceAtLeast(0)
-            "$headPart\n[truncated: $omittedLines lines / $omittedBytes bytes omitted]\n$tailPart"
-        } else {
-            content
-        }
-
-        if (lineBounded.toByteArray(Charsets.UTF_8).size <= maxBytes) {
-            return lineBounded
-        }
-
-        // Fallback character/byte slicing when individual lines are extremely long
-        val maxChars = (maxBytes - 160).coerceAtLeast(512)
-        val headChars = (maxChars * 55) / 100
-        val tailChars = maxChars - headChars
-        if (lineBounded.length <= headChars + tailChars) {
-            return lineBounded.take(maxChars) + "\n[truncated: oversized output omitted]"
-        }
-        val headStr = lineBounded.take(headChars)
-        val tailStr = lineBounded.takeLast(tailChars)
-        val omittedLines = lines.size - (headStr.lines().size + tailStr.lines().size)
-        val omittedBytes = (totalBytes - (headStr.toByteArray(Charsets.UTF_8).size + tailStr.toByteArray(Charsets.UTF_8).size)).coerceAtLeast(0)
-        val lineNotice = if (omittedLines > 0) "$omittedLines lines / " else ""
-        return "$headStr\n[truncated: ${lineNotice}$omittedBytes bytes omitted]\n$tailStr"
-    }
+    ): String = ToolHistoryCompactor.capToolOutput(content, maxBytes, maxLines)
 
     private fun mergeCitations(
         first: List<CitationItem>,
         second: List<CitationItem>
-    ): List<CitationItem> {
-        val merged = mutableListOf<CitationItem>()
-        for (c in first + second) {
-            if (c.url.isNotBlank() && merged.none { it.url == c.url }) {
-                merged.add(c)
-            }
-        }
-        return merged
-    }
+    ): List<CitationItem> = ToolHistoryCompactor.mergeCitations(first, second)
 
     private fun isPlanModeAllowedTool(canonicalName: String, args: JSONObject): Boolean {
         val mcpBinding = AgentToolRegistry.findMcpBinding(canonicalName)
@@ -6055,60 +5146,7 @@ class ToolOrchestrator(
         fun computeNormalizedBuildErrorSignature(
             diagnostics: List<BuildDiagnostic>,
             rawContent: String
-        ): Pair<String, Int> {
-            val errorDiags = diagnostics.filter { it.severity == BuildDiagnostic.Severity.ERROR }
-            if (errorDiags.isNotEmpty()) {
-                val normalized = errorDiags.map { d ->
-                    val filePart = d.filePath
-                        ?.replace('\\', '/')
-                        ?.substringAfterLast('/')
-                        ?.lowercase()
-                        .orEmpty()
-                    val msgPart = d.message.lines().firstOrNull().orEmpty()
-                        .lowercase()
-                        .replace(Regex("""0x[0-9a-f]+"""), "#hex")
-                        .replace(Regex("""\(\d+,\s*\d+\)"""), "(#,#)")
-                        .replace(Regex("""line\s+\d+"""), "line #")
-                        .replace(Regex(""":\d+(?::\d+)?"""), ":#")
-                        .replace(Regex("""\s+"""), " ")
-                        .trim()
-                        .take(180)
-                    "${d.stage.lowercase()}|$filePart|$msgPart"
-                }.distinct().sorted()
-                return Pair(normalized.joinToString(" || "), errorDiags.size)
-            }
-
-            val fallbackLines = rawContent.lines()
-                .map { it.trim() }
-                .filter { line ->
-                    val l = line.lowercase()
-                    line.isNotBlank() &&
-                        !l.startsWith("status: failed") &&
-                        !l.startsWith("exit code:") &&
-                        (l.contains("error") || l.contains("exception") || l.contains("failed") || l.contains("unresolved") || l.contains("cannot find") || l.contains("undefined reference"))
-                }
-                .map { line ->
-                    line.lowercase()
-                        .replace(Regex("""0x[0-9a-f]+"""), "#hex")
-                        .replace(Regex("""run[_\s=-]*[a-z0-9-]+"""), "run_#")
-                        .replace(Regex("""\d+"""), "#")
-                        .replace(Regex("""\s+"""), " ")
-                        .trim()
-                        .take(160)
-                }
-                .distinct()
-                .sorted()
-                .take(8)
-
-            if (fallbackLines.isNotEmpty()) {
-                return Pair(fallbackLines.joinToString(" || "), fallbackLines.size)
-            }
-            val rawSig = "raw:" + rawContent.lowercase()
-                .replace(Regex("""\d+"""), "#")
-                .replace(Regex("""\s+"""), " ")
-                .trim()
-                .take(240)
-            return Pair(rawSig, 1)
-        }
+        ): Pair<String, Int> =
+            ProjectBuildAndDiagnosticsTools.computeNormalizedBuildErrorSignature(diagnostics, rawContent)
     }
 }

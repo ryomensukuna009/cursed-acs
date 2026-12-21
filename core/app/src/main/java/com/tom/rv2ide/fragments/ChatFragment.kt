@@ -260,9 +260,8 @@ class ChatFragment : Fragment() {
     private lateinit var activeModelChipBtn: View
     private var ivActiveModelLogo: ImageView? = null
     private lateinit var tvActiveModelName: TextView
-    private var agentSwitcherPill: LinearLayout? = null
-    private var tvAgentCursedOption: TextView? = null
-    private var tvAgentHermesOption: TextView? = null
+    private var queueAndEditController: com.tom.rv2ide.fragments.chat.ChatQueueAndEditController? = null
+    private var modelAndEngineController: com.tom.rv2ide.fragments.chat.ChatModelAndEnginePickerController? = null
 
     private lateinit var webSearchToggleBtn: View
     private lateinit var ivWebSearchIcon: ImageView
@@ -299,24 +298,6 @@ class ChatFragment : Fragment() {
     private lateinit var btnComposerAttach: View
     private lateinit var btnComposerSend: View
     private lateinit var ivComposerSendIcon: ImageView
-    private var btnSteerQueue: TextView? = null
-    private var steeringQueueBanner: LinearLayout? = null
-    private var tvSteeringQueueText: TextView? = null
-    private var btnCancelQueuedSteer: View? = null
-    private var persistentQueueStrip: LinearLayout? = null
-    private var persistentQueueHeader: View? = null
-    private var tvPersistentQueueCount: TextView? = null
-    private var tvPersistentQueuePreview: TextView? = null
-    private var tvPersistentQueueExpandHint: TextView? = null
-    private var btnPersistentQueueClear: View? = null
-    private var btnPersistentQueueRemoveNext: View? = null
-    private var persistentQueueItemsContainer: LinearLayout? = null
-    private var isPersistentQueueExpanded: Boolean = false
-    private var editingMessageBanner: View? = null
-    private var tvEditingMessagePreview: TextView? = null
-    private var btnCancelEditMessage: View? = null
-    private var editingTargetMessage: ChatMessageItem? = null
-    private var savedDraftBeforeEdit: String? = null
 
     private var slashAutocompletePopup: View? = null
     private var slashCommandRecyclerView: RecyclerView? = null
@@ -1065,21 +1046,6 @@ class ChatFragment : Fragment() {
         btnComposerAttach = view.findViewById(R.id.btnComposerAttach)
         btnComposerSend = view.findViewById(R.id.btnComposerSend)
         ivComposerSendIcon = view.findViewById(R.id.ivComposerSendIcon)
-        btnSteerQueue = view.findViewById(R.id.btnSteerQueue)
-        steeringQueueBanner = view.findViewById(R.id.steeringQueueBanner)
-        tvSteeringQueueText = view.findViewById(R.id.tvSteeringQueueText)
-        btnCancelQueuedSteer = view.findViewById(R.id.btnCancelQueuedSteer)
-        persistentQueueStrip = view.findViewById(R.id.persistentQueueStrip)
-        persistentQueueHeader = view.findViewById(R.id.persistentQueueHeader)
-        tvPersistentQueueCount = view.findViewById(R.id.tvPersistentQueueCount)
-        tvPersistentQueuePreview = view.findViewById(R.id.tvPersistentQueuePreview)
-        tvPersistentQueueExpandHint = view.findViewById(R.id.tvPersistentQueueExpandHint)
-        btnPersistentQueueClear = view.findViewById(R.id.btnPersistentQueueClear)
-        btnPersistentQueueRemoveNext = view.findViewById(R.id.btnPersistentQueueRemoveNext)
-        persistentQueueItemsContainer = view.findViewById(R.id.persistentQueueItemsContainer)
-        editingMessageBanner = view.findViewById(R.id.editingMessageBanner)
-        tvEditingMessagePreview = view.findViewById(R.id.tvEditingMessagePreview)
-        btnCancelEditMessage = view.findViewById(R.id.btnCancelEditMessage)
 
         slashAutocompletePopup = view.findViewById(R.id.slashAutocompletePopup)
         slashCommandRecyclerView = view.findViewById(R.id.slashCommandRecyclerView)
@@ -1431,19 +1397,91 @@ class ChatFragment : Fragment() {
 
         }
 
+        queueAndEditController = com.tom.rv2ide.fragments.chat.ChatQueueAndEditController(
+            aiRequestHandler = aiRequestHandler,
+            sessionManager = sessionManager,
+            activeSessionIdProvider = {
+                currentDisplayedSessionId.ifBlank { sessionManager.getActiveConversation(userRootProject).id }
+            },
+            userRootProjectProvider = { userRootProject },
+            explicitWebSearchProvider = { explicitWebSearchActive },
+            onSetRestoringDraft = { restoring -> isRestoringDraft = restoring },
+            onHideSlashPopup = { slashAutocompletePopup?.visibility = View.GONE },
+            onApplyComposerState = { isRunning -> applyComposerSendStopState(isRunning) },
+            onShowSnackbar = { msg -> showSnackbar(msg) },
+            onScrollToLatest = { scrollToLatest(smooth = true, force = true) },
+            onResetUserScrolledUp = { userScrolledUp = false },
+            onMaybeRequestNotifPermission = { maybeRequestNotificationPermissionOnce() },
+            onExecuteWithMentions = { _, edited, preservedImg, preservedMime, preservedMentions ->
+                val activeEditorFile = getCurrentFile()
+                val activeEditorCursorLine = try {
+                    getCurrentEditor()?.cursor?.leftLine?.plus(1)
+                } catch (_: Throwable) { null }
+                val chips = preservedMentions.map { ref ->
+                    val kind = when (ref.type.uppercase(Locale.ROOT)) {
+                        "ACTIVE" -> MentionKind.ACTIVE
+                        "ERRORS" -> MentionKind.ERRORS
+                        "LOGCAT" -> MentionKind.LOGCAT
+                        else -> MentionKind.FILE
+                    }
+                    MentionChip(
+                        id = "${ref.type}:${ref.relativePath ?: ref.label}",
+                        kind = kind,
+                        label = ref.label,
+                        relativePath = ref.relativePath
+                    )
+                }
+                lifecycleScope.launch {
+                    val contextBlock = withContext(Dispatchers.IO) {
+                        val rootDir = userRootProject.takeIf { it.isNotBlank() }?.let { File(it) }
+                        resolveMentionsContextBlock(
+                            mentions = chips,
+                            rawPrompt = edited,
+                            projectRoot = rootDir,
+                            activeFile = activeEditorFile,
+                            activeCursorLine = activeEditorCursorLine
+                        )
+                    }
+                    if (!isAdded) return@launch
+                    aiRequestHandler.execute(
+                        userRequest = edited,
+                        explicitWebSearch = explicitWebSearchActive,
+                        appendUserTurn = true,
+                        imageBase64 = preservedImg,
+                        imageMimeType = preservedMime,
+                        llmContextPrefix = contextBlock.takeIf { it.isNotBlank() },
+                        attachedMentions = preservedMentions
+                    )
+                    scrollToLatest(smooth = true, force = true)
+                }
+            }
+        ).also { it.bindViews(requireView(), promptInput) }
+
+        modelAndEngineController = com.tom.rv2ide.fragments.chat.ChatModelAndEnginePickerController(
+            agentsHelper = agentsHelper,
+            aiAgent = aiAgent,
+            registryManager = registryManager,
+            sessionManager = sessionManager,
+            webSearchManager = webSearchManager,
+            activeSessionIdProvider = {
+                currentDisplayedSessionId.ifBlank { sessionManager.getActiveConversation(userRootProject).id }
+            },
+            userRootProjectProvider = { userRootProject },
+            explicitWebSearchProvider = { explicitWebSearchActive },
+            onModelOrProviderChanged = {
+                updateVisionButtonState()
+                updateReasoningEffortButton()
+                refreshHeaderBar()
+            },
+            onPerformManualCompaction = { onDone ->
+                performManualContextCompaction { onDone() }
+            },
+            onShowSnackbar = { msg -> showSnackbar(msg) }
+        )
+
         aiRequestHandler.onSteeringQueueChanged = { queued ->
             if (isAdded && view != null) {
-                if (queued.isEmpty()) {
-                    steeringQueueBanner?.visibility = View.GONE
-                } else {
-                    val preview = queued.last()
-                    tvSteeringQueueText?.text = if (queued.size == 1) {
-                        "Queued for next step: \"$preview\""
-                    } else {
-                        "Queued (${queued.size}): \"$preview\""
-                    }
-                    steeringQueueBanner?.visibility = View.VISIBLE
-                }
+                queueAndEditController?.updateSteeringBanner(queued)
             }
         }
 
@@ -1634,38 +1672,6 @@ class ChatFragment : Fragment() {
             showAttachmentOptionsDialog()
         }
 
-        btnSteerQueue?.setOnClickListener {
-            if (!aiRequestHandler.isGenerating()) return@setOnClickListener
-            enqueuePromptFromComposer()
-        }
-
-        persistentQueueHeader?.setOnClickListener {
-            val items = aiRequestHandler.getQueuedPrompts(sessionManager.getActiveConversation()?.id)
-            if (items.size > 1) {
-                isPersistentQueueExpanded = !isPersistentQueueExpanded
-                renderPersistentQueueStrip(items)
-            }
-        }
-
-        btnPersistentQueueRemoveNext?.setOnClickListener {
-            val sid = sessionManager.getActiveConversation()?.id ?: return@setOnClickListener
-            aiRequestHandler.removeQueuedPromptAt(0, sid)
-        }
-
-        btnPersistentQueueClear?.setOnClickListener {
-            val sid = sessionManager.getActiveConversation()?.id ?: return@setOnClickListener
-            isPersistentQueueExpanded = false
-            aiRequestHandler.clearQueuedPrompts(sid)
-        }
-
-        btnCancelQueuedSteer?.setOnClickListener {
-            aiRequestHandler.clearSteeringQueue()
-        }
-
-        btnCancelEditMessage?.setOnClickListener {
-            exitInlineEditMode(restoreDraft = true)
-        }
-
         btnComposerSend.setOnClickListener {
             if (aiRequestHandler.isGenerating()) {
                 com.tom.rv2ide.artificial.policy.ActionPolicyGate.cancelHold()
@@ -1673,7 +1679,7 @@ class ChatFragment : Fragment() {
                 showSnackbar("Stopped generation")
             } else {
                 val rawRequest = promptInput.text?.toString()?.trim() ?: ""
-                val pendingEdit = editingTargetMessage
+                val pendingEdit = queueAndEditController?.editingTargetMessage
                 if (pendingEdit != null) {
                     if (rawRequest.isBlank()) {
                         showSnackbar("Prompt cannot be empty")
@@ -2660,157 +2666,20 @@ class ChatFragment : Fragment() {
     }
 
     private fun injectAgentSwitcherPill() {
-        val parentRow = activeModelChipBtn.parent as? LinearLayout ?: return
-        if (agentSwitcherPill != null) return
-        val ctx = requireContext()
-        val d = resources.displayMetrics.density
-        fun px(v: Int) = (v * d).toInt()
-
-        val pill = LinearLayout(ctx).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(px(2), px(2), px(2), px(2))
-            background = android.graphics.drawable.GradientDrawable().apply {
-                cornerRadius = 6 * d
-                setColor(Color.parseColor("#16191F"))
-                setStroke(px(1), Color.parseColor("#282E3A"))
-            }
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-                px(30)
-            ).apply { marginEnd = px(6) }
-        }
-
-        val cursedTv = TextView(ctx).apply {
-            text = "CURSED"
-            textSize = 10.5f
-            typeface = Typeface.DEFAULT_BOLD
-            gravity = Gravity.CENTER
-            setPadding(px(7), px(3), px(7), px(3))
-            isClickable = true
-            isFocusable = true
-            setOnClickListener {
-                val sid = currentDisplayedSessionId.ifBlank { sessionManager.getActiveConversation(userRootProject).id }
-                sessionManager.setConversationEngine(sid, com.tom.rv2ide.artificial.chat.AgentEngineType.CURSED)
-                updateAgentSwitcherPillUi(com.tom.rv2ide.artificial.chat.AgentEngineType.CURSED)
-                showSnackbar("Switched chat to CURSED Default Agent")
-            }
-        }
-        val hermesTv = TextView(ctx).apply {
-            text = "Hermes"
-            textSize = 10.5f
-            typeface = Typeface.DEFAULT_BOLD
-            gravity = Gravity.CENTER
-            setPadding(px(7), px(3), px(7), px(3))
-            isClickable = true
-            isFocusable = true
-            setOnClickListener {
-                val hermesMgr = com.tom.rv2ide.artificial.hermes.HermesEngineManager.getInstance(ctx)
-                if (!hermesMgr.isReady()) {
-                    showHermesSetupPromptDialog()
-                    return@setOnClickListener
-                }
-                val sid = currentDisplayedSessionId.ifBlank { sessionManager.getActiveConversation(userRootProject).id }
-                sessionManager.setConversationEngine(sid, com.tom.rv2ide.artificial.chat.AgentEngineType.HERMES)
-                updateAgentSwitcherPillUi(com.tom.rv2ide.artificial.chat.AgentEngineType.HERMES)
-                showSnackbar("Switched chat to Hermes Agent (ACP)")
-            }
-        }
-
-        pill.addView(cursedTv)
-        pill.addView(hermesTv)
-        tvAgentCursedOption = cursedTv
-        tvAgentHermesOption = hermesTv
-        agentSwitcherPill = pill
-
-        val modelIdx = parentRow.indexOfChild(activeModelChipBtn).coerceAtLeast(0)
-        parentRow.addView(pill, modelIdx + 1)
-        val activeEngine = sessionManager.getConversationEngine(
-            currentDisplayedSessionId.ifBlank { sessionManager.getActiveConversation(userRootProject).id }
-        )
-        updateAgentSwitcherPillUi(activeEngine)
+        modelAndEngineController?.injectAgentSwitcherPill(activeModelChipBtn)
     }
 
     private fun updateAgentSwitcherPillUi(engineType: com.tom.rv2ide.artificial.chat.AgentEngineType) {
-        val d = resources.displayMetrics.density
-        val isHermes = engineType == com.tom.rv2ide.artificial.chat.AgentEngineType.HERMES
-        fun styleOption(tv: TextView?, active: Boolean, hermesAccent: Boolean) {
-            if (tv == null) return
-            if (active) {
-                tv.setTextColor(Color.WHITE)
-                tv.background = android.graphics.drawable.GradientDrawable().apply {
-                    cornerRadius = 5 * d
-                    setColor(Color.parseColor(if (hermesAccent) "#1E3A8A" else "#282E3A"))
-                }
-            } else {
-                tv.setTextColor(Color.parseColor("#9AA3B2"))
-                tv.background = null
-            }
-        }
-        styleOption(tvAgentCursedOption, !isHermes, false)
-        styleOption(tvAgentHermesOption, isHermes, true)
+        modelAndEngineController?.updateAgentSwitcherPillUi(engineType)
     }
 
     private fun showHermesSetupPromptDialog() {
         val ctx = context ?: return
-        val helper = com.tom.rv2ide.artificial.dialogs.ObsidianDialogHelper
-        val shell = helper.createDialogShell(ctx)
-        var dRef: androidx.appcompat.app.AlertDialog? = null
-        shell.addView(
-            helper.createHeader(
-                ctx = ctx,
-                title = "Hermes Agent Not Installed",
-                subtitle = "On-Demand Download · 0 MB APK Bloat",
-                onClose = { dRef?.dismiss() }
-            )
-        )
-        shell.addView(TextView(ctx).apply {
-            text = "Hermes Agent downloads cleanly into ~/.acs/engines/hermes/ on demand and automatically connects to your active CURSED ACS provider, OAuth accounts, Rules, Skills, Plugins, and MCP tools."
-            textSize = 12.5f
-            setTextColor(helper.TEXT_SECONDARY)
-            setPadding(0, helper.dp(ctx, 10), 0, helper.dp(ctx, 14))
-        })
-        val row = LinearLayout(ctx).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.END
-        }
-        row.addView(helper.createButton(ctx, "Cancel", heightDp = 36) { dRef?.dismiss() }.apply {
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-                helper.dp(ctx, 36)
-            ).apply { marginEnd = helper.dp(ctx, 8) }
-        })
-        row.addView(helper.createButton(ctx, "Download & Setup Hermes", primary = true, heightDp = 36) {
-            dRef?.dismiss()
-            val intent = android.content.Intent(ctx, com.tom.rv2ide.activities.IDEConfigurations::class.java).apply {
-                putExtra(com.tom.rv2ide.activities.IDEConfigurations.EXTRA_TARGET_TAB, 3)
-            }
-            startActivity(intent)
-        })
-        shell.addView(row)
-        dRef = helper.showCustomDialog(ctx, shell)
+        modelAndEngineController?.showHermesSetupPromptDialog(ctx)
     }
 
     private fun openObsidianModelPicker() {
-        val providerId = agentsHelper.getProvider()
-        ProviderProfileDialogs.showSearchableModelPickerDialog(
-            context = requireContext(),
-            scope = viewLifecycleOwner.lifecycleScope,
-            providerId = providerId,
-            onShowModelInfo = { _ ->
-                showModelInformationDialog()
-            },
-            onSwitchProviderClick = {
-                showDualTabSwitchProviderDialog()
-            }
-        ) { selectedModel ->
-            agentsHelper.setAgent(selectedModel)
-            aiAgent.reinitializeWithSelectedModel()
-            updateVisionButtonState()
-            updateReasoningEffortButton()
-            refreshHeaderBar()
-            showSnackbar("Model: $selectedModel")
-        }
+        modelAndEngineController?.openObsidianModelPicker(requireContext(), viewLifecycleOwner.lifecycleScope, layoutInflater)
     }
 
     private fun showAgentModePickerDialog() {
@@ -3095,277 +2964,15 @@ class ChatFragment : Fragment() {
     }
 
     private fun showEditMessageDialog(item: ChatMessageItem) {
-        if (editingTargetMessage == null) {
-            savedDraftBeforeEdit = promptInput.text?.toString().orEmpty()
-        }
-        editingTargetMessage = item
-        val previewLabel = if (!item.imageBase64.isNullOrBlank()) {
-            "Editing message (image attached)"
-        } else {
-            "Editing message"
-        }
-        tvEditingMessagePreview?.text = previewLabel
-        editingMessageBanner?.visibility = View.VISIBLE
-
-        isRestoringDraft = true
-        promptInput.setText(item.content)
-        promptInput.setSelection(promptInput.text?.length ?: 0)
-        isRestoringDraft = false
-        promptInput.requestFocus()
-        applyComposerSendStopState(aiRequestHandler.isGenerating())
-        val imm = context?.getSystemService(android.content.Context.INPUT_METHOD_SERVICE) as? android.view.inputmethod.InputMethodManager
-        promptInput.post {
-            if (isAdded) {
-                imm?.showSoftInput(promptInput, android.view.inputmethod.InputMethodManager.SHOW_IMPLICIT)
-            }
-        }
+        queueAndEditController?.enterInlineEdit(item)
     }
 
     private fun exitInlineEditMode(restoreDraft: Boolean) {
-        val prevDraft = savedDraftBeforeEdit
-        editingTargetMessage = null
-        savedDraftBeforeEdit = null
-        editingMessageBanner?.visibility = View.GONE
-        if (restoreDraft) {
-            isRestoringDraft = true
-            promptInput.setText(prevDraft.orEmpty())
-            promptInput.setSelection(promptInput.text?.length ?: 0)
-            isRestoringDraft = false
-        }
-        applyComposerSendStopState(if (::aiRequestHandler.isInitialized) aiRequestHandler.isGenerating() else false)
+        queueAndEditController?.exitInlineEditMode(restoreDraft)
     }
 
     private fun commitInlineEditAndResend(item: ChatMessageItem, edited: String) {
-        exitInlineEditMode(restoreDraft = false)
-        slashAutocompletePopup?.visibility = View.GONE
-        isRestoringDraft = true
-        promptInput.text?.clear()
-        isRestoringDraft = false
-        sessionManager.saveDraftText("", userRootProject)
-
-        if (aiRequestHandler.isGenerating()) {
-            com.tom.rv2ide.artificial.policy.ActionPolicyGate.cancelHold()
-            aiRequestHandler.cancel()
-        }
-        aiRequestHandler.clearSteeringQueue()
-
-        // Reset warm Hermes ACP daemon so truncated turns don't remain in Hermes's internal context
-        val sid = currentDisplayedSessionId.ifBlank { sessionManager.getActiveConversation(userRootProject).id }
-        if (sessionManager.getConversationEngine(sid) == com.tom.rv2ide.artificial.chat.AgentEngineType.HERMES) {
-            Thread({ runCatching { com.tom.rv2ide.artificial.hermes.AcpAgentClient.shutdownDaemon() } }, "hermes-rebranch").apply {
-                isDaemon = true
-                start()
-            }
-        }
-
-        val removedItem = sessionManager.truncateConversationFromMessage(item.id, userRootProject)
-        val preservedImg = removedItem?.imageBase64 ?: item.imageBase64
-        val preservedMime = removedItem?.imageMimeType ?: item.imageMimeType
-        val preservedMentions = removedItem?.attachedMentions ?: item.attachedMentions
-        userScrolledUp = false
-        maybeRequestNotificationPermissionOnce()
-
-        if (preservedMentions.isEmpty()) {
-            aiRequestHandler.execute(
-                userRequest = edited,
-                explicitWebSearch = explicitWebSearchActive,
-                appendUserTurn = true,
-                imageBase64 = preservedImg,
-                imageMimeType = preservedMime
-            )
-            scrollToLatest(smooth = true, force = true)
-        } else {
-            val activeEditorFile = getCurrentFile()
-            val activeEditorCursorLine = try {
-                getCurrentEditor()?.cursor?.leftLine?.plus(1)
-            } catch (_: Throwable) { null }
-            val chips = preservedMentions.map { ref ->
-                val kind = when (ref.type.uppercase(Locale.ROOT)) {
-                    "ACTIVE" -> MentionKind.ACTIVE
-                    "ERRORS" -> MentionKind.ERRORS
-                    "LOGCAT" -> MentionKind.LOGCAT
-                    else -> MentionKind.FILE
-                }
-                MentionChip(
-                    id = "${ref.type}:${ref.relativePath ?: ref.label}",
-                    kind = kind,
-                    label = ref.label,
-                    relativePath = ref.relativePath
-                )
-            }
-            lifecycleScope.launch {
-                val contextBlock = withContext(Dispatchers.IO) {
-                    val rootDir = userRootProject.takeIf { it.isNotBlank() }?.let { File(it) }
-                    resolveMentionsContextBlock(
-                        mentions = chips,
-                        rawPrompt = edited,
-                        projectRoot = rootDir,
-                        activeFile = activeEditorFile,
-                        activeCursorLine = activeEditorCursorLine
-                    )
-                }
-                if (!isAdded) return@launch
-                aiRequestHandler.execute(
-                    userRequest = edited,
-                    explicitWebSearch = explicitWebSearchActive,
-                    appendUserTurn = true,
-                    imageBase64 = preservedImg,
-                    imageMimeType = preservedMime,
-                    llmContextPrefix = contextBlock.takeIf { it.isNotBlank() },
-                    attachedMentions = preservedMentions
-                )
-                scrollToLatest(smooth = true, force = true)
-            }
-        }
-    }
-
-    @Suppress("UNUSED_PARAMETER")
-    private fun showEditMessageDialogLegacyUnused(item: ChatMessageItem) {
-        val ctx = requireContext()
-        val d = resources.displayMetrics.density
-        fun px(v: Int) = (v * d).toInt()
-
-        var dialog: androidx.appcompat.app.AlertDialog? = null
-        val shell = com.tom.rv2ide.artificial.dialogs.ObsidianDialogHelper.createDialogShell(ctx, 16)
-        shell.addView(com.tom.rv2ide.artificial.dialogs.ObsidianDialogHelper.createHeader(
-            ctx,
-            "Edit & Resend Message",
-            "Replaces this turn and regenerates from here"
-        ) { dialog?.dismiss() })
-
-        if (!item.imageBase64.isNullOrBlank()) {
-            val attBadge = TextView(ctx).apply {
-                text = "Attached image preserved on resend"
-                textSize = 11f
-                setTextColor(com.tom.rv2ide.artificial.dialogs.ObsidianDialogHelper.ACCENT_INDIGO)
-                setPadding(px(8), px(4), px(8), px(4))
-                background = com.tom.rv2ide.artificial.dialogs.ObsidianDialogHelper.roundedSurface(
-                    ctx,
-                    com.tom.rv2ide.artificial.dialogs.ObsidianDialogHelper.BG_INDIGO_FILL,
-                    com.tom.rv2ide.artificial.dialogs.ObsidianDialogHelper.STROKE_INDIGO,
-                    6,
-                    1
-                )
-                layoutParams = LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.WRAP_CONTENT,
-                    ViewGroup.LayoutParams.WRAP_CONTENT
-                ).apply { topMargin = px(10) }
-            }
-            shell.addView(attBadge)
-        }
-
-        val input = com.tom.rv2ide.artificial.dialogs.ObsidianDialogHelper.createInput(
-            ctx,
-            "Edit your prompt...",
-            item.content,
-            minLines = 3,
-            maxLines = 10
-        ).apply {
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = px(12) }
-        }
-        shell.addView(input)
-
-        val btnRow = LinearLayout(ctx).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.END
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = px(14) }
-        }
-        val cancelBtn = com.tom.rv2ide.artificial.dialogs.ObsidianDialogHelper.createButton(
-            ctx, "Cancel", primary = false
-        ) { dialog?.dismiss() }
-        cancelBtn.layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, px(38)).apply {
-            marginEnd = px(8)
-        }
-        val saveBtn = com.tom.rv2ide.artificial.dialogs.ObsidianDialogHelper.createButton(
-            ctx, "Save & Resend", primary = true
-        ) {
-            val edited = input.text?.toString()?.trim().orEmpty()
-            if (edited.isBlank()) {
-                showSnackbar("Prompt cannot be empty")
-                return@createButton
-            }
-            dialog?.dismiss()
-
-            if (aiRequestHandler.isGenerating()) {
-                com.tom.rv2ide.artificial.policy.ActionPolicyGate.cancelHold()
-                aiRequestHandler.cancel()
-            }
-            aiRequestHandler.clearSteeringQueue()
-
-            val removedItem = sessionManager.truncateConversationFromMessage(item.id, userRootProject)
-            val preservedImg = removedItem?.imageBase64 ?: item.imageBase64
-            val preservedMime = removedItem?.imageMimeType ?: item.imageMimeType
-            val preservedMentions = removedItem?.attachedMentions ?: item.attachedMentions
-            userScrolledUp = false
-            maybeRequestNotificationPermissionOnce()
-
-            if (preservedMentions.isEmpty()) {
-                aiRequestHandler.execute(
-                    userRequest = edited,
-                    explicitWebSearch = explicitWebSearchActive,
-                    appendUserTurn = true,
-                    imageBase64 = preservedImg,
-                    imageMimeType = preservedMime
-                )
-                scrollToLatest(smooth = true, force = true)
-            } else {
-                val activeEditorFile = getCurrentFile()
-                val activeEditorCursorLine = try {
-                    getCurrentEditor()?.cursor?.leftLine?.plus(1)
-                } catch (_: Throwable) { null }
-                val chips = preservedMentions.map { ref ->
-                    val kind = when (ref.type.uppercase(Locale.ROOT)) {
-                        "ACTIVE" -> MentionKind.ACTIVE
-                        "ERRORS" -> MentionKind.ERRORS
-                        "LOGCAT" -> MentionKind.LOGCAT
-                        else -> MentionKind.FILE
-                    }
-                    MentionChip(
-                        id = "${ref.type}:${ref.relativePath ?: ref.label}",
-                        kind = kind,
-                        label = ref.label,
-                        relativePath = ref.relativePath
-                    )
-                }
-                lifecycleScope.launch {
-                    val contextBlock = withContext(Dispatchers.IO) {
-                        val rootDir = userRootProject.takeIf { it.isNotBlank() }?.let { File(it) }
-                        resolveMentionsContextBlock(
-                            mentions = chips,
-                            rawPrompt = edited,
-                            projectRoot = rootDir,
-                            activeFile = activeEditorFile,
-                            activeCursorLine = activeEditorCursorLine
-                        )
-                    }
-                    if (!isAdded) return@launch
-                    aiRequestHandler.execute(
-                        userRequest = edited,
-                        explicitWebSearch = explicitWebSearchActive,
-                        appendUserTurn = true,
-                        imageBase64 = preservedImg,
-                        imageMimeType = preservedMime,
-                        llmContextPrefix = contextBlock.takeIf { it.isNotBlank() },
-                        attachedMentions = preservedMentions
-                    )
-                    scrollToLatest(smooth = true, force = true)
-                }
-            }
-        }
-        btnRow.addView(cancelBtn)
-        btnRow.addView(saveBtn)
-        shell.addView(btnRow)
-
-        dialog = com.tom.rv2ide.artificial.dialogs.ObsidianDialogHelper.showCustomDialog(
-            ctx, shell, 0.94f, softInputAdjustResize = true
-        )
-        input.requestFocus()
+        queueAndEditController?.commitInlineEditAndResend(item, edited)
     }
 
     private fun showRevertToBeforeMessageDialog(userMsg: ChatMessageItem) {
@@ -4684,95 +4291,18 @@ $detail
     }
 
     private fun enqueuePromptFromComposer() {
-        val text = promptInput.text?.toString()?.trim().orEmpty()
-        if (text.isEmpty()) return
-        val sid = sessionManager.getActiveConversation()?.id ?: return
-        val added = aiRequestHandler.enqueuePrompt(text, sid)
-        if (!added) {
-            showSnackbar("Queue is full (max ${com.tom.rv2ide.artificial.chat.MessageQueueManager.MAX_QUEUE_PER_SESSION} items)")
-            return
-        }
-        isRestoringDraft = true
-        promptInput.text?.clear()
-        isRestoringDraft = false
-        sessionManager.saveDraftText("", userRootProject)
-        applyComposerSendStopState(true)
+        queueAndEditController?.enqueuePromptFromComposer()
     }
 
     private fun renderPersistentQueueStrip(items: List<String>) {
         if (!isAdded || view == null) return
-        val strip = persistentQueueStrip ?: return
-        if (items.isEmpty()) {
-            isPersistentQueueExpanded = false
-            strip.visibility = View.GONE
-            persistentQueueItemsContainer?.visibility = View.GONE
-            persistentQueueItemsContainer?.removeAllViews()
-            return
-        }
-        strip.visibility = View.VISIBLE
-        tvPersistentQueueCount?.text = "Queued (${items.size})"
-        tvPersistentQueuePreview?.text = items.first()
-        val hasMultiple = items.size > 1
-        tvPersistentQueueExpandHint?.visibility = if (hasMultiple) View.VISIBLE else View.GONE
-        tvPersistentQueueExpandHint?.text = if (isPersistentQueueExpanded) "▴" else "▾"
-
-        val container = persistentQueueItemsContainer ?: return
-        if (!isPersistentQueueExpanded || !hasMultiple) {
-            container.visibility = View.GONE
-            container.removeAllViews()
-            return
-        }
-        val ctx = context ?: return
-        val d = resources.displayMetrics.density
-        container.removeAllViews()
-        container.visibility = View.VISIBLE
-        val sid = sessionManager.getActiveConversation()?.id ?: return
-        items.forEachIndexed { idx, itemText ->
-            val row = LinearLayout(ctx).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = android.view.Gravity.CENTER_VERTICAL
-                setPadding(0, (4 * d).toInt(), 0, (4 * d).toInt())
-                isClickable = true
-                isFocusable = true
-                setOnClickListener {
-                    val removed = aiRequestHandler.removeQueuedPromptAt(idx, sid)
-                    if (!removed.isNullOrBlank()) {
-                        isRestoringDraft = true
-                        promptInput.setText(removed)
-                        promptInput.setSelection(removed.length)
-                        isRestoringDraft = false
-                        applyComposerSendStopState(aiRequestHandler.isGenerating())
-                    }
-                }
-            }
-            val label = TextView(ctx).apply {
-                text = "${idx + 1}. $itemText"
-                textSize = 11.5f
-                maxLines = 1
-                ellipsize = android.text.TextUtils.TruncateAt.END
-                setTextColor(androidx.core.content.ContextCompat.getColor(ctx, R.color.ai_text_secondary))
-                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-            }
-            val delBtn = TextView(ctx).apply {
-                text = "✕"
-                textSize = 11f
-                setTextColor(androidx.core.content.ContextCompat.getColor(ctx, R.color.ai_text_muted))
-                setPadding((8 * d).toInt(), (2 * d).toInt(), (4 * d).toInt(), (2 * d).toInt())
-                isClickable = true
-                isFocusable = true
-                setOnClickListener {
-                    aiRequestHandler.removeQueuedPromptAt(idx, sid)
-                }
-            }
-            row.addView(label)
-            row.addView(delBtn)
-            container.addView(row)
-        }
+        queueAndEditController?.renderPersistentQueueStrip(items)
     }
 
     private fun applyComposerSendStopState(isRunning: Boolean) {
         if (!isAdded || view == null) return
         val ctx = context ?: return
+        val hasText = !promptInput.text?.toString()?.trim().isNullOrEmpty()
 
         if (isRunning) {
             btnComposerSend.setBackgroundResource(R.drawable.bg_ai_stop_btn_8dp)
@@ -4781,13 +4311,12 @@ $detail
                 androidx.core.content.ContextCompat.getColor(ctx, R.color.white)
             )
             btnComposerSend.contentDescription = "Stop generation"
-            val hasSteerInput = !promptInput.text?.toString()?.trim().isNullOrEmpty()
-            btnSteerQueue?.visibility = if (hasSteerInput) View.VISIBLE else View.GONE
+            queueAndEditController?.updateComposerQueueButtons(isRunning = true, hasTextInput = hasText)
             return
         }
 
-        btnSteerQueue?.visibility = View.GONE
-        val hasInput = !promptInput.text?.toString()?.trim().isNullOrEmpty() ||
+        queueAndEditController?.updateComposerQueueButtons(isRunning = false, hasTextInput = false)
+        val hasInput = hasText ||
             currentPendingImageBase64 != null ||
             currentAttachedFile != null ||
             attachedMentions.isNotEmpty()
@@ -5747,661 +5276,8 @@ $detail
     }
 
     private fun showModelInformationDialog() {
-
-        val providerId = agentsHelper.getProvider()
-
-        val modelId = agentsHelper.getAgent()
-
-        val profile = registryManager.getProfile(providerId)
-
-        val providerName = profile?.displayName ?: providerId
-
-        val hasKey = registryManager.hasProviderApiKey(providerId) || profile?.authStyle?.name == "NONE"
-
-        val caps = registryManager.getEffectiveModelCapabilities(providerId, modelId)
-
-
-
-        val dialogView = layoutInflater.inflate(R.layout.dialog_model_info, null)
-
-        val modelIconView = dialogView.findViewById<ImageView>(R.id.dialogModelIcon)
-        modelIconView?.let {
-            com.tom.rv2ide.artificial.chat.ProviderIconHelper.bindLogo(it, providerId, modelId)
-        }
-        val agyDiagHintView = dialogView.findViewById<TextView>(R.id.dialogAgyDiagnosticHint)
-        val btnCloseModelInfo = dialogView.findViewById<View>(R.id.dialogBtnCloseModelInfo)
-
-        val titleView = dialogView.findViewById<TextView>(R.id.dialogModelTitle)
-
-        val statusView = dialogView.findViewById<TextView>(R.id.dialogProviderStatus)
-
-        val contextView = dialogView.findViewById<TextView>(R.id.dialogContextLength)
-
-        val maxOutputView = dialogView.findViewById<TextView>(R.id.dialogMaxOutput)
-
-        val reasoningEngineView = dialogView.findViewById<TextView>(R.id.dialogReasoningEngine)
-
-        val knowledgeCutoffView = dialogView.findViewById<TextView>(R.id.dialogKnowledgeCutoff)
-
-        val meterText = dialogView.findViewById<TextView>(R.id.dialogContextMeterText)
-
-        val progressBar = dialogView.findViewById<com.google.android.material.progressindicator.LinearProgressIndicator>(R.id.dialogContextProgress)
-
-        val standardQuotaContainer = dialogView.findViewById<View>(R.id.dialogStandardQuotaContainer)
-        val antigravityQuotaContainer = dialogView.findViewById<View>(R.id.dialogAntigravityQuotaContainer)
-        val agyHintText = dialogView.findViewById<TextView>(R.id.dialogAgyActiveQuotaBucketHint)
-        val agy5hText = dialogView.findViewById<TextView>(R.id.dialogAntigravity5hText)
-        val agy5hProgress = dialogView.findViewById<com.google.android.material.progressindicator.LinearProgressIndicator>(R.id.dialogAntigravity5hProgress)
-        val agyWeeklyText = dialogView.findViewById<TextView>(R.id.dialogAntigravityWeeklyText)
-        val agyWeeklyProgress = dialogView.findViewById<com.google.android.material.progressindicator.LinearProgressIndicator>(R.id.dialogAntigravityWeeklyProgress)
-        val agyClaude5hText = dialogView.findViewById<TextView>(R.id.dialogAntigravityClaude5hText)
-        val agyClaude5hProgress = dialogView.findViewById<com.google.android.material.progressindicator.LinearProgressIndicator>(R.id.dialogAntigravityClaude5hProgress)
-        val agyClaudeWeeklyText = dialogView.findViewById<TextView>(R.id.dialogAntigravityClaudeWeeklyText)
-        val agyClaudeWeeklyProgress = dialogView.findViewById<com.google.android.material.progressindicator.LinearProgressIndicator>(R.id.dialogAntigravityClaudeWeeklyProgress)
-        val btnRefreshAgyQuota = dialogView.findViewById<View>(R.id.dialogBtnRefreshAntigravityQuota)
-
-        val remainingMeterText = dialogView.findViewById<TextView>(R.id.dialogRemainingBudgetText)
-
-        val remainingProgressBar = dialogView.findViewById<com.google.android.material.progressindicator.LinearProgressIndicator>(R.id.dialogRemainingBudgetProgress)
-
-        val standardQuotaRing = dialogView.findViewById<com.tom.rv2ide.artificial.quota.QuotaRingView>(R.id.dialogStandardQuotaRing)
-
-        val btnRefreshQuota = dialogView.findViewById<View>(R.id.dialogBtnRefreshQuota)
-
-        val chipTool = dialogView.findViewById<TextView>(R.id.chipToolCalling)
-        val chipVis = dialogView.findViewById<TextView>(R.id.chipVision)
-        val chipStream = dialogView.findViewById<TextView>(R.id.chipStreaming)
-        val chipReason = dialogView.findViewById<TextView>(R.id.chipReasoning)
-        val chipCode = dialogView.findViewById<TextView>(R.id.chipCodeEdit)
-        val chipSearch = dialogView.findViewById<TextView>(R.id.chipWebSearch)
-
-        val hasTools = caps.supportsTools != TriStateCapability.UNSUPPORTED
-        chipTool?.visibility = if (hasTools) View.VISIBLE else View.GONE
-
-        val hasVision = caps.inputModalities?.any { it.contains("vision", true) || it.contains("image", true) } == true ||
-            modelId.contains("vision", true) || modelId.contains("omni", true) || modelId.contains("gpt-4o", true) || modelId.contains("gemini", true)
-        chipVis?.visibility = if (hasVision) View.VISIBLE else View.GONE
-
-        val hasStreaming = profile?.streamingEnabled == true
-        chipStream?.visibility = if (hasStreaming) View.VISIBLE else View.GONE
-
-        val hasReasoning = modelId.contains("o1", true) || modelId.contains("o3", true) || modelId.contains("r1", true) ||
-            modelId.contains("reason", true) || modelId.contains("thinking", true) || modelId.contains("terra", true)
-        chipReason?.visibility = if (hasReasoning) View.VISIBLE else View.GONE
-
-        val searchConfig = webSearchManager.getConfig()
-        val hasSearch = searchConfig.enabled || explicitWebSearchActive
-        chipSearch?.visibility = if (hasSearch) View.VISIBLE else View.GONE
-        chipCode?.visibility = View.VISIBLE
-
-        val breakdownText = dialogView.findViewById<TextView>(R.id.dialogTokenBreakdownText)
-
-        val cumulativeText = dialogView.findViewById<TextView>(R.id.dialogCumulativeText)
-
-        val accountQuotaView = dialogView.findViewById<TextView>(R.id.dialogAccountQuotaText)
-
-        val activeKeyRing = dialogView.findViewById<com.tom.rv2ide.artificial.quota.QuotaRingView>(R.id.dialogActiveKeyRing)
-        val activeKeyLabel = dialogView.findViewById<TextView>(R.id.dialogActiveKeyLabel)
-        val activeKeyPoolSummary = dialogView.findViewById<TextView>(R.id.dialogActiveKeyPoolSummary)
-        val btnSwitchCredential = dialogView.findViewById<TextView>(R.id.dialogBtnSwitchCredential)
-
-        val ctxWindowRowText = dialogView.findViewById<TextView>(R.id.dialogContextWindowRowText)
-        val reqSentRowText = dialogView.findViewById<TextView>(R.id.dialogRequestsSentRowText)
-        val inputTokRowText = dialogView.findViewById<TextView>(R.id.dialogInputTokensRowText)
-        val outputTokRowText = dialogView.findViewById<TextView>(R.id.dialogOutputTokensRowText)
-        val speedRowText = dialogView.findViewById<TextView>(R.id.dialogSpeedRowText)
-
-        val compactBtn = dialogView.findViewById<com.google.android.material.button.MaterialButton>(R.id.dialogBtnCompactContext)
-
-
-
-        titleView.text = modelId
-
-        val connStatus = when {
-            profile == null -> if (hasKey) "● Ready" else "○ Key Required"
-            registryManager.getConnectionState(profile) == ProviderConnectionStatus.VERIFIED -> "● Ready (Verified)"
-            registryManager.getConnectionState(profile) == ProviderConnectionStatus.TEST_FAILED -> "✕ Test Failed"
-            registryManager.getConnectionState(profile) == ProviderConnectionStatus.CONFIGURED_UNTESTED -> "○ Configured (Untested)"
-            else -> "○ Key Required"
-        }
-
-        statusView.text = "$providerName • $connStatus"
-
-
-
-        val ctx = caps.contextLength
-
-        contextView.text = if (ctx != null && ctx > 0) {
-
-            val chars = ctx * 4
-
-            String.format("%,d tokens (~%.1fM chars)", ctx, chars / 1_000_000.0)
-
-        } else {
-
-            "Standard Context Window (Auto-budgeted)"
-
-        }
-
-
-
-        // 1. Max Output Generation Ceiling
-        val maxOut = caps.maxOutputTokens ?: when {
-            modelId.contains("claude-3-7", true) || modelId.contains("claude-3.7", true) -> 65536
-            modelId.contains("claude-3-5", true) || modelId.contains("claude-3.5", true) -> 8192
-            modelId.contains("gemini-2.5-pro", true) || modelId.contains("gemini-2.0-pro", true) -> 65536
-            modelId.contains("gemini-2.5-flash", true) || modelId.contains("gemini-2.0-flash", true) -> 8192
-            modelId.contains("gpt-4o", true) -> 16384
-            modelId.contains("o1", true) || modelId.contains("o3", true) -> 65536
-            else -> 8192
-        }
-        val maxChars = (maxOut * 4) / 1000.0
-        maxOutputView.text = String.format(Locale.US, "%,d tokens (~%.0fk chars)", maxOut, maxChars)
-
-        // 2. Reasoning & Thinking Architecture
-        reasoningEngineView.text = when {
-            modelId.contains("o1", true) || modelId.contains("o3", true) || modelId.contains("r1", true) ||
-            modelId.contains("thinking", true) || modelId.contains("reason", true) ->
-                "⚡ Extended CoT • Deep Reasoning Active"
-            providerId.contains("antigravity", true) || providerId.contains("agy", true) ->
-                "Autonomous ReAct & Tool Multi-Step Planning"
-            modelId.contains("claude", true) ->
-                "Adaptive Chain-of-Thought (Extended Thinking)"
-            modelId.contains("flash", true) ->
-                "Direct Latency-Optimized High-Speed Stream"
-            else ->
-                "Standard Direct Generation (Zero-Shot)"
-        }
-
-        // 3. Knowledge Cutoff & Freshness
-        val isWebSearchEnabled = webSearchManager.getConfig().enabled || explicitWebSearchActive
-        knowledgeCutoffView.text = when {
-            isWebSearchEnabled -> "🌐 Live Grounded (Real-Time Web)"
-            providerId.contains("antigravity", true) || providerId.contains("agy", true) -> "🌐 March 2026 (Live CodeAssist)"
-            modelId.contains("gemini", true) -> "March 2026 (Continuous Index)"
-            modelId.contains("claude", true) -> "October 2024 (Indexed)"
-            modelId.contains("gpt-4o", true) || modelId.contains("o1", true) || modelId.contains("o3", true) -> "October 2024 (Indexed)"
-            modelId.contains("deepseek", true) -> "December 2024 (Checkpoint)"
-            else -> "Up to Date (Dynamic Grounding)"
-        }
-
-
-
-        fun updateTelemetryUi() {
-
-            val conv = sessionManager.getActiveConversation(userRootProject)
-
-            val estTokens = sessionManager.getEffectiveContextTokens(conv)
-
-            val limit = caps.contextLength ?: com.tom.rv2ide.artificial.chat.ConversationCompactor.DEFAULT_CONSERVATIVE_CONTEXT_LIMIT
-
-            val pct = ((estTokens.toDouble() / limit.toDouble()) * 100.0).coerceIn(0.0, 100.0).toInt()
-
-
-
-            meterText?.text = String.format(Locale.US, "%,d / %,d tk (%d%%)", estTokens, limit, pct)
-
-            progressBar?.progress = pct
-
-            val ctxCtx = requireContext()
-            val oauthReg = com.tom.rv2ide.artificial.auth.OAuthAccountRegistry.getInstance(ctxCtx)
-            val keyPoolMgr = com.tom.rv2ide.artificial.providers.ProviderKeyPoolManager.getInstance(ctxCtx)
-            val oauthAccounts = oauthReg.getAccounts(providerId)
-            val activeOAuthAcc = oauthReg.getActiveAccount(providerId)
-            val poolKeys = keyPoolMgr.getKeys(providerId)
-            val activePoolKey = keyPoolMgr.getActiveEntry(providerId)
-
-            var activeKeyReqsToday = 0
-            if (oauthAccounts.isNotEmpty() && activeOAuthAcc != null) {
-                val accIndex = oauthAccounts.indexOfFirst { it.id == activeOAuthAcc.id }.let { if (it >= 0) it + 1 else 1 }
-                val masked = com.tom.rv2ide.artificial.auth.EmailMasker.formatEmailForDisplay(
-                    ctxCtx,
-                    activeOAuthAcc.email.ifBlank { activeOAuthAcc.plan.ifBlank { "Signed In" } }
-                )
-                activeKeyLabel?.text = "Active: Account $accIndex ($masked)"
-                val healthyCount = oauthAccounts.count {
-                    !it.isQuotaExhausted && it.status == com.tom.rv2ide.artificial.auth.OAuthAccountStatus.HEALTHY
-                }
-                activeKeyPoolSummary?.text = "$healthyCount of ${oauthAccounts.size} account${if (oauthAccounts.size == 1) "" else "s"} healthy"
-                activeKeyRing?.bindFromUsage(
-                    usedPercent = activeOAuthAcc.usedPercent,
-                    isExhausted = activeOAuthAcc.isQuotaExhausted || activeOAuthAcc.status == com.tom.rv2ide.artificial.auth.OAuthAccountStatus.EXHAUSTED,
-                    isRateLimited = activeOAuthAcc.status == com.tom.rv2ide.artificial.auth.OAuthAccountStatus.RATE_LIMITED,
-                    isHealthyUnknown = activeOAuthAcc.usedPercent == null
-                )
-                btnSwitchCredential?.visibility = View.VISIBLE
-                btnSwitchCredential?.text = if (oauthAccounts.size > 1) "Switch Account" else "Accounts"
-                btnSwitchCredential?.setOnClickListener {
-                    val labels = oauthAccounts.mapIndexed { idx, acc ->
-                        val mark = if (acc.id == activeOAuthAcc.id) "✓ " else ""
-                        val m = com.tom.rv2ide.artificial.auth.EmailMasker.formatEmailForDisplay(ctxCtx, acc.email.ifBlank { acc.plan })
-                        val st = if (acc.isQuotaExhausted) "Exhausted" else acc.status.name.lowercase()
-                        "${mark}Account ${idx + 1} ($m) · $st"
-                    }.toTypedArray()
-                    com.google.android.material.dialog.MaterialAlertDialogBuilder(ctxCtx)
-                        .setTitle("Switch Active $providerName Account")
-                        .setItems(labels) { _, which ->
-                            val picked = oauthAccounts[which]
-                            oauthReg.setActiveAccount(providerId, picked.id)
-                            com.tom.rv2ide.artificial.secrets.SecureKeyStore.putProviderApiKey(ctxCtx, providerId, picked.accessToken)
-                            aiAgent.reinitializeWithSelectedModel()
-                            updateTelemetryUi()
-                            showSnackbar("Switched to Account ${which + 1}")
-                        }
-                        .setNegativeButton("Cancel", null)
-                        .show()
-                }
-            } else if (poolKeys.isNotEmpty() && activePoolKey != null) {
-                val keyIdx = poolKeys.indexOfFirst { it.id == activePoolKey.id }.let { if (it >= 0) it + 1 else 1 }
-                activeKeyReqsToday = activePoolKey.requestsUsedToday
-                activeKeyLabel?.text = "Active: API Key $keyIdx (${activePoolKey.maskedPreview})"
-                val healthyCount = poolKeys.count { it.status == com.tom.rv2ide.artificial.providers.KeyEntryStatus.HEALTHY }
-                activeKeyPoolSummary?.text = "$healthyCount of ${poolKeys.size} key${if (poolKeys.size == 1) "" else "s"} healthy"
-                activeKeyRing?.bindFromUsage(
-                    usedPercent = activePoolKey.usedPercent,
-                    isExhausted = activePoolKey.status == com.tom.rv2ide.artificial.providers.KeyEntryStatus.EXHAUSTED ||
-                        activePoolKey.status == com.tom.rv2ide.artificial.providers.KeyEntryStatus.INVALID,
-                    isRateLimited = activePoolKey.status == com.tom.rv2ide.artificial.providers.KeyEntryStatus.RATE_LIMITED,
-                    isHealthyUnknown = activePoolKey.status == com.tom.rv2ide.artificial.providers.KeyEntryStatus.HEALTHY && activePoolKey.usedPercent == null
-                )
-                btnSwitchCredential?.visibility = View.VISIBLE
-                btnSwitchCredential?.text = if (poolKeys.size > 1) "Switch Key" else "Keys"
-                btnSwitchCredential?.setOnClickListener {
-                    val labels = poolKeys.mapIndexed { idx, entry ->
-                        val mark = if (entry.id == activePoolKey.id) "✓ " else ""
-                        val st = when (entry.status) {
-                            com.tom.rv2ide.artificial.providers.KeyEntryStatus.HEALTHY -> entry.quotaSummary ?: "Healthy"
-                            else -> entry.status.name.lowercase()
-                        }
-                        "${mark}API Key ${idx + 1} (${entry.maskedPreview}) · $st"
-                    }.toTypedArray()
-                    com.google.android.material.dialog.MaterialAlertDialogBuilder(ctxCtx)
-                        .setTitle("Switch Active $providerName Key")
-                        .setItems(labels) { _, which ->
-                            val picked = poolKeys[which]
-                            keyPoolMgr.setActiveKey(providerId, picked.id)
-                            aiAgent.reinitializeWithSelectedModel()
-                            updateTelemetryUi()
-                            showSnackbar("Switched to API Key ${which + 1}")
-                        }
-                        .setNegativeButton("Cancel", null)
-                        .show()
-                }
-            } else if (profile?.authStyle == com.tom.rv2ide.artificial.providers.AuthStyle.NONE) {
-                activeKeyLabel?.text = "Auth: None (Local / LAN)"
-                activeKeyPoolSummary?.text = profile.baseUrl
-                activeKeyRing?.setQuotaState(com.tom.rv2ide.artificial.quota.QuotaRingView.RingState.HEALTHY_UNLIMITED, 0f)
-                btnSwitchCredential?.visibility = View.GONE
-            } else {
-                val rawStored = com.tom.rv2ide.artificial.secrets.SecureKeyStore.getProviderApiKey(ctxCtx, providerId).orEmpty()
-                if (rawStored.isNotBlank()) {
-                    val preview = com.tom.rv2ide.artificial.providers.ProviderKeyPoolManager.buildMaskedPreview(rawStored)
-                    activeKeyLabel?.text = "Active: API Key 1 ($preview)"
-                    activeKeyPoolSummary?.text = "1 of 1 healthy"
-                    activeKeyRing?.setQuotaState(com.tom.rv2ide.artificial.quota.QuotaRingView.RingState.HEALTHY_UNLIMITED, 0f)
-                } else {
-                    activeKeyLabel?.text = "No API Key / Account Configured"
-                    activeKeyPoolSummary?.text = "Tap Configure below to add credentials"
-                    activeKeyRing?.setQuotaState(com.tom.rv2ide.artificial.quota.QuotaRingView.RingState.EXHAUSTED, 1f)
-                }
-                btnSwitchCredential?.visibility = View.GONE
-            }
-
-            val telemSummary = com.tom.rv2ide.artificial.stats.TokenTelemetryTracker.getInstance(ctxCtx).getSessionSummary()
-            val lastCtxTok = if (conv.lastPromptTokens > 0) conv.lastPromptTokens else estTokens
-            ctxWindowRowText?.text = String.format(Locale.US, "Context Window: %,d / %,d (%d%%)", lastCtxTok, limit, pct)
-            val sessReqs = conv.sessionRequests
-            val reqTodayStr = if (activeKeyReqsToday > 0) " · $activeKeyReqsToday today on key" else ""
-            reqSentRowText?.text = "Requests Sent: $sessReqs this chat$reqTodayStr"
-            val totalIn = if (conv.sessionPromptTokens > 0L) conv.sessionPromptTokens else telemSummary.promptTokens
-            val totalCached = if (conv.sessionPromptTokens > 0L) conv.sessionCachedTokens else telemSummary.cachedTokens
-            val totalFresh = (totalIn - totalCached).coerceAtLeast(0L)
-            val totalOut = if (conv.sessionCompletionTokens > 0L) conv.sessionCompletionTokens else telemSummary.completionTokens
-            inputTokRowText?.text = String.format(Locale.US, "Input Tokens: %,d (Cached: %,d · Fresh: %,d)", totalIn, totalCached, totalFresh)
-            outputTokRowText?.text = String.format(Locale.US, "Output Tokens: %,d", totalOut)
-            val avgSpeedStr = if (telemSummary.avgTokensPerSecond > 0.0) String.format(Locale.US, "%.1f tok/s", telemSummary.avgTokensPerSecond) else "-- tok/s"
-            val avgTtftStr = if (telemSummary.avgTtftSeconds > 0.0) String.format(Locale.US, "%.2fs", telemSummary.avgTtftSeconds) else "--"
-            speedRowText?.text = "Speed: $avgSpeedStr · Avg TTFT $avgTtftStr"
-
-            // Dynamic Account Quota Remaining Logic & Live Refresh (Strictly keyed by providerId)
-            fun updateQuotaTelemetry(manual: Boolean = false) {
-                val oauthRegistry = com.tom.rv2ide.artificial.auth.OAuthAccountRegistry.getInstance(requireContext())
-                val isAntigravity = providerId.equals("antigravity", ignoreCase = true) ||
-                    providerId.equals("agy", ignoreCase = true) ||
-                    providerId.equals("google-antigravity", ignoreCase = true) ||
-                    providerId.equals("google_antigravity", ignoreCase = true) ||
-                    profile?.id?.contains("antigravity", ignoreCase = true) == true
-
-                val activeAccount = if (isAntigravity) {
-                    oauthRegistry.getActiveAccount("antigravity")
-                        ?: oauthRegistry.getAllAccounts().firstOrNull { it.provider.contains("antigravity", ignoreCase = true) }
-                } else {
-                    oauthRegistry.getActiveAccount(providerId)
-                }
-
-                if (isAntigravity) {
-                    standardQuotaContainer?.visibility = View.GONE
-                    antigravityQuotaContainer?.visibility = View.VISIBLE
-
-                    val isClaude = modelId.contains("claude", ignoreCase = true)
-                    agyHintText?.text = if (isClaude) {
-                        "Active model uses Anthropic Claude quota pool"
-                    } else {
-                        "Active model uses Google Gemini quota pool"
-                    }
-
-                    val tokenToUse = activeAccount?.accessToken?.takeIf { it.isNotBlank() }
-                        ?: context?.let { com.tom.rv2ide.artificial.secrets.SecureKeyStore.getProviderApiKey(it, "antigravity") }
-                        ?: context?.let { com.tom.rv2ide.artificial.secrets.SecureKeyStore.getProviderApiKey(it, "google") }
-                        ?: oauthRegistry.getActiveAccount("google")?.accessToken
-
-                    if (tokenToUse.isNullOrBlank()) {
-                        val cannotFetch = "Sign in to Antigravity"
-                        agy5hText?.text = cannotFetch
-                        agyWeeklyText?.text = cannotFetch
-                        agyClaude5hText?.text = cannotFetch
-                        agyClaudeWeeklyText?.text = cannotFetch
-                        accountQuotaView?.text = "Account Quota: Not signed in to Antigravity"
-                        return
-                    }
-
-                    val isExhaustedCached = activeAccount?.isQuotaExhausted == true
-                    agy5hText?.text = if (isExhaustedCached) "Refreshing token..." else "Fetching..."
-                    agyWeeklyText?.text = if (isExhaustedCached) "Refreshing token..." else "Fetching..."
-                    agyClaude5hText?.text = if (isExhaustedCached) "Refreshing token..." else "Fetching..."
-                    agyClaudeWeeklyText?.text = if (isExhaustedCached) "Refreshing token..." else "Fetching..."
-
-                    viewLifecycleOwner.lifecycleScope.launch {
-                        val coordinator = com.tom.rv2ide.artificial.quota.AntigravityQuotaCoordinator.instance
-                        val projId = withContext(Dispatchers.IO) {
-                            com.tom.rv2ide.artificial.auth.AntigravityManager.getOrResolveProjectIdSync(tokenToUse)
-                        }
-                        val ok = coordinator.refresh(
-                            token = tokenToUse,
-                            projectId = projId,
-                            force = manual,
-                            targetModelId = modelId,
-                            accountKey = activeAccount?.id ?: providerId
-                        )
-                        val snapshot = coordinator.getUiModelSnapshot()
-
-                        fun applyUiModel(
-                            uiModel: com.tom.rv2ide.artificial.quota.QuotaBucketUiModel,
-                            tv: TextView?,
-                            pb: com.google.android.material.progressindicator.LinearProgressIndicator?
-                        ) {
-                            val resetSuffix = if (!uiModel.resetText.isNullOrBlank()) " • ${uiModel.resetText}" else ""
-                            tv?.text = "${uiModel.valueText}$resetSuffix"
-                            tv?.setTextColor(uiModel.indicatorColorInt)
-                            pb?.progress = uiModel.progress
-                            pb?.setIndicatorColor(uiModel.indicatorColorInt)
-                        }
-
-                        applyUiModel(snapshot.gemini5h, agy5hText, agy5hProgress)
-                        applyUiModel(snapshot.geminiWeekly, agyWeeklyText, agyWeeklyProgress)
-                        applyUiModel(snapshot.thirdParty5h, agyClaude5hText, agyClaude5hProgress)
-                        applyUiModel(snapshot.thirdPartyWeekly, agyClaudeWeeklyText, agyClaudeWeeklyProgress)
-
-                        val primaryUi = if (isClaude) snapshot.thirdParty5h else snapshot.gemini5h
-                        accountQuotaView?.text = if (ok) {
-                            "Account Quota: ${snapshot.lastUpdatedSummary}"
-                        } else {
-                            "Account Quota: ${primaryUi.freshnessText}"
-                        }
-                        val diagHint = snapshot.diagnosticHint
-                        val hasMissingOrErr = !snapshot.gemini5h.isAvailable ||
-                            !snapshot.geminiWeekly.isAvailable ||
-                            !snapshot.thirdParty5h.isAvailable ||
-                            !snapshot.thirdPartyWeekly.isAvailable
-                        if (!diagHint.isNullOrBlank() && (!ok || hasMissingOrErr)) {
-                            agyDiagHintView?.text = "Endpoint: $diagHint"
-                            agyDiagHintView?.visibility = View.VISIBLE
-                        } else {
-                            agyDiagHintView?.visibility = View.GONE
-                        }
-
-                        if ((snapshot.gemini5h.progress > 0 || snapshot.geminiWeekly.progress > 0) && activeAccount?.isQuotaExhausted == true) {
-                            oauthRegistry.unmarkQuotaExhausted(activeAccount.id)
-                        }
-
-                        if (manual) {
-                            val msg = if (ok) "Antigravity quota refreshed (${snapshot.lastUpdatedSummary})" else "Antigravity quota failed: ${primaryUi.freshnessText}"
-                            showSnackbar(msg)
-                        }
-                    }
-                } else {
-                    standardQuotaContainer?.visibility = View.VISIBLE
-                    antigravityQuotaContainer?.visibility = View.GONE
-
-                    val keyPool = context?.let { com.tom.rv2ide.artificial.providers.ProviderKeyPoolManager.getInstance(it) }
-                    val activePoolPair = keyPool?.getActiveHealthyKey(providerId)
-                        ?: keyPool?.getActiveEntry(providerId)?.let { e -> keyPool.getPlaintextKey(providerId, e.id)?.let { k -> Pair(e, k) } }
-
-                    val tokenToUse = activeAccount?.accessToken?.takeIf { it.isNotBlank() }
-                        ?: activePoolPair?.second?.takeIf { it.isNotBlank() }
-                        ?: context?.let { com.tom.rv2ide.artificial.secrets.SecureKeyStore.getProviderApiKey(it, providerId) }
-
-                    if (tokenToUse.isNullOrBlank() && profile?.authStyle != com.tom.rv2ide.artificial.providers.AuthStyle.NONE) {
-                        val msg = "API key / auth not configured"
-                        remainingMeterText?.text = msg
-                        remainingMeterText?.setTextColor(android.graphics.Color.parseColor("#9E9E9E"))
-                        remainingProgressBar?.progress = 0
-                        remainingProgressBar?.setIndicatorColor(android.graphics.Color.parseColor("#555555"))
-                        standardQuotaRing?.setQuotaState(com.tom.rv2ide.artificial.quota.QuotaRingView.RingState.UNCHECKED)
-                        accountQuotaView?.text = "Account Quota: $msg"
-                        return
-                    }
-
-                    remainingMeterText?.text = "Fetching quota..."
-                    remainingMeterText?.setTextColor(android.graphics.Color.parseColor("#9E9E9E"))
-                    standardQuotaRing?.setQuotaState(com.tom.rv2ide.artificial.quota.QuotaRingView.RingState.UNCHECKED)
-
-                    viewLifecycleOwner.lifecycleScope.launch {
-                        val snap = registryManager.fetchProviderQuota(
-                            providerId = providerId,
-                            apiKeyOrToken = tokenToUse,
-                            modelId = modelId,
-                            force = manual
-                        )
-                        if (snap.isSupported) {
-                            val pct = snap.remainingPercent
-                            val usedPct = snap.usedPercent ?: pct?.let { (100 - it).coerceIn(0, 100) / 100f }
-                            remainingMeterText?.text = snap.headline
-                            val col = when {
-                                snap.isExhausted || (pct != null && pct <= 10) -> "#F85149"
-                                pct != null && pct <= 30 -> "#D29922"
-                                pct != null -> "#3FB950"
-                                else -> "#6E8BFF"
-                            }
-                            remainingMeterText?.setTextColor(android.graphics.Color.parseColor(col))
-                            remainingProgressBar?.progress = pct ?: 0
-                            remainingProgressBar?.setIndicatorColor(android.graphics.Color.parseColor(col))
-                            standardQuotaRing?.bindFromUsage(
-                                usedPercent = usedPct,
-                                isExhausted = snap.isExhausted,
-                                isRateLimited = false,
-                                isHealthyUnknown = usedPct == null
-                            )
-                            accountQuotaView?.text = snap.detailText
-                            if (activePoolPair != null) {
-                                keyPool?.updateKeyQuota(
-                                    providerId = providerId,
-                                    keyId = activePoolPair.first.id,
-                                    usedAmount = snap.usedAmount,
-                                    limitAmount = snap.limitAmount,
-                                    remainingAmount = snap.remainingAmount,
-                                    usedPercent = usedPct,
-                                    quotaSummary = snap.headline,
-                                    isExhausted = snap.isExhausted,
-                                    isInvalid = snap.isUnauthorized
-                                )
-                            }
-                            if (activeAccount != null) {
-                                oauthRegistry.updateAccountQuota(
-                                    accountId = activeAccount.id,
-                                    usedPercent = usedPct,
-                                    usageSummary = snap.headline,
-                                    isExhausted = snap.isExhausted
-                                )
-                            }
-                        } else if (snap.isError) {
-                            remainingMeterText?.text = snap.headline
-                            remainingMeterText?.setTextColor(android.graphics.Color.parseColor("#F85149"))
-                            remainingProgressBar?.progress = 0
-                            remainingProgressBar?.setIndicatorColor(android.graphics.Color.parseColor("#F85149"))
-                            standardQuotaRing?.setQuotaState(com.tom.rv2ide.artificial.quota.QuotaRingView.RingState.EXHAUSTED, 1f)
-                            accountQuotaView?.text = snap.detailText
-                        } else {
-                            remainingMeterText?.text = snap.headline
-                            remainingMeterText?.setTextColor(android.graphics.Color.parseColor("#9E9E9E"))
-                            remainingProgressBar?.progress = 0
-                            remainingProgressBar?.setIndicatorColor(android.graphics.Color.parseColor("#555555"))
-                            standardQuotaRing?.setQuotaState(com.tom.rv2ide.artificial.quota.QuotaRingView.RingState.UNCHECKED)
-                            accountQuotaView?.text = "Account Quota: ${snap.detailText}"
-                        }
-                        if (manual) {
-                            showSnackbar("${profile?.displayName ?: providerId}: ${snap.headline}")
-                        }
-                    }
-                }
-            }
-
-            btnRefreshQuota?.setOnClickListener {
-                updateQuotaTelemetry(manual = true)
-            }
-            btnRefreshAgyQuota?.setOnClickListener {
-                updateQuotaTelemetry(manual = true)
-            }
-            updateQuotaTelemetry(manual = false)
-
-
-
-            val lastUsage = aiAgent.getLastTokenUsage()
-
-            if (lastUsage != null) {
-
-                val cached = lastUsage.cachedPromptTokens ?: 0
-
-                val cachedInfo = if (cached > 0) " • Cached: $cached" else ""
-
-                val reasoning = lastUsage.thinkingTokens ?: 0
-
-                val reasoningInfo = if (reasoning > 0) " • Reason: $reasoning" else ""
-
-                val latInfo = if (lastUsage.latencyMs > 0) String.format(Locale.US, " • Latency: %.1fs", lastUsage.latencyMs / 1000.0) else ""
-
-                breakdownText?.text = "Last Request: In: ${lastUsage.promptTokens} • Out: ${lastUsage.completionTokens}$reasoningInfo$cachedInfo$latInfo"
-
-            } else {
-
-                breakdownText?.text = "Last Request: No metrics recorded yet in this session."
-
-            }
-
-
-
-            val cumUsage = aiAgent.getCumulativeTokenUsage()
-
-            cumulativeText?.text = String.format(Locale.US, "Session Usage: %,d prompt + %,d completion tokens", cumUsage.promptTokens, cumUsage.completionTokens)
-
-        }
-
-
-
-        updateTelemetryUi()
-
-
-
-        compactBtn?.setOnClickListener {
-
-            performManualContextCompaction {
-
-                updateTelemetryUi()
-
-            }
-
-        }
-
-
-
-        val dialog = com.tom.rv2ide.artificial.dialogs.ObsidianDialogHelper.showCustomDialog(
-            requireContext(), dialogView, 0.94f
-        )
-        btnCloseModelInfo?.setOnClickListener { dialog.dismiss() }
-
-
-
-        dialogView.findViewById<com.google.android.material.button.MaterialButton>(R.id.dialogBtnSearchModels).setOnClickListener {
-
-            dialog.dismiss()
-
-            ProviderProfileDialogs.showSearchableModelPickerDialog(
-
-                context = requireContext(),
-
-                scope = viewLifecycleOwner.lifecycleScope,
-
-                providerId = providerId
-
-            ) { selectedModel ->
-
-                agentsHelper.setAgent(selectedModel)
-
-                aiAgent.reinitializeWithSelectedModel()
-                updateVisionButtonState()
-
-                refreshHeaderBar()
-
-                showSnackbar("Model: $selectedModel (conversation preserved)")
-
-            }
-
-        }
-
-
-
-        dialogView.findViewById<com.google.android.material.button.MaterialButton>(R.id.dialogBtnSwitchProvider).setOnClickListener {
-            dialog.dismiss()
-            showDualTabSwitchProviderDialog()
-        }
-
-
-
-        dialogView.findViewById<com.google.android.material.button.MaterialButton>(R.id.dialogBtnConfigureKey).setOnClickListener {
-
-            dialog.dismiss()
-
-            if (profile != null) {
-
-                ProviderProfileDialogs.showEditProfileDialog(
-
-                    context = requireContext(),
-
-                    scope = viewLifecycleOwner.lifecycleScope,
-
-                    profile = profile,
-
-                    isNew = false,
-
-                    onProfileSaved = { updated ->
-
-                        aiAgent.refreshRegisteredProfiles()
-
-                        aiAgent.setProvider(updated.id)
-
-                        refreshHeaderBar()
-
-                    }
-
-                )
-
-            }
-
-        }
-
+        modelAndEngineController?.showModelInformationDialog(requireContext(), viewLifecycleOwner.lifecycleScope, layoutInflater)
     }
-
-
 
     private fun showQuickProviderModelMenu() {
 
@@ -6563,379 +5439,8 @@ $detail
     }
 
     private fun showDualTabSwitchProviderDialog() {
-        val context = requireContext()
-        val density = context.resources.displayMetrics.density
-        val pad = (14 * density).toInt()
-
-        val rootLayout = com.tom.rv2ide.artificial.dialogs.ObsidianDialogHelper.createDialogShell(context, 14)
-        var dialog: androidx.appcompat.app.AlertDialog? = null
-        rootLayout.addView(com.tom.rv2ide.artificial.dialogs.ObsidianDialogHelper.createHeader(
-            context,
-            "Switch AI Provider",
-            "Choose API profile or connected OAuth account"
-        ) { dialog?.dismiss() })
-
-        val indigo = Color.parseColor("#6E8BFF")
-        val mutedSlate = Color.parseColor("#6B7280")
-        val tabLayout = com.google.android.material.tabs.TabLayout(context).apply {
-            setBackgroundColor(Color.TRANSPARENT)
-            tabMode = com.google.android.material.tabs.TabLayout.MODE_FIXED
-            tabGravity = com.google.android.material.tabs.TabLayout.GRAVITY_FILL
-            setSelectedTabIndicatorColor(indigo)
-            setTabTextColors(mutedSlate, indigo)
-            addTab(newTab().setText("API Providers"))
-            addTab(newTab().setText("Account Login"))
-        }
-        rootLayout.addView(tabLayout)
-
-        val container = FrameLayout(context).apply {
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                (380 * density).toInt()
-            )
-        }
-        rootLayout.addView(container)
-
-        fun renderApiTab(): View {
-            val scroll = ScrollView(context).apply { isFillViewport = true }
-            val list = LinearLayout(context).apply {
-                orientation = LinearLayout.VERTICAL
-                setPadding(0, (10 * density).toInt(), 0, (10 * density).toInt())
-            }
-            scroll.addView(list)
-
-            val favIds = registryManager.getFavoriteProviderIds()
-            val profiles = registryManager.getSortedProfilesWithFavoritesFirst(onlyEnabled = true)
-            val currentProv = agentsHelper.getProvider()
-            var addedFavHeader = false
-            var addedRestHeader = false
-
-            for (p in profiles) {
-                val isFav = p.id.lowercase() in favIds
-                if (isFav && !addedFavHeader) {
-                    addedFavHeader = true
-                    list.addView(TextView(context).apply {
-                        text = "★ FAVORITES"
-                        textSize = 10.5f
-                        typeface = Typeface.DEFAULT_BOLD
-                        setTextColor(Color.parseColor("#FBBF24"))
-                        setPadding((4 * density).toInt(), (2 * density).toInt(), 0, (6 * density).toInt())
-                    })
-                } else if (!isFav && addedFavHeader && !addedRestHeader) {
-                    addedRestHeader = true
-                    list.addView(TextView(context).apply {
-                        text = "ALL PROVIDERS"
-                        textSize = 10.5f
-                        typeface = Typeface.DEFAULT_BOLD
-                        setTextColor(Color.parseColor("#6B7280"))
-                        setPadding((4 * density).toInt(), (8 * density).toInt(), 0, (6 * density).toInt())
-                    })
-                }
-                val hasKey = registryManager.hasValidCredentials(p) || p.authStyle.name == "NONE"
-                val connState = registryManager.getConnectionState(p)
-                val isActive = p.id.equals(currentProv, ignoreCase = true)
-
-                val card = MaterialCardView(context).apply {
-                    radius = 8 * density
-                    strokeWidth = (1 * density).toInt()
-                    strokeColor = if (isActive) {
-                        Color.parseColor("#3A4D8F")
-                    } else {
-                        Color.parseColor("#282E3A")
-                    }
-                    setCardBackgroundColor(Color.parseColor(if (isActive) "#1A2238" else "#16191F"))
-                    layoutParams = LinearLayout.LayoutParams(
-                        LinearLayout.LayoutParams.MATCH_PARENT,
-                        LinearLayout.LayoutParams.WRAP_CONTENT
-                    ).apply {
-                        bottomMargin = (8 * density).toInt()
-                    }
-                    isClickable = true
-                    isFocusable = true
-                }
-
-                val row = LinearLayout(context).apply {
-                    orientation = LinearLayout.HORIZONTAL
-                    gravity = Gravity.CENTER_VERTICAL
-                    setPadding((12 * density).toInt(), (10 * density).toInt(), (12 * density).toInt(), (10 * density).toInt())
-                }
-
-                val logoView = ImageView(context).apply {
-                    layoutParams = LinearLayout.LayoutParams((20 * density).toInt(), (20 * density).toInt()).apply {
-                        marginEnd = (10 * density).toInt()
-                    }
-                    com.tom.rv2ide.artificial.chat.ProviderIconHelper.bindLogo(this, p.id, null)
-                }
-                row.addView(logoView)
-
-                val info = LinearLayout(context).apply {
-                    orientation = LinearLayout.VERTICAL
-                    layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-                }
-
-                val title = TextView(context).apply {
-                    text = p.displayName
-                    textSize = 14f
-                    setTypeface(null, Typeface.BOLD)
-                    setTextColor(resolveAttrColor(context, com.google.android.material.R.attr.colorOnSurface, Color.WHITE))
-                }
-                info.addView(title)
-
-                val sub = TextView(context).apply {
-                    val statusText = when {
-                        isActive -> "● Active in Chat"
-                        !hasKey -> "⚠️ Setup Required"
-                        connState == ProviderConnectionStatus.VERIFIED -> "✓ Verified & Ready"
-                        connState == ProviderConnectionStatus.TEST_FAILED -> "✕ Verification Failed"
-                        else -> "○ Untested"
-                    }
-                    text = "$statusText • Model: ${p.selectedModelId}"
-                    textSize = 11.5f
-                    setTextColor(
-                        when {
-                            isActive -> Color.parseColor("#6E8BFF")
-                            connState == ProviderConnectionStatus.VERIFIED -> Color.parseColor("#3FB950")
-                            connState == ProviderConnectionStatus.TEST_FAILED -> Color.parseColor("#F85149")
-                            hasKey -> Color.parseColor("#9AA3B2")
-                            else -> Color.parseColor("#D29922")
-                        }
-                    )
-                }
-                info.addView(sub)
-                row.addView(info)
-
-                val actionBtn = MaterialButton(context).apply {
-                    text = if (isActive) "Active" else "Switch"
-                    isEnabled = !isActive
-                    textSize = 11.5f
-                    cornerRadius = (8 * density).toInt()
-                    setOnClickListener {
-                        dialog?.dismiss()
-                        agentsHelper.setProvider(p.id)
-                        aiAgent.setProvider(p.id)
-                        if (p.selectedModelId.isNotBlank()) {
-                            agentsHelper.setAgent(p.selectedModelId)
-                        }
-                        aiAgent.reinitializeWithSelectedModel()
-                        updateVisionButtonState()
-                        updateReasoningEffortButton()
-                        refreshHeaderBar()
-                        showSnackbar("Switched to ${p.displayName} (${p.selectedModelId})")
-                    }
-                }
-                row.addView(actionBtn)
-
-                card.addView(row)
-                card.setOnClickListener {
-                    actionBtn.performClick()
-                }
-                list.addView(card)
-            }
-            return scroll
-        }
-
-        fun renderAccountTab(): View {
-            val scroll = ScrollView(context).apply { isFillViewport = true }
-            val list = LinearLayout(context).apply {
-                orientation = LinearLayout.VERTICAL
-                setPadding(0, (10 * density).toInt(), 0, (10 * density).toInt())
-            }
-            scroll.addView(list)
-
-            val registry = com.tom.rv2ide.artificial.auth.OAuthAccountRegistry.getInstance(context)
-            val currentProv = agentsHelper.getProvider()
-
-            data class AccountProviderMeta(
-                val providerId: String,
-                val displayName: String,
-                val emoji: String,
-                val defaultModel: String
-            )
-
-            val accountProviders = listOf(
-                AccountProviderMeta("antigravity", "Google Antigravity", "⚡", "gemini-3.8-flash-tiered"),
-                AccountProviderMeta("opencode", "OpenCode Zen", "⌘", "big-pickle"),
-                AccountProviderMeta("qwen", "Qwen", "🟣", "qwen3-coder-plus"),
-                AccountProviderMeta("openai", "ChatGPT", "✨", "gpt-4o"),
-                AccountProviderMeta("grok", "Grok", "⚡", "grok-2-latest"),
-                AccountProviderMeta("claude", "Claude", "🧠", "claude-3-7-sonnet-20250219"),
-                AccountProviderMeta("kimi", "Kimi Code", "🌙", "kimi-k1.5-preview")
-            )
-
-            for (meta in accountProviders) {
-                val accs = registry.getAccounts(meta.providerId)
-                val active = registry.getActiveAccount(meta.providerId)
-                val isProviderActive = meta.providerId.equals(currentProv, ignoreCase = true)
-
-                val card = MaterialCardView(context).apply {
-                    radius = 8 * density
-                    strokeWidth = (1 * density).toInt()
-                    strokeColor = if (isProviderActive) {
-                        Color.parseColor("#3A4D8F")
-                    } else {
-                        Color.parseColor("#282E3A")
-                    }
-                    setCardBackgroundColor(Color.parseColor(if (isProviderActive) "#1A2238" else "#16191F"))
-                    layoutParams = LinearLayout.LayoutParams(
-                        LinearLayout.LayoutParams.MATCH_PARENT,
-                        LinearLayout.LayoutParams.WRAP_CONTENT
-                    ).apply {
-                        bottomMargin = (8 * density).toInt()
-                    }
-                    isClickable = true
-                    isFocusable = true
-                }
-
-                val row = LinearLayout(context).apply {
-                    orientation = LinearLayout.HORIZONTAL
-                    gravity = Gravity.CENTER_VERTICAL
-                    setPadding((12 * density).toInt(), (10 * density).toInt(), (12 * density).toInt(), (10 * density).toInt())
-                }
-
-                val logoView = ImageView(context).apply {
-                    layoutParams = LinearLayout.LayoutParams((20 * density).toInt(), (20 * density).toInt()).apply {
-                        marginEnd = (10 * density).toInt()
-                    }
-                    com.tom.rv2ide.artificial.chat.ProviderIconHelper.bindLogo(this, meta.providerId, meta.defaultModel)
-                }
-                row.addView(logoView)
-
-                val info = LinearLayout(context).apply {
-                    orientation = LinearLayout.VERTICAL
-                    layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-                }
-
-                val title = TextView(context).apply {
-                    text = meta.displayName
-                    textSize = 14f
-                    setTypeface(null, Typeface.BOLD)
-                    setTextColor(resolveAttrColor(context, com.google.android.material.R.attr.colorOnSurface, Color.WHITE))
-                }
-                info.addView(title)
-
-                val sub = TextView(context).apply {
-                    val displayEmail = if (active != null) {
-                        com.tom.rv2ide.artificial.auth.EmailMasker.formatEmailForDisplay(context, active.email.ifBlank { active.plan })
-                    } else ""
-                    text = when {
-                        isProviderActive && active != null -> "● Active: $displayEmail (${accs.size} connected)"
-                        active != null -> "✓ Logged In: $displayEmail (${accs.size} account${if (accs.size > 1) "s" else ""})"
-                        else -> "➕ Tap to login / connect account"
-                    }
-                    textSize = 11.5f
-                    setTextColor(
-                        if (isProviderActive) Color.parseColor("#6E8BFF")
-                        else if (active != null) Color.parseColor("#3FB950")
-                        else Color.parseColor("#9AA3B2")
-                    )
-                }
-                info.addView(sub)
-                row.addView(info)
-
-                val actionBtn = MaterialButton(context).apply {
-                    text = when {
-                        isProviderActive -> "Active"
-                        active != null -> "Switch"
-                        else -> "Login"
-                    }
-                    isEnabled = !isProviderActive
-                    textSize = 11.5f
-                    cornerRadius = (8 * density).toInt()
-                    setOnClickListener {
-                        if (active != null) {
-                            dialog?.dismiss()
-                            agentsHelper.setProvider(meta.providerId)
-                            aiAgent.setProvider(meta.providerId)
-                            val prof = registryManager.getProfile(meta.providerId)
-                            val model = prof?.selectedModelId?.takeIf { it.isNotBlank() } ?: meta.defaultModel
-                            agentsHelper.setAgent(model)
-                            aiAgent.reinitializeWithSelectedModel()
-                            updateVisionButtonState()
-                            updateReasoningEffortButton()
-                            refreshHeaderBar()
-                            showSnackbar("Switched to ${meta.displayName} ($model)")
-                        } else {
-                            dialog?.dismiss()
-                            com.tom.rv2ide.artificial.auth.ProviderOAuthManager.showAccountLoginDialog(
-                                context,
-                                viewLifecycleOwner.lifecycleScope,
-                                meta.providerId
-                            ) { connectedProv ->
-                                aiAgent.refreshRegisteredProfiles()
-                                agentsHelper.setProvider(connectedProv)
-                                aiAgent.setProvider(connectedProv)
-                                val p = registryManager.getProfile(connectedProv)
-                                val mod = p?.selectedModelId?.takeIf { it.isNotBlank() } ?: meta.defaultModel
-                                agentsHelper.setAgent(mod)
-                                aiAgent.reinitializeWithSelectedModel()
-                                updateVisionButtonState()
-                                updateReasoningEffortButton()
-                                refreshHeaderBar()
-                                showSnackbar("Logged in & switched to $connectedProv ($mod)")
-                            }
-                        }
-                    }
-                }
-                row.addView(actionBtn)
-
-                card.addView(row)
-                card.setOnClickListener { actionBtn.performClick() }
-                list.addView(card)
-            }
-
-            val manageBtn = MaterialButton(context).apply {
-                text = "⚙️ Manage Accounts & Multi-Account Fallback"
-                textSize = 12f
-                cornerRadius = (8 * density).toInt()
-                layoutParams = LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT
-                ).apply {
-                    topMargin = (10 * density).toInt()
-                }
-                setOnClickListener {
-                    dialog?.dismiss()
-                    com.tom.rv2ide.artificial.auth.ProviderOAuthManager.showOAuthAccountsHubDialog(
-                        context,
-                        viewLifecycleOwner.lifecycleScope
-                    ) { connected ->
-                        if (connected.isNotBlank()) {
-                            agentsHelper.setProvider(connected)
-                            aiAgent.setProvider(connected)
-                            aiAgent.reinitializeWithSelectedModel()
-                            updateVisionButtonState()
-                            updateReasoningEffortButton()
-                            refreshHeaderBar()
-                            showSnackbar("Switched to $connected")
-                        }
-                    }
-                }
-            }
-            list.addView(manageBtn)
-
-            return scroll
-        }
-
-        container.removeAllViews()
-        container.addView(renderApiTab())
-
-        tabLayout.addOnTabSelectedListener(object : com.google.android.material.tabs.TabLayout.OnTabSelectedListener {
-            override fun onTabSelected(tab: com.google.android.material.tabs.TabLayout.Tab?) {
-                container.removeAllViews()
-                if (tab?.position == 0) {
-                    container.addView(renderApiTab())
-                } else {
-                    container.addView(renderAccountTab())
-                }
-            }
-            override fun onTabUnselected(tab: com.google.android.material.tabs.TabLayout.Tab?) {}
-            override fun onTabReselected(tab: com.google.android.material.tabs.TabLayout.Tab?) {}
-        })
-
-        dialog = com.tom.rv2ide.artificial.dialogs.ObsidianDialogHelper.showCustomDialog(context, rootLayout, 0.94f)
+        modelAndEngineController?.showDualTabSwitchProviderDialog(requireContext(), viewLifecycleOwner.lifecycleScope)
     }
-
-
 
     private fun renderCitations(citations: List<CitationItem>) {
         // Citations are rendered directly inside each ChatMessageItem via ChatMessageAdapter.
@@ -7974,6 +6479,10 @@ $detail
         if (activeInstance == this) {
             activeInstance = null
         }
+        queueAndEditController?.release()
+        queueAndEditController = null
+        modelAndEngineController?.release()
+        modelAndEngineController = null
         sessionManager.removeListener(sessionListener)
         view?.removeCallbacks(conversationUpdateRunnable)
         pendingConversationUpdate = null

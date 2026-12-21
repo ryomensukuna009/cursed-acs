@@ -825,6 +825,24 @@
                     android:textColorHint="@color/ai_text_muted"
                     android:textSize="14.5sp" />
 
+                <!-- Live Interrupt/Steer Button (ONLY visible when typing while generating) -->
+                <TextView
+                    android:id="@+id/btnSteerInterrupt"
+                    android:layout_width="wrap_content"
+                    android:layout_height="36dp"
+                    android:layout_marginEnd="6dp"
+                    android:background="@drawable/bg_ai_chip_6dp"
+                    android:clickable="true"
+                    android:elevation="0dp"
+                    android:focusable="true"
+                    android:gravity="center"
+                    android:paddingHorizontal="8dp"
+                    android:text="⚡ Steer"
+                    android:textColor="@color/ai_accent_indigo"
+                    android:textSize="11.5sp"
+                    android:textStyle="bold"
+                    android:visibility="gone" />
+
                 <!-- Persistent Follow-Up Queue Button (ONLY visible when typing while generating) -->
                 <TextView
                     android:id="@+id/btnSteerQueue"
@@ -833,6 +851,7 @@
                     android:layout_marginEnd="6dp"
                     android:background="@drawable/bg_ai_chip_indigo_6dp"
                     android:clickable="true"
+                    android:elevation="0dp"
                     android:focusable="true"
                     android:gravity="center"
                     android:paddingHorizontal="10dp"
