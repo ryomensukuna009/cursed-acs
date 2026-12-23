@@ -12,6 +12,9 @@ object AIAgentPreferences {
     const val STYLE_COMPACT = "compact"
     const val KEY_BACKUP_PROVIDER_ID = "ai_backup_failover_provider_id"
     const val KEY_BACKUP_MODEL_ID = "ai_backup_failover_model_id"
+    const val KEY_VISION_BRIDGE_PROVIDER_ID = "ai_vision_bridge_provider_id"
+    const val KEY_VISION_BRIDGE_MODEL_ID = "ai_vision_bridge_model_id"
+    const val KEY_ALWAYS_VISION_BRIDGE_OPENCODE = "ai_always_vision_bridge_opencode"
 
     fun getActivityDisplayStyle(context: Context? = null): String {
         val ctx = context?.applicationContext
@@ -94,5 +97,39 @@ object AIAgentPreferences {
         } else {
             pref.edit().putString(KEY_BACKUP_PROVIDER_ID, p).putString(KEY_BACKUP_MODEL_ID, m).apply()
         }
+    }
+
+    fun getVisionBridgeModel(context: Context? = null): Pair<String, String>? {
+        val ctx = context?.applicationContext
+            ?: try { com.tom.rv2ide.app.IDEApplication.instance.applicationContext } catch (_: Exception) { null }
+            ?: return null
+        val pref = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val prov = pref.getString(KEY_VISION_BRIDGE_PROVIDER_ID, "")?.trim().orEmpty()
+        val model = pref.getString(KEY_VISION_BRIDGE_MODEL_ID, "")?.trim().orEmpty()
+        return if (prov.isNotEmpty() && model.isNotEmpty()) prov to model else null
+    }
+
+    fun setVisionBridgeModel(context: Context, providerId: String?, modelId: String?) {
+        val pref = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val p = providerId?.trim().orEmpty()
+        val m = modelId?.trim().orEmpty()
+        if (p.isEmpty() || m.isEmpty()) {
+            pref.edit().remove(KEY_VISION_BRIDGE_PROVIDER_ID).remove(KEY_VISION_BRIDGE_MODEL_ID).apply()
+        } else {
+            pref.edit().putString(KEY_VISION_BRIDGE_PROVIDER_ID, p).putString(KEY_VISION_BRIDGE_MODEL_ID, m).apply()
+        }
+    }
+
+    fun isAlwaysVisionBridgeInOpenCode(context: Context? = null): Boolean {
+        val ctx = context?.applicationContext
+            ?: try { com.tom.rv2ide.app.IDEApplication.instance.applicationContext } catch (_: Exception) { null }
+        if (ctx == null) return true
+        val pref = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        return pref.getBoolean(KEY_ALWAYS_VISION_BRIDGE_OPENCODE, true)
+    }
+
+    fun setAlwaysVisionBridgeInOpenCode(context: Context, enabled: Boolean) {
+        val pref = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        pref.edit().putBoolean(KEY_ALWAYS_VISION_BRIDGE_OPENCODE, enabled).apply()
     }
 }

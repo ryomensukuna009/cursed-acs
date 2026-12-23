@@ -92,6 +92,10 @@ class AIPreferencesFragment(
     private lateinit var activityStyleSelectorBtn: MaterialButton
     private var backupModelSummaryText: TextView? = null
     private var backupModelSelectorBtn: MaterialButton? = null
+    private var visionBridgeSummaryText: TextView? = null
+    private var visionBridgeSelectorBtn: MaterialButton? = null
+    private var alwaysVisionBridgeOpenCodeToggle: MaterialSwitch? = null
+    private var alwaysVisionBridgeOpenCodeSummaryText: TextView? = null
     private var manageRulesBtn: MaterialButton? = null
     private var rulesSummaryText: TextView? = null
     private var secretGuardToggle: MaterialSwitch? = null
@@ -261,6 +265,10 @@ class AIPreferencesFragment(
         activityStyleSelectorBtn = view.findViewById(R.id.activityStyleSelectorBtn)
         backupModelSummaryText = view.findViewById(R.id.backupModelSummaryText)
         backupModelSelectorBtn = view.findViewById(R.id.backupModelSelectorBtn)
+        visionBridgeSummaryText = view.findViewById(R.id.visionBridgeSummaryText)
+        visionBridgeSelectorBtn = view.findViewById(R.id.visionBridgeSelectorBtn)
+        alwaysVisionBridgeOpenCodeToggle = view.findViewById(R.id.alwaysVisionBridgeOpenCodeToggle)
+        alwaysVisionBridgeOpenCodeSummaryText = view.findViewById(R.id.alwaysVisionBridgeOpenCodeSummaryText)
         manageRulesBtn = view.findViewById(R.id.manageRulesBtn)
         rulesSummaryText = view.findViewById(R.id.rulesSummaryText)
         secretGuardToggle = view.findViewById(R.id.secretGuardToggle)
@@ -672,6 +680,32 @@ class AIPreferencesFragment(
             showBackupModelPickerDialog()
         }
 
+        updateVisionBridgeUi()
+        visionBridgeSelectorBtn?.setOnClickListener {
+            showVisionBridgePickerDialog()
+        }
+
+        val alwaysVbOpenCode = com.tom.rv2ide.artificial.preferences.AIAgentPreferences.isAlwaysVisionBridgeInOpenCode(requireContext())
+        alwaysVisionBridgeOpenCodeToggle?.isChecked = alwaysVbOpenCode
+        alwaysVisionBridgeOpenCodeSummaryText?.text = if (alwaysVbOpenCode) {
+            "Extracts image text & UI details via Vision Bridge before sending to OpenCode (ON)"
+        } else {
+            "Only runs Vision Bridge for non-vision models; verified vision models receive native images"
+        }
+        alwaysVisionBridgeOpenCodeToggle?.setOnCheckedChangeListener { _, isChecked ->
+            val c = context ?: return@setOnCheckedChangeListener
+            com.tom.rv2ide.artificial.preferences.AIAgentPreferences.setAlwaysVisionBridgeInOpenCode(c, isChecked)
+            alwaysVisionBridgeOpenCodeSummaryText?.text = if (isChecked) {
+                "Extracts image text & UI details via Vision Bridge before sending to OpenCode (ON)"
+            } else {
+                "Only runs Vision Bridge for non-vision models; verified vision models receive native images"
+            }
+            showSnackbar(
+                if (isChecked) "Always use Vision Bridge in OpenCode enabled"
+                else "Always use Vision Bridge in OpenCode disabled"
+            )
+        }
+
         updateRulesSummaryUi()
         manageRulesBtn?.setOnClickListener {
             val ctx = context ?: return@setOnClickListener
@@ -952,6 +986,160 @@ class AIPreferencesFragment(
                     com.tom.rv2ide.artificial.preferences.AIAgentPreferences.setBackupModel(ctx, p.id, chosenModel)
                     updateBackupModelUi()
                     showSnackbar("Backup model: ${p.displayName} · $chosenModel")
+                }
+            }
+            col.addView(row)
+        }
+
+        scroll.addView(col)
+        shell.addView(scroll)
+        dialog = com.tom.rv2ide.artificial.dialogs.ObsidianDialogHelper.showCustomDialog(ctx, shell, 0.90f)
+    }
+
+    private fun updateVisionBridgeUi() {
+        val ctx = context ?: return
+        val vb = com.tom.rv2ide.artificial.preferences.AIAgentPreferences.getVisionBridgeModel(ctx)
+        if (vb == null) {
+            val autoCand = com.tom.rv2ide.artificial.vision.VisionBridgeManager.getInstance(ctx).findBestCandidate()
+            visionBridgeSummaryText?.text = if (autoCand != null) {
+                "Auto (${autoCand.profile.displayName} · ${autoCand.modelId})"
+            } else {
+                "Auto (No vision account/key configured)"
+            }
+            visionBridgeSelectorBtn?.text = "Auto"
+        } else {
+            val provName = registryManager.getProfile(vb.first)?.displayName ?: vb.first
+            visionBridgeSummaryText?.text = "$provName · ${vb.second}"
+            visionBridgeSelectorBtn?.text = "Change"
+        }
+    }
+
+    private fun showVisionBridgePickerDialog() {
+        val ctx = context ?: return
+        val d = resources.displayMetrics.density
+        fun px(v: Int) = (v * d).toInt()
+        val currentVb = com.tom.rv2ide.artificial.preferences.AIAgentPreferences.getVisionBridgeModel(ctx)
+
+        var dialog: androidx.appcompat.app.AlertDialog? = null
+        val shell = com.tom.rv2ide.artificial.dialogs.ObsidianDialogHelper.createDialogShell(ctx, 16)
+        shell.addView(com.tom.rv2ide.artificial.dialogs.ObsidianDialogHelper.createHeader(
+            ctx,
+            "Vision Bridge Model",
+            "Used automatically for text-only models or when native OpenCode vision fails"
+        ) { dialog?.dismiss() })
+
+        val scroll = androidx.core.widget.NestedScrollView(ctx).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = px(12) }
+            val maxH = (320 * d).toInt()
+            addOnLayoutChangeListener { v, _, _, _, _, _, _, _, _ ->
+                if (v.height > maxH) {
+                    v.layoutParams = v.layoutParams.apply { height = maxH }
+                }
+            }
+        }
+        val col = LinearLayout(ctx).apply { orientation = LinearLayout.VERTICAL }
+
+        val autoActive = currentVb == null
+        val autoRow = LinearLayout(ctx).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(px(12), px(10), px(12), px(10))
+            background = com.tom.rv2ide.artificial.dialogs.ObsidianDialogHelper.rippleSurface(
+                ctx,
+                if (autoActive) com.tom.rv2ide.artificial.dialogs.ObsidianDialogHelper.BG_INDIGO_FILL
+                else com.tom.rv2ide.artificial.dialogs.ObsidianDialogHelper.BG_SURFACE,
+                if (autoActive) com.tom.rv2ide.artificial.dialogs.ObsidianDialogHelper.STROKE_INDIGO
+                else com.tom.rv2ide.artificial.dialogs.ObsidianDialogHelper.STROKE_HAIRLINE,
+                8
+            )
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = px(8)
+            }
+            isClickable = true
+            isFocusable = true
+        }
+        autoRow.addView(TextView(ctx).apply {
+            text = "Auto (Recommended)"
+            textSize = 13.5f
+            typeface = android.graphics.Typeface.DEFAULT_BOLD
+            setTextColor(com.tom.rv2ide.artificial.dialogs.ObsidianDialogHelper.TEXT_PRIMARY)
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        })
+        if (autoActive) {
+            autoRow.addView(TextView(ctx).apply {
+                text = "✓"
+                textSize = 14f
+                typeface = android.graphics.Typeface.DEFAULT_BOLD
+                setTextColor(com.tom.rv2ide.artificial.dialogs.ObsidianDialogHelper.ACCENT_INDIGO)
+            })
+        }
+        autoRow.setOnClickListener {
+            dialog?.dismiss()
+            com.tom.rv2ide.artificial.preferences.AIAgentPreferences.setVisionBridgeModel(ctx, null, null)
+            updateVisionBridgeUi()
+            showSnackbar("Vision Bridge set to Auto")
+        }
+        col.addView(autoRow)
+
+        val profiles = registryManager.getAllProfiles().filter { it.enabled }
+        for (p in profiles) {
+            val isSelectedProv = currentVb?.first?.equals(p.id, ignoreCase = true) == true
+            val row = LinearLayout(ctx).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(px(12), px(10), px(12), px(10))
+                background = com.tom.rv2ide.artificial.dialogs.ObsidianDialogHelper.rippleSurface(
+                    ctx,
+                    if (isSelectedProv) com.tom.rv2ide.artificial.dialogs.ObsidianDialogHelper.BG_INDIGO_FILL
+                    else com.tom.rv2ide.artificial.dialogs.ObsidianDialogHelper.BG_SURFACE,
+                    if (isSelectedProv) com.tom.rv2ide.artificial.dialogs.ObsidianDialogHelper.STROKE_INDIGO
+                    else com.tom.rv2ide.artificial.dialogs.ObsidianDialogHelper.STROKE_HAIRLINE,
+                    8
+                )
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    bottomMargin = px(7)
+                }
+                isClickable = true
+                isFocusable = true
+            }
+            val icon = android.widget.ImageView(ctx).apply {
+                layoutParams = LinearLayout.LayoutParams(px(20), px(20)).apply { marginEnd = px(10) }
+            }
+            com.tom.rv2ide.artificial.chat.ProviderIconHelper.bindLogo(icon, p.id, null)
+            row.addView(icon)
+
+            val tCol = LinearLayout(ctx).apply {
+                orientation = LinearLayout.VERTICAL
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            }
+            tCol.addView(TextView(ctx).apply {
+                text = p.displayName
+                textSize = 13.5f
+                typeface = android.graphics.Typeface.DEFAULT_BOLD
+                setTextColor(com.tom.rv2ide.artificial.dialogs.ObsidianDialogHelper.TEXT_PRIMARY)
+            })
+            tCol.addView(TextView(ctx).apply {
+                text = if (isSelectedProv) "Current: ${currentVb?.second}" else "Tap to choose vision model"
+                textSize = 11.5f
+                setTextColor(
+                    if (isSelectedProv) com.tom.rv2ide.artificial.dialogs.ObsidianDialogHelper.ACCENT_INDIGO
+                    else com.tom.rv2ide.artificial.dialogs.ObsidianDialogHelper.TEXT_MUTED
+                )
+            })
+            row.addView(tCol)
+            row.setOnClickListener {
+                dialog?.dismiss()
+                ProviderProfileDialogs.showSearchableModelPickerDialog(
+                    context = ctx,
+                    scope = viewLifecycleOwner.lifecycleScope,
+                    providerId = p.id
+                ) { chosenModel ->
+                    com.tom.rv2ide.artificial.preferences.AIAgentPreferences.setVisionBridgeModel(ctx, p.id, chosenModel)
+                    updateVisionBridgeUi()
+                    showSnackbar("Vision Bridge: ${p.displayName} · $chosenModel")
                 }
             }
             col.addView(row)

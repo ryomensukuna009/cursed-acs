@@ -165,6 +165,75 @@ object ImageShrinker {
             bytes[3] == 0x47.toByte()
     }
 
+    /**
+     * Aggressively optimizes an already-encoded base64 image for fast OpenCode / Vision Bridge transfer:
+     * caps longest edge at [maxDimensionPx] (default 1024px) and compresses JPEG so final payload
+     * stays under [targetMaxBytes] (default 175 KB).
+     */
+    fun optimizeForVision(
+        base64: String,
+        mimeType: String?,
+        maxDimensionPx: Int = 1024,
+        initialQuality: Int = 78,
+        targetMaxBytes: Int = 175 * 1024
+    ): Pair<String, String> {
+        return try {
+            val rawBytes = Base64.decode(base64, Base64.DEFAULT)
+            if (rawBytes.isEmpty()) return base64 to (mimeType ?: "image/jpeg")
+
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size, bounds)
+            val origW = bounds.outWidth
+            val origH = bounds.outHeight
+            if (origW <= 0 || origH <= 0) return base64 to (mimeType ?: "image/jpeg")
+
+            val isAlreadyJpeg = mimeType?.contains("jpeg", ignoreCase = true) == true ||
+                mimeType?.contains("jpg", ignoreCase = true) == true
+            if (isAlreadyJpeg && rawBytes.size <= targetMaxBytes && origW <= maxDimensionPx && origH <= maxDimensionPx) {
+                return base64 to "image/jpeg"
+            }
+
+            var sampleSize = 1
+            while ((origW / (sampleSize * 2)) >= maxDimensionPx || (origH / (sampleSize * 2)) >= maxDimensionPx) {
+                sampleSize *= 2
+            }
+            val decodeOpts = BitmapFactory.Options().apply {
+                inSampleSize = sampleSize
+                inPreferredConfig = Bitmap.Config.ARGB_8888
+            }
+            val sampled = BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size, decodeOpts)
+                ?: return base64 to (mimeType ?: "image/jpeg")
+
+            val sw = sampled.width
+            val sh = sampled.height
+            val finalBmp = if (sw > maxDimensionPx || sh > maxDimensionPx) {
+                val scale = minOf(maxDimensionPx.toFloat() / sw, maxDimensionPx.toFloat() / sh)
+                val tw = (sw * scale).toInt().coerceAtLeast(1)
+                val th = (sh * scale).toInt().coerceAtLeast(1)
+                Bitmap.createScaledBitmap(sampled, tw, th, true).also {
+                    if (it !== sampled) sampled.recycle()
+                }
+            } else {
+                sampled
+            }
+
+            val out = ByteArrayOutputStream()
+            var q = initialQuality.coerceIn(45, 92)
+            var compressed: ByteArray
+            while (true) {
+                out.reset()
+                finalBmp.compress(Bitmap.CompressFormat.JPEG, q, out)
+                compressed = out.toByteArray()
+                if (compressed.size <= targetMaxBytes || q <= 52) break
+                q = (q - 10).coerceAtLeast(52)
+            }
+            finalBmp.recycle()
+            Base64.encodeToString(compressed, Base64.NO_WRAP) to "image/jpeg"
+        } catch (_: Throwable) {
+            base64 to (mimeType ?: "image/jpeg")
+        }
+    }
+
     fun formatSize(bytes: Long): String = when {
         bytes >= 1024L * 1024L -> String.format(Locale.US, "%.1f MB", bytes / (1024.0 * 1024.0))
         bytes >= 1024L -> "${bytes / 1024L} KB"

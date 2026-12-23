@@ -54,6 +54,7 @@ enum class DownloadCategory {
   LSP_KOTLIN,
   LSP_CLANG,
   OFFLINE_NDK_IMPORT,
+  SKILL_PACKAGES,
 }
 
 data class ActiveDownloadState(
@@ -130,6 +131,19 @@ data class DownloadCompletionEvent(
     val retrySpec: RetryDownloadSpec? = null,
 )
 
+data class SkillPackageProgressSnapshot(
+    val title: String,
+    val statusText: String,
+    val statusTone: String,
+    val logText: String,
+    val isRunning: Boolean,
+    val isFinished: Boolean,
+    val isCancelled: Boolean,
+    val succeededCount: Int = 0,
+    val failedCount: Int = 0,
+    val exitCode: Int = 0,
+)
+
 /**
  * Application-scoped singleton download/install manager for Package Configuration.
  * Backed by [PackageDownloadService] so active downloads survive leaving `IDEConfigurations`
@@ -146,6 +160,7 @@ object PackageDownloadManager {
   const val TASK_LSP_KOTLIN = "misc:lsp_kotlin"
   const val TASK_LSP_CLANG = "misc:lsp_clang"
   const val TASK_OFFLINE_NDK = "offline:ndk_import"
+  const val TASK_SKILL_PACKAGES = "misc:skill_packages"
 
   fun toolchainKey(kind: ToolchainKind): String = "toolchain:${kind.name}"
 
@@ -165,6 +180,16 @@ object PackageDownloadManager {
 
   private val _completionEvents = MutableSharedFlow<DownloadCompletionEvent>(extraBufferCapacity = 32)
   val completionEvents: SharedFlow<DownloadCompletionEvent> = _completionEvents.asSharedFlow()
+
+  private val _skillPackageSnapshot = MutableStateFlow<SkillPackageProgressSnapshot?>(null)
+  val skillPackageSnapshot: StateFlow<SkillPackageProgressSnapshot?> = _skillPackageSnapshot.asStateFlow()
+
+  fun clearSkillPackageSnapshotIfFinished() {
+    val cur = _skillPackageSnapshot.value
+    if (cur != null && !cur.isRunning) {
+      _skillPackageSnapshot.value = null
+    }
+  }
 
   @Volatile
   var isConfigUiVisible: Boolean = false
@@ -597,6 +622,124 @@ object PackageDownloadManager {
             message = "Import failed: ${result.errorMessage}",
         )
       }
+    }
+    return true
+  }
+
+  fun startSkillPackagesInstall(
+      context: Context,
+      title: String,
+      packages: List<com.tom.rv2ide.artificial.skills.SkillPackageId>,
+  ): Boolean {
+    val appCtx = rememberAppContext(context)
+    if (isDownloading(TASK_SKILL_PACKAGES) || packages.isEmpty()) return false
+
+    val logLines = StringBuilder()
+    val logLock = Any()
+    var completedCount = 0
+    val totalCount = packages.size
+
+    _skillPackageSnapshot.value =
+        SkillPackageProgressSnapshot(
+            title = title,
+            statusText = "Installing $totalCount package(s) into ~/.acs/bin...",
+            statusTone = "INSTALLING",
+            logText = "",
+            isRunning = true,
+            isFinished = false,
+            isCancelled = false,
+        )
+
+    launchTask(
+        appCtx = appCtx,
+        initialState =
+            ActiveDownloadState(
+                taskKey = TASK_SKILL_PACKAGES,
+                category = DownloadCategory.SKILL_PACKAGES,
+                title = title,
+                version = "$totalCount pkg(s)",
+                targetTab = 3,
+                totalBytes = 100L,
+                percentage = 5,
+                phase = "Installing $totalCount package(s)...",
+            ),
+    ) { cancelSignal ->
+      val mgr = com.tom.rv2ide.artificial.skills.SkillPackageManager.getInstance(appCtx)
+      val summary =
+          mgr.installAll(
+              packages = packages,
+              cancelSignal = cancelSignal,
+              onLog = { line ->
+                val text =
+                    synchronized(logLock) {
+                      if (logLines.length > 14_000) {
+                        logLines.delete(0, logLines.length - 10_000)
+                      }
+                      logLines.appendLine(line)
+                      logLines.toString()
+                    }
+                _skillPackageSnapshot.update { cur -> cur?.copy(logText = text) }
+              },
+              onPackageState = { pkg, state ->
+                if (state == "OK" || state == "FAILED") {
+                  completedCount++
+                }
+                val pct = ((completedCount * 100) / totalCount.coerceAtLeast(1)).coerceIn(5, 98)
+                val statusLabel = "${pkg.displayName}: $state"
+                val detail = "$completedCount/$totalCount"
+                updatePercentProgress(appCtx, TASK_SKILL_PACKAGES, pct, statusLabel, detail)
+                _skillPackageSnapshot.update { cur ->
+                  cur?.copy(
+                      statusText = statusLabel,
+                      statusTone = if (cancelSignal.get()) "CANCELLED" else "INSTALLING",
+                  )
+                }
+              },
+          )
+
+      val (tone, statusMsg) =
+          when {
+            summary.cancelled ->
+                "CANCELLED" to
+                    "Cancelled (${summary.succeededCount} OK, ${summary.failedCount} failed)"
+            summary.allSucceeded ->
+                "OK" to
+                    "All ${summary.succeededCount} package(s) installed & verified (Status: 0)"
+            else ->
+                "FAIL" to
+                    "Completed with failures: ${summary.succeededCount} OK, ${summary.failedCount} FAILED (Status: ${summary.exitCode})"
+          }
+
+      _skillPackageSnapshot.update { cur ->
+        cur?.copy(
+            statusText = statusMsg,
+            statusTone = tone,
+            isRunning = false,
+            isFinished = true,
+            isCancelled = summary.cancelled,
+            succeededCount = summary.succeededCount,
+            failedCount = summary.failedCount,
+            exitCode = summary.exitCode,
+        )
+      }
+
+      val notifMsg =
+          when {
+            summary.cancelled -> "Skill packages installation cancelled"
+            summary.allSucceeded ->
+                "Installed ${summary.succeededCount} skill package(s) into ~/.acs/bin"
+            else -> "${summary.failedCount} skill package(s) failed — check log"
+          }
+
+      DownloadCompletionEvent(
+          taskKey = TASK_SKILL_PACKAGES,
+          category = DownloadCategory.SKILL_PACKAGES,
+          title = title,
+          version = "${summary.succeededCount}/$totalCount",
+          success = summary.allSucceeded,
+          cancelled = summary.cancelled,
+          message = notifMsg,
+      )
     }
     return true
   }

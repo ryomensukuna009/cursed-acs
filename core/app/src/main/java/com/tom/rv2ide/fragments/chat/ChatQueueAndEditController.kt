@@ -2,6 +2,10 @@ package com.tom.rv2ide.fragments.chat
 
 import android.content.Context
 import android.content.Intent
+import android.content.res.ColorStateList
+import android.graphics.Color
+import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.RippleDrawable
 import android.text.TextUtils
 import android.view.Gravity
 import android.view.View
@@ -11,6 +15,8 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.appcompat.app.AlertDialog
 import androidx.core.content.ContextCompat
+import androidx.transition.AutoTransition
+import androidx.transition.TransitionManager
 import com.tom.rv2ide.R
 import com.tom.rv2ide.artificial.chat.AgentEngineType
 import com.tom.rv2ide.artificial.chat.ChatMessageItem
@@ -52,8 +58,12 @@ internal class ChatQueueAndEditController(
     ) -> Unit
 ) {
     private var promptInput: ChatComposerEditText? = null
+    private var composerCard: ViewGroup? = null
+    private var composerActionDockRow: LinearLayout? = null
     private var btnSteerQueue: TextView? = null
     private var btnSteerInterrupt: TextView? = null
+    private var btnDockStop: View? = null
+    private var btnComposerSend: View? = null
     private var steeringQueueBanner: LinearLayout? = null
     private var tvSteeringQueueText: TextView? = null
     private var btnCancelQueuedSteer: View? = null
@@ -79,11 +89,18 @@ internal class ChatQueueAndEditController(
 
     fun bindViews(root: View, composerInput: ChatComposerEditText) {
         promptInput = composerInput
+        composerInput.maxLines = 6
+        composerCard = root.findViewById(R.id.composerCard)
+        composerActionDockRow = root.findViewById(R.id.composerActionDockRow)
         btnSteerQueue = root.findViewById(R.id.btnSteerQueue)
         btnSteerInterrupt = root.findViewById(R.id.btnSteerInterrupt)
+        btnDockStop = root.findViewById(R.id.btnDockStop)
+        btnComposerSend = root.findViewById(R.id.btnComposerSend)
         steeringQueueBanner = root.findViewById(R.id.steeringQueueBanner)
         tvSteeringQueueText = root.findViewById(R.id.tvSteeringQueueText)
         btnCancelQueuedSteer = root.findViewById(R.id.btnCancelQueuedSteer)
+
+        applySleekPillStyling(root.context)
 
         persistentQueueStrip = root.findViewById(R.id.persistentQueueStrip)
         persistentQueueHeader = root.findViewById(R.id.persistentQueueHeader)
@@ -100,6 +117,7 @@ internal class ChatQueueAndEditController(
 
         btnSteerQueue?.setOnClickListener { enqueuePromptFromComposer() }
         btnSteerInterrupt?.setOnClickListener { interruptAndSendFromComposer() }
+        btnDockStop?.setOnClickListener { btnComposerSend?.performClick() }
 
         persistentQueueHeader?.setOnClickListener {
             val sid = activeSessionIdProvider()
@@ -137,25 +155,64 @@ internal class ChatQueueAndEditController(
         }
     }
 
+    private fun applySleekPillStyling(ctx: Context) {
+        val d = ctx.resources.displayMetrics.density
+        val radius = 16f * d
+        val strokePx = (1f * d).toInt().coerceAtLeast(1)
+
+        fun makePillDrawable(fillColor: Int, strokeColor: Int, rippleColor: Int): RippleDrawable {
+            val shape = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = radius
+                setColor(fillColor)
+                setStroke(strokePx, strokeColor)
+            }
+            return RippleDrawable(ColorStateList.valueOf(rippleColor), shape, null)
+        }
+
+        // Subtle accent ghost pill for ⚡ Steer
+        btnSteerInterrupt?.background = makePillDrawable(
+            fillColor = Color.parseColor("#1A6366F1"),
+            strokeColor = Color.parseColor("#66818CF8"),
+            rippleColor = Color.parseColor("#33818CF8")
+        )
+        // Subtle dark elevated pill + hairline border for + Queue
+        btnSteerQueue?.background = makePillDrawable(
+            fillColor = Color.parseColor("#181D27"),
+            strokeColor = Color.parseColor("#2A3242"),
+            rippleColor = Color.parseColor("#26FFFFFF")
+        )
+    }
+
     fun updateComposerQueueButtons(isRunning: Boolean, hasTextInput: Boolean) {
         val sid = activeSessionIdProvider()
         val queuedCount = if (sid.isNotBlank()) aiRequestHandler.getQueuedPrompts(sid).size else 0
-        val showSteer = isRunning && hasTextInput
-        val showQueue = (isRunning && hasTextInput) || (!hasTextInput && queuedCount > 0)
-        btnSteerInterrupt?.visibility = if (showSteer) View.VISIBLE else View.GONE
-        btnSteerQueue?.apply {
-            visibility = if (showQueue) View.VISIBLE else View.GONE
-            text = if (hasTextInput) {
-                if (queuedCount > 0) "+ Queue ($queuedCount)" else "+ Queue"
-            } else {
-                "Queue ($queuedCount)"
+        val showDock = isRunning && hasTextInput
+        val dockRow = composerActionDockRow
+        val wasVisible = dockRow?.visibility == View.VISIBLE
+        if (dockRow != null && wasVisible != showDock) {
+            composerCard?.let { card ->
+                runCatching {
+                    TransitionManager.beginDelayedTransition(card, AutoTransition().apply { duration = 140L })
+                }
             }
+            dockRow.visibility = if (showDock) View.VISIBLE else View.GONE
         }
+        btnSteerInterrupt?.visibility = if (showDock) View.VISIBLE else View.GONE
+        btnSteerQueue?.apply {
+            visibility = if (showDock) View.VISIBLE else View.GONE
+            text = if (queuedCount > 0) "+ Queue ($queuedCount)" else "+ Queue"
+        }
+        btnDockStop?.visibility = if (showDock) View.VISIBLE else View.GONE
+        // Bottom-right Send/Stop slot stays visible when Idle OR Streaming+Empty, and hides when Dock Stop is active
+        btnComposerSend?.visibility = if (showDock) View.GONE else View.VISIBLE
     }
 
     fun enqueuePromptFromComposer() {
         val input = promptInput ?: return
-        val text = input.text?.toString()?.trim().orEmpty()
+        val text = com.tom.rv2ide.ui.MarkdownAutoListController.normalizeForAi(
+            input.text?.toString()?.trim().orEmpty()
+        )
         val sid = activeSessionIdProvider().takeIf { it.isNotBlank() } ?: return
         if (text.isEmpty()) {
             val existing = aiRequestHandler.getQueuedPrompts(sid)
@@ -176,7 +233,9 @@ internal class ChatQueueAndEditController(
 
     fun interruptAndSendFromComposer() {
         val input = promptInput ?: return
-        val text = input.text?.toString()?.trim().orEmpty()
+        val text = com.tom.rv2ide.ui.MarkdownAutoListController.normalizeForAi(
+            input.text?.toString()?.trim().orEmpty()
+        )
         if (text.isEmpty()) return
         val sid = activeSessionIdProvider().takeIf { it.isNotBlank() } ?: return
         clearComposerDraft(input)
@@ -454,8 +513,12 @@ internal class ChatQueueAndEditController(
         activeQueueEditDialog?.dismiss()
         activeQueueEditDialog = null
         promptInput = null
+        composerCard = null
+        composerActionDockRow = null
         btnSteerQueue = null
         btnSteerInterrupt = null
+        btnDockStop = null
+        btnComposerSend = null
         steeringQueueBanner = null
         tvSteeringQueueText = null
         btnCancelQueuedSteer = null

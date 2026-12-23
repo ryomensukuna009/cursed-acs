@@ -56,6 +56,12 @@ class ConversationSessionManager(
     @Volatile
     private var diskLoaded: Boolean = false
     private val persistGeneration = java.util.concurrent.atomic.AtomicLong(0L)
+    @Volatile
+    private var lastStreamPersistMs: Long = 0L
+    private var pendingStreamPersistFuture: java.util.concurrent.ScheduledFuture<*>? = null
+    private val streamPersistScheduler = java.util.concurrent.Executors.newSingleThreadScheduledExecutor { r ->
+        Thread(r, "ChatStreamPersistDebounce").apply { isDaemon = true }
+    }
     private val diskWriteExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
         Thread(r, "ChatSessionPersistence").apply { isDaemon = true }
     }
@@ -606,6 +612,8 @@ class ConversationSessionManager(
             messages = conv.messages + msg
         )
         conversationsById[conv.id] = updated
+        lastStreamPersistMs = System.currentTimeMillis()
+        persistToDiskLocked()
         notifyListenersLocked(updated)
         return msg
     }
@@ -655,6 +663,7 @@ class ConversationSessionManager(
         val newMessages = conv.messages.toMutableList().apply { set(idx, updatedMsg) }
         val updatedConv = conv.copy(updatedAt = System.currentTimeMillis(), messages = newMessages)
         conversationsById[conv.id] = updatedConv
+        persistStreamingDebouncedLocked()
         val now = System.currentTimeMillis()
         val isToolTransition = activeToolStatus != null && activeToolStatus != existing.activeToolStatus
         if (forceNotify || now - lastStreamNotifyTime >= STREAM_NOTIFY_INTERVAL_MS || isToolTransition) {
@@ -687,6 +696,15 @@ class ConversationSessionManager(
         val newMessages = conv.messages.toMutableList().apply { set(idx, updatedMsg) }
         val updatedConv = conv.copy(updatedAt = System.currentTimeMillis(), messages = newMessages)
         conversationsById[conv.id] = updatedConv
+        if (event.status != ActivityEventStatus.RUNNING) {
+            // Save immediately whenever any tool call or thought block finishes
+            pendingStreamPersistFuture?.cancel(false)
+            pendingStreamPersistFuture = null
+            lastStreamPersistMs = System.currentTimeMillis()
+            persistToDiskLocked()
+        } else {
+            persistStreamingDebouncedLocked()
+        }
         val now = System.currentTimeMillis()
         if (forceNotify || now - lastStreamNotifyTime >= STREAM_NOTIFY_INTERVAL_MS || event.status != ActivityEventStatus.RUNNING) {
             lastStreamNotifyTime = now
@@ -821,23 +839,39 @@ class ConversationSessionManager(
         messageId: String
     ): ChatMessageItem? {
         val (conv, idx, existing) = findMessageLocked(messageId) ?: return null
-        val partialContent = existing.content.trim()
-        val displayContent = if (partialContent.isNotEmpty()) {
-            "$partialContent\n\n*(⏹️ Generation stopped by user)*"
-        } else {
-            "*(⏹️ Generation stopped by user)*"
+        if (!existing.isStreaming && existing.isCancelled) {
+            return existing
         }
-        val finalizedBlocks = finalizeBlocks(existing.blocks, ActivityEventStatus.CANCELLED)
+        val stoppedMarker = "*(⏹️ Generation stopped by user)*"
+        val partialContent = existing.content.trim()
+        val displayContent = when {
+            partialContent.isNotEmpty() && partialContent.contains("Generation stopped by user") -> partialContent
+            partialContent.isNotEmpty() -> "$partialContent\n\n$stoppedMarker"
+            else -> stoppedMarker
+        }
+        val finalizedTimeline = existing.activityTimeline.map { act ->
+            if (act.status == ActivityEventStatus.RUNNING) {
+                act.copy(status = ActivityEventStatus.CANCELLED)
+            } else {
+                act
+            }
+        }
+        val blocksWithStop = applyStreamingTextToBlocks(existing.blocks, displayContent)
+        val finalizedBlocks = finalizeBlocks(blocksWithStop, ActivityEventStatus.CANCELLED)
         val updatedMsg = existing.copy(
             content = displayContent,
             isStreaming = false,
             isCancelled = true,
             activeToolStatus = null,
+            activityTimeline = finalizedTimeline,
             blocks = finalizedBlocks
         )
         val newMessages = conv.messages.toMutableList().apply { set(idx, updatedMsg) }
         val updatedConv = conv.copy(updatedAt = System.currentTimeMillis(), messages = newMessages)
         conversationsById[conv.id] = updatedConv
+        pendingStreamPersistFuture?.cancel(false)
+        pendingStreamPersistFuture = null
+        lastStreamPersistMs = System.currentTimeMillis()
         persistToDiskLocked()
         notifyListenersLocked(updatedConv)
         return updatedMsg
@@ -1080,7 +1114,15 @@ class ConversationSessionManager(
         }
 
         if (priorTurns.isEmpty()) {
-            return listOf(UnifiedChatMessage(role = ChatRole.USER, content = latestUserPromptWithProjectContext))
+            val lastUserMsg = conv.messages.lastOrNull { it.role == ChatRole.USER }
+            return listOf(
+                UnifiedChatMessage(
+                    role = ChatRole.USER,
+                    content = latestUserPromptWithProjectContext,
+                    imageBase64 = lastUserMsg?.imageBase64,
+                    imageMimeType = lastUserMsg?.imageMimeType
+                )
+            )
         }
 
         val effectiveTokenLimit = (maxContextTokens ?: ConversationCompactor.DEFAULT_CONSERVATIVE_CONTEXT_LIMIT).coerceAtLeast(8192)
@@ -1107,9 +1149,18 @@ class ConversationSessionManager(
                         } else {
                             ""
                         }
+                        val timelineSummary = if (item.isCancelled && item.activityTimeline.isNotEmpty()) {
+                            val steps = item.activityTimeline
+                                .filter { it.eventType != ActivityEventType.THINKING }
+                                .takeLast(10)
+                                .joinToString(" -> ") { "${it.title} (${it.status.name.lowercase()})" }
+                            if (steps.isNotBlank()) "\n[Interrupted turn tool steps: $steps]" else ""
+                        } else {
+                            ""
+                        }
                         UnifiedChatMessage(
                             role = ChatRole.ASSISTANT,
-                            content = (item.content + modSummary).trim(),
+                            content = (item.content + modSummary + timelineSummary).trim(),
                             toolCalls = item.toolCalls
                         )
                     }
@@ -1539,6 +1590,39 @@ class ConversationSessionManager(
         } catch (_: Throwable) {}
     }
 
+    fun persistAndFlushSync() {
+        synchronized(this) {
+            pendingStreamPersistFuture?.cancel(false)
+            pendingStreamPersistFuture = null
+            lastStreamPersistMs = System.currentTimeMillis()
+            persistToDiskLocked()
+        }
+        flushToDisk()
+    }
+
+    private fun persistStreamingDebouncedLocked() {
+        val now = System.currentTimeMillis()
+        val elapsed = now - lastStreamPersistMs
+        if (elapsed >= STREAM_PERSIST_DEBOUNCE_MS) {
+            pendingStreamPersistFuture?.cancel(false)
+            pendingStreamPersistFuture = null
+            lastStreamPersistMs = now
+            persistToDiskLocked()
+            return
+        }
+        if (pendingStreamPersistFuture?.isDone == false) return
+        val delayMs = (STREAM_PERSIST_DEBOUNCE_MS - elapsed).coerceAtLeast(250L)
+        pendingStreamPersistFuture = runCatching {
+            streamPersistScheduler.schedule({
+                synchronized(this@ConversationSessionManager) {
+                    pendingStreamPersistFuture = null
+                    lastStreamPersistMs = System.currentTimeMillis()
+                    persistToDiskLocked()
+                }
+            }, delayMs, java.util.concurrent.TimeUnit.MILLISECONDS)
+        }.getOrNull()
+    }
+
     private fun persistToDiskLocked() {
         try {
             val gen = persistGeneration.incrementAndGet()
@@ -1626,7 +1710,34 @@ class ConversationSessionManager(
                 if (currentProjectKey.isEmpty() && diskProjectKey.isNotEmpty()) {
                     currentProjectKey = diskProjectKey
                 }
-                for (conv in loadedConversations) {
+                var sanitizedAnyInterrupted = false
+                for (rawConv in loadedConversations) {
+                    val conv = if (rawConv.messages.any { it.role == ChatRole.ASSISTANT && it.isStreaming } && !isSessionRunning(rawConv.id)) {
+                        sanitizedAnyInterrupted = true
+                        val fixedMsgs = rawConv.messages.map { m ->
+                            if (m.role == ChatRole.ASSISTANT && m.isStreaming) {
+                                val partial = m.content.trim()
+                                val stopped = when {
+                                    partial.isNotEmpty() && partial.contains("Generation stopped by user") -> partial
+                                    partial.isNotEmpty() -> "$partial\n\n*(⏹️ Generation stopped by user)*"
+                                    else -> "*(⏹️ Generation stopped by user)*"
+                                }
+                                val tl = m.activityTimeline.map { act ->
+                                    if (act.status == ActivityEventStatus.RUNNING) act.copy(status = ActivityEventStatus.CANCELLED) else act
+                                }
+                                val blks = finalizeBlocks(applyStreamingTextToBlocks(m.blocks, stopped), ActivityEventStatus.CANCELLED)
+                                m.copy(
+                                    content = stopped,
+                                    isStreaming = false,
+                                    isCancelled = true,
+                                    activeToolStatus = null,
+                                    activityTimeline = tl,
+                                    blocks = blks
+                                )
+                            } else m
+                        }
+                        rawConv.copy(messages = fixedMsgs)
+                    } else rawConv
                     val existing = conversationsById[conv.id]
                     if (existing == null || existing.messages.isEmpty()) {
                         conversationsById[conv.id] = conv
@@ -1643,6 +1754,9 @@ class ConversationSessionManager(
                     }
                 }
                 diskLoaded = true
+                if (sanitizedAnyInterrupted) {
+                    persistToDiskLocked()
+                }
                 val active = getActiveConversation(currentProjectKey)
                 notifyListenersLocked(active)
             }
@@ -1656,6 +1770,7 @@ class ConversationSessionManager(
     companion object {
         private const val STORAGE_FILE_NAME = "conversations_v1.json"
         private const val MAX_STORED_CONVERSATIONS = 40
+        private const val STREAM_PERSIST_DEBOUNCE_MS = 2_000L
         private const val DEFAULT_CONTEXT_TOKEN_BUDGET = 28_000
         private const val MIN_HISTORY_TOKEN_BUDGET = 2_000
         private const val CHARS_PER_TOKEN = 4

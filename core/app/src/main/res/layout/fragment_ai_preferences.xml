@@ -636,6 +636,110 @@
                     android:background="@color/ai_stroke_hairline" />
 
                 <LinearLayout
+                    android:id="@+id/visionBridgeRow"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginBottom="8dp"
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal"
+                    android:paddingVertical="10dp">
+
+                    <LinearLayout
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_marginEnd="12dp"
+                        android:layout_weight="1"
+                        android:orientation="vertical">
+
+                        <TextView
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:text="Vision Bridge Model (Auto)"
+                            android:textColor="@color/ai_text_primary"
+                            android:textSize="14sp" />
+
+                        <TextView
+                            android:id="@+id/visionBridgeSummaryText"
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:text="Auto (Best available vision model)"
+                            android:textColor="@color/ai_text_muted"
+                            android:textSize="12sp" />
+
+                    </LinearLayout>
+
+                    <com.google.android.material.button.MaterialButton
+                        android:id="@+id/visionBridgeSelectorBtn"
+                        style="@style/Widget.Material3.Button.TonalButton"
+                        android:layout_width="wrap_content"
+                        android:layout_height="34dp"
+                        android:insetTop="0dp"
+                        android:insetBottom="0dp"
+                        android:paddingHorizontal="12dp"
+                        android:text="Auto"
+                        android:textAllCaps="false"
+                        android:textColor="@color/ai_text_primary"
+                        android:textSize="12sp"
+                        app:backgroundTint="@color/ai_surface_chip"
+                        app:cornerRadius="6dp"
+                        app:strokeColor="@color/ai_stroke_hairline"
+                        app:strokeWidth="1dp" />
+
+                </LinearLayout>
+
+                <View
+                    android:layout_width="match_parent"
+                    android:layout_height="1dp"
+                    android:layout_marginVertical="4dp"
+                    android:background="@color/ai_stroke_hairline" />
+
+                <LinearLayout
+                    android:id="@+id/alwaysVisionBridgeOpenCodeRow"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginBottom="8dp"
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal"
+                    android:paddingVertical="10dp">
+
+                    <LinearLayout
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_marginEnd="12dp"
+                        android:layout_weight="1"
+                        android:orientation="vertical">
+
+                        <TextView
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:text="Always use Vision Bridge in OpenCode"
+                            android:textColor="@color/ai_text_primary"
+                            android:textSize="14sp" />
+
+                        <TextView
+                            android:id="@+id/alwaysVisionBridgeOpenCodeSummaryText"
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:text="Extracts image text &amp; UI details via Vision Bridge before sending to OpenCode (ON)"
+                            android:textColor="@color/ai_text_muted"
+                            android:textSize="12sp" />
+
+                    </LinearLayout>
+
+                    <com.google.android.material.materialswitch.MaterialSwitch
+                        android:id="@+id/alwaysVisionBridgeOpenCodeToggle"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content" />
+
+                </LinearLayout>
+
+                <View
+                    android:layout_width="match_parent"
+                    android:layout_height="1dp"
+                    android:layout_marginVertical="4dp"
+                    android:background="@color/ai_stroke_hairline" />
+
+                <LinearLayout
                     android:id="@+id/manageRulesRow"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"

@@ -283,11 +283,12 @@ class ModelCatalogManager private constructor(context: Context) {
         maxOutputTokens: Int? = null
     ) {
         val normId = normalizeId(modelId)
+        val effectiveVision = !isExplicitlyTextOnlyModel(normId) && (supportsVision || checkVisionHeuristics(normId))
         modelCache[normId] = CatalogModelInfo(
             id = modelId,
             name = displayName,
             family = providerId,
-            supportsVision = supportsVision || checkVisionHeuristics(normId),
+            supportsVision = effectiveVision,
             supportsTools = supportsTools || checkToolHeuristics(normId),
             supportsReasoning = supportsReasoning || checkReasoningHeuristics(normId),
             contextLength = contextLength,
@@ -308,6 +309,7 @@ class ModelCatalogManager private constructor(context: Context) {
 
         // Try exact / bare lookup in catalog
         val catalogInfo = modelCache[normId] ?: modelCache[bareId]
+        val textOnly = isExplicitlyTextOnlyModel(normId)
 
         if (catalogInfo != null) {
             return ModelCapabilities(
@@ -317,12 +319,12 @@ class ModelCatalogManager private constructor(context: Context) {
                 supportsToolCalling = if (catalogInfo.supportsTools) TriStateCapability.SUPPORTED else TriStateCapability.UNSUPPORTED,
                 supportsThinking = if (catalogInfo.supportsReasoning) TriStateCapability.SUPPORTED else TriStateCapability.UNSUPPORTED,
                 supportsSearchGrounding = if (providerId == "gemini" || normId.contains("gemini")) TriStateCapability.SUPPORTED else TriStateCapability.UNKNOWN,
-                inputModalities = if (catalogInfo.supportsVision) listOf("text", "image") else listOf("text")
+                inputModalities = if (!textOnly && catalogInfo.supportsVision) listOf("text", "image") else listOf("text")
             )
         }
 
-        // Heuristic patterns for unknown / newly released models
-        val isVision = checkVisionHeuristics(normId)
+        // Strict vision default: unknown models default to false unless explicitly matched as verified vision
+        val isVision = !textOnly && checkVisionHeuristics(normId)
         val isReasoning = checkReasoningHeuristics(normId)
         val isTools = checkToolHeuristics(normId)
         val estimatedContext = estimateContextLength(normId)
@@ -339,8 +341,46 @@ class ModelCatalogManager private constructor(context: Context) {
         )
     }
 
+    fun isExplicitlyTextOnlyModel(rawModelId: String): Boolean {
+        val normId = normalizeId(rawModelId)
+        val bareId = if (normId.contains("/")) normId.substringAfterLast("/") else normId
+        if (bareId.isBlank()) return true
+        // Explicit vision-capable variants override family exclusions
+        if (Regex("""(-vl\b|vl-|vision|multimodal|pixtral|llava|minicpm-v|internvl|glm-4v|glm-4\.5v|glm-4\.6v)""", RegexOption.IGNORE_CASE).containsMatchIn(bareId)) {
+            return false
+        }
+        val textOnlyMarkers = listOf(
+            "deepseek",
+            "coder",
+            "big-pickle",
+            "mimo",
+            "nemo",
+            "nemotron",
+            "codestral",
+            "devstral",
+            "starcoder",
+            "codellama",
+            "qwq",
+            "gpt-oss",
+            "gpt-5-nano",
+            "minimax-m2",
+            "embedding",
+            "text-embedding",
+            "bge-",
+            "rerank",
+            "moderation",
+            "tts",
+            "whisper",
+            "dall-e",
+            "midjourney"
+        )
+        if (textOnlyMarkers.any { bareId.contains(it) }) return true
+        if (Regex("""(?:^|[-_/])r1(?:$|[-_/.])""", RegexOption.IGNORE_CASE).containsMatchIn(bareId)) return true
+        return false
+    }
+
     private val KELIVO_VISION_REGEX = Regex(
-        """(gpt-4o|gpt-4\.1|gpt-5|gpt-6|o\d|gemini|claude|kimi|grok|muse-spark|doubao|step-3|intern-s1|minimax-m3|mimo-v2|sensenova|vision|-vl|omni|pixtral|llava|minicpm-v|internvl|phi-3-vision|phi-4-multimodal|qwen-vl|qwen2\.5-vl|qwen2-vl)""",
+        """(gpt-4o|gpt-4\.1|gpt-5(?!(?:-nano))|\bo[134](?:-|\b)|gemini|claude-3-5|claude-3\.5|claude-3-7|claude-3\.7|claude-4|claude-(?:sonnet|opus|haiku)-4|grok-(?:2-vision|3|4)|kimi-(?:vl|k2\.5|k2\.6|k3)|vision|-vl\b|vl-|omni|pixtral|llava|minicpm-v|internvl|phi-3-vision|phi-4-multimodal|qwen-?vl|qwen2\.5-vl|qwen2-vl|qwen3-vl|glm-4v|glm-4\.5v|glm-4\.6v)""",
         RegexOption.IGNORE_CASE
     )
 
@@ -356,10 +396,11 @@ class ModelCatalogManager private constructor(context: Context) {
 
     fun isVisionSupported(rawModelId: String): Boolean {
         val normId = normalizeId(rawModelId)
+        if (isExplicitlyTextOnlyModel(normId)) return false
         val bareId = if (normId.contains("/")) normId.substringAfterLast("/") else normId
         val catalogInfo = modelCache[normId] ?: modelCache[bareId]
-        if (catalogInfo != null && catalogInfo.supportsVision) {
-            return true
+        if (catalogInfo != null) {
+            return catalogInfo.supportsVision
         }
         return checkVisionHeuristics(normId)
     }
@@ -385,10 +426,7 @@ class ModelCatalogManager private constructor(context: Context) {
     }
 
     private fun checkVisionHeuristics(normId: String): Boolean {
-        // Exclude strictly text-only embeddings or non-vision
-        val nonVision = listOf("embedding", "text-embedding", "bge-", "tts", "whisper", "dall-e", "midjourney", "rerank", "moderation")
-        if (nonVision.any { normId.contains(it) }) return false
-
+        if (isExplicitlyTextOnlyModel(normId)) return false
         return KELIVO_VISION_REGEX.containsMatchIn(normId)
     }
 

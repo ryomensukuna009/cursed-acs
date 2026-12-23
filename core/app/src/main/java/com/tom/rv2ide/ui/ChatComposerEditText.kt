@@ -20,6 +20,7 @@ class ChatComposerEditText @JvmOverloads constructor(
 ) : TextInputEditText(context, attrs, defStyleAttr) {
 
     var onImeDismissRequested: (() -> Unit)? = null
+    private val flingHelper = EditTextFlingHelper(this)
 
     init {
         maxLines = 10
@@ -29,17 +30,12 @@ class ChatComposerEditText @JvmOverloads constructor(
     }
 
     override fun onTouchEvent(event: android.view.MotionEvent?): Boolean {
-        if (event != null && (canScrollVertically(-1) || canScrollVertically(1))) {
-            when (event.actionMasked) {
-                android.view.MotionEvent.ACTION_DOWN, android.view.MotionEvent.ACTION_MOVE -> {
-                    parent?.requestDisallowInterceptTouchEvent(true)
-                }
-                android.view.MotionEvent.ACTION_UP, android.view.MotionEvent.ACTION_CANCEL -> {
-                    parent?.requestDisallowInterceptTouchEvent(false)
-                }
-            }
-        }
-        return super.onTouchEvent(event)
+        return flingHelper.onTouchEvent(event) { super.onTouchEvent(it) }
+    }
+
+    override fun computeScroll() {
+        super.computeScroll()
+        flingHelper.computeScroll()
     }
 
     override fun onKeyPreIme(keyCode: Int, event: KeyEvent?): Boolean {

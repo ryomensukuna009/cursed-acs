@@ -46,7 +46,8 @@ data class OpenCodeTurnResult(
     val modifiedFiles: List<AIAgentManager.ModificationResult>,
     val rollbackSessionId: String?,
     val hookWarnings: List<String> = emptyList(),
-    val errorMessage: String? = null
+    val errorMessage: String? = null,
+    val nativeImageFailed: Boolean = false
 )
 
 /**
@@ -138,7 +139,24 @@ class OpenCodeClient(private val context: Context) {
     private var activeSessionId: String? = null
 
     @Volatile
+    private var activeChatSessionId: String? = null
+
+    @Volatile
+    private var activeProjectRoot: File? = null
+
+    @Volatile
     private var activeStreamCall: Call? = null
+
+    private fun interruptedFlagKey(chatSessionId: String, projectRoot: File?): String =
+        "interrupted_${workspaceMapKey(chatSessionId, projectRoot)}"
+
+    private fun markSessionInterrupted(chatSessionId: String?, projectRoot: File?, interrupted: Boolean) {
+        val sid = chatSessionId?.takeIf { it.isNotBlank() } ?: return
+        sessionPrefs.edit().putBoolean(interruptedFlagKey(sid, projectRoot), interrupted).apply()
+    }
+
+    private fun wasSessionInterrupted(chatSessionId: String, projectRoot: File?): Boolean =
+        sessionPrefs.getBoolean(interruptedFlagKey(chatSessionId, projectRoot), false)
 
     private val ipv4FirstDns = object : Dns {
         override fun lookup(hostname: String): List<InetAddress> {
@@ -497,26 +515,92 @@ class OpenCodeClient(private val context: Context) {
         return FallbackPollResult(finished = false, recoveredText = textSb.toString(), toolCount = tools)
     }
 
+    private fun abortServerSession(
+        srv: OpenCodeEngineManager.RunningServer,
+        auth: String,
+        serverSessionId: String
+    ) {
+        val abortClient = client.newBuilder()
+            .connectTimeout(2, TimeUnit.SECONDS)
+            .writeTimeout(3, TimeUnit.SECONDS)
+            .readTimeout(3, TimeUnit.SECONDS)
+            .build()
+        val body = "{}".toRequestBody(jsonType)
+        val abortCode = runCatching {
+            val req = Request.Builder()
+                .url("${srv.baseUrl}/api/session/$serverSessionId/abort")
+                .header("Authorization", auth)
+                .post(body)
+                .build()
+            abortClient.newCall(req).execute().use { it.code }
+        }.getOrDefault(0)
+        if (abortCode !in 200..299) {
+            runCatching {
+                val req = Request.Builder()
+                    .url("${srv.baseUrl}/api/session/$serverSessionId/interrupt")
+                    .header("Authorization", auth)
+                    .post("{}".toRequestBody(jsonType))
+                    .build()
+                abortClient.newCall(req).execute().close()
+            }
+        }
+    }
+
+    private fun isServerSessionActive(
+        srv: OpenCodeEngineManager.RunningServer,
+        auth: String,
+        serverSessionId: String
+    ): Boolean {
+        return runCatching {
+            val probeClient = client.newBuilder()
+                .connectTimeout(2, TimeUnit.SECONDS)
+                .readTimeout(3, TimeUnit.SECONDS)
+                .build()
+            val req = Request.Builder()
+                .url("${srv.baseUrl}/api/session/active")
+                .header("Authorization", auth)
+                .get()
+                .build()
+            probeClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) false
+                else {
+                    val root = JSONObject(resp.body?.string().orEmpty())
+                    val dataObj = root.optJSONObject("data")
+                    dataObj?.has(serverSessionId) == true
+                }
+            }
+        }.getOrDefault(false)
+    }
+
     fun cancel() {
         cancelled.set(true)
+        markSessionInterrupted(activeChatSessionId, activeProjectRoot, true)
         val srv = activeServer
         val sid = activeSessionId
         if (srv != null && !sid.isNullOrBlank()) {
-            Thread({
-                runCatching {
-                    val req = Request.Builder()
-                        .url("${srv.baseUrl}/api/session/$sid/interrupt")
-                        .header("Authorization", Credentials.basic("opencode", srv.password))
-                        .post("{}".toRequestBody(jsonType))
-                        .build()
-                    client.newCall(req).execute().close()
-                }
-            }, "opencode-interrupt").apply {
+            val auth = Credentials.basic("opencode", srv.password)
+            Thread({ abortServerSession(srv, auth, sid) }, "opencode-abort").apply {
                 isDaemon = true
                 start()
             }
         }
         runCatching { activeStreamCall?.cancel() }
+    }
+
+    fun cancelAndAbortSync(timeoutMs: Long = 700L) {
+        cancelled.set(true)
+        markSessionInterrupted(activeChatSessionId, activeProjectRoot, true)
+        runCatching { activeStreamCall?.cancel() }
+        val srv = activeServer
+        val sid = activeSessionId
+        if (srv != null && !sid.isNullOrBlank()) {
+            val auth = Credentials.basic("opencode", srv.password)
+            val t = Thread({ abortServerSession(srv, auth, sid) }, "opencode-abort-sync").apply {
+                isDaemon = true
+                start()
+            }
+            runCatching { t.join(timeoutMs.coerceIn(150L, 1500L)) }
+        }
     }
 
     suspend fun executePrompt(
@@ -536,14 +620,27 @@ class OpenCodeClient(private val context: Context) {
             runCatching { AutonomousRollbackManager.startSession(rollbackSessionId, projectRoot) }
         }
 
+        val hasIncomingImage = !imageBase64.isNullOrBlank()
+        val (optimizedImgB64, optimizedImgMime) = if (hasIncomingImage) {
+            com.tom.rv2ide.artificial.chat.ImageShrinker.optimizeForVision(
+                base64 = imageBase64!!,
+                mimeType = imageMimeType,
+                maxDimensionPx = 1024,
+                initialQuality = 78,
+                targetMaxBytes = 175 * 1024
+            )
+        } else {
+            null to null
+        }
+
         val llmProxy = LocalAgentLlmProxy.getInstance(appContext)
         llmProxy.activeProjectRoot = projectRoot
         llmProxy.setActiveTurnRoute(
             providerId = providerId,
             modelId = modelId,
             chatSessionId = chatSessionId,
-            imageBase64 = imageBase64,
-            imageMimeType = imageMimeType
+            imageBase64 = optimizedImgB64,
+            imageMimeType = optimizedImgMime
         )
 
         val preSnapshot = if (projectRoot != null && projectRoot.exists()) snapshotFileTimestamps(projectRoot) else emptyMap()
@@ -553,13 +650,16 @@ class OpenCodeClient(private val context: Context) {
         val accumulatedText = StringBuilder()
 
         try {
+            activeChatSessionId = chatSessionId
+            activeProjectRoot = projectRoot
             callback.onProcessing("Starting native OpenCode server...")
-            val srv = engineMgr.ensureServerRunning(modelId = modelId, workspaceDir = projectRoot)
+            val srv = engineMgr.ensureServerRunning(modelId = modelId, workspaceDir = projectRoot, providerId = providerId)
             activeServer = srv
             val auth = Credentials.basic("opencode", srv.password)
             val (ocProviderId, ocModelId) = resolveOpenCodeTargetModel(providerId, modelId)
 
-            var sessionId = ensureOpenCodeSession(
+            val wasInterruptedBefore = wasSessionInterrupted(chatSessionId, projectRoot)
+            var (sessionId, createdFreshSession) = ensureOpenCodeSession(
                 srv = srv,
                 auth = auth,
                 chatSessionId = chatSessionId,
@@ -569,6 +669,11 @@ class OpenCodeClient(private val context: Context) {
                 forceCreate = false
             )
             activeSessionId = sessionId
+            markSessionInterrupted(chatSessionId, projectRoot, true)
+
+            val recoveryContextBlock = if (createdFreshSession || wasInterruptedBefore) {
+                buildSessionRecoveryContextBlock(chatSessionId, userPrompt)
+            } else ""
 
             // Expand /skill-name trigger if used + expose available skills index (including REA skills)
             val skillMgr = SkillManager.getInstance(appContext)
@@ -577,6 +682,17 @@ class OpenCodeClient(private val context: Context) {
             val skillsIndexBlock = if (skillRes == null) {
                 skillMgr.buildAvailableSkillsPromptBlock(projectRoot)
             } else ""
+
+            // Strip any raw filesystem paths to cached image attachments so OpenCode never loops calling Read on images
+            val rawPathRegex = Regex("""(?im)^.*(?:attachments/images/img_\d+\.(?:jpg|jpeg|png|webp)|/storage/emulated/\d+/Pictures/[^\s]+).*$""")
+            val sanitizedAttachmentCtx = attachmentContext?.let {
+                rawPathRegex.replace(it, "").trim()
+            }
+            val sanitizedPrompt = if (hasIncomingImage) {
+                rawPathRegex.replace(effectiveUserPrompt, "").trim()
+            } else {
+                effectiveUserPrompt.trim()
+            }
 
             // Build prompt enriched with active workspace, rules, skills, and attachments
             val rulesPrompt = runCatching {
@@ -594,11 +710,19 @@ class OpenCodeClient(private val context: Context) {
                     appendLine(skillsIndexBlock)
                     appendLine()
                 }
-                if (!attachmentContext.isNullOrBlank()) {
-                    appendLine(attachmentContext.trim())
+                if (!sanitizedAttachmentCtx.isNullOrBlank()) {
+                    appendLine(sanitizedAttachmentCtx)
                     appendLine()
                 }
-                append(effectiveUserPrompt.trim())
+                if (recoveryContextBlock.isNotBlank()) {
+                    appendLine(recoveryContextBlock)
+                    appendLine()
+                }
+                if (hasIncomingImage && isVerifiedVisionForPrompt(providerId, modelId)) {
+                    appendLine("[Image Attachment: An image is attached directly in this message. Inspect the visual content directly; do NOT call read, ls, or bash to look for image files on disk.]")
+                    appendLine()
+                }
+                append(sanitizedPrompt)
             }
 
             // Open SSE event stream before sending prompt so we never miss fast tokens/tool calls
@@ -680,16 +804,26 @@ class OpenCodeClient(private val context: Context) {
                         )
                     }
 
+                    val promptClient = if (hasIncomingImage) {
+                        client.newBuilder()
+                            .connectTimeout(10, TimeUnit.SECONDS)
+                            .writeTimeout(20, TimeUnit.SECONDS)
+                            .readTimeout(35, TimeUnit.SECONDS)
+                            .build()
+                    } else {
+                        client
+                    }
+
                     // Dispatch prompt asynchronously while listening on SSE (auto-recover on Invalid session ID)
                     Thread({
                         try {
                             var attemptSessionId = sessionId
                             var retriedSession = false
                             while (true) {
-                                val hasImage = !imageBase64.isNullOrBlank()
-                                val imgMime = imageMimeType?.takeIf { it.isNotBlank() } ?: "image/jpeg"
+                                val hasImage = !optimizedImgB64.isNullOrBlank()
+                                val imgMime = optimizedImgMime ?: "image/jpeg"
                                 val imgExt = if (imgMime.contains("png", ignoreCase = true)) "png" else "jpg"
-                                val dataUrl = if (hasImage) "data:$imgMime;base64,$imageBase64" else null
+                                val dataUrl = if (hasImage) "data:$imgMime;base64,$optimizedImgB64" else null
 
                                 fun postPromptJson(urlPath: String, jsonBody: String): Pair<Int, String> {
                                     val pReq = Request.Builder()
@@ -697,53 +831,35 @@ class OpenCodeClient(private val context: Context) {
                                         .header("Authorization", auth)
                                         .post(jsonBody.toRequestBody(jsonType))
                                         .build()
-                                    return client.newCall(pReq).execute().use { pResp ->
+                                    return promptClient.newCall(pReq).execute().use { pResp ->
                                         pResp.code to pResp.body?.string().orEmpty()
                                     }
                                 }
 
                                 val (respCode, respBody) = if (hasImage && dataUrl != null) {
-                                    // Send native multimodal image payload via OpenCode parts/file API
-                                    val messagePartsBody = JSONObject().apply {
-                                        put("parts", JSONArray().apply {
-                                            put(JSONObject().apply {
-                                                put("type", "text")
-                                                put("text", composedPrompt)
-                                            })
-                                            put(JSONObject().apply {
-                                                put("type", "file")
-                                                put("mime", imgMime)
-                                                put("filename", "attached_image.$imgExt")
-                                                put("url", dataUrl)
-                                            })
-                                        })
+                                    val filePart = JSONObject().apply {
+                                        put("type", "file")
+                                        put("mime", imgMime)
+                                        put("filename", "attached_image.$imgExt")
+                                        put("url", dataUrl)
+                                    }
+                                    // Primary: exact OpenCode /api/session/{id}/prompt with FilePartInput in parts[]
+                                    val promptWithParts = JSONObject().apply {
+                                        put("id", promptMsgId)
+                                        put("text", composedPrompt)
+                                        put("parts", JSONArray().put(filePart))
                                     }.toString()
-                                    val primaryRes = postPromptJson("/api/session/$attemptSessionId/message", messagePartsBody)
+                                    val primaryRes = postPromptJson("/api/session/$attemptSessionId/prompt", promptWithParts)
                                     if (primaryRes.first in 200..299) {
                                         primaryRes
                                     } else {
-                                        // Fallback 1: /api/session/{id}/prompt with files array + text
+                                        // Fallback: OpenCode /api/session/{id}/prompt with files[]
                                         val promptWithFiles = JSONObject().apply {
                                             put("id", promptMsgId)
                                             put("text", composedPrompt)
-                                            put("files", JSONArray().apply {
-                                                put(JSONObject().apply {
-                                                    put("type", "file")
-                                                    put("mime", imgMime)
-                                                    put("filename", "attached_image.$imgExt")
-                                                    put("url", dataUrl)
-                                                })
-                                            })
+                                            put("files", JSONArray().put(filePart))
                                         }.toString()
-                                        val filesRes = postPromptJson("/api/session/$attemptSessionId/prompt", promptWithFiles)
-                                        if (filesRes.first in 200..299) filesRes else {
-                                            // Fallback 2: plain /prompt while LocalAgentLlmProxy injects the route image
-                                            val plainBody = JSONObject().apply {
-                                                put("id", promptMsgId)
-                                                put("text", composedPrompt)
-                                            }.toString()
-                                            postPromptJson("/api/session/$attemptSessionId/prompt", plainBody)
-                                        }
+                                        postPromptJson("/api/session/$attemptSessionId/prompt", promptWithFiles)
                                     }
                                 } else {
                                     val body = JSONObject().apply {
@@ -771,7 +887,7 @@ class OpenCodeClient(private val context: Context) {
                                     "retry" -> {
                                         retriedSession = true
                                         clearMappedServerSessionId(chatSessionId, projectRoot)
-                                        val freshId = ensureOpenCodeSession(
+                                        val (freshId, _) = ensureOpenCodeSession(
                                             srv = srv,
                                             auth = auth,
                                             chatSessionId = chatSessionId,
@@ -787,12 +903,16 @@ class OpenCodeClient(private val context: Context) {
                                     }
                                     else -> {
                                         promptErrRef.set(outcome.second)
+                                        promptSent.set(true)
+                                        runCatching { sseCall.cancel() }
                                         return@Thread
                                     }
                                 }
                             }
                         } catch (t: Throwable) {
                             promptErrRef.set(t.message ?: "Failed to send prompt to OpenCode")
+                            promptSent.set(true)
+                            runCatching { sseCall.cancel() }
                         } finally {
                             promptSent.set(true)
                         }
@@ -962,6 +1082,27 @@ class OpenCodeClient(private val context: Context) {
                                                 (System.currentTimeMillis() - state.startedAtMs).coerceAtLeast(0L)
                                             }
                                             val actEv = buildOpenCodeActivityEvent(state, props, projectRoot, durMs)
+                                            if (hasIncomingImage && accumulatedText.isEmpty()) {
+                                                val tLower = (actEv.toolName ?: "").lowercase()
+                                                val targetLower = (actEv.filePath ?: actEv.subtitle ?: actEv.input ?: "").lowercase()
+                                                val isDiskImageReadLoop = (tLower == "read" || tLower == "view" || tLower == "cat") &&
+                                                    (targetLower.contains("attached_image") ||
+                                                        targetLower.contains("attachments/images") ||
+                                                        targetLower.endsWith(".jpg") ||
+                                                        targetLower.endsWith(".jpeg") ||
+                                                        targetLower.endsWith(".png"))
+                                                if (isDiskImageReadLoop) {
+                                                    cancel()
+                                                    return@withContext OpenCodeTurnResult(
+                                                        success = false,
+                                                        finalText = "",
+                                                        modifiedFiles = modifiedFiles,
+                                                        rollbackSessionId = null,
+                                                        errorMessage = "OpenCode attempted disk read on attached image",
+                                                        nativeImageFailed = true
+                                                    )
+                                                }
+                                            }
                                             val statusBanner = if (!actEv.subtitle.isNullOrBlank()) {
                                                 "OpenCode · ${actEv.toolName ?: actEv.title} (${actEv.subtitle})"
                                             } else {
@@ -989,7 +1130,8 @@ class OpenCodeClient(private val context: Context) {
                                                 finalText = accumulatedText.toString(),
                                                 modifiedFiles = modifiedFiles,
                                                 rollbackSessionId = if (modifiedFiles.isNotEmpty()) rollbackSessionId else null,
-                                                errorMessage = errMsg
+                                                errorMessage = errMsg,
+                                                nativeImageFailed = hasIncomingImage && accumulatedText.isEmpty()
                                             )
                                         }
                                         evType == "session.execution.succeeded" ||
@@ -1098,7 +1240,8 @@ class OpenCodeClient(private val context: Context) {
                 if (promptSent.get() && promptErrRef.get() != null) {
                     error(promptErrRef.get()!!)
                 }
-                val pollDeadlineMs = System.currentTimeMillis() + 90_000L
+                val pollBudgetMs = if (hasIncomingImage && accumulatedText.isEmpty() && toolCount == 0) 25_000L else 90_000L
+                val pollDeadlineMs = System.currentTimeMillis() + pollBudgetMs
                 while (!cancelled.get() && System.currentTimeMillis() < pollDeadlineMs) {
                     val snap = pollSessionCompletionSnapshot(srv, auth, sessionId, promptMsgId)
                     if (snap.toolCount > toolCount) toolCount = snap.toolCount
@@ -1116,7 +1259,8 @@ class OpenCodeClient(private val context: Context) {
                                 finalText = accumulatedText.toString(),
                                 modifiedFiles = modifiedFiles,
                                 rollbackSessionId = if (modifiedFiles.isNotEmpty()) rollbackSessionId else null,
-                                errorMessage = snap.errorMessage
+                                errorMessage = snap.errorMessage,
+                                nativeImageFailed = hasIncomingImage && accumulatedText.isEmpty()
                             )
                         }
                         turnDone = true
@@ -1130,7 +1274,8 @@ class OpenCodeClient(private val context: Context) {
                         finalText = accumulatedText.toString(),
                         modifiedFiles = modifiedFiles,
                         rollbackSessionId = if (modifiedFiles.isNotEmpty()) rollbackSessionId else null,
-                        errorMessage = lastStepError ?: "OpenCode timed out waiting for session completion"
+                        errorMessage = lastStepError ?: "OpenCode timed out waiting for session completion",
+                        nativeImageFailed = hasIncomingImage && accumulatedText.isEmpty()
                     )
                 }
             }
@@ -1180,6 +1325,10 @@ class OpenCodeClient(private val context: Context) {
                 }
             }
 
+            if (!cancelled.get() && turnDone) {
+                markSessionInterrupted(chatSessionId, projectRoot, false)
+            }
+
             OpenCodeTurnResult(
                 success = true,
                 finalText = finalText,
@@ -1193,12 +1342,82 @@ class OpenCodeClient(private val context: Context) {
                 finalText = accumulatedText.toString(),
                 modifiedFiles = modifiedFiles,
                 rollbackSessionId = if (modifiedFiles.isNotEmpty()) rollbackSessionId else null,
-                errorMessage = if (cancelled.get()) "Cancelled" else (t.message ?: t.javaClass.simpleName)
+                errorMessage = if (cancelled.get()) "Cancelled" else (t.message ?: t.javaClass.simpleName),
+                nativeImageFailed = hasIncomingImage && !cancelled.get() && accumulatedText.isEmpty()
             )
         } finally {
             activeStreamCall = null
             llmProxy.clearActiveTurnRouteIfSession(chatSessionId)
         }
+    }
+
+    private fun isVerifiedVisionForPrompt(providerId: String, modelId: String): Boolean {
+        return runCatching {
+            com.tom.rv2ide.artificial.vision.VisionBridgeManager.getInstance(appContext)
+                .isVisionCapable(providerId, modelId)
+        }.getOrDefault(false)
+    }
+
+    private fun buildSessionRecoveryContextBlock(chatSessionId: String, currentPrompt: String): String {
+        val conv = runCatching {
+            com.tom.rv2ide.artificial.chat.ConversationSessionManager.getInstance(appContext)
+                .getConversation(chatSessionId)
+        }.getOrNull() ?: return ""
+
+        val completedMsgs = conv.messages.filter {
+            !it.isStreaming && it.role != com.tom.rv2ide.artificial.transport.ChatRole.SYSTEM
+        }
+        val priorMsgs = if (completedMsgs.lastOrNull()?.role == com.tom.rv2ide.artificial.transport.ChatRole.USER &&
+            completedMsgs.last().content.trim() == currentPrompt.trim()
+        ) {
+            completedMsgs.dropLast(1)
+        } else {
+            completedMsgs
+        }
+        if (priorMsgs.isEmpty()) return ""
+
+        val recent = priorMsgs.takeLast(6)
+        val hasInterruptedTurn = recent.any { it.role == com.tom.rv2ide.artificial.transport.ChatRole.ASSISTANT && it.isCancelled }
+        return buildString {
+            appendLine("[Recovered Conversation Context — New Server Session]")
+            if (hasInterruptedTurn) {
+                appendLine("The previous turn was interrupted before finishing. Continue seamlessly from the partial progress below.")
+            }
+            for (m in recent) {
+                if (m.role == com.tom.rv2ide.artificial.transport.ChatRole.USER) {
+                    appendLine("User: ${m.content.trim().take(1200)}")
+                } else if (m.role == com.tom.rv2ide.artificial.transport.ChatRole.ASSISTANT && !m.isError) {
+                    val cleanBody = m.content
+                        .replace("*(⏹️ Generation stopped by user)*", "")
+                        .trim()
+                        .take(1500)
+                    val thought = m.activityTimeline
+                        .lastOrNull { it.eventType == ActivityEventType.THINKING && !it.content.isNullOrBlank() }
+                        ?.content?.trim()?.takeLast(500).orEmpty()
+                    val toolSteps = m.activityTimeline
+                        .filter { it.eventType != ActivityEventType.THINKING }
+                        .takeLast(10)
+                        .joinToString("; ") { "${it.title} [${it.status.name.lowercase()}]" }
+                    val mods = m.fileModifications.joinToString(", ") { it.fileName }
+                    append("Assistant")
+                    if (m.isCancelled) append(" (interrupted partial work)")
+                    appendLine(":")
+                    if (thought.isNotBlank() && cleanBody.isBlank()) {
+                        appendLine("  Partial thought: $thought")
+                    }
+                    if (toolSteps.isNotBlank()) {
+                        appendLine("  Tool steps: $toolSteps")
+                    }
+                    if (mods.isNotBlank()) {
+                        appendLine("  Modified files: $mods")
+                    }
+                    if (cleanBody.isNotBlank()) {
+                        appendLine("  Response so far: $cleanBody")
+                    }
+                }
+            }
+            append("[/Recovered Conversation Context]")
+        }.trim()
     }
 
     private fun ensureOpenCodeSession(
@@ -1209,8 +1428,15 @@ class OpenCodeClient(private val context: Context) {
         ocModelId: String,
         projectRoot: File?,
         forceCreate: Boolean = false
-    ): String {
+    ): Pair<String, Boolean> {
         val canonicalProj = engineMgr.canonicalProjectPath(projectRoot)
+        val wasInterrupted = wasSessionInterrupted(chatSessionId, projectRoot) || runCatching {
+            val conv = com.tom.rv2ide.artificial.chat.ConversationSessionManager.getInstance(appContext)
+                .getConversation(chatSessionId)
+            conv?.messages?.lastOrNull {
+                !it.isStreaming && it.role == com.tom.rv2ide.artificial.transport.ChatRole.ASSISTANT
+            }?.isCancelled == true
+        }.getOrDefault(false)
         val mustForceFresh = forceCreate || engineMgr.consumeFreshSessionRequired(projectRoot)
         val modelObj = JSONObject()
             .put("id", ocModelId.ifBlank { "default" })
@@ -1218,38 +1444,46 @@ class OpenCodeClient(private val context: Context) {
         if (!mustForceFresh) {
             val mapped = getMappedServerSessionId(chatSessionId, projectRoot)
             if (mapped != null) {
-                // Verify session still exists on running server, belongs to this project root, and sync target model
-                val checkReq = Request.Builder()
-                    .url("${srv.baseUrl}/api/session/$mapped")
-                    .header("Authorization", auth)
-                    .get()
-                    .build()
-                val valid = runCatching {
-                    client.newCall(checkReq).execute().use { resp ->
-                        if (!resp.isSuccessful) return@use false
-                        if (canonicalProj.isBlank()) return@use true
-                        val body = resp.body?.string().orEmpty()
-                        val rootJson = runCatching { JSONObject(body) }.getOrNull() ?: return@use false
-                        val dataObj = rootJson.optJSONObject("data") ?: rootJson
-                        val srvDir = dataObj.optJSONObject("location")?.optString("directory", "").orEmpty()
-                            .ifBlank { dataObj.optString("directory", "") }
-                        if (srvDir.isBlank()) true else {
-                            val srvCanon = runCatching { File(srvDir).canonicalPath }.getOrDefault(srvDir)
-                            srvCanon == canonicalProj
+                val isBusy = isServerSessionActive(srv, auth, mapped)
+                if (isBusy) {
+                    abortServerSession(srv, auth, mapped)
+                    runCatching { Thread.sleep(250L) }
+                }
+                val stillBusy = if (isBusy) isServerSessionActive(srv, auth, mapped) else false
+                if (!wasInterrupted && !isBusy && !stillBusy) {
+                    // Verify session still exists on running server, belongs to this project root, and sync target model
+                    val checkReq = Request.Builder()
+                        .url("${srv.baseUrl}/api/session/$mapped")
+                        .header("Authorization", auth)
+                        .get()
+                        .build()
+                    val valid = runCatching {
+                        client.newCall(checkReq).execute().use { resp ->
+                            if (!resp.isSuccessful) return@use false
+                            if (canonicalProj.isBlank()) return@use true
+                            val body = resp.body?.string().orEmpty()
+                            val rootJson = runCatching { JSONObject(body) }.getOrNull() ?: return@use false
+                            val dataObj = rootJson.optJSONObject("data") ?: rootJson
+                            val srvDir = dataObj.optJSONObject("location")?.optString("directory", "").orEmpty()
+                                .ifBlank { dataObj.optString("directory", "") }
+                            if (srvDir.isBlank()) true else {
+                                val srvCanon = runCatching { File(srvDir).canonicalPath }.getOrDefault(srvDir)
+                                srvCanon == canonicalProj
+                            }
                         }
+                    }.getOrDefault(false)
+                    if (valid) {
+                        runCatching {
+                            val syncBody = JSONObject().put("model", modelObj).toString()
+                            val syncReq = Request.Builder()
+                                .url("${srv.baseUrl}/api/session/$mapped/model")
+                                .header("Authorization", auth)
+                                .post(syncBody.toRequestBody(jsonType))
+                                .build()
+                            client.newCall(syncReq).execute().close()
+                        }
+                        return mapped to false
                     }
-                }.getOrDefault(false)
-                if (valid) {
-                    runCatching {
-                        val syncBody = JSONObject().put("model", modelObj).toString()
-                        val syncReq = Request.Builder()
-                            .url("${srv.baseUrl}/api/session/$mapped/model")
-                            .header("Authorization", auth)
-                            .post(syncBody.toRequestBody(jsonType))
-                            .build()
-                        client.newCall(syncReq).execute().close()
-                    }
-                    return mapped
                 }
                 clearMappedServerSessionId(chatSessionId, projectRoot)
             }
@@ -1302,7 +1536,7 @@ class OpenCodeClient(private val context: Context) {
                     .ifBlank { root?.optString("id", "").orEmpty().trim() }
                 if (isValidOpenCodeSessionId(createdId)) {
                     saveMappedServerSessionId(chatSessionId, projectRoot, createdId)
-                    return createdId
+                    return createdId to true
                 }
             }
             error("Failed to create OpenCode session (HTTP ${resp.code}): ${raw.take(200)}")

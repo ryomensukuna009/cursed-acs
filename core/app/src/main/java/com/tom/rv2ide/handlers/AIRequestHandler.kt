@@ -548,6 +548,105 @@ class AIRequestHandler(
         }
     }
 
+    private fun flushRunBuffersSync(run: ActiveSessionRun) {
+        val msgId = run.assistantMessageId ?: return
+        var textToFlush: String? = null
+        var toolStatusToFlush: String? = null
+        var toolHistoryToFlush: List<String> = emptyList()
+        var citationsToFlush: List<CitationItem>? = null
+        var eventsToFlush: List<AgentActivityEvent> = emptyList()
+
+        synchronized(run.streamCoalesceLock) {
+            if (run.pendingStreamText != null) {
+                textToFlush = run.pendingStreamText
+                run.pendingStreamText = null
+            }
+            if (run.pendingToolStatus != null) {
+                toolStatusToFlush = run.pendingToolStatus
+                run.pendingToolStatus = null
+            }
+            if (run.pendingToolHistoryEntries.isNotEmpty()) {
+                toolHistoryToFlush = run.pendingToolHistoryEntries.toList()
+                run.pendingToolHistoryEntries.clear()
+            }
+            if (run.pendingCitations != null) {
+                citationsToFlush = run.pendingCitations
+                run.pendingCitations = null
+            }
+            if (run.pendingActivityEvents.isNotEmpty()) {
+                eventsToFlush = run.pendingActivityEvents.values.toList()
+                run.pendingActivityEvents.clear()
+            }
+        }
+
+        for (ev in eventsToFlush) {
+            sessionManager?.appendOrUpdateActivityEvent(messageId = msgId, event = ev, forceNotify = false)
+        }
+        for (hist in toolHistoryToFlush) {
+            sessionManager?.updateAssistantStreamingState(
+                messageId = msgId,
+                activeToolStatus = hist,
+                appendToolStatusToHistory = true
+            )
+        }
+        if (textToFlush != null || toolStatusToFlush != null || citationsToFlush != null) {
+            sessionManager?.updateAssistantStreamingState(
+                messageId = msgId,
+                fullTextSoFar = textToFlush,
+                activeToolStatus = toolStatusToFlush,
+                citations = citationsToFlush,
+                forceNotify = true
+            )
+        }
+    }
+
+    fun flushActiveRunsToDiskSync() {
+        for (run in activeRunsBySession.values) {
+            flushRunBuffersSync(run)
+        }
+        sessionManager?.persistAndFlushSync()
+    }
+
+    fun interruptAllActiveRunsAndFlushSync() {
+        val runs = activeRunsBySession.values.toList()
+        activeRunsBySession.clear()
+        for (run in runs) {
+            sessionManager?.markSessionRunning(run.sessionId, false)
+            run.pendingSteerTexts.clear()
+            flushRunBuffersSync(run)
+            val acpToCancel = run.acpClient
+            if (acpToCancel != null) {
+                runCatching { acpToCancel.cancel() }
+            }
+            val ocToCancel = run.openCodeClient
+            if (ocToCancel != null) {
+                ocToCancel.cancelAndAbortSync(timeoutMs = 700L)
+            }
+            (run.isolatedAgent as? StreamingToolCapableAgent)?.clearSteeringQueue()
+            (run.isolatedAgent as? StreamingToolCapableAgent)?.cancelActiveRequest()
+            run.job?.cancel()
+            resetStreamBuffers(run)
+            restorePrimaryModelIfBackupOverride(run)
+            val msgId = run.assistantMessageId ?: sessionManager?.beginAssistantMessage(
+                providerId = run.providerId,
+                providerName = run.providerName,
+                modelId = run.modelId,
+                initialStatus = null,
+                requestStartMs = run.turnRequestStartMs,
+                conversationId = run.sessionId
+            )?.id
+            val reportOnCancel = getRunCompletionReport(run)
+            val modsOnCancel = run.inFlightFileMods.values.toList()
+            bindTurnCheckpointIfAny(run, reportOnCancel, modsOnCancel)
+            msgId?.let { sessionManager?.cancelAssistantMessage(it) }
+        }
+        if (runs.isEmpty()) {
+            aiAgent.cancelActiveRequest()
+        }
+        sessionManager?.persistAndFlushSync()
+        stopForegroundServiceIfIdle()
+    }
+
     private fun resetStreamBuffers(run: ActiveSessionRun) {
         val jobToCancel: Job?
         synchronized(run.streamCoalesceLock) {
@@ -764,6 +863,7 @@ class AIRequestHandler(
             }
         }
 
+        val normalizedRequest = com.tom.rv2ide.ui.MarkdownAutoListController.normalizeForAi(userRequest)
         val reqId = requestSeq.incrementAndGet()
         val providerId = aiAgent.getCurrentProviderId()
         val providerName = aiAgent.getCurrentProviderName()
@@ -778,7 +878,7 @@ class AIRequestHandler(
             modelId = modelId,
             isolatedAgent = isolated,
             explicitWebSearch = explicitWebSearch,
-            submittedUserRequest = userRequest,
+            submittedUserRequest = normalizedRequest,
             submittedAttachmentContext = llmContextPrefix,
             submittedImageBase64 = imageBase64,
             submittedImageMimeType = imageMimeType,
@@ -792,7 +892,7 @@ class AIRequestHandler(
 
         if (appendUserTurn) {
             val userMsg = sessionManager?.appendUserMessage(
-                content = userRequest,
+                content = normalizedRequest,
                 providerId = providerId,
                 providerName = providerName,
                 modelId = modelId,
@@ -844,6 +944,7 @@ class AIRequestHandler(
                 withContext(Dispatchers.Main + NonCancellable) {
                     if (activeRunsBySession.remove(run.sessionId, run)) {
                         sessionManager?.markSessionRunning(run.sessionId, false)
+                        flushRunBuffersSync(run)
                         resetStreamBuffers(run)
                         val rep = getRunCompletionReport(run)
                         val mods = run.inFlightFileMods.values.toList()
@@ -866,6 +967,7 @@ class AIRequestHandler(
                                 sessionManager?.cancelAssistantMessage(msgId)
                             }
                         }
+                        sessionManager?.persistAndFlushSync()
                         if (isDisplayed(run.sessionId)) {
                             setIdleUiState()
                         }
@@ -947,10 +1049,12 @@ class AIRequestHandler(
                         withContext(Dispatchers.Main) {
                             if (activeRunsBySession.remove(run.sessionId, run)) {
                                 sessionManager?.markSessionRunning(run.sessionId, false)
+                                flushRunBuffersSync(run)
                                 resetStreamBuffers(run)
                                 run.assistantMessageId?.let { msgId ->
                                     sessionManager?.cancelAssistantMessage(msgId)
                                 }
+                                sessionManager?.persistAndFlushSync()
                                 if (isDisplayed(run.sessionId)) {
                                     setIdleUiState()
                                 }
@@ -1027,14 +1131,7 @@ class AIRequestHandler(
             executeOpenCodeRequest(run, terminalCallbackDispatched)
             return
         }
-        aiAgent.executeRequest(
-            userRequest = run.submittedUserRequest,
-            explicitWebSearch = run.explicitWebSearch,
-            attachmentContext = run.submittedAttachmentContext,
-            sessionId = run.sessionId,
-            isolatedAgent = run.isolatedAgent,
-            overrideModelId = run.modelId.takeIf { it.isNotBlank() },
-            callback = object : AIAgentManager.AIAgentCallback {
+        val cursedCallback = object : AIAgentManager.AIAgentCallback {
                 override fun onProcessing(message: String) {
                     if (!isRunStillActive(run)) return
                     pauseActiveStreamWindow(run)
@@ -1313,6 +1410,15 @@ class AIRequestHandler(
                     ensureCoalesceTicker(run)
                 }
             }
+        val (cursedAttachCtx, _, _) = prepareImageOrVisionBridge(run, cursedCallback, forceVisionBridge = false, isOpenCodeEngine = false)
+        aiAgent.executeRequest(
+            userRequest = run.submittedUserRequest,
+            explicitWebSearch = run.explicitWebSearch,
+            attachmentContext = cursedAttachCtx,
+            sessionId = run.sessionId,
+            isolatedAgent = run.isolatedAgent,
+            overrideModelId = run.modelId.takeIf { it.isNotBlank() },
+            callback = cursedCallback
         )
     }
 
@@ -1751,7 +1857,7 @@ class AIRequestHandler(
             override fun onRetry(attemptNumber: Int, message: String) {}
         }
 
-        val (effectiveAttachCtx, effectiveImgB64, effectiveImgMime) = resolveImageAttachmentForActiveModel(run)
+        val (effectiveAttachCtx, effectiveImgB64, effectiveImgMime) = prepareImageOrVisionBridge(run, callback, forceVisionBridge = false, isOpenCodeEngine = false)
         val llmProxy = com.tom.rv2ide.artificial.hermes.LocalAgentLlmProxy.getInstance(appContext)
         llmProxy.setActiveTurnRoute(
             providerId = run.providerId,
@@ -1827,24 +1933,71 @@ class AIRequestHandler(
     }
 
     private fun isModelVisionCapable(providerId: String, modelId: String): Boolean {
-        val reg = com.tom.rv2ide.artificial.providers.ProviderRegistryManager.getInstance(appContext)
-        val caps = reg.getEffectiveModelCapabilities(providerId, modelId)
-        return when (caps.supportsVision) {
-            com.tom.rv2ide.artificial.providers.TriStateCapability.SUPPORTED -> true
-            com.tom.rv2ide.artificial.providers.TriStateCapability.UNSUPPORTED -> false
-            com.tom.rv2ide.artificial.providers.TriStateCapability.UNKNOWN ->
-                com.tom.rv2ide.artificial.models.ModelCatalogManager.getInstance(appContext).isVisionSupported(modelId)
-        }
+        return com.tom.rv2ide.artificial.vision.VisionBridgeManager.getInstance(appContext)
+            .isVisionCapable(providerId, modelId)
     }
 
-    private fun resolveImageAttachmentForActiveModel(run: ActiveSessionRun): Triple<String?, String?, String?> {
+    private suspend fun prepareImageOrVisionBridge(
+        run: ActiveSessionRun,
+        callback: AIAgentManager.AIAgentCallback,
+        forceVisionBridge: Boolean,
+        isOpenCodeEngine: Boolean = run.isOpenCode
+    ): Triple<String?, String?, String?> {
         val imgB64 = run.submittedImageBase64?.takeIf { it.isNotBlank() }
             ?: return Triple(run.submittedAttachmentContext, null, null)
-        if (isModelVisionCapable(run.providerId, run.modelId)) {
+
+        val modelVisionCapable = isModelVisionCapable(run.providerId, run.modelId)
+        val forceOpenCodeBridge = isOpenCodeEngine &&
+            com.tom.rv2ide.artificial.preferences.AIAgentPreferences.isAlwaysVisionBridgeInOpenCode(appContext)
+
+        if (!forceVisionBridge && !forceOpenCodeBridge && modelVisionCapable) {
             return Triple(run.submittedAttachmentContext, imgB64, run.submittedImageMimeType)
         }
-        val notice = "[Image Attachment Notice: The user attached an image, but the active model '${run.modelId}' is strictly text-only and does NOT support image/vision input. Do NOT attempt to run ls, find, cat, or Read on /storage/emulated/0/Pictures or any binary image file. Politely inform the user that '${run.modelId}' does not support images and recommend switching to a vision-capable model.]"
-        val combined = listOfNotNull(notice, run.submittedAttachmentContext?.takeIf { it.isNotBlank() }).joinToString("\n\n")
+
+        val statusBanner = if (forceVisionBridge) {
+            "👁 Native vision failed — analyzing image via Vision Bridge..."
+        } else {
+            "👁 Analyzing image via Vision Bridge..."
+        }
+        callback.onProcessing(statusBanner)
+        callback.onToolStatus(statusBanner)
+        AgentExecutionService.updateProgress(appContext, statusBanner)
+
+        val bridgeStartMs = System.currentTimeMillis()
+        val bridgeMgr = com.tom.rv2ide.artificial.vision.VisionBridgeManager.getInstance(appContext)
+        val bridgeRes = bridgeMgr.analyzeImage(
+            imageBase64 = imgB64,
+            imageMimeType = run.submittedImageMimeType,
+            userQuestion = run.submittedUserRequest
+        )
+        if (!bridgeRes.success || bridgeRes.analysisText.isBlank()) {
+            val errDetail = bridgeRes.errorMessage
+                ?: "No vision-capable model or API key/account is available for Vision Bridge."
+            throw IllegalStateException("Vision Bridge error: $errDetail")
+        }
+
+        val bridgeDurationMs = (System.currentTimeMillis() - bridgeStartMs).coerceAtLeast(0L)
+        val badgeTitle = "👁 Vision Bridge: ${bridgeRes.modelId}"
+        callback.onToolStatus(badgeTitle)
+        callback.onActivityEvent(
+            AgentActivityEvent(
+                id = "vision_bridge_${run.reqId}",
+                eventType = ActivityEventType.SEARCH,
+                title = badgeTitle,
+                subtitle = "${bridgeRes.providerName} · ${bridgeRes.analysisText.length} chars",
+                output = bridgeRes.analysisText.trim(),
+                durationMs = bridgeDurationMs,
+                status = ActivityEventStatus.COMPLETED
+            )
+        )
+
+        val bridgeBlock = buildString {
+            appendLine("[Attached Image Analysis (via Vision Bridge)]:")
+            appendLine("(Model: ${bridgeRes.providerName} · ${bridgeRes.modelId})")
+            append(bridgeRes.analysisText.trim())
+        }
+        val combined = listOfNotNull(bridgeBlock, run.submittedAttachmentContext?.takeIf { it.isNotBlank() })
+            .joinToString("\n\n")
         return Triple(combined, null, null)
     }
 
@@ -1940,8 +2093,8 @@ class AIRequestHandler(
             override fun onRetry(attemptNumber: Int, message: String) {}
         }
 
-        val (effectiveAttachCtx, effectiveImgB64, effectiveImgMime) = resolveImageAttachmentForActiveModel(run)
-        val result = client.executePrompt(
+        val (effectiveAttachCtx, effectiveImgB64, effectiveImgMime) = prepareImageOrVisionBridge(run, callback, forceVisionBridge = false, isOpenCodeEngine = true)
+        var result = client.executePrompt(
             userPrompt = run.submittedUserRequest,
             attachmentContext = effectiveAttachCtx,
             projectRoot = projectRoot,
@@ -1952,6 +2105,20 @@ class AIRequestHandler(
             imageBase64 = effectiveImgB64,
             imageMimeType = effectiveImgMime
         )
+        if (!result.success && result.nativeImageFailed && !effectiveImgB64.isNullOrBlank() && isRunStillActive(run)) {
+            val (bridgeCtx, _, _) = prepareImageOrVisionBridge(run, callback, forceVisionBridge = true, isOpenCodeEngine = true)
+            result = client.executePrompt(
+                userPrompt = run.submittedUserRequest,
+                attachmentContext = bridgeCtx,
+                projectRoot = projectRoot,
+                chatSessionId = run.sessionId,
+                providerId = run.providerId,
+                modelId = run.modelId,
+                callback = callback,
+                imageBase64 = null,
+                imageMimeType = null
+            )
+        }
 
         if (!result.rollbackSessionId.isNullOrBlank() && result.modifiedFiles.isNotEmpty()) {
             val checks = mutableListOf("OpenCode Native Execution")
@@ -2006,6 +2173,7 @@ class AIRequestHandler(
     private fun cancelSingleRun(run: ActiveSessionRun, updateUi: Boolean) {
         sessionManager?.markSessionRunning(run.sessionId, false)
         run.pendingSteerTexts.clear()
+        flushRunBuffersSync(run)
         val acpToCancel = run.acpClient
         if (acpToCancel != null) {
             Thread({ runCatching { acpToCancel.cancel() } }, "hermes-cancel").apply {
@@ -2025,12 +2193,20 @@ class AIRequestHandler(
         run.job?.cancel()
         resetStreamBuffers(run)
         restorePrimaryModelIfBackupOverride(run)
-        val msgId = run.assistantMessageId
+        val msgId = run.assistantMessageId ?: sessionManager?.beginAssistantMessage(
+            providerId = run.providerId,
+            providerName = run.providerName,
+            modelId = run.modelId,
+            initialStatus = null,
+            requestStartMs = run.turnRequestStartMs,
+            conversationId = run.sessionId
+        )?.id
         val reportOnCancel = getRunCompletionReport(run)
         val modsOnCancel = run.inFlightFileMods.values.toList()
         bindTurnCheckpointIfAny(run, reportOnCancel, modsOnCancel)
+        msgId?.let { sessionManager?.cancelAssistantMessage(it) }
+        sessionManager?.persistAndFlushSync()
         runOnMain {
-            msgId?.let { sessionManager?.cancelAssistantMessage(it) }
             if (updateUi) {
                 setIdleUiState()
                 onSteeringQueueChanged?.invoke(emptyList())

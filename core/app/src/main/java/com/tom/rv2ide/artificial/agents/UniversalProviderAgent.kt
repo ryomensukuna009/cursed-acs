@@ -355,13 +355,30 @@ class UniversalProviderAgent(
                 emptyList()
             }
 
-            val requestMessages = if (sessionMessages.size > 1) {
+            val rawRequestMessages = if (sessionMessages.size > 1) {
                 sessionMessages
             } else {
                 buildList {
                     addAll(conversationHistory)
-                    add(UnifiedChatMessage(role = ChatRole.USER, content = fullUserPrompt))
+                    add(
+                        UnifiedChatMessage(
+                            role = ChatRole.USER,
+                            content = fullUserPrompt,
+                            imageBase64 = sessionMessages.lastOrNull()?.imageBase64,
+                            imageMimeType = sessionMessages.lastOrNull()?.imageMimeType
+                        )
+                    )
                 }
+            }
+            val modelSupportsVision = com.tom.rv2ide.artificial.vision.VisionBridgeManager.getInstance(appContext)
+                .isVisionCapable(providerId, modelId)
+            val bridgeInjected = context?.contains("[Attached Image Analysis") == true
+            val requestMessages = if (!modelSupportsVision || bridgeInjected) {
+                rawRequestMessages.map { m ->
+                    if (!m.imageBase64.isNullOrBlank()) m.copy(imageBase64 = null, imageMimeType = null) else m
+                }
+            } else {
+                rawRequestMessages
             }
 
             val shouldUseWebSearch = explicitWebSearch

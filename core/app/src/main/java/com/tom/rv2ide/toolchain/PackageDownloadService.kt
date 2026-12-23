@@ -315,6 +315,7 @@ class PackageDownloadService : Service() {
             flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
             if (primary != null) {
               putExtra(IDEConfigurations.EXTRA_TARGET_TAB, primary.targetTab)
+              putExtra(IDEConfigurations.EXTRA_OPEN_TASK_KEY, primary.taskKey)
             }
           }
       val piFlags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE

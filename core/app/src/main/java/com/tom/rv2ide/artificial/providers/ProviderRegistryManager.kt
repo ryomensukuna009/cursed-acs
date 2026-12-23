@@ -494,20 +494,24 @@ class ProviderRegistryManager(
      */
     fun getEffectiveModelCapabilities(providerId: String, modelId: String): ModelCapabilities {
         val profile = getProfile(providerId)
-        val catalogCaps = try {
-            com.tom.rv2ide.artificial.models.ModelCatalogManager.getInstance().getCapabilities(modelId, providerId)
-        } catch (_: Exception) {
-            ModelCapabilities()
-        }
+        val catalogMgr = runCatching {
+            com.tom.rv2ide.artificial.models.ModelCatalogManager.getInstance(context)
+        }.getOrNull()
+        val catalogCaps = catalogMgr?.let {
+            runCatching { it.getCapabilities(modelId, providerId) }.getOrNull()
+        } ?: ModelCapabilities()
         val cached = getCachedModels(providerId).firstOrNull { it.id == modelId }?.capabilities
         val baseCaps = cached ?: catalogCaps
 
-        val effectiveVision = if (catalogCaps.supportsVision == TriStateCapability.SUPPORTED || baseCaps.supportsVision == TriStateCapability.SUPPORTED) {
-            TriStateCapability.SUPPORTED
-        } else if (baseCaps.supportsVision != TriStateCapability.UNKNOWN) {
-            baseCaps.supportsVision
-        } else {
-            catalogCaps.supportsVision
+        val isTextOnly = catalogMgr?.isExplicitlyTextOnlyModel(modelId) == true
+        val effectiveVision = when {
+            isTextOnly -> TriStateCapability.UNSUPPORTED
+            catalogCaps.supportsVision == TriStateCapability.SUPPORTED -> TriStateCapability.SUPPORTED
+            baseCaps.supportsVision == TriStateCapability.SUPPORTED && catalogCaps.supportsVision != TriStateCapability.UNSUPPORTED ->
+                TriStateCapability.SUPPORTED
+            baseCaps.supportsVision != TriStateCapability.UNKNOWN -> baseCaps.supportsVision
+            catalogCaps.supportsVision != TriStateCapability.UNKNOWN -> catalogCaps.supportsVision
+            else -> TriStateCapability.UNSUPPORTED
         }
 
         val effectiveTools = if (profile?.userOverrideToolCalling != null && profile.userOverrideToolCalling != TriStateCapability.UNKNOWN) {

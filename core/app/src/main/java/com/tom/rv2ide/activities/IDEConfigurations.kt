@@ -102,6 +102,7 @@ class IDEConfigurations : EdgeToEdgeIDEActivity() {
     const val EXTRA_TARGET_TOOLCHAIN_VERSION = "extra.target_toolchain_version"
     const val EXTRA_AUTO_START_DOWNLOAD = "extra.auto_start_download"
     const val EXTRA_TARGET_TAB = "extra.target_tab"
+    const val EXTRA_OPEN_TASK_KEY = "extra.open_task_key"
 
     private const val COLOR_BG = "#0D0F12"
     private const val COLOR_CARD = "#16191F"
@@ -162,6 +163,9 @@ class IDEConfigurations : EdgeToEdgeIDEActivity() {
   private var rgStatusTv: android.widget.TextView? = null
   private var rgInstallBtn: MaterialButton? = null
   private var rgDeleteBtn: MaterialButton? = null
+  private var skillPackagesDialog: AlertDialog? = null
+  private var skillPackagesDialogJob: Job? = null
+  private var skillPackagesDismissedToBackground: Boolean = false
 
   val importNdkLauncher =
       registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
@@ -186,6 +190,7 @@ class IDEConfigurations : EdgeToEdgeIDEActivity() {
     observePackageDownloads()
     monitorNetworkConnection()
     fetchRemoteManifestsAndRefresh()
+    maybeReopenSkillPackagesDialogFromIntent(intent)
   }
 
   override fun onStart() {
@@ -203,6 +208,7 @@ class IDEConfigurations : EdgeToEdgeIDEActivity() {
     setIntent(intent)
     pendingAutoDownloadConsumed = false
     handlePendingAutoDownloadIfNeeded()
+    maybeReopenSkillPackagesDialogFromIntent(intent)
   }
 
   override fun onResume() {
@@ -210,10 +216,14 @@ class IDEConfigurations : EdgeToEdgeIDEActivity() {
     refreshActiveTab(includeSizes = true)
     applyActiveDownloadsToUi(PackageDownloadManager.activeDownloads.value)
     handlePendingAutoDownloadIfNeeded()
+    maybeReopenSkillPackagesDialogIfActive()
   }
 
   override fun onDestroy() {
     super.onDestroy()
+    skillPackagesDialogJob?.cancel()
+    skillPackagesDialog?.dismiss()
+    skillPackagesDialog = null
     refreshToolchainsJob?.cancel()
     refreshSdkJob?.cancel()
     refreshOfflineNdkJob?.cancel()
@@ -321,6 +331,9 @@ class IDEConfigurations : EdgeToEdgeIDEActivity() {
       }
       ensureTabInitialized(position)
       applyActiveDownloadsToUi(PackageDownloadManager.activeDownloads.value)
+      if (position == 3) {
+        maybeReopenSkillPackagesDialogIfActive()
+      }
     }
 
     val targetKind = intent.getStringExtra(EXTRA_TARGET_TOOLCHAIN_KIND)?.let { name ->
@@ -1098,6 +1111,32 @@ class IDEConfigurations : EdgeToEdgeIDEActivity() {
     } else if (PackageDownloadManager.TASK_LSP_CLANG in clearedKeys) {
       binding.btnDownloadClangdLsp.isEnabled = true
     }
+
+    val skillState = activeMap[PackageDownloadManager.TASK_SKILL_PACKAGES]
+    val skillBusy = skillState != null
+    if (skillState != null) {
+      binding.tvSkillsPackagesStatus.text = skillState.formattedProgressText()
+      binding.tvSkillsPackagesStatus.setTextColor(Color.parseColor(COLOR_AMBER))
+      binding.btnInstallAllSkillsPackages.text =
+          if (skillState.isCancelling) "Cancelling..." else "View Progress"
+    } else if (PackageDownloadManager.TASK_SKILL_PACKAGES in clearedKeys) {
+      binding.btnInstallAllSkillsPackages.text = "Install All"
+      refreshMiscTab()
+    }
+    listOf(
+            binding.btnPkgJadx,
+            binding.btnPkgApktool,
+            binding.btnPkgPython,
+            binding.btnPkgNodejs,
+            binding.btnPkgRipgrep,
+            binding.btnPkgJdk21,
+            binding.btnPkgProot,
+            binding.btnPkgAndroidTools,
+        )
+        .forEach { btn ->
+          btn.isEnabled = !skillBusy
+          btn.alpha = if (skillBusy) 0.55f else 1f
+        }
   }
 
   private fun handleDownloadCompletion(event: DownloadCompletionEvent) {
@@ -1900,6 +1939,11 @@ class IDEConfigurations : EdgeToEdgeIDEActivity() {
     }
 
     binding.btnInstallAllSkillsPackages.setOnClickListener {
+      if (PackageDownloadManager.isDownloading(PackageDownloadManager.TASK_SKILL_PACKAGES)) {
+        skillPackagesDismissedToBackground = false
+        showSkillPackagesProgressDialog()
+        return@setOnClickListener
+      }
       runSkillPackagesInstaller(
           title = "Install All Skill Packages",
           packages = listOf(
@@ -2656,14 +2700,52 @@ class IDEConfigurations : EdgeToEdgeIDEActivity() {
         }
   }
 
+  private fun maybeReopenSkillPackagesDialogFromIntent(intent: android.content.Intent?) {
+    val openKey = intent?.getStringExtra(EXTRA_OPEN_TASK_KEY)
+    if (openKey == PackageDownloadManager.TASK_SKILL_PACKAGES) {
+      skillPackagesDismissedToBackground = false
+      if (activeTabIndex != 3) {
+        binding.packagesTabLayout.getTabAt(3)?.select()
+      }
+      if (PackageDownloadManager.skillPackageSnapshot.value != null) {
+        showSkillPackagesProgressDialog()
+      }
+    }
+  }
+
+  private fun maybeReopenSkillPackagesDialogIfActive() {
+    if (activeTabIndex == 3 &&
+        !skillPackagesDismissedToBackground &&
+        PackageDownloadManager.isDownloading(PackageDownloadManager.TASK_SKILL_PACKAGES) &&
+        skillPackagesDialog?.isShowing != true
+    ) {
+      showSkillPackagesProgressDialog()
+    }
+  }
+
   private fun runSkillPackagesInstaller(
       title: String,
       packages: List<com.tom.rv2ide.artificial.skills.SkillPackageId>,
   ) {
+    if (PackageDownloadManager.isDownloading(PackageDownloadManager.TASK_SKILL_PACKAGES)) {
+      skillPackagesDismissedToBackground = false
+      showSkillPackagesProgressDialog()
+      return
+    }
     if (!isOnline(this)) {
       flashError(getString(R.string.no_internet))
       return
     }
+    skillPackagesDismissedToBackground = false
+    PackageDownloadManager.startSkillPackagesInstall(this, title, packages)
+    showSkillPackagesProgressDialog()
+  }
+
+  private fun showSkillPackagesProgressDialog() {
+    if (isFinishing || isDestroyed) return
+    if (skillPackagesDialog?.isShowing == true) return
+    val initialSnapshot = PackageDownloadManager.skillPackageSnapshot.value ?: return
+
     val density = resources.displayMetrics.density
     fun dp(v: Int) = (v * density).toInt()
 
@@ -2673,7 +2755,7 @@ class IDEConfigurations : EdgeToEdgeIDEActivity() {
       background = obsidianDialogBg()
     }
     val titleTv = TextView(this).apply {
-      text = title
+      text = initialSnapshot.title
       textSize = 15.5f
       typeface = Typeface.DEFAULT_BOLD
       setTextColor(Color.parseColor(COLOR_TEXT_PRIMARY))
@@ -2681,7 +2763,7 @@ class IDEConfigurations : EdgeToEdgeIDEActivity() {
     root.addView(titleTv)
 
     val statusTv = TextView(this).apply {
-      text = "Installing ${packages.size} package(s) into ~/.acs/bin..."
+      text = initialSnapshot.statusText
       textSize = 12f
       setTextColor(Color.parseColor(COLOR_AMBER))
       setPadding(0, dp(4), 0, dp(8))
@@ -2704,94 +2786,131 @@ class IDEConfigurations : EdgeToEdgeIDEActivity() {
       typeface = Typeface.MONOSPACE
       setTextColor(Color.parseColor(COLOR_TEXT_SECONDARY))
       setPadding(dp(10), dp(10), dp(10), dp(10))
+      text = initialSnapshot.logText
     }
     scroll.addView(logTv)
     root.addView(scroll)
 
-    val cancelSignal = java.util.concurrent.atomic.AtomicBoolean(false)
     val btnRow = LinearLayout(this).apply {
       orientation = LinearLayout.HORIZONTAL
-      gravity = Gravity.END
+      gravity = Gravity.END or Gravity.CENTER_VERTICAL
       layoutParams = LinearLayout.LayoutParams(
           LinearLayout.LayoutParams.MATCH_PARENT,
           LinearLayout.LayoutParams.WRAP_CONTENT,
       ).apply { topMargin = dp(12) }
     }
-    val actionBtn = MaterialButton(this).apply {
-      text = "Cancel"
+    val backgroundBtn = MaterialButton(this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle).apply {
+      text = "Background"
+      isAllCaps = false
       textSize = 12f
       cornerRadius = dp(6)
       insetTop = 0
       insetBottom = 0
+      minHeight = dp(38)
+      setTextColor(Color.parseColor(COLOR_INDIGO))
+      backgroundTintList = ColorStateList.valueOf(Color.parseColor("#1A2238"))
+      strokeColor = ColorStateList.valueOf(Color.parseColor("#3A4D8F"))
+      strokeWidth = dp(1)
+      layoutParams = LinearLayout.LayoutParams(
+          LinearLayout.LayoutParams.WRAP_CONTENT,
+          dp(38),
+      ).apply { marginEnd = dp(8) }
     }
+    val actionBtn = MaterialButton(this).apply {
+      text = "Cancel"
+      isAllCaps = false
+      textSize = 12f
+      cornerRadius = dp(6)
+      insetTop = 0
+      insetBottom = 0
+      minHeight = dp(38)
+    }
+    btnRow.addView(backgroundBtn)
     btnRow.addView(actionBtn)
     root.addView(btnRow)
 
     val dlg = AlertDialog.Builder(this)
         .setView(root)
-        .setCancelable(false)
+        .setCancelable(true)
         .create()
     dlg.window?.setBackgroundDrawable(android.graphics.drawable.ColorDrawable(Color.TRANSPARENT))
-    dlg.show()
+    skillPackagesDialog = dlg
 
-    var finished = false
+    dlg.setOnCancelListener {
+      if (PackageDownloadManager.isDownloading(PackageDownloadManager.TASK_SKILL_PACKAGES)) {
+        skillPackagesDismissedToBackground = true
+        flashInfo("Skill packages continuing in background")
+      }
+    }
+    dlg.setOnDismissListener {
+      skillPackagesDialogJob?.cancel()
+      skillPackagesDialogJob = null
+      if (skillPackagesDialog === dlg) {
+        skillPackagesDialog = null
+      }
+      if (!PackageDownloadManager.isDownloading(PackageDownloadManager.TASK_SKILL_PACKAGES)) {
+        PackageDownloadManager.clearSkillPackageSnapshotIfFinished()
+      }
+    }
+
+    backgroundBtn.setOnClickListener {
+      skillPackagesDismissedToBackground = true
+      dlg.dismiss()
+      if (PackageDownloadManager.isDownloading(PackageDownloadManager.TASK_SKILL_PACKAGES)) {
+        flashInfo("Downloading skill packages in background (see notification)")
+      }
+    }
+
+    var isFinished = initialSnapshot.isFinished
     actionBtn.setOnClickListener {
-      if (finished) {
+      if (isFinished) {
         dlg.dismiss()
       } else {
-        cancelSignal.set(true)
+        PackageDownloadManager.cancel(PackageDownloadManager.TASK_SKILL_PACKAGES)
         actionBtn.isEnabled = false
         actionBtn.text = "Cancelling..."
         statusTv.text = "Cancelling installation..."
       }
     }
 
-    val logLines = StringBuilder()
-    fun appendLogLine(line: String) {
-      runOnUiThread {
-        if (isFinishing || isDestroyed) return@runOnUiThread
-        if (logLines.length > 14_000) logLines.delete(0, logLines.length - 10_000)
-        logLines.appendLine(line)
-        logTv.text = logLines.toString()
-        scroll.post { scroll.fullScroll(View.FOCUS_DOWN) }
-      }
+    dlg.show()
+    if (initialSnapshot.logText.isNotEmpty()) {
+      scroll.post { scroll.fullScroll(View.FOCUS_DOWN) }
     }
 
-    lifecycleScope.launch {
-      val mgr = com.tom.rv2ide.artificial.skills.SkillPackageManager.getInstance(this@IDEConfigurations)
-      val summary = mgr.installAll(
-          packages = packages,
-          cancelSignal = cancelSignal,
-          onLog = { line -> appendLogLine(line) },
-          onPackageState = { pkg, state ->
-            runOnUiThread {
-              if (!isFinishing && !isDestroyed) {
-                statusTv.text = "${pkg.displayName}: $state"
-              }
-            }
-          },
-      )
-      finished = true
-      if (!isFinishing && !isDestroyed) {
-        actionBtn.isEnabled = true
-        actionBtn.text = "Close"
-        when {
-          summary.cancelled -> {
-            statusTv.text = "Cancelled (${summary.succeededCount} OK, ${summary.failedCount} failed)"
-            statusTv.setTextColor(Color.parseColor(COLOR_AMBER))
-          }
-          summary.allSucceeded -> {
-            statusTv.text = "All ${summary.succeededCount} package(s) installed & verified (Status: 0)"
-            statusTv.setTextColor(Color.parseColor(COLOR_EMERALD))
-            flashSuccess("Installed ${summary.succeededCount} skill package(s) into ~/.acs/bin")
-          }
-          else -> {
-            statusTv.text = "Completed with failures: ${summary.succeededCount} OK, ${summary.failedCount} FAILED (Status: ${summary.exitCode})"
-            statusTv.setTextColor(Color.parseColor(COLOR_CORAL))
-            flashError("${summary.failedCount} skill package(s) failed — check log")
-          }
+    var lastRenderedLogLen = initialSnapshot.logText.length
+    skillPackagesDialogJob?.cancel()
+    skillPackagesDialogJob = lifecycleScope.launch {
+      PackageDownloadManager.skillPackageSnapshot.collectLatest { snap ->
+        if (snap == null || !dlg.isShowing || isFinishing || isDestroyed) return@collectLatest
+        titleTv.text = snap.title
+        statusTv.text = snap.statusText
+        statusTv.setTextColor(
+            Color.parseColor(
+                when (snap.statusTone) {
+                  "OK" -> COLOR_EMERALD
+                  "FAIL" -> COLOR_CORAL
+                  else -> COLOR_AMBER
+                }
+            )
+        )
+        if (snap.logText.length != lastRenderedLogLen || logTv.text.isNullOrEmpty() && snap.logText.isNotEmpty()) {
+          lastRenderedLogLen = snap.logText.length
+          logTv.text = snap.logText
+          scroll.post { scroll.fullScroll(View.FOCUS_DOWN) }
         }
-        refreshMiscTab()
+        isFinished = snap.isFinished
+        if (snap.isFinished) {
+          backgroundBtn.visibility = View.GONE
+          actionBtn.isEnabled = true
+          actionBtn.text = "Close"
+          refreshMiscTab()
+        } else {
+          val cancelling = PackageDownloadManager.getState(PackageDownloadManager.TASK_SKILL_PACKAGES)?.isCancelling == true
+          backgroundBtn.visibility = View.VISIBLE
+          actionBtn.isEnabled = !cancelling
+          actionBtn.text = if (cancelling) "Cancelling..." else "Cancel"
+        }
       }
     }
   }

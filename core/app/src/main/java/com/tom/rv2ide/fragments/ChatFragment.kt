@@ -1018,6 +1018,7 @@ class ChatFragment : Fragment() {
         starterExplainBtn = view.findViewById(R.id.starterExplainBtn)
 
         promptInput = view.findViewById(R.id.anyText)
+        com.tom.rv2ide.ui.MarkdownAutoListController.attach(promptInput)
 
         activeModelChipBtn = view.findViewById(R.id.activeModelChipBtn)
         ivActiveModelLogo = view.findViewById(R.id.ivActiveModelLogo)
@@ -1706,7 +1707,9 @@ class ChatFragment : Fragment() {
                 aiRequestHandler.cancel()
                 showSnackbar("Stopped generation")
             } else {
-                val rawRequest = promptInput.text?.toString()?.trim() ?: ""
+                val rawRequest = com.tom.rv2ide.ui.MarkdownAutoListController.normalizeForAi(
+                    promptInput.text?.toString()?.trim() ?: ""
+                )
                 val pendingEdit = queueAndEditController?.editingTargetMessage
                 if (pendingEdit != null) {
                     if (rawRequest.isBlank()) {
@@ -3660,27 +3663,48 @@ class ChatFragment : Fragment() {
 
         var dialog: androidx.appcompat.app.AlertDialog? = null
         val shell = com.tom.rv2ide.artificial.dialogs.ObsidianDialogHelper.createDialogShell(ctx, 16)
-        shell.addView(com.tom.rv2ide.artificial.dialogs.ObsidianDialogHelper.createHeader(
+        val header = com.tom.rv2ide.artificial.dialogs.ObsidianDialogHelper.createHeader(
             ctx,
             "Project Rules (${rulesFile.name})",
             "Loaded at highest priority on every prompt across CURSED, Hermes & OpenCode"
-        ) { dialog?.dismiss() })
+        ) { dialog?.dismiss() }
+        val lineCountBadge = TextView(ctx).apply {
+            setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 11f)
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            setTextColor(com.tom.rv2ide.artificial.dialogs.ObsidianDialogHelper.ACCENT_INDIGO)
+            background = com.tom.rv2ide.artificial.dialogs.ObsidianDialogHelper.roundedSurface(
+                ctx,
+                com.tom.rv2ide.artificial.dialogs.ObsidianDialogHelper.BG_INDIGO_FILL,
+                com.tom.rv2ide.artificial.dialogs.ObsidianDialogHelper.STROKE_INDIGO,
+                6,
+                1
+            )
+            setPadding(px(8), px(3), px(8), px(3))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { marginStart = px(8) }
+        }
+        val insertIdx = (header.childCount - 1).coerceAtLeast(0)
+        header.addView(lineCountBadge, insertIdx)
+        shell.addView(header)
 
-        val input = com.tom.rv2ide.artificial.dialogs.ObsidianDialogHelper.createInput(
-            ctx,
-            "# Project Rules\nDefine coding guidelines, architecture constraints, or formatting rules...",
-            initialText,
-            minLines = 5,
-            maxLines = 12
-        ).apply {
-            typeface = android.graphics.Typeface.MONOSPACE
-            textSize = 12.5f
+        val editorView = com.tom.rv2ide.ui.LineNumberedEditorView(
+            context = ctx,
+            hintText = "# Project Rules\nDefine coding guidelines, architecture constraints, or formatting rules...",
+            initialText = initialText,
+            minLines = 8,
+            maxLines = 14
+        ) { lineCount ->
+            lineCountBadge.text = "$lineCount ${if (lineCount == 1) "line" else "lines"}"
+        }.apply {
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
             ).apply { topMargin = px(12) }
         }
-        shell.addView(input)
+        val input = editorView.editText
+        shell.addView(editorView)
 
         val btnRow = LinearLayout(ctx).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -3818,17 +3842,12 @@ class ChatFragment : Fragment() {
     }
 
     private fun isCurrentModelVisionSupported(): Boolean {
-        val ctx = context ?: return true
+        val ctx = context ?: return false
         val providerId = agentsHelper.getProvider()
         val modelId = agentsHelper.getAgent()
-        if (modelId.isBlank()) return true
-        val caps = registryManager.getEffectiveModelCapabilities(providerId, modelId)
-        return when (caps.supportsVision) {
-            com.tom.rv2ide.artificial.providers.TriStateCapability.SUPPORTED -> true
-            com.tom.rv2ide.artificial.providers.TriStateCapability.UNSUPPORTED -> false
-            com.tom.rv2ide.artificial.providers.TriStateCapability.UNKNOWN ->
-                com.tom.rv2ide.artificial.models.ModelCatalogManager.getInstance(ctx).isVisionSupported(modelId)
-        }
+        if (modelId.isBlank()) return false
+        return com.tom.rv2ide.artificial.vision.VisionBridgeManager.getInstance(ctx)
+            .isVisionCapable(providerId, modelId)
     }
 
     private fun updateVisionAttachmentWarning() {
@@ -3837,12 +3856,28 @@ class ChatFragment : Fragment() {
             visionWarningBanner?.visibility = View.GONE
             return
         }
-        val visionOk = isCurrentModelVisionSupported()
+        val ctx = context
+        val sid = currentDisplayedSessionId.ifBlank { sessionManager.getActiveConversation(userRootProject).id }
+        val isOpenCode = sessionManager.getConversationEngine(sid) == com.tom.rv2ide.artificial.chat.AgentEngineType.OPENCODE
+        val alwaysOpenCodeBridge = isOpenCode && ctx != null &&
+            com.tom.rv2ide.artificial.preferences.AIAgentPreferences.isAlwaysVisionBridgeInOpenCode(ctx)
+        val visionOk = isCurrentModelVisionSupported() && !alwaysOpenCodeBridge
         if (visionOk) {
             visionWarningBanner?.visibility = View.GONE
         } else {
+            val bridgeCandidate = ctx?.let {
+                com.tom.rv2ide.artificial.vision.VisionBridgeManager.getInstance(it).findBestCandidate()
+            }
             val modelName = formatShortModelLabel(agentsHelper.getAgent()).ifBlank { "Selected model" }
-            tvVisionWarningText?.text = "$modelName does not support images — switch to a vision model"
+            tvVisionWarningText?.text = if (bridgeCandidate != null) {
+                if (alwaysOpenCodeBridge && isCurrentModelVisionSupported()) {
+                    "👁 OpenCode Vision Bridge active (${bridgeCandidate.modelId})"
+                } else {
+                    "👁 $modelName is text-only · Vision Bridge ready (${bridgeCandidate.modelId})"
+                }
+            } else {
+                "$modelName does not support images — add a vision account/key or switch model"
+            }
             visionWarningBanner?.visibility = View.VISIBLE
         }
     }
@@ -4098,26 +4133,7 @@ class ChatFragment : Fragment() {
         dialog = com.tom.rv2ide.artificial.dialogs.ObsidianDialogHelper.showCustomDialog(ctx, shell, 0.90f)
     }
 
-    private fun checkCurrentModelSupportsVision(): Boolean {
-        return try {
-            val rawModel = agentsHelper.getAgent()
-            val providerId = agentsHelper.getProvider()
-            val catalog = com.tom.rv2ide.artificial.models.ModelCatalogManager.getInstance(requireContext())
-            if (catalog.isVisionSupported(rawModel)) {
-                return true
-            }
-            val caps = com.tom.rv2ide.artificial.providers.ProviderRegistryManager.getInstance(requireContext())
-                .getEffectiveModelCapabilities(providerId, rawModel)
-            if (caps.supportsVision == com.tom.rv2ide.artificial.providers.TriStateCapability.SUPPORTED) {
-                return true
-            }
-            val norm = rawModel.lowercase()
-            val visionKeywords = listOf("gemini", "gpt-4o", "gpt-4-turbo", "vision", "-vl", "claude", "omni", "multimodal", "pixtral", "llava", "qwen-vl", "o1", "o3", "grok", "kimi")
-            visionKeywords.any { norm.contains(it) }
-        } catch (_: Exception) {
-            false
-        }
-    }
+    private fun checkCurrentModelSupportsVision(): Boolean = isCurrentModelVisionSupported()
 
     private fun updateVisionButtonState() {
         try {
@@ -7115,7 +7131,23 @@ $detail
 
 
 
+    override fun onStop() {
+        if (this::aiRequestHandler.isInitialized && aiRequestHandler.isGenerating()) {
+            if (activity?.isFinishing == true || isRemoving) {
+                com.tom.rv2ide.artificial.policy.ActionPolicyGate.cancelHold()
+                aiRequestHandler.interruptAllActiveRunsAndFlushSync()
+            } else {
+                aiRequestHandler.flushActiveRunsToDiskSync()
+            }
+        }
+        super.onStop()
+    }
+
     override fun onDestroyView() {
+        if (this::aiRequestHandler.isInitialized && aiRequestHandler.isGenerating() && activity?.isChangingConfigurations != true) {
+            com.tom.rv2ide.artificial.policy.ActionPolicyGate.cancelHold()
+            aiRequestHandler.interruptAllActiveRunsAndFlushSync()
+        }
         if (activeInstance == this) {
             activeInstance = null
         }

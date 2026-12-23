@@ -548,103 +548,7 @@
                 android:textStyle="bold" />
         </LinearLayout>
 
-        <!-- Persistent Follow-Up Message Queue Strip (Flat Obsidian, 0dp elevation, 1dp border) -->
-        <LinearLayout
-            android:id="@+id/persistentQueueStrip"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginBottom="6dp"
-            android:background="@drawable/bg_ai_surface_8dp"
-            android:elevation="0dp"
-            android:orientation="vertical"
-            android:visibility="gone">
-
-            <LinearLayout
-                android:id="@+id/persistentQueueHeader"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:clickable="true"
-                android:focusable="true"
-                android:gravity="center_vertical"
-                android:orientation="horizontal"
-                android:paddingStart="10dp"
-                android:paddingEnd="6dp"
-                android:paddingVertical="6dp">
-
-                <TextView
-                    android:id="@+id/tvPersistentQueueCount"
-                    android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:layout_marginEnd="6dp"
-                    android:text="Queued (0)"
-                    android:textColor="@color/ai_accent_indigo"
-                    android:textSize="11sp"
-                    android:textStyle="bold" />
-
-                <TextView
-                    android:id="@+id/tvPersistentQueuePreview"
-                    android:layout_width="0dp"
-                    android:layout_height="wrap_content"
-                    android:layout_weight="1"
-                    android:ellipsize="end"
-                    android:singleLine="true"
-                    android:textColor="@color/ai_text_secondary"
-                    android:textSize="11.5sp" />
-
-                <TextView
-                    android:id="@+id/tvPersistentQueueExpandHint"
-                    android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:layout_marginStart="6dp"
-                    android:text="▾"
-                    android:textColor="@color/ai_text_muted"
-                    android:textSize="11sp"
-                    android:visibility="gone" />
-
-                <TextView
-                    android:id="@+id/btnPersistentQueueClear"
-                    android:layout_width="wrap_content"
-                    android:layout_height="22dp"
-                    android:layout_marginStart="6dp"
-                    android:background="@drawable/bg_ai_icon_flat_6dp"
-                    android:clickable="true"
-                    android:focusable="true"
-                    android:gravity="center"
-                    android:paddingHorizontal="6dp"
-                    android:text="Clear"
-                    android:textColor="@color/ai_text_muted"
-                    android:textSize="10.5sp" />
-
-                <FrameLayout
-                    android:id="@+id/btnPersistentQueueRemoveNext"
-                    android:layout_width="22dp"
-                    android:layout_height="22dp"
-                    android:layout_marginStart="4dp"
-                    android:background="@drawable/bg_ai_icon_flat_6dp"
-                    android:clickable="true"
-                    android:contentDescription="Remove next queued message"
-                    android:focusable="true">
-
-                    <ImageView
-                        android:layout_width="12dp"
-                        android:layout_height="12dp"
-                        android:layout_gravity="center"
-                        android:src="@drawable/ic_clear"
-                        app:tint="@color/ai_text_secondary" />
-                </FrameLayout>
-            </LinearLayout>
-
-            <LinearLayout
-                android:id="@+id/persistentQueueItemsContainer"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:orientation="vertical"
-                android:paddingHorizontal="10dp"
-                android:paddingBottom="6dp"
-                android:visibility="gone" />
-        </LinearLayout>
-
-        <!-- Single Unified 8dp Rounded-Square Composer Container (Balanced 2-Tier Layout) -->
+        <!-- Single Unified 8dp Rounded-Square Composer Container (Balanced Full-Width Input + Slim Action Dock + Bottom Bar) -->
         <LinearLayout
             android:id="@+id/composerCard"
             android:layout_width="match_parent"
@@ -652,6 +556,106 @@
             android:background="@drawable/bg_ai_composer_box"
             android:elevation="0dp"
             android:orientation="vertical">
+
+            <!-- Persistent Follow-Up Message Queue Strip (Docked cleanly at very top edge of composer card) -->
+            <LinearLayout
+                android:id="@+id/persistentQueueStrip"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:background="#12161E"
+                android:elevation="0dp"
+                android:orientation="vertical"
+                android:visibility="gone">
+
+                <LinearLayout
+                    android:id="@+id/persistentQueueHeader"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:clickable="true"
+                    android:focusable="true"
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal"
+                    android:paddingStart="12dp"
+                    android:paddingEnd="8dp"
+                    android:paddingVertical="6dp">
+
+                    <TextView
+                        android:id="@+id/tvPersistentQueueCount"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_marginEnd="6dp"
+                        android:text="Queued (0)"
+                        android:textColor="@color/ai_accent_indigo"
+                        android:textSize="11sp"
+                        android:textStyle="bold" />
+
+                    <TextView
+                        android:id="@+id/tvPersistentQueuePreview"
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:ellipsize="end"
+                        android:singleLine="true"
+                        android:textColor="@color/ai_text_secondary"
+                        android:textSize="11.5sp" />
+
+                    <TextView
+                        android:id="@+id/tvPersistentQueueExpandHint"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_marginStart="6dp"
+                        android:text="▾"
+                        android:textColor="@color/ai_text_muted"
+                        android:textSize="11sp"
+                        android:visibility="gone" />
+
+                    <TextView
+                        android:id="@+id/btnPersistentQueueClear"
+                        android:layout_width="wrap_content"
+                        android:layout_height="22dp"
+                        android:layout_marginStart="6dp"
+                        android:background="@drawable/bg_ai_icon_flat_6dp"
+                        android:clickable="true"
+                        android:focusable="true"
+                        android:gravity="center"
+                        android:paddingHorizontal="6dp"
+                        android:text="Clear"
+                        android:textColor="@color/ai_text_muted"
+                        android:textSize="10.5sp" />
+
+                    <FrameLayout
+                        android:id="@+id/btnPersistentQueueRemoveNext"
+                        android:layout_width="22dp"
+                        android:layout_height="22dp"
+                        android:layout_marginStart="4dp"
+                        android:background="@drawable/bg_ai_icon_flat_6dp"
+                        android:clickable="true"
+                        android:contentDescription="Remove next queued message"
+                        android:focusable="true">
+
+                        <ImageView
+                            android:layout_width="12dp"
+                            android:layout_height="12dp"
+                            android:layout_gravity="center"
+                            android:src="@drawable/ic_clear"
+                            app:tint="@color/ai_text_secondary" />
+                    </FrameLayout>
+                </LinearLayout>
+
+                <LinearLayout
+                    android:id="@+id/persistentQueueItemsContainer"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:orientation="vertical"
+                    android:paddingHorizontal="12dp"
+                    android:paddingBottom="6dp"
+                    android:visibility="gone" />
+
+                <View
+                    android:layout_width="match_parent"
+                    android:layout_height="1dp"
+                    android:background="#1F242E" />
+            </LinearLayout>
 
             <!-- Subtle Removable 6dp Indigo Active-Skill Chip -->
             <LinearLayout
@@ -855,23 +859,20 @@
 
             </LinearLayout>
 
-            <!-- Tier 1: Auto-expanding Prompt Input + Crisp Right-Aligned Send/Stop Action -->
+            <!-- Tier 1: 100% Full-Width Multi-Line Prompt Input -->
             <LinearLayout
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:gravity="bottom"
-                android:orientation="horizontal"
-                android:paddingStart="12dp"
-                android:paddingTop="8dp"
-                android:paddingEnd="8dp"
+                android:orientation="vertical"
+                android:paddingStart="14dp"
+                android:paddingTop="10dp"
+                android:paddingEnd="14dp"
                 android:paddingBottom="6dp">
 
                 <com.tom.rv2ide.ui.ChatComposerEditText
                     android:id="@+id/anyText"
-                    android:layout_width="0dp"
+                    android:layout_width="match_parent"
                     android:layout_height="wrap_content"
-                    android:layout_marginEnd="8dp"
-                    android:layout_weight="1"
                     android:background="@android:color/transparent"
                     android:gravity="top|start"
                     android:hint="Ask anything, edit files, or run builds..."
@@ -879,109 +880,118 @@
                     android:inputType="textMultiLine|textCapSentences"
                     android:lineSpacingMultiplier="1.22"
                     android:maxLines="6"
-                    android:minHeight="36dp"
+                    android:minHeight="38dp"
                     android:minLines="1"
                     android:nestedScrollingEnabled="true"
                     android:overScrollMode="always"
-                    android:paddingTop="6dp"
-                    android:paddingBottom="6dp"
+                    android:paddingTop="4dp"
+                    android:paddingBottom="4dp"
                     android:scrollbars="vertical"
                     android:textColor="@color/ai_text_primary"
                     android:textColorHint="@color/ai_text_muted"
                     android:textSize="14.5sp" />
 
-                <LinearLayout
+            </LinearLayout>
+
+            <!-- Dedicated Slim Segmented Action Pill Row (Revealed only when Streaming + User Typed Text) -->
+            <LinearLayout
+                android:id="@+id/composerActionDockRow"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:gravity="end|center_vertical"
+                android:orientation="horizontal"
+                android:paddingStart="10dp"
+                android:paddingEnd="10dp"
+                android:paddingBottom="8dp"
+                android:visibility="gone">
+
+                <TextView
+                    android:id="@+id/btnSteerInterrupt"
                     android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:layout_gravity="bottom"
-                    android:gravity="center_vertical"
-                    android:orientation="horizontal">
+                    android:layout_height="32dp"
+                    android:layout_marginEnd="8dp"
+                    android:background="@drawable/bg_ai_chip_indigo_6dp"
+                    android:clickable="true"
+                    android:elevation="0dp"
+                    android:focusable="true"
+                    android:fontFamily="sans-serif-medium"
+                    android:gravity="center"
+                    android:includeFontPadding="false"
+                    android:maxLines="1"
+                    android:minHeight="32dp"
+                    android:paddingHorizontal="12dp"
+                    android:singleLine="true"
+                    android:text="⚡ Steer"
+                    android:textColor="@color/ai_accent_indigo"
+                    android:textSize="12sp"
+                    android:visibility="gone" />
 
-                    <!-- Live Interrupt/Steer Button (visible when typing while generating) -->
-                    <TextView
-                        android:id="@+id/btnSteerInterrupt"
-                        android:layout_width="wrap_content"
-                        android:layout_height="36dp"
-                        android:layout_marginEnd="6dp"
-                        android:background="@drawable/bg_ai_chip_6dp"
-                        android:clickable="true"
-                        android:elevation="0dp"
-                        android:focusable="true"
-                        android:gravity="center"
-                        android:includeFontPadding="false"
-                        android:maxLines="1"
-                        android:minWidth="44dp"
-                        android:minHeight="36dp"
-                        android:paddingHorizontal="9dp"
-                        android:singleLine="true"
-                        android:text="⚡ Steer"
-                        android:textColor="@color/ai_accent_indigo"
-                        android:textSize="11sp"
-                        android:textStyle="bold"
-                        android:visibility="gone" />
+                <TextView
+                    android:id="@+id/btnSteerQueue"
+                    android:layout_width="wrap_content"
+                    android:layout_height="32dp"
+                    android:layout_marginEnd="8dp"
+                    android:background="@drawable/bg_ai_chip_6dp"
+                    android:clickable="true"
+                    android:elevation="0dp"
+                    android:focusable="true"
+                    android:fontFamily="sans-serif-medium"
+                    android:gravity="center"
+                    android:includeFontPadding="false"
+                    android:maxLines="1"
+                    android:minHeight="32dp"
+                    android:paddingHorizontal="12dp"
+                    android:singleLine="true"
+                    android:text="+ Queue"
+                    android:textColor="@color/ai_text_primary"
+                    android:textSize="12sp"
+                    android:visibility="gone" />
 
-                    <!-- Persistent Follow-Up Queue Button (append or inspect FIFO queue) -->
-                    <TextView
-                        android:id="@+id/btnSteerQueue"
-                        android:layout_width="wrap_content"
-                        android:layout_height="36dp"
-                        android:layout_marginEnd="6dp"
-                        android:background="@drawable/bg_ai_chip_indigo_6dp"
-                        android:clickable="true"
-                        android:elevation="0dp"
-                        android:focusable="true"
-                        android:gravity="center"
-                        android:includeFontPadding="false"
-                        android:maxLines="1"
-                        android:minWidth="44dp"
-                        android:minHeight="36dp"
-                        android:paddingHorizontal="9dp"
-                        android:singleLine="true"
-                        android:text="+ Queue"
-                        android:textColor="@color/ai_accent_indigo"
-                        android:textSize="11sp"
-                        android:textStyle="bold"
-                        android:visibility="gone" />
+                <FrameLayout
+                    android:id="@+id/btnDockStop"
+                    android:layout_width="32dp"
+                    android:layout_height="32dp"
+                    android:background="@drawable/bg_ai_stop_btn_8dp"
+                    android:clickable="true"
+                    android:contentDescription="Stop generation"
+                    android:elevation="0dp"
+                    android:focusable="true"
+                    android:visibility="gone">
 
-                    <!-- EXACTLY ONE 36x36dp 8dp Rounded-Square Send / Stop Button -->
-                    <FrameLayout
-                        android:id="@+id/btnComposerSend"
-                        android:layout_width="36dp"
-                        android:layout_height="36dp"
-                        android:background="@drawable/bg_ai_send_btn_disabled_8dp"
-                        android:clickable="true"
-                        android:contentDescription="Send message"
-                        android:elevation="0dp"
-                        android:focusable="true">
-
-                        <ImageView
-                            android:id="@+id/ivComposerSendIcon"
-                            android:layout_width="18dp"
-                            android:layout_height="18dp"
-                            android:layout_gravity="center"
-                            android:src="@drawable/ic_arrow_upward"
-                            app:tint="@color/ai_send_btn_disabled_icon" />
-                    </FrameLayout>
-                </LinearLayout>
+                    <ImageView
+                        android:layout_width="14dp"
+                        android:layout_height="14dp"
+                        android:layout_gravity="center"
+                        android:src="@drawable/ic_stop"
+                        app:tint="@color/white" />
+                </FrameLayout>
 
             </LinearLayout>
 
-            <!-- Subtle Hairline Divider separating Input Tier from Utility Toolbar -->
+            <!-- Subtle Hairline Divider separating Input/Action Tier from Bottom Control Bar -->
             <View
                 android:layout_width="match_parent"
                 android:layout_height="1dp"
                 android:layout_marginHorizontal="8dp"
                 android:background="#1F242E" />
 
-            <!-- Tier 2: Utility Toolbar (Horizontally Scrollable, Zero Clipped Text) -->
-            <HorizontalScrollView
+            <!-- Tier 2: Clean Bottom Control Bar ([+] [Model] [Engine] ... [↑ Send / ■ Stop]) -->
+            <LinearLayout
                 android:layout_width="match_parent"
-                android:layout_height="42dp"
-                android:fadingEdge="horizontal"
-                android:fadingEdgeLength="14dp"
-                android:fillViewport="false"
-                android:requiresFadingEdge="horizontal"
-                android:scrollbars="none">
+                android:layout_height="44dp"
+                android:gravity="center_vertical"
+                android:orientation="horizontal"
+                android:paddingEnd="8dp">
+
+                <HorizontalScrollView
+                    android:layout_width="0dp"
+                    android:layout_height="match_parent"
+                    android:layout_weight="1"
+                    android:fadingEdge="horizontal"
+                    android:fadingEdgeLength="14dp"
+                    android:fillViewport="false"
+                    android:requiresFadingEdge="horizontal"
+                    android:scrollbars="none">
 
                 <LinearLayout
                     android:layout_width="wrap_content"
@@ -1125,6 +1135,29 @@
 
                 </LinearLayout>
             </HorizontalScrollView>
+
+                <!-- Pinned Right-Aligned Send / Compact Stop Button -->
+                <FrameLayout
+                    android:id="@+id/btnComposerSend"
+                    android:layout_width="32dp"
+                    android:layout_height="32dp"
+                    android:layout_marginStart="6dp"
+                    android:background="@drawable/bg_ai_send_btn_disabled_8dp"
+                    android:clickable="true"
+                    android:contentDescription="Send message"
+                    android:elevation="0dp"
+                    android:focusable="true">
+
+                    <ImageView
+                        android:id="@+id/ivComposerSendIcon"
+                        android:layout_width="16dp"
+                        android:layout_height="16dp"
+                        android:layout_gravity="center"
+                        android:src="@drawable/ic_arrow_upward"
+                        app:tint="@color/ai_send_btn_disabled_icon" />
+                </FrameLayout>
+
+            </LinearLayout>
 
         </LinearLayout>
 

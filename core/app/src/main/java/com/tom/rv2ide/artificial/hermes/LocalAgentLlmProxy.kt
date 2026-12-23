@@ -371,9 +371,11 @@ class LocalAgentLlmProxy private constructor(context: Context) {
         )
         val rawChatMessages = parsedMessages.second
         val routeImgB64 = route?.imageBase64
+        val modelSupportsVision = com.tom.rv2ide.artificial.vision.VisionBridgeManager.getInstance(appContext)
+            .isVisionCapable(profile.id, modelId)
         val chatMessages = if (!routeImgB64.isNullOrBlank() &&
             rawChatMessages.none { !it.imageBase64.isNullOrBlank() } &&
-            com.tom.rv2ide.artificial.models.ModelCatalogManager.getInstance(appContext).isVisionSupported(modelId)
+            modelSupportsVision
         ) {
             val lastUserIdx = rawChatMessages.indexOfLast { it.role == ChatRole.USER }
             if (lastUserIdx >= 0) {

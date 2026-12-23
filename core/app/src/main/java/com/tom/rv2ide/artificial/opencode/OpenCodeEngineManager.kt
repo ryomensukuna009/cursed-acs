@@ -794,7 +794,7 @@ class OpenCodeEngineManager private constructor(context: Context) {
      */
     fun getActiveRulesFile(): File = File(getConfigDir(), "active_rules.md")
 
-    fun writeProxyConfig(modelId: String, workspaceDir: File? = null): String {
+    fun writeProxyConfig(modelId: String, workspaceDir: File? = null, providerId: String = ""): String {
         val proxy = LocalAgentLlmProxy.getInstance(appContext)
         val baseUrl = proxy.getOpenAiBaseUrl()
         val mcpUrl = proxy.getUnifiedLocalMcpUrl()
@@ -816,8 +816,8 @@ class OpenCodeEngineManager private constructor(context: Context) {
 
         val inputMods = JSONArray().put("text").apply {
             val isVision = runCatching {
-                com.tom.rv2ide.artificial.models.ModelCatalogManager.getInstance(appContext)
-                    .isVisionSupported(safeModel)
+                com.tom.rv2ide.artificial.vision.VisionBridgeManager.getInstance(appContext)
+                    .isVisionCapable(providerId, safeModel)
             }.getOrDefault(false)
             if (isVision) put("image")
         }
@@ -873,10 +873,11 @@ class OpenCodeEngineManager private constructor(context: Context) {
 
     suspend fun ensureServerRunning(
         modelId: String,
-        workspaceDir: File?
+        workspaceDir: File?,
+        providerId: String = ""
     ): RunningServer = withContext(Dispatchers.IO) {
         check(isReady()) { "OpenCode is not installed yet. Download it from Packages Configurations → Misc." }
-        val cfgHash = writeProxyConfig(modelId, workspaceDir)
+        val cfgHash = writeProxyConfig(modelId, workspaceDir, providerId)
         val requestedWorkDir = workspaceDir?.takeIf { it.exists() && it.isDirectory }
         val requestedWorkCanon = requestedWorkDir?.let { runCatching { it.canonicalPath }.getOrDefault(it.absolutePath) }
         val expectedForwardUrl = runCatching { LocalAgentLlmProxy.getInstance(appContext).getForwardProxyUrl() }.getOrDefault("")
