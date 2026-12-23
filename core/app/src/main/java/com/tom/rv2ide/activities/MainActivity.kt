@@ -199,8 +199,16 @@ class MainActivity : EdgeToEdgeIDEActivity() {
 
   internal fun openProject(root: File) {
     com.tom.rv2ide.templates.preferences.WizardPreferences.addRecentProject(this, root.absolutePath)
+    SharedBuildOrchestrator_notifyProjectOpen(root)
     IProjectManager.getInstance().openProject(root)
     startActivity(Intent(this, EditorActivityKt::class.java))
+  }
+
+  private fun SharedBuildOrchestrator_notifyProjectOpen(root: File) {
+    runCatching {
+      com.tom.rv2ide.artificial.opencode.OpenCodeEngineManager.getInstance(this).onProjectOpened(root, forceFresh = true)
+    }
+    com.tom.rv2ide.builder.SharedBuildOrchestrator.setActiveProjectDir(root)
   }
 
   override fun onDestroy() {

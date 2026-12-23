@@ -378,6 +378,12 @@
   <string name="msg_open_projects">If checked, the IDE will remember the last opened project and it will be reopened on next startup.</string>
   <string name="title_confirm_project_open">Confirm project opening</string>
   <string name="msg_confirm_project_open">Ask before opening last opened project.</string>
+  <string name="title_background_project_cloning">Background Project Cloning</string>
+  <string name="msg_background_project_cloning">Allow Git repository cloning to run safely in the background with a status notification. When OFF, cloning stays foreground-only with zero silent background work.</string>
+  <string name="title_enable_asset_studio">Enable Asset Studio (Optional)</string>
+  <string name="msg_enable_asset_studio">Show optional Asset Studio &amp; M3 Icon tools in IDE More Tools (icons pack downloaded on demand).</string>
+  <string name="title_enable_sub_module_maker">Enable Sub-Module Maker (Optional)</string>
+  <string name="msg_enable_sub_module_maker">Show optional Gradle Sub-Module Maker in IDE More Tools.</string>
   <string name="title_default_shell">Use system shell in terminal</string>
   <string name="msg_default_shell">If checked, \'/system/bin/sh\' will be used in terminal.</string>
   <string name="title_general">General</string>

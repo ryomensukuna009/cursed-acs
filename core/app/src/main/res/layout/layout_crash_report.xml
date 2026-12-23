@@ -1,113 +1,371 @@
 <?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto"
+    xmlns:tools="http://schemas.android.com/tools"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:background="#0D0F12"
+    android:fitsSystemWindows="true"
+    android:orientation="vertical"
+    tools:context=".activities.CrashHandlerActivity">
 
-<!--
-  ~  This file is part of AndroidIDE.
-  ~
-  ~  AndroidIDE is free software: you can redistribute it and/or modify
-  ~  it under the terms of the GNU General Public License as published by
-  ~  the Free Software Foundation, either version 3 of the License, or
-  ~  (at your option) any later version.
-  ~
-  ~  AndroidIDE is distributed in the hope that it will be useful,
-  ~  but WITHOUT ANY WARRANTY; without even the implied warranty of
-  ~  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-  ~  GNU General Public License for more details.
-  ~
-  ~  You should have received a copy of the GNU General Public License
-  ~   along with AndroidIDE.  If not, see <https://www.gnu.org/licenses/>.
-  -->
+    <!-- Top Flat Obsidian Bar -->
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:gravity="center_vertical"
+        android:orientation="horizontal"
+        android:paddingHorizontal="16dp"
+        android:paddingTop="14dp"
+        android:paddingBottom="10dp">
 
-<androidx.constraintlayout.widget.ConstraintLayout
-  xmlns:android="http://schemas.android.com/apk/res/android"
-  xmlns:app="http://schemas.android.com/apk/res-auto"
-  xmlns:tools="http://schemas.android.com/tools"
-  android:layout_width="match_parent"
-  android:layout_height="match_parent"
-  tools:context=".activities.CrashHandlerActivity">
+        <TextView
+            android:id="@+id/buddy_badge"
+            android:layout_width="36dp"
+            android:layout_height="36dp"
+            android:background="@drawable/bg_obsidian_row_6dp"
+            android:gravity="center"
+            android:text="🩹"
+            android:textSize="18sp" />
 
-  <ImageButton
-    android:id="@+id/close_button"
-    android:layout_width="48dp"
-    android:layout_height="48dp"
-    android:layout_margin="16dp"
-    android:background="?attr/selectableItemBackgroundBorderless"
-    app:layout_constraintEnd_toEndOf="parent"
-    app:layout_constraintTop_toTopOf="parent"
-    app:srcCompat="@drawable/ic_close"
-    app:tint="?attr/colorOnPrimaryContainer" />
+        <LinearLayout
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_marginStart="12dp"
+            android:layout_weight="1"
+            android:orientation="vertical">
 
-  <TextView
-    android:id="@+id/crash_title"
-    android:layout_width="wrap_content"
-    android:layout_height="wrap_content"
-    android:layout_marginStart="16dp"
-    android:layout_marginTop="16dp"
-    android:text="@string/msg_ide_crashed"
-    android:textAppearance="@style/TextAppearance.Material3.TitleLarge"
-    app:layout_constraintStart_toStartOf="parent"
-    app:layout_constraintTop_toTopOf="parent" />
+            <TextView
+                android:id="@+id/crash_title"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="CrashBuddy · App Recovered"
+                android:textColor="#F1F3F5"
+                android:textSize="17sp"
+                android:textStyle="bold" />
 
-  <TextView
-    android:id="@+id/crash_subtitle"
-    android:layout_width="0dp"
-    android:layout_height="wrap_content"
-    android:layout_marginStart="16dp"
-    android:layout_marginTop="4dp"
-    android:layout_marginEnd="16dp"
-    android:text="@string/msg_report_crash"
-    android:textAppearance="@style/TextAppearance.Material3.BodyMedium"
-    app:layout_constraintEnd_toStartOf="@+id/close_button"
-    app:layout_constraintStart_toStartOf="parent"
-    app:layout_constraintTop_toBottomOf="@+id/crash_title" />
+            <TextView
+                android:id="@+id/crash_subtitle"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="2dp"
+                android:text="Secrets, emails &amp; tokens were automatically scrubbed."
+                android:textColor="#9AA3B2"
+                android:textSize="12sp" />
+        </LinearLayout>
 
-  <androidx.core.widget.NestedScrollView
-    android:id="@+id/log_text_container"
-    android:layout_width="0dp"
-    android:layout_height="0dp"
-    android:layout_margin="16dp"
-    android:fillViewport="true"
-    app:layout_constraintBottom_toTopOf="@+id/textView4"
-    app:layout_constraintEnd_toEndOf="parent"
-    app:layout_constraintStart_toStartOf="parent"
-    app:layout_constraintTop_toBottomOf="@id/crash_subtitle">
+        <ImageButton
+            android:id="@+id/close_button"
+            android:layout_width="36dp"
+            android:layout_height="36dp"
+            android:background="?attr/selectableItemBackgroundBorderless"
+            android:contentDescription="Close"
+            app:srcCompat="@drawable/ic_close"
+            app:tint="#9AA3B2" />
+    </LinearLayout>
 
-    <HorizontalScrollView
-      android:layout_width="match_parent"
-      android:layout_height="match_parent"
-      android:fillViewport="true">
+    <View
+        android:layout_width="match_parent"
+        android:layout_height="1dp"
+        android:background="#282E3A" />
 
-      <TextView
-        android:id="@+id/log_text"
-        android:layout_width="wrap_content"
-        android:layout_height="match_parent"
-        android:textAppearance="@style/TextAppearance.Material3.BodyMedium"
-        tools:text="This is an error message." />
+    <androidx.core.widget.NestedScrollView
+        android:layout_width="match_parent"
+        android:layout_height="0dp"
+        android:layout_weight="1"
+        android:fillViewport="true">
 
-    </HorizontalScrollView>
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="vertical"
+            android:padding="16dp">
 
-  </androidx.core.widget.NestedScrollView>
+            <!-- CrashBuddy Quick Diagnosis Card -->
+            <com.google.android.material.card.MaterialCardView
+                android:id="@+id/card_diagnosis"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginBottom="12dp"
+                app:cardBackgroundColor="#16191F"
+                app:cardCornerRadius="8dp"
+                app:cardElevation="0dp"
+                app:strokeColor="#282E3A"
+                app:strokeWidth="1dp">
 
-  <TextView
-    android:id="@+id/textView4"
-    android:layout_width="0dp"
-    android:layout_height="wrap_content"
-    android:layout_margin="16dp"
-    android:text="@string/msg_crash_report_hint"
-    android:textAppearance="@style/TextAppearance.Material3.BodySmall"
-    android:textColor="?attr/colorOnBackground"
-    app:layout_constraintBottom_toTopOf="@+id/report_button"
-    app:layout_constraintEnd_toEndOf="parent"
-    app:layout_constraintStart_toStartOf="parent" />
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:orientation="vertical"
+                    android:padding="14dp">
 
-  <Button
-    android:id="@+id/report_button"
-    style="@style/Widget.Material3.Button.ElevatedButton"
-    android:layout_width="wrap_content"
-    android:layout_height="wrap_content"
-    android:layout_margin="16dp"
-    android:text="@string/msg_copy_report_action"
-    app:layout_constraintBottom_toBottomOf="parent"
-    app:layout_constraintEnd_toEndOf="parent"
-    app:layout_constraintStart_toStartOf="parent" />
+                    <TextView
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:text="CRASHBUDDY DIAGNOSIS"
+                        android:textColor="#6E8BFF"
+                        android:textSize="10.5sp"
+                        android:textStyle="bold" />
 
-</androidx.constraintlayout.widget.ConstraintLayout>
+                    <TextView
+                        android:id="@+id/tv_diagnosis_title"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="4dp"
+                        android:textColor="#F1F3F5"
+                        android:textSize="15sp"
+                        android:textStyle="bold"
+                        tools:text="Out of Memory" />
+
+                    <TextView
+                        android:id="@+id/tv_diagnosis_hint"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="4dp"
+                        android:textColor="#3FB950"
+                        android:textSize="12.5sp"
+                        tools:text="Close unused editor tabs, then tap Restart App." />
+
+                    <TextView
+                        android:id="@+id/tv_diagnosis_error"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="8dp"
+                        android:background="@drawable/bg_obsidian_row_6dp"
+                        android:fontFamily="monospace"
+                        android:maxLines="3"
+                        android:padding="8dp"
+                        android:textColor="#F85149"
+                        android:textSize="11sp"
+                        tools:text="java.lang.OutOfMemoryError" />
+                </LinearLayout>
+            </com.google.android.material.card.MaterialCardView>
+
+            <!-- Collapsible Last User Actions (Breadcrumbs) -->
+            <com.google.android.material.card.MaterialCardView
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginBottom="12dp"
+                app:cardBackgroundColor="#16191F"
+                app:cardCornerRadius="8dp"
+                app:cardElevation="0dp"
+                app:strokeColor="#282E3A"
+                app:strokeWidth="1dp">
+
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:orientation="vertical">
+
+                    <LinearLayout
+                        android:id="@+id/header_breadcrumbs"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:background="?attr/selectableItemBackground"
+                        android:clickable="true"
+                        android:focusable="true"
+                        android:gravity="center_vertical"
+                        android:orientation="horizontal"
+                        android:padding="14dp">
+
+                        <TextView
+                            android:layout_width="0dp"
+                            android:layout_height="wrap_content"
+                            android:layout_weight="1"
+                            android:text="Last User Actions (Breadcrumbs)"
+                            android:textColor="#F1F3F5"
+                            android:textSize="13.5sp"
+                            android:textStyle="bold" />
+
+                        <TextView
+                            android:id="@+id/tv_breadcrumbs_toggle"
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:text="Show"
+                            android:textColor="#6E8BFF"
+                            android:textSize="12sp" />
+                    </LinearLayout>
+
+                    <LinearLayout
+                        android:id="@+id/breadcrumbs_container"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:orientation="vertical"
+                        android:visibility="gone">
+
+                        <View
+                            android:layout_width="match_parent"
+                            android:layout_height="1dp"
+                            android:background="#282E3A" />
+
+                        <TextView
+                            android:id="@+id/tv_breadcrumbs"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:fontFamily="monospace"
+                            android:padding="12dp"
+                            android:textColor="#9AA3B2"
+                            android:textIsSelectable="true"
+                            android:textSize="11sp"
+                            tools:text="12:00:01  Opened ChatFragment" />
+                    </LinearLayout>
+                </LinearLayout>
+            </com.google.android.material.card.MaterialCardView>
+
+            <!-- Collapsible Scrubbed Stacktrace -->
+            <com.google.android.material.card.MaterialCardView
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                app:cardBackgroundColor="#16191F"
+                app:cardCornerRadius="8dp"
+                app:cardElevation="0dp"
+                app:strokeColor="#282E3A"
+                app:strokeWidth="1dp">
+
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:orientation="vertical">
+
+                    <LinearLayout
+                        android:id="@+id/header_stacktrace"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:background="?attr/selectableItemBackground"
+                        android:clickable="true"
+                        android:focusable="true"
+                        android:gravity="center_vertical"
+                        android:orientation="horizontal"
+                        android:padding="14dp">
+
+                        <TextView
+                            android:layout_width="0dp"
+                            android:layout_height="wrap_content"
+                            android:layout_weight="1"
+                            android:text="Scrubbed Stacktrace"
+                            android:textColor="#F1F3F5"
+                            android:textSize="13.5sp"
+                            android:textStyle="bold" />
+
+                        <TextView
+                            android:id="@+id/tv_stacktrace_toggle"
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:text="Hide"
+                            android:textColor="#6E8BFF"
+                            android:textSize="12sp" />
+                    </LinearLayout>
+
+                    <LinearLayout
+                        android:id="@+id/log_text_wrapper"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:orientation="vertical"
+                        android:visibility="visible">
+
+                        <View
+                            android:layout_width="match_parent"
+                            android:layout_height="1dp"
+                            android:background="#282E3A" />
+
+                        <androidx.core.widget.NestedScrollView
+                            android:id="@+id/log_text_container"
+                            android:layout_width="match_parent"
+                            android:layout_height="260dp"
+                            android:fillViewport="true">
+
+                            <HorizontalScrollView
+                                android:layout_width="match_parent"
+                                android:layout_height="wrap_content"
+                                android:fillViewport="true">
+
+                                <TextView
+                                    android:id="@+id/log_text"
+                                    android:layout_width="wrap_content"
+                                    android:layout_height="wrap_content"
+                                    android:fontFamily="monospace"
+                                    android:padding="12dp"
+                                    android:textColor="#E6EDF3"
+                                    android:textIsSelectable="true"
+                                    android:textSize="11sp"
+                                    tools:text="Stacktrace here..." />
+                            </HorizontalScrollView>
+                        </androidx.core.widget.NestedScrollView>
+                    </LinearLayout>
+                </LinearLayout>
+            </com.google.android.material.card.MaterialCardView>
+        </LinearLayout>
+    </androidx.core.widget.NestedScrollView>
+
+    <View
+        android:layout_width="match_parent"
+        android:layout_height="1dp"
+        android:background="#282E3A" />
+
+    <!-- Flat Obsidian Action Bar -->
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:background="#16191F"
+        android:orientation="vertical"
+        android:padding="12dp">
+
+        <com.google.android.material.button.MaterialButton
+            android:id="@+id/restart_button"
+            style="@style/Widget.Material3.Button"
+            android:layout_width="match_parent"
+            android:layout_height="44dp"
+            android:insetTop="0dp"
+            android:insetBottom="0dp"
+            android:text="Restart App"
+            android:textAllCaps="false"
+            android:textColor="#0D0F12"
+            android:textSize="13.5sp"
+            android:textStyle="bold"
+            app:backgroundTint="#6E8BFF"
+            app:cornerRadius="6dp" />
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:orientation="horizontal">
+
+            <com.google.android.material.button.MaterialButton
+                android:id="@+id/copy_button"
+                style="@style/Widget.Material3.Button.OutlinedButton"
+                android:layout_width="0dp"
+                android:layout_height="40dp"
+                android:layout_marginEnd="6dp"
+                android:layout_weight="1"
+                android:insetTop="0dp"
+                android:insetBottom="0dp"
+                android:text="Copy Scrubbed Report"
+                android:textAllCaps="false"
+                android:textColor="#F1F3F5"
+                android:textSize="12sp"
+                app:backgroundTint="#1D212A"
+                app:cornerRadius="6dp"
+                app:strokeColor="#282E3A"
+                app:strokeWidth="1dp" />
+
+            <com.google.android.material.button.MaterialButton
+                android:id="@+id/report_button"
+                style="@style/Widget.Material3.Button.OutlinedButton"
+                android:layout_width="0dp"
+                android:layout_height="40dp"
+                android:layout_marginStart="6dp"
+                android:layout_weight="1"
+                android:insetTop="0dp"
+                android:insetBottom="0dp"
+                android:text="Open GitHub Issue"
+                android:textAllCaps="false"
+                android:textColor="#F1F3F5"
+                android:textSize="12sp"
+                app:backgroundTint="#1D212A"
+                app:cornerRadius="6dp"
+                app:strokeColor="#282E3A"
+                app:strokeWidth="1dp" />
+        </LinearLayout>
+    </LinearLayout>
+</LinearLayout>

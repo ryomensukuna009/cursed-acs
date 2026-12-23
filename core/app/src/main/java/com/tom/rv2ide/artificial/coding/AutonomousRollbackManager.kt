@@ -150,6 +150,7 @@ data class SessionRollbackJournal(
     var updatedAt: Long = System.currentTimeMillis(),
     var isRolledBack: Boolean = false,
     var rolledBackAt: Long? = null,
+    var shadowTurnId: String? = null,
     val entries: LinkedHashMap<String, FileRollbackRecord> = LinkedHashMap()
 ) {
     fun toJson(): JSONObject = JSONObject().apply {
@@ -159,6 +160,7 @@ data class SessionRollbackJournal(
         put("updatedAt", updatedAt)
         put("isRolledBack", isRolledBack)
         put("rolledBackAt", rolledBackAt ?: JSONObject.NULL)
+        put("shadowTurnId", shadowTurnId ?: JSONObject.NULL)
         val entriesArr = JSONArray()
         entries.values.forEach { entriesArr.put(it.toJson()) }
         put("entries", entriesArr)
@@ -172,7 +174,8 @@ data class SessionRollbackJournal(
                 createdAt = obj.optLong("createdAt", System.currentTimeMillis()),
                 updatedAt = obj.optLong("updatedAt", System.currentTimeMillis()),
                 isRolledBack = obj.optBoolean("isRolledBack", false),
-                rolledBackAt = if (obj.isNull("rolledBackAt")) null else obj.optLong("rolledBackAt")
+                rolledBackAt = if (obj.isNull("rolledBackAt")) null else obj.optLong("rolledBackAt"),
+                shadowTurnId = if (obj.isNull("shadowTurnId")) null else obj.optString("shadowTurnId", "").takeIf { it.isNotBlank() }
             )
             val entriesArr = obj.optJSONArray("entries") ?: JSONArray()
             for (i in 0 until entriesArr.length()) {
@@ -215,14 +218,87 @@ object AutonomousRollbackManager {
             }
         }
         val rootPath = projectRoot.canonicalPath
+        val existingShadow = activeShadowTurnByProject[rootPath]
         val journal = SessionRollbackJournal(
             sessionId = sessionId,
-            projectRootPath = rootPath
+            projectRootPath = rootPath,
+            shadowTurnId = existingShadow
         )
         journalsBySession[sessionId] = journal
         persistJournalToDisk(journal, projectRoot)
-        log.info("[RollbackManager] Started rollback session: {} (root: {})", sessionId, rootPath)
+        log.info("[RollbackManager] Started rollback session: {} (root: {}, shadowTurn={})", sessionId, rootPath, existingShadow)
         return journal
+    }
+
+    private val activeShadowTurnByProject = ConcurrentHashMap<String, String>()
+
+    fun bindActiveShadowTurn(projectRoot: File, shadowTurnId: String) {
+        val rootPath = runCatching { projectRoot.canonicalPath }.getOrDefault(projectRoot.absolutePath)
+        activeShadowTurnByProject[rootPath] = shadowTurnId
+        journalsBySession.values
+            .filter { it.projectRootPath == rootPath && !it.isRolledBack && it.shadowTurnId == null }
+            .forEach { j ->
+                j.shadowTurnId = shadowTurnId
+                persistJournalToDisk(j, projectRoot)
+            }
+    }
+
+    fun bindShadowTurnToSession(sessionId: String, projectRoot: File, shadowTurnId: String) {
+        val lock = getLock(sessionId)
+        lock.withLock {
+            val journal = getOrCreateJournal(sessionId, projectRoot)
+            journal.shadowTurnId = shadowTurnId
+            persistJournalToDisk(journal, projectRoot)
+        }
+    }
+
+    /**
+     * Prefers [com.tom.rv2ide.artificial.rollback.ShadowGitCheckpointManager] when a turn snapshot exists,
+     * `git` is available, and no external per-file conflicts block full workspace restore;
+     * otherwise falls back seamlessly to per-file [rollbackSession].
+     */
+    suspend fun rollbackSessionWithShadowFallback(
+        sessionId: String,
+        projectRootOverride: File? = null
+    ): SessionRollbackResult {
+        val journal = getJournal(sessionId, projectRootOverride)
+        val rootFile = projectRootOverride ?: journal?.projectRootPath?.let { File(it) }
+        val shadowTurnId = journal?.shadowTurnId ?: sessionId
+
+        if (rootFile != null && rootFile.exists() && com.tom.rv2ide.artificial.rollback.ShadowGitCheckpointManager.isGitAvailable()) {
+            val conflicts = if (journal != null && journal.entries.isNotEmpty()) {
+                checkConflicts(sessionId, rootFile)
+            } else {
+                emptyList()
+            }
+            if (conflicts.isEmpty()) {
+                val entry = com.tom.rv2ide.artificial.rollback.ShadowGitCheckpointManager.findCheckpointByTurnId(rootFile, shadowTurnId)
+                if (entry != null) {
+                    val shadowRes = com.tom.rv2ide.artificial.rollback.ShadowGitCheckpointManager.restoreCheckpoint(rootFile, entry.commitSha)
+                    if (shadowRes.success) {
+                        journal?.let {
+                            it.isRolledBack = true
+                            it.rolledBackAt = System.currentTimeMillis()
+                            persistJournalToDisk(it, rootFile)
+                        }
+                        val results = shadowRes.restoredFiles.map {
+                            RollbackFileResult.Success(it, RollbackOperation.MODIFIED, "Restored via Shadow Git (${entry.commitSha.take(7)})")
+                        }
+                        return SessionRollbackResult(
+                            sessionId = sessionId,
+                            success = true,
+                            totalEntries = results.size,
+                            revertedCount = results.size,
+                            conflictCount = 0,
+                            skippedCount = 0,
+                            fileResults = results,
+                            message = "${shadowRes.message} (Shadow Git)"
+                        )
+                    }
+                }
+            }
+        }
+        return rollbackSession(sessionId, projectRootOverride)
     }
 
     /**
@@ -824,6 +900,53 @@ object AutonomousRollbackManager {
             conflicts = allConflicts,
             message = msg
         )
+    }
+
+    suspend fun rollbackMultipleSessionsWithShadowFallback(
+        sessionIdsOldestToNewest: List<String>,
+        projectRootOverride: File? = null
+    ): SessionRollbackResult {
+        val distinctIds = sessionIdsOldestToNewest.distinct()
+        if (distinctIds.isEmpty()) {
+            return rollbackMultipleSessionsInReverse(sessionIdsOldestToNewest, projectRootOverride)
+        }
+        val earliestSid = distinctIds.first()
+        val earliestJournal = getJournal(earliestSid, projectRootOverride)
+        val rootFile = projectRootOverride ?: earliestJournal?.projectRootPath?.let { File(it) }
+        val shadowTurnId = earliestJournal?.shadowTurnId ?: earliestSid
+
+        if (rootFile != null && rootFile.exists() && com.tom.rv2ide.artificial.rollback.ShadowGitCheckpointManager.isGitAvailable()) {
+            val anyConflicts = distinctIds.any { sid -> checkConflicts(sid, rootFile).isNotEmpty() }
+            if (!anyConflicts) {
+                val entry = com.tom.rv2ide.artificial.rollback.ShadowGitCheckpointManager.findCheckpointByTurnId(rootFile, shadowTurnId)
+                if (entry != null) {
+                    val shadowRes = com.tom.rv2ide.artificial.rollback.ShadowGitCheckpointManager.restoreCheckpoint(rootFile, entry.commitSha)
+                    if (shadowRes.success) {
+                        distinctIds.forEach { sid ->
+                            getJournal(sid, rootFile)?.let { j ->
+                                j.isRolledBack = true
+                                j.rolledBackAt = System.currentTimeMillis()
+                                persistJournalToDisk(j, rootFile)
+                            }
+                        }
+                        val results = shadowRes.restoredFiles.map {
+                            RollbackFileResult.Success(it, RollbackOperation.MODIFIED, "Restored via Shadow Git (${entry.commitSha.take(7)})")
+                        }
+                        return SessionRollbackResult(
+                            sessionId = earliestSid,
+                            success = true,
+                            totalEntries = results.size,
+                            revertedCount = results.size,
+                            conflictCount = 0,
+                            skippedCount = 0,
+                            fileResults = results,
+                            message = "${shadowRes.message} (Shadow Git)"
+                        )
+                    }
+                }
+            }
+        }
+        return rollbackMultipleSessionsInReverse(sessionIdsOldestToNewest, projectRootOverride)
     }
 
     /**

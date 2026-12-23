@@ -40,6 +40,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
+import com.tom.rv2ide.actions.filetree.FileClipboardManager
 import com.tom.rv2ide.adapter.FileAdapter
 import com.tom.rv2ide.configurations.FBProperties
 import com.tom.rv2ide.databinding.FragmentFileBrowserBinding
@@ -177,6 +178,16 @@ class FileBrowserFragment : Fragment() {
                 updateMenuCheckedStates(menu)
             }
 
+            override fun onPrepareMenu(menu: Menu) {
+                super.onPrepareMenu(menu)
+                val entry = FileClipboardManager.getEntry()
+                menu.findItem(R.id.action_paste)?.apply {
+                    isVisible = entry != null
+                    isEnabled = entry != null
+                    title = if (entry != null) "Paste '${entry.file.name}'" else "Paste"
+                }
+            }
+
             override fun onMenuItemSelected(menuItem: MenuItem): Boolean {
                 // Handle home/up button (back arrow)
                 if (menuItem.itemId == android.R.id.home) {
@@ -218,6 +229,18 @@ class FileBrowserFragment : Fragment() {
 
     private fun handleMenuItemSelected(item: MenuItem): Boolean {
         return when (item.itemId) {
+            R.id.action_new_file -> {
+                showNewFileDialog()
+                true
+            }
+            R.id.action_new_folder -> {
+                showNewFolderDialog()
+                true
+            }
+            R.id.action_paste -> {
+                pasteClipboardInto(File(currentPath))
+                true
+            }
             // File type filters
             R.id.filter_all -> {
                 filterPrefs.fileFilter = FileFilter.ALL
@@ -406,19 +429,114 @@ class FileBrowserFragment : Fragment() {
     }
 
     private fun showFileActionsDialog(fileItem: FileItem) {
-        val actions = arrayOf("Copy to", "Move to", "Rename", "Copy full path", "Delete")
+        val clipboardEntry = FileClipboardManager.getEntry()
+        val options = mutableListOf("Copy", "Cut")
+        if (clipboardEntry != null && fileItem.isDirectory) {
+            options.add("Paste '${clipboardEntry.file.name}' here")
+        }
+        options.addAll(listOf("Copy to", "Move to", "Rename", "Copy full path", "Delete"))
+
         MaterialAlertDialogBuilder(requireContext())
             .setTitle(fileItem.name)
-            .setItems(actions) { _, which ->
-                when (which) {
-                    0 -> showCopyDestinationBrowser(fileItem)
-                    1 -> showMoveDestinationBrowser(fileItem)
-                    2 -> showRenameDialog(fileItem)
-                    3 -> copyFullPathToClipboard(fileItem)
-                    4 -> showDeleteConfirmation(fileItem)
+            .setItems(options.toTypedArray()) { _, which ->
+                when (options[which]) {
+                    "Copy" -> {
+                        FileClipboardManager.copy(File(fileItem.path))
+                        requireActivity().invalidateOptionsMenu()
+                        Toast.makeText(requireContext(), "Copied '${fileItem.name}'", Toast.LENGTH_SHORT).show()
+                    }
+                    "Cut" -> {
+                        FileClipboardManager.cut(File(fileItem.path))
+                        requireActivity().invalidateOptionsMenu()
+                        Toast.makeText(requireContext(), "Cut '${fileItem.name}'", Toast.LENGTH_SHORT).show()
+                    }
+                    "Copy to" -> showCopyDestinationBrowser(fileItem)
+                    "Move to" -> showMoveDestinationBrowser(fileItem)
+                    "Rename" -> showRenameDialog(fileItem)
+                    "Copy full path" -> copyFullPathToClipboard(fileItem)
+                    "Delete" -> showDeleteConfirmation(fileItem)
+                    else -> if (options[which].startsWith("Paste ")) {
+                        pasteClipboardInto(File(fileItem.path))
+                    }
                 }
             }
             .show()
+    }
+
+    private fun showNewFileDialog() {
+        val input = EditText(requireContext()).apply {
+            hint = "File name (e.g. Main.kt)"
+            setPadding(48, 32, 48, 32)
+            setSingleLine(true)
+        }
+        MaterialAlertDialogBuilder(requireContext())
+            .setTitle("New File")
+            .setView(input)
+            .setPositiveButton("Create") { _, _ ->
+                val name = input.text.toString().trim()
+                if (name.isEmpty() || name.contains('/')) {
+                    Toast.makeText(requireContext(), "Invalid file name", Toast.LENGTH_SHORT).show()
+                    return@setPositiveButton
+                }
+                val target = File(currentPath, name)
+                if (target.exists()) {
+                    Toast.makeText(requireContext(), "File already exists", Toast.LENGTH_SHORT).show()
+                    return@setPositiveButton
+                }
+                if (runCatching { target.createNewFile() }.getOrDefault(false)) {
+                    Toast.makeText(requireContext(), "Created $name", Toast.LENGTH_SHORT).show()
+                    listFiles(currentPath)
+                } else {
+                    Toast.makeText(requireContext(), "Failed to create file", Toast.LENGTH_SHORT).show()
+                }
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+        input.requestFocus()
+    }
+
+    private fun showNewFolderDialog() {
+        val input = EditText(requireContext()).apply {
+            hint = "Folder name"
+            setPadding(48, 32, 48, 32)
+            setSingleLine(true)
+        }
+        MaterialAlertDialogBuilder(requireContext())
+            .setTitle("New Folder")
+            .setView(input)
+            .setPositiveButton("Create") { _, _ ->
+                val name = input.text.toString().trim()
+                if (name.isEmpty() || name.startsWith('/')) {
+                    Toast.makeText(requireContext(), "Invalid folder name", Toast.LENGTH_SHORT).show()
+                    return@setPositiveButton
+                }
+                val target = File(currentPath, name)
+                if (target.exists()) {
+                    Toast.makeText(requireContext(), "Folder already exists", Toast.LENGTH_SHORT).show()
+                    return@setPositiveButton
+                }
+                if (target.mkdirs()) {
+                    Toast.makeText(requireContext(), "Created $name", Toast.LENGTH_SHORT).show()
+                    listFiles(currentPath)
+                } else {
+                    Toast.makeText(requireContext(), "Failed to create folder", Toast.LENGTH_SHORT).show()
+                }
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+        input.requestFocus()
+    }
+
+    private fun pasteClipboardInto(targetDir: File) {
+        viewLifecycleOwner.lifecycleScope.launch {
+            val res = FileClipboardManager.pasteInto(targetDir)
+            if (!isAdded) return@launch
+            Toast.makeText(requireContext(), res.message, Toast.LENGTH_SHORT).show()
+            if (res.success) {
+                requireActivity().invalidateOptionsMenu()
+                listFiles(currentPath)
+            }
+        }
     }
 
     private fun showCopyDestinationBrowser(fileItemToCopy: FileItem) {

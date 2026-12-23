@@ -47,6 +47,11 @@ class BuildVariantsFragment :
 
   override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
     super.onViewCreated(view, savedInstanceState)
+    binding.btnBack.setOnClickListener {
+      if (!com.tom.rv2ide.utils.EditorSidebarActions.navigateBackToPrevious()) {
+        activity?.onBackPressedDispatcher?.onBackPressed()
+      }
+    }
     variantsViewModel._buildVariants.observe(viewLifecycleOwner) {
       populateRecyclerView()
       updateButtonStates(variantsViewModel.updatedBuildVariants)

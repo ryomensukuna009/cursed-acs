@@ -13,6 +13,10 @@
         android:icon="@drawable/ic_update"
         android:title="Rollback Recent Edits (Checkpoints)" />
     <item
+        android:id="@+id/action_checkpoints_timetravel"
+        android:icon="@drawable/ic_undo_checkpoint"
+        android:title="Checkpoints / Time-Travel" />
+    <item
         android:id="@+id/action_project_rules"
         android:icon="@drawable/ic_edit"
         android:title="Project Instructions (AGENTS.md)" />

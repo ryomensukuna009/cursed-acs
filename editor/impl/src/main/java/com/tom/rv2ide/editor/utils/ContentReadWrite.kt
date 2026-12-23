@@ -73,6 +73,9 @@ object ContentReadWrite {
     }
   }
 
+  /** Hard cap (~4M chars / ~8 MB UTF-16) to guard Android ART heap against OOM on huge files. */
+  private const val MAX_SAFE_EDITOR_CHARS = 4_000_000
+
   /**
    * Reads this file's content to a new [Content] object.
    *
@@ -131,6 +134,16 @@ object ContentReadWrite {
             insert(line, getColumnCount(line), wrapper)
 
             consumer(progress)
+
+            if (totalRead >= MAX_SAFE_EDITOR_CHARS) {
+              val last = lineCount - 1
+              insert(
+                  last,
+                  getColumnCount(last),
+                  "\n\n/* [CURSED ACS] File display truncated at 4M chars to prevent OutOfMemoryError */"
+              )
+              break
+            }
           }
         }
         isUndoEnabled = true

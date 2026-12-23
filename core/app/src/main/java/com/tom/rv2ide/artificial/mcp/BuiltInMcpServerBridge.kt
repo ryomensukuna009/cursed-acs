@@ -363,8 +363,8 @@ object BuiltInMcpServerBridge {
         return when (toolName) {
             "fs_list_directory" -> {
                 val rel = args.optString("path", ".").trim().ifBlank { "." }
-                val target = resolveSafeChild(rootDir, rel)
-                    ?: return "[MCP Tool Error] Path escapes workspace: $rel"
+                val target = resolveSafeChild(rootDir, rel, "List Directory")
+                    ?: return "[MCP Tool Error] Access denied or invalid path outside workspace: $rel"
                 if (!target.exists()) return "Directory does not exist: $rel"
                 val maxDepth = args.optInt("max_depth", 2).coerceIn(1, 4)
                 val out = StringBuilder()
@@ -393,8 +393,8 @@ object BuiltInMcpServerBridge {
             "fs_read_file" -> {
                 val rel = args.optString("path", "").trim()
                 if (rel.isBlank()) return "[MCP Tool Error] Missing 'path'"
-                val target = resolveSafeChild(rootDir, rel)
-                    ?: return "[MCP Tool Error] Path escapes workspace: $rel"
+                val target = resolveSafeChild(rootDir, rel, "Read File")
+                    ?: return "[MCP Tool Error] Access denied or invalid path outside workspace: $rel"
                 if (!target.exists() || !target.isFile) return "[MCP Tool Error] File not found: $rel"
                 val lines = target.readLines(Charsets.UTF_8)
                 val start = args.optInt("start_line", 1).coerceAtLeast(1)
@@ -413,8 +413,8 @@ object BuiltInMcpServerBridge {
                 val query = args.optString("query", "").trim()
                 if (query.isBlank()) return "[MCP Tool Error] Missing 'query'"
                 val rel = args.optString("path", ".").trim().ifBlank { "." }
-                val base = resolveSafeChild(rootDir, rel)
-                    ?: return "[MCP Tool Error] Path escapes workspace: $rel"
+                val base = resolveSafeChild(rootDir, rel, "Search Directory")
+                    ?: return "[MCP Tool Error] Access denied or invalid path outside workspace: $rel"
                 val matches = mutableListOf<String>()
                 fun scan(f: File, depth: Int) {
                     if (depth > 6 || matches.size >= 60) return
@@ -733,7 +733,11 @@ object BuiltInMcpServerBridge {
     // Android Reverse-Engineering Built-in MCP Handlers
     // =========================================================================
 
-    private fun resolveInspectableFile(rootDir: File, rawPath: String): File? {
+    private fun resolveInspectableFile(
+        rootDir: File,
+        rawPath: String,
+        actionLabel: String = "Inspect File"
+    ): File? {
         val trimmed = rawPath.trim()
         if (trimmed.isBlank()) return null
         val candidate = File(trimmed)
@@ -744,11 +748,21 @@ object BuiltInMcpServerBridge {
             runCatching { Environment.HOME?.canonicalPath }.getOrNull(),
             "/storage/emulated/0"
         )
-        return if (allowedRoots.any { base -> canon.path == base || canon.path.startsWith("$base${File.separator}") }) {
-            canon
-        } else {
-            null
+        if (!allowedRoots.any { base -> canon.path == base || canon.path.startsWith("$base${File.separator}") }) {
+            return null
         }
+        if (ActionPolicyGate.isPathOutsideProject(canon, rootDir)) {
+            val approved = runBlocking {
+                ActionPolicyGate.requestOutOfWorkspaceAccess(
+                    actionLabel = actionLabel,
+                    targetPath = canon.path,
+                    projectRoot = rootDir,
+                    engineLabel = "MCP"
+                )
+            }
+            if (!approved) return null
+        }
+        return canon
     }
 
     private fun handleApkInspectorTool(toolName: String, args: JSONObject, rootDir: File): String {
@@ -1402,7 +1416,11 @@ object BuiltInMcpServerBridge {
         return if (home != null && home.isDirectory) home else context.filesDir
     }
 
-    private fun resolveSafeChild(rootDir: File, rawPath: String): File? {
+    private fun resolveSafeChild(
+        rootDir: File,
+        rawPath: String,
+        actionLabel: String = "Access Path"
+    ): File? {
         val candidate = File(rawPath)
         val resolved = if (candidate.isAbsolute) candidate else File(rootDir, rawPath)
         return try {
@@ -1411,7 +1429,15 @@ object BuiltInMcpServerBridge {
             if (targetCanon == rootCanon || targetCanon.startsWith(rootCanon + File.separator)) {
                 File(targetCanon)
             } else {
-                null
+                val approved = runBlocking {
+                    ActionPolicyGate.requestOutOfWorkspaceAccess(
+                        actionLabel = actionLabel,
+                        targetPath = targetCanon,
+                        projectRoot = rootDir,
+                        engineLabel = "MCP"
+                    )
+                }
+                if (approved) File(targetCanon) else null
             }
         } catch (_: Exception) {
             null

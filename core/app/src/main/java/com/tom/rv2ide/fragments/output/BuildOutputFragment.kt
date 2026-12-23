@@ -44,15 +44,16 @@ class BuildOutputFragment : NonEditableEditorFragment() {
   }
 
   companion object {
-    private const val MAX_LINES = 10000
-    private const val TRIM_TO_LINES = 8000
-    private const val MAX_PENDING_CHARS = 120_000
+    private const val MAX_LINES = 4000
+    private const val TRIM_TO_LINES = 3000
+    private const val MAX_PENDING_CHARS = 80_000
     private const val FLUSH_DELAY_MS = 140L
     private const val BATCH_SIZE = 100
   }
 
   private val flushRunnable = Runnable {
     flushPending = false
+    if (!isAdded || view == null) return@Runnable
     flushPendingOutput()
   }
 
@@ -61,9 +62,24 @@ class BuildOutputFragment : NonEditableEditorFragment() {
     emptyStateViewModel.emptyMessage.value = getString(R.string.msg_emptyview_buildoutput)
     if (unsavedLines.isNotEmpty()) {
       for (line in unsavedLines) {
-        editor?.append("${line!!.trim()}\n")
+        val trimmed = line?.trim() ?: continue
+        editor?.append("$trimmed\n")
       }
       unsavedLines.clear()
+    }
+  }
+
+  fun trimMemory(keepLatestLines: Int = TRIM_TO_LINES) {
+    synchronized(pendingOutputBuffer) {
+      if (pendingOutputBuffer.length > MAX_PENDING_CHARS / 2) {
+        pendingOutputBuffer.delete(0, pendingOutputBuffer.length - MAX_PENDING_CHARS / 4)
+      }
+    }
+    if (unsavedLines.size > keepLatestLines) {
+      val toDrop = unsavedLines.size - keepLatestLines
+      repeat(toDrop) {
+        if (unsavedLines.isNotEmpty()) unsavedLines.removeAt(0)
+      }
     }
   }
 
@@ -87,6 +103,9 @@ class BuildOutputFragment : NonEditableEditorFragment() {
 
     val formatted = com.tom.rv2ide.utils.BuildOutputFormatter.formatLine(output)
     if (editor == null) {
+      if (unsavedLines.size >= MAX_LINES) {
+        unsavedLines.removeAt(0)
+      }
       unsavedLines.add(formatted)
       return
     }

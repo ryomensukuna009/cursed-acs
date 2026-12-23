@@ -647,14 +647,7 @@ class NewFileAction(context: Context, override val order: Int) :
     notifyFileCreated(newFile, context)
     // TODO Notify language servers about file created event
     flashSuccess(R.string.msg_file_created)
-    if (node != null) {
-      val newNode = TreeNode(newFile)
-      newNode.viewHolder = FileTreeViewHolder(context)
-      node.addChild(newNode)
-      requestExpandNode(node)
-    } else {
-      requestFileListing()
-    }
+    requestFileListing(newFile.parentFile ?: directory)
 
     return true
   }

@@ -29,6 +29,7 @@ public class CrashHandlerActivity extends IDEActivity {
 
   public static final String REPORT_ACTION = BuildConfig.APPLICATION_ID + ".REPORT_CRASH";
   public static final String TRACE_KEY = "crash_trace";
+  public static final String BREADCRUMBS_KEY = "crash_breadcrumbs";
   private ActivityCrashHandlerBinding binding;
 
   @Override
@@ -42,7 +43,8 @@ public class CrashHandlerActivity extends IDEActivity {
     }
 
     final var report = extra.getString(TRACE_KEY, "Unable to get logs.");
-    final var fragment = CrashReportFragment.newInstance(report);
+    final var breadcrumbs = extra.getString(BREADCRUMBS_KEY, "");
+    final var fragment = CrashReportFragment.newInstance(null, null, report, breadcrumbs, true);
 
     getSupportFragmentManager()
         .beginTransaction()

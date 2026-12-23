@@ -711,8 +711,18 @@ class MainFragment : BaseFragment() {
     val repoName = url.substringAfterLast('/').substringBeforeLast(".git")
     val targetDir = File(Environment.PROJECTS_DIR, repoName)
 
+    val allowBackgroundCloning = com.tom.rv2ide.preferences.internal.GeneralPreferences.backgroundProjectCloning
     val progress = GitCloneProgressMonitor(binding.progress, binding.message)
-    val coroutineScope = (activity as? BaseIDEActivity?)?.activityScope ?: viewLifecycleScope
+    val coroutineScope =
+        if (allowBackgroundCloning) {
+          (activity as? BaseIDEActivity?)?.activityScope ?: viewLifecycleScope
+        } else {
+          // Strict foreground-only cloning when Background Project Cloning is OFF
+          viewLifecycleScope
+        }
+    binding.message.text =
+        if (allowBackgroundCloning) "Cloning repository (background allowed)..."
+        else "Cloning repository (foreground only)..."
 
     var getDialog: Function0<AlertDialog?>? = null
 

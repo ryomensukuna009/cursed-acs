@@ -87,16 +87,7 @@ class RenameAction(context: Context, override val order: Int) :
                 return@withContext
               }
 
-              if (lastHeld != null) {
-                val parent = lastHeld.parent
-                parent.deleteChild(lastHeld)
-                val node = TreeNode(File(file.parentFile, name))
-                node.viewHolder = FileTreeViewHolder(context)
-                parent.addChild(node)
-                requestExpandNode(parent)
-              } else {
-                requestFileListing()
-              }
+              requestFileListing(file.parentFile)
             }
           },
       )

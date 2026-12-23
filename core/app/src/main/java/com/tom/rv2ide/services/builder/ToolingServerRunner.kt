@@ -110,7 +110,10 @@ internal class ToolingServerRunner(
                 // error stream is used to read the server logs
                 this.redirectErrorStream = false
                 this.workingDirectory = null // HOME
-                this.environment = envs
+                this.environment =
+                    com.tom.rv2ide.builder.common.BuildEnvAssembler.assembleGradleEnvironment(
+                        baseEnv = envs
+                    )
               }
 
               pid =

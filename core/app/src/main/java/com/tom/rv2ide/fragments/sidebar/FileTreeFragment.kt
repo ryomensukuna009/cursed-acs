@@ -56,15 +56,24 @@ import org.greenrobot.eventbus.ThreadMode.MAIN
 import com.tom.rv2ide.utils.FolderExpansionStateManager
 import com.tom.rv2ide.activities.FileBrowserActivity
 import com.tom.rv2ide.fragments.sidebar.utils.FileTree.DialogProjectSettings
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.repeatOnLifecycle
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
+import com.tom.rv2ide.actions.ActionData
+import com.tom.rv2ide.actions.ActionItem.Location.EDITOR_FILE_TREE
+import com.tom.rv2ide.actions.ActionsRegistry
+import com.tom.rv2ide.actions.filetree.FileClipboardManager
+import com.tom.rv2ide.actions.internal.DefaultActionsRegistry
 import com.tom.rv2ide.activities.editor.EditorHandlerActivity
 import com.tom.rv2ide.databinding.DialogFileSearchBinding
 import com.tom.rv2ide.databinding.ItemSearchFileBinding
+import com.tom.rv2ide.utils.flashInfo
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -74,6 +83,8 @@ class FileTreeFragment :
   private var binding: LayoutEditorFileTreeBinding? = null
   private var fileTreeView: AndroidTreeView? = null
   private var currentRootNode: TreeNode? = null
+  private var selectedFile: File? = null
+  private var selectedNode: TreeNode? = null
 
   private val viewModel by viewModels<FileTreeViewModel>(ownerProducer = { requireActivity() })
 
@@ -118,6 +129,145 @@ class FileTreeFragment :
         saveTreeState()
         binding?.loading?.visibility = View.VISIBLE
         listProjectFiles()
+    }
+
+    setupFileTreeToolbar()
+  }
+
+  private fun setupFileTreeToolbar() {
+    binding?.btnTreeNewFile?.setOnClickListener {
+      val targetDir = resolveTargetDirectory() ?: return@setOnClickListener
+      val targetNode = resolveNodeForFile(targetDir)
+      dispatchTreeToolbarAction("ide.editor.fileTree.newFile", targetDir, targetNode)
+    }
+
+    binding?.btnTreeNewFolder?.setOnClickListener {
+      val targetDir = resolveTargetDirectory() ?: return@setOnClickListener
+      val targetNode = resolveNodeForFile(targetDir)
+      dispatchTreeToolbarAction("ide.editor.fileTree.newFolder", targetDir, targetNode)
+    }
+
+    binding?.btnTreeRename?.setOnClickListener {
+      val target = resolveSelectedItemForMutation() ?: return@setOnClickListener
+      dispatchTreeToolbarAction("ide.editor.fileTree.rename", target, resolveNodeForFile(target))
+    }
+
+    binding?.btnTreeCopy?.setOnClickListener {
+      val target = resolveSelectedItemForMutation(allowProjectRoot = true) ?: return@setOnClickListener
+      dispatchTreeToolbarAction("ide.editor.fileTree.copyFile", target, resolveNodeForFile(target))
+    }
+
+    binding?.btnTreeCut?.setOnClickListener {
+      val target = resolveSelectedItemForMutation() ?: return@setOnClickListener
+      dispatchTreeToolbarAction("ide.editor.fileTree.cutFile", target, resolveNodeForFile(target))
+    }
+
+    binding?.btnTreePaste?.setOnClickListener {
+      if (!FileClipboardManager.hasEntry()) {
+        flashInfo("Clipboard is empty — Copy or Cut a file first")
+        return@setOnClickListener
+      }
+      val targetDir = resolveTargetDirectory() ?: return@setOnClickListener
+      val targetNode = resolveNodeForFile(targetDir)
+      dispatchTreeToolbarAction("ide.editor.fileTree.pasteFile", targetDir, targetNode)
+    }
+
+    binding?.btnTreeDelete?.setOnClickListener {
+      val target = resolveSelectedItemForMutation() ?: return@setOnClickListener
+      dispatchTreeToolbarAction("ide.editor.fileTree.delete", target, resolveNodeForFile(target))
+    }
+
+    viewLifecycleOwner.lifecycleScope.launch {
+      viewLifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
+        FileClipboardManager.clipboardState.collectLatest { entry ->
+          val hasEntry = entry != null && entry.file.exists()
+          binding?.btnTreePaste?.let { btn ->
+            btn.isEnabled = hasEntry
+            btn.alpha = if (hasEntry) 1.0f else 0.35f
+            btn.contentDescription =
+                if (hasEntry) "Paste '${entry!!.file.name}'" else "Paste"
+          }
+        }
+      }
+    }
+    updateToolbarSelectionState()
+  }
+
+  private fun updateToolbarSelectionState() {
+    val activeSelection = selectedFile?.takeIf { it.exists() }
+    val projectDir = getProjectRootFile()
+    val isProjectRoot =
+        activeSelection != null &&
+            projectDir != null &&
+            runCatching { activeSelection.canonicalPath == projectDir.canonicalPath }.getOrDefault(false)
+    val canMutate = activeSelection != null && !isProjectRoot
+    val canCopy = activeSelection != null
+    binding?.btnTreeRename?.alpha = if (canMutate) 1.0f else 0.45f
+    binding?.btnTreeCut?.alpha = if (canMutate) 1.0f else 0.45f
+    binding?.btnTreeDelete?.alpha = if (canMutate) 1.0f else 0.45f
+    binding?.btnTreeCopy?.alpha = if (canCopy) 1.0f else 0.45f
+  }
+
+  private fun getProjectRootFile(): File? {
+    val pm = IProjectManager.getInstance()
+    if (!pm.isProjectOpened) return null
+    val path = runCatching { pm.projectDirPath }.getOrNull() ?: return null
+    return File(path).takeIf { it.exists() }
+  }
+
+  private fun resolveTargetDirectory(): File? {
+    val sel = selectedFile?.takeIf { it.exists() }
+    if (sel != null) {
+      return if (sel.isDirectory) sel else sel.parentFile
+    }
+    return getProjectRootFile()
+  }
+
+  private fun resolveSelectedItemForMutation(allowProjectRoot: Boolean = false): File? {
+    val sel = selectedFile?.takeIf { it.exists() }
+    if (sel == null) {
+      flashInfo("Tap a file or folder in the tree first")
+      return null
+    }
+    val projectDir = getProjectRootFile()
+    if (!allowProjectRoot && projectDir != null &&
+        runCatching { sel.canonicalPath == projectDir.canonicalPath }.getOrDefault(false)) {
+      flashInfo("Select a file or subfolder inside the project")
+      return null
+    }
+    return sel
+  }
+
+  private fun resolveNodeForFile(file: File): TreeNode? {
+    val selNode = selectedNode
+    val selVal = selNode?.value as? File
+    if (selNode != null && selVal != null && selVal.absolutePath == file.absolutePath) {
+      return selNode
+    }
+    val root = currentRootNode ?: return null
+    fun find(node: TreeNode): TreeNode? {
+      val f = node.value as? File
+      if (f != null && f.absolutePath == file.absolutePath) return node
+      for (child in node.children) {
+        find(child)?.let { return it }
+      }
+      return null
+    }
+    return find(root) ?: root.children.firstOrNull()
+  }
+
+  private fun dispatchTreeToolbarAction(actionId: String, targetFile: File, targetNode: TreeNode?) {
+    val ctx: Context = activity ?: context ?: return
+    val registry = ActionsRegistry.getInstance() as? DefaultActionsRegistry ?: return
+    val action = registry.findAction(EDITOR_FILE_TREE, actionId) ?: return
+    val data = ActionData().apply {
+      put(Context::class.java, ctx)
+      put(File::class.java, targetFile)
+      put(TreeNode::class.java, targetNode ?: currentRootNode?.children?.firstOrNull())
+    }
+    action.prepare(data)
+    if (action.enabled && action.visible) {
+      registry.executeAction(action, data)
     }
   }
 
@@ -187,6 +337,9 @@ class FileTreeFragment :
     if (!file.exists()) {
       return
     }
+    selectedFile = file
+    selectedNode = node
+    updateToolbarSelectionState()
     if (file.isDirectory) {
       if (node.isExpanded) {
         collapseNode(node)
@@ -265,7 +418,11 @@ class FileTreeFragment :
   }
 
   override fun onLongClick(node: TreeNode, value: Any): Boolean {
-    val event = FileLongClickEvent((value as File))
+    val file = value as File
+    selectedFile = file
+    selectedNode = node
+    updateToolbarSelectionState()
+    val event = FileLongClickEvent(file)
     event.put(Context::class.java, requireContext())
     event.put(TreeNode::class.java, node)
     EventBus.getDefault().post(event)
@@ -275,8 +432,26 @@ class FileTreeFragment :
   @Suppress("unused", "UNUSED_PARAMETER")
   @Subscribe(threadMode = MAIN)
   fun onGetListFilesRequested(event: ListProjectFilesRequestEvent?) {
-    if (!isVisible || context == null) {
+    if (binding == null || context == null) {
       return
+    }
+    saveTreeState()
+    val expandDir = event?.expandDir
+    val ctx = context
+    val pm = IProjectManager.getInstance()
+    if (ctx != null && pm.isProjectOpened && expandDir != null) {
+      val projectDirPath = runCatching { pm.projectDirPath }.getOrNull()
+      if (!projectDirPath.isNullOrBlank()) {
+        val current = FolderExpansionStateManager.getExpandedPaths(ctx, projectDirPath).toMutableSet()
+        var cursor: File? = expandDir
+        val projectRoot = File(projectDirPath)
+        while (cursor != null && cursor.absolutePath.startsWith(projectRoot.absolutePath)) {
+          current.add(cursor.absolutePath)
+          if (cursor.absolutePath == projectRoot.absolutePath) break
+          cursor = cursor.parentFile
+        }
+        FolderExpansionStateManager.saveExpandedPaths(ctx, projectDirPath, current)
+      }
     }
     listProjectFiles()
   }

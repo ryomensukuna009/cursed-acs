@@ -75,14 +75,7 @@ class DeleteAction(context: Context, override val order: Int) :
             }
 
             notifyFileDeleted(file, context)
-
-            if (lastHeld != null) {
-              val parent = lastHeld.parent
-              parent.deleteChild(lastHeld)
-              requestExpandNode(parent)
-            } else {
-              requestFileListing()
-            }
+            requestFileListing(file.parentFile)
 
             val frag = context.getEditorForFile(file)
             if (frag != null) {

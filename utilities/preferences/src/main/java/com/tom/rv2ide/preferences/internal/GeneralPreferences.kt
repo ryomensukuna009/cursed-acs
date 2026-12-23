@@ -37,6 +37,9 @@ object GeneralPreferences {
   const val IDE_LOGS_ENABLED = "idepref_ide_logs_enabled"
   const val TERMINAL_USE_SYSTEM_SHELL = "idepref_general_terminalShell"
   const val LAST_OPENED_PROJECT = "ide_last_project"
+  const val BACKGROUND_PROJECT_CLONING = "idepref_general_background_cloning"
+  const val ENABLE_ASSET_STUDIO = "idepref_feature_asset_studio"
+  const val ENABLE_SUB_MODULE_MAKER = "idepref_feature_sub_module_maker"
 
   const val NO_OPENED_PROJECT = "<NO_OPENED_PROJECT>"
 
@@ -122,5 +125,23 @@ object GeneralPreferences {
     get() = prefManager.getString(LAST_OPENED_PROJECT, NO_OPENED_PROJECT)
     set(value) {
       prefManager.putString(LAST_OPENED_PROJECT, value)
+    }
+
+  var backgroundProjectCloning: Boolean
+    get() = prefManager.getBoolean(BACKGROUND_PROJECT_CLONING, true)
+    set(value) {
+      prefManager.putBoolean(BACKGROUND_PROJECT_CLONING, value)
+    }
+
+  var enableAssetStudio: Boolean
+    get() = prefManager.getBoolean(ENABLE_ASSET_STUDIO, false)
+    set(value) {
+      prefManager.putBoolean(ENABLE_ASSET_STUDIO, value)
+    }
+
+  var enableSubModuleMaker: Boolean
+    get() = prefManager.getBoolean(ENABLE_SUB_MODULE_MAKER, false)
+    set(value) {
+      prefManager.putBoolean(ENABLE_SUB_MODULE_MAKER, value)
     }
 }

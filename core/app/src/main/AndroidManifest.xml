@@ -207,6 +207,13 @@
       android:name=".services.builder.GradleBuildService" />
 
     <service
+      android:name=".toolchain.PackageDownloadService"
+      android:enabled="true"
+      android:exported="false"
+      android:foregroundServiceType="dataSync"
+      android:stopWithTask="true" />
+
+    <service
       android:name=".artificial.services.AIAgentForegroundService"
       android:enabled="true"
       android:exported="false"

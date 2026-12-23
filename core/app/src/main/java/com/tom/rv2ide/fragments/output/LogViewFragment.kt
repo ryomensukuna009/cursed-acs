@@ -108,11 +108,17 @@ abstract class LogViewFragment :
       object : Runnable {
         override fun run() {
           cacheLock.withLock {
-            if (cacheLineTrack.size == MAX_LINE_COUNT) {
-              cache.delete(0, cacheLineTrack.poll()!!)
+            if (cacheLineTrack.size >= MAX_LINE_COUNT) {
+              val dropLen = (cacheLineTrack.poll() ?: 0).coerceIn(0, cache.length)
+              if (dropLen > 0) {
+                cache.delete(0, dropLen)
+              }
             }
 
             cacheLineTrack.clear()
+            if (!isAdded || view == null || _binding == null) {
+              return@withLock
+            }
 
             if (cache.length < MAX_CHUNK_SIZE) {
               append(cache)
@@ -270,13 +276,15 @@ abstract class LogViewFragment :
           }
         }
 
+    val appCtx = context?.applicationContext ?: return
     IDEColorSchemeProvider.readSchemeAsync(
-        context = requireContext(),
+        context = appCtx,
         coroutineScope = editor.editorScope,
         type = LogLanguage.TS_TYPE,
     ) { scheme ->
-      val language = TreeSitterLanguageProvider.forType(LogLanguage.TS_TYPE, requireContext())
-      checkNotNull(language) { "No TreeSitterLanguage found for type ${LogLanguage.TS_TYPE}" }
+      val currentCtx = context ?: return@readSchemeAsync
+      if (!isAdded || view == null || _binding == null) return@readSchemeAsync
+      val language = TreeSitterLanguageProvider.forType(LogLanguage.TS_TYPE, currentCtx) ?: return@readSchemeAsync
 
       if (scheme is IDEColorScheme) {
         language.setupWith(scheme)

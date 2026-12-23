@@ -310,6 +310,10 @@ abstract class BaseEditorActivity :
 
   fun openProject(root: java.io.File) {
     com.tom.rv2ide.templates.preferences.WizardPreferences.addRecentProject(this, root.absolutePath)
+    runCatching {
+      com.tom.rv2ide.artificial.opencode.OpenCodeEngineManager.getInstance(this).onProjectOpened(root, forceFresh = true)
+    }
+    com.tom.rv2ide.builder.SharedBuildOrchestrator.setActiveProjectDir(root)
     com.tom.rv2ide.projects.IProjectManager.getInstance().openProject(root)
     val intent = Intent(this, javaClass)
     finish()
@@ -1268,6 +1272,14 @@ override fun onApplySystemBarInsets(insets: Insets) {
     saveAllPendingFiles()
 
     checkIsDestroying()
+  }
+
+  override fun onTrimMemory(level: Int) {
+    super.onTrimMemory(level)
+    if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) {
+      runCatching { content.bottomSheet.onTrimMemory(level) }
+      runCatching { com.tom.rv2ide.toolchain.ToolchainDiskUtils.clearCache() }
+    }
   }
 
   override fun onDestroy() {

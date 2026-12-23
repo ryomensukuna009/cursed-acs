@@ -287,6 +287,7 @@ class ChatFragment : Fragment() {
     private lateinit var starterFixErrorsBtn: View
 
     private lateinit var jumpToLatestBtn: View
+    private var jumpToPromptBtn: View? = null
 
     private lateinit var composerContainer: LinearLayout
 
@@ -319,13 +320,15 @@ class ChatFragment : Fragment() {
     private var btnBackupDismiss: View? = null
     private var pendingBackupFailover: Triple<String, String, String>? = null
 
-    private enum class MentionKind { ACTIVE, ERRORS, LOGCAT, FILE }
+    private enum class MentionKind { ACTIVE, ERRORS, LOGCAT, FILE, EXTERNAL_FILE }
 
     private data class MentionChip(
         val id: String,
         val kind: MentionKind,
         val label: String,
-        val relativePath: String? = null
+        val relativePath: String? = null,
+        val sizeBytes: Long? = null,
+        val isBinary: Boolean = false
     )
 
     private val attachedMentions = mutableListOf<MentionChip>()
@@ -540,6 +543,7 @@ class ChatFragment : Fragment() {
             if (shouldFollowStream) {
                 scrollToLatest(smooth = false)
             }
+            updateJumpToPromptVisibility(conversation.messages)
         } else {
             renderConversationState(conversation)
         }
@@ -890,7 +894,7 @@ class ChatFragment : Fragment() {
         currentAttachedFile = file
         attachedFileContainer?.visibility = View.VISIBLE
         attachmentStrip?.visibility = View.VISIBLE
-        attachedFileName?.text = file.name + (if (file.isDirectory) "/" else "")
+        attachedFileName?.text = if (file.isDirectory) "${file.name}/" else "${file.name} · ${formatFileSize(file.length())}"
         attachedFileIcon?.setImageResource(if (file.isDirectory) R.drawable.ic_folder else R.drawable.ic_file)
         applyComposerSendStopState(aiRequestHandler.isGenerating())
         showSnackbar("Attached '${file.name}' to Agent context")
@@ -1036,6 +1040,7 @@ class ChatFragment : Fragment() {
         starterFixErrorsBtn = view.findViewById(R.id.starterFixErrorsBtn)
 
         jumpToLatestBtn = view.findViewById(R.id.jumpToLatestBtn)
+        jumpToPromptBtn = view.findViewById(R.id.jumpToPromptBtn)
 
         composerContainer = view.findViewById(R.id.composerContainer)
 
@@ -1285,6 +1290,10 @@ class ChatFragment : Fragment() {
 
             adapter = chatMessageAdapter
 
+            setItemViewCacheSize(6)
+
+            recycledViewPool.setMaxRecycledViews(0, 14)
+
             itemAnimator = (itemAnimator as? androidx.recyclerview.widget.SimpleItemAnimator)?.apply {
                 supportsChangeAnimations = false
             } ?: androidx.recyclerview.widget.DefaultItemAnimator().apply {
@@ -1421,13 +1430,17 @@ class ChatFragment : Fragment() {
                         "ACTIVE" -> MentionKind.ACTIVE
                         "ERRORS" -> MentionKind.ERRORS
                         "LOGCAT" -> MentionKind.LOGCAT
+                        "EXTERNAL_FILE" -> MentionKind.EXTERNAL_FILE
                         else -> MentionKind.FILE
                     }
+                    val targetFile = ref.relativePath?.let { File(it) }
                     MentionChip(
                         id = "${ref.type}:${ref.relativePath ?: ref.label}",
                         kind = kind,
                         label = ref.label,
-                        relativePath = ref.relativePath
+                        relativePath = ref.relativePath,
+                        sizeBytes = targetFile?.takeIf { it.isFile }?.length(),
+                        isBinary = kind == MentionKind.EXTERNAL_FILE && isBinaryAttachmentName(ref.label)
                     )
                 }
                 lifecycleScope.launch {
@@ -1611,6 +1624,10 @@ class ChatFragment : Fragment() {
             userScrolledUp = false
             jumpToLatestBtn.visibility = View.GONE
             scrollToLatest(smooth = true, force = true)
+        }
+
+        jumpToPromptBtn?.setOnClickListener {
+            showJumpToPromptSheet()
         }
 
         starterInspectBtn.setOnClickListener {
@@ -2044,6 +2061,7 @@ class ChatFragment : Fragment() {
                     MentionKind.ERRORS -> "errors"
                     MentionKind.LOGCAT -> "logcat"
                     MentionKind.FILE -> "file:${item.relativePath ?: item.label}"
+                    MentionKind.EXTERNAL_FILE -> "ext:${item.relativePath ?: item.label}"
                 }
                 addMentionChip(
                     MentionChip(
@@ -2139,7 +2157,7 @@ class ChatFragment : Fragment() {
                         setImageResource(R.drawable.ic_terminal)
                         imageTintList = android.content.res.ColorStateList.valueOf(Color.parseColor("#D29922"))
                     }
-                    MentionKind.FILE -> {
+                    MentionKind.FILE, MentionKind.EXTERNAL_FILE -> {
                         FileTypeIconHelper.bindIconView(this, chip.relativePath ?: chip.label)
                     }
                 }
@@ -2153,9 +2171,25 @@ class ChatFragment : Fragment() {
                 setTextColor(Color.parseColor("#F1F3F5"))
                 maxLines = 1
                 ellipsize = android.text.TextUtils.TruncateAt.MIDDLE
-                maxWidth = px(150)
+                maxWidth = px(140)
             }
             chipLayout.addView(labelTv)
+
+            val sizeText = chip.sizeBytes?.let { formatFileSize(it) }
+            if (!sizeText.isNullOrBlank()) {
+                val sizeTv = TextView(ctx).apply {
+                    text = sizeText
+                    textSize = 10.5f
+                    typeface = Typeface.MONOSPACE
+                    setTextColor(Color.parseColor("#8B949E"))
+                    maxLines = 1
+                    layoutParams = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT
+                    ).apply { marginStart = px(5) }
+                }
+                chipLayout.addView(sizeTv)
+            }
 
             val removeBtn = FrameLayout(ctx).apply {
                 layoutParams = LinearLayout.LayoutParams(px(20), px(20)).apply { marginStart = px(3) }
@@ -2650,7 +2684,7 @@ class ChatFragment : Fragment() {
                             holder.iconIv.setImageResource(R.drawable.ic_terminal)
                             holder.iconIv.imageTintList = android.content.res.ColorStateList.valueOf(Color.parseColor("#D29922"))
                         }
-                        MentionKind.FILE -> {
+                        MentionKind.FILE, MentionKind.EXTERNAL_FILE -> {
                             FileTypeIconHelper.bindIconView(holder.iconIv, item.relativePath ?: item.label)
                         }
                     }
@@ -2828,6 +2862,7 @@ class ChatFragment : Fragment() {
             OverflowRow(R.id.action_plan_mode, R.drawable.ic_search, "Execution Mode"),
             OverflowRow(R.id.action_activity_style, R.drawable.ic_ai_agent, if (isInline) "Activity: Inline Stream" else "Activity: Compact Bar"),
             OverflowRow(R.id.action_rollback_edits, R.drawable.ic_undo_checkpoint, "Rollback Last Run"),
+            OverflowRow(R.id.action_checkpoints_timetravel, R.drawable.ic_undo_checkpoint, "Checkpoints / Time-Travel"),
             OverflowRow(R.id.action_project_rules, R.drawable.ic_edit, "Project Rules (AGENTS.md)"),
             OverflowRow(R.id.action_compact_context, R.drawable.ic_clear, "Compact Context"),
             OverflowRow(R.id.action_export_transcript, R.drawable.ic_copy, "Export Transcript"),
@@ -2899,6 +2934,7 @@ class ChatFragment : Fragment() {
                     R.id.action_plan_mode -> showAgentModePickerDialog()
                     R.id.action_activity_style -> showActivityStyleDialog()
                     R.id.action_rollback_edits -> triggerLastSessionRollback()
+                    R.id.action_checkpoints_timetravel -> showCheckpointsTimeTravelDialog()
                     R.id.action_project_rules -> showProjectRulesDialog()
                     R.id.action_compact_context -> performManualContextCompaction()
                     R.id.action_export_transcript -> exportCurrentTranscript()
@@ -3120,7 +3156,7 @@ class ChatFragment : Fragment() {
             lifecycleScope.launch(Dispatchers.IO) {
                 try {
                     val result = com.tom.rv2ide.artificial.coding.AutonomousRollbackManager
-                        .rollbackMultipleSessionsInReverse(sessions, projectRoot)
+                        .rollbackMultipleSessionsWithShadowFallback(sessions, projectRoot)
                     withContext(Dispatchers.Main) {
                         if (!isAdded || view == null || context == null) return@withContext
                         try {
@@ -3331,7 +3367,7 @@ class ChatFragment : Fragment() {
                 val projectRoot = com.tom.rv2ide.builder.SharedBuildOrchestrator.getActiveProjectDir()
                 lifecycleScope.launch(Dispatchers.IO) {
                     try {
-                        val result = com.tom.rv2ide.artificial.coding.AutonomousRollbackManager.rollbackSession(
+                        val result = com.tom.rv2ide.artificial.coding.AutonomousRollbackManager.rollbackSessionWithShadowFallback(
                             sessionId = rep.rollbackSessionId!!,
                             projectRootOverride = projectRoot
                         )
@@ -3359,6 +3395,132 @@ class ChatFragment : Fragment() {
             }
             .setNegativeButton("Cancel", null)
             .show()
+    }
+
+    private fun showCheckpointsTimeTravelDialog() {
+        val ctx = context ?: return
+        val projectRoot = userRootProject.takeIf { it.isNotBlank() }?.let { File(it) }
+            ?: com.tom.rv2ide.builder.SharedBuildOrchestrator.getActiveProjectDir()
+        if (projectRoot == null || !projectRoot.exists()) {
+            showSnackbar("Open a project first to view workspace checkpoints.")
+            return
+        }
+        val d = resources.displayMetrics.density
+        fun px(v: Int) = (v * d).toInt()
+        val gitAvailable = com.tom.rv2ide.artificial.rollback.ShadowGitCheckpointManager.isGitAvailable()
+        val checkpoints = com.tom.rv2ide.artificial.rollback.ShadowGitCheckpointManager.listCheckpoints(projectRoot)
+
+        var dialog: androidx.appcompat.app.AlertDialog? = null
+        val shell = com.tom.rv2ide.artificial.dialogs.ObsidianDialogHelper.createDialogShell(ctx, 16)
+        shell.addView(
+            com.tom.rv2ide.artificial.dialogs.ObsidianDialogHelper.createHeader(
+                ctx,
+                "Checkpoints / Time-Travel",
+                if (gitAvailable) "Shadow Git snapshots (${checkpoints.size}/30) · real .git untouched"
+                else "git binary not installed · using per-file rollback fallback"
+            ) { dialog?.dismiss() }
+        )
+
+        if (checkpoints.isEmpty()) {
+            shell.addView(TextView(ctx).apply {
+                text = if (gitAvailable) {
+                    "No turn snapshots captured yet. Shadow Git will automatically snapshot your workspace before every AI turn."
+                } else {
+                    "Install Git in Packages Configurations → Toolchains to enable invisible Shadow Git Time-Travel snapshots. Per-file Revert remains active on edited messages."
+                }
+                textSize = 12.5f
+                setTextColor(com.tom.rv2ide.artificial.dialogs.ObsidianDialogHelper.TEXT_SECONDARY)
+                setPadding(0, px(12), 0, px(8))
+            })
+            val btn = com.tom.rv2ide.artificial.dialogs.ObsidianDialogHelper.createButton(ctx, "Close", primary = false) {
+                dialog?.dismiss()
+            }.apply {
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, px(36)).apply {
+                    gravity = Gravity.END
+                    topMargin = px(8)
+                }
+            }
+            shell.addView(btn)
+            dialog = com.tom.rv2ide.artificial.dialogs.ObsidianDialogHelper.showCustomDialog(ctx, shell, 0.92f)
+            return
+        }
+
+        val scroll = ScrollView(ctx).apply {
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, px(360)).apply {
+                topMargin = px(12)
+            }
+        }
+        val listCol = LinearLayout(ctx).apply { orientation = LinearLayout.VERTICAL }
+        val fmt = java.text.SimpleDateFormat("MMM d · HH:mm:ss", java.util.Locale.getDefault())
+
+        for (cp in checkpoints) {
+            val row = LinearLayout(ctx).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(px(12), px(10), px(12), px(10))
+                background = com.tom.rv2ide.artificial.dialogs.ObsidianDialogHelper.roundedSurface(
+                    ctx,
+                    com.tom.rv2ide.artificial.dialogs.ObsidianDialogHelper.BG_SURFACE,
+                    com.tom.rv2ide.artificial.dialogs.ObsidianDialogHelper.STROKE_HAIRLINE,
+                    8,
+                    1
+                )
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    bottomMargin = px(8)
+                }
+            }
+            val infoCol = LinearLayout(ctx).apply {
+                orientation = LinearLayout.VERTICAL
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    marginEnd = px(8)
+                }
+            }
+            infoCol.addView(TextView(ctx).apply {
+                text = "${cp.engine} · ${cp.commitSha.take(7)} · ${fmt.format(java.util.Date(cp.timestamp))}"
+                textSize = 11f
+                typeface = android.graphics.Typeface.MONOSPACE
+                setTextColor(com.tom.rv2ide.artificial.dialogs.ObsidianDialogHelper.ACCENT_INDIGO)
+            })
+            infoCol.addView(TextView(ctx).apply {
+                text = cp.promptPreview.ifBlank { "Workspace snapshot" }
+                textSize = 12.5f
+                maxLines = 2
+                ellipsize = android.text.TextUtils.TruncateAt.END
+                setTextColor(com.tom.rv2ide.artificial.dialogs.ObsidianDialogHelper.TEXT_PRIMARY)
+                setPadding(0, px(3), 0, 0)
+            })
+            row.addView(infoCol)
+
+            val restoreBtn = com.tom.rv2ide.artificial.dialogs.ObsidianDialogHelper.createButton(
+                ctx, "Restore", danger = false, primary = false
+            ) {
+                dialog?.dismiss()
+                if (aiRequestHandler.isGenerating()) {
+                    com.tom.rv2ide.artificial.policy.ActionPolicyGate.cancelHold()
+                    aiRequestHandler.cancel()
+                }
+                lifecycleScope.launch(Dispatchers.IO) {
+                    val res = com.tom.rv2ide.artificial.rollback.ShadowGitCheckpointManager.restoreCheckpoint(
+                        projectRoot, cp.commitSha
+                    )
+                    withContext(Dispatchers.Main) {
+                        if (!isAdded || view == null || context == null) return@withContext
+                        if (res.success) {
+                            reloadOpenedEditors(res.restoredFiles.ifEmpty { null })
+                            com.tom.rv2ide.crash.CrashBreadcrumbs.add("Restored checkpoint ${cp.commitSha.take(7)}")
+                        }
+                        showSnackbar(res.message)
+                    }
+                }
+            }.apply {
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, px(34))
+            }
+            row.addView(restoreBtn)
+            listCol.addView(row)
+        }
+        scroll.addView(listCol)
+        shell.addView(scroll)
+        dialog = com.tom.rv2ide.artificial.dialogs.ObsidianDialogHelper.showCustomDialog(ctx, shell, 0.92f)
     }
 
     private fun showProjectRulesDialog() {
@@ -3481,44 +3643,28 @@ class ChatFragment : Fragment() {
 
     
     private fun handleImagePicked(uri: android.net.Uri) {
-        try {
-            val ctx = context ?: return
-            val cr = ctx.contentResolver
-            val inputStream = cr.openInputStream(uri) ?: return
-            val originalBmp = android.graphics.BitmapFactory.decodeStream(inputStream)
-            inputStream.close()
-            if (originalBmp != null) {
-                val maxDim = 1280
-                val w = originalBmp.width
-                val h = originalBmp.height
-                val scale = if (w > maxDim || h > maxDim) {
-                    minOf(maxDim.toFloat() / w, maxDim.toFloat() / h)
-                } else 1.0f
+        val ctx = context ?: return
+        viewLifecycleOwner.lifecycleScope.launch {
+            try {
+                val shrunk = com.tom.rv2ide.artificial.chat.ImageShrinker.shrinkUri(ctx, uri)
+                if (!isAdded || view == null) return@launch
+                if (shrunk != null) {
+                    currentPendingImageBase64 = shrunk.base64
+                    currentPendingImageMime = shrunk.mimeType
 
-                val finalBmp = if (scale < 1.0f) {
-                    android.graphics.Bitmap.createScaledBitmap(
-                        originalBmp,
-                        (w * scale).toInt(),
-                        (h * scale).toInt(),
-                        true
-                    )
-                } else originalBmp
-
-                val baos = java.io.ByteArrayOutputStream()
-                finalBmp.compress(android.graphics.Bitmap.CompressFormat.JPEG, 85, baos)
-                val bytes = baos.toByteArray()
-                currentPendingImageBase64 = android.util.Base64.encodeToString(bytes, android.util.Base64.NO_WRAP)
-                currentPendingImageMime = "image/jpeg"
-
-                val container = view?.findViewById<android.view.View>(R.id.attachedImageContainer)
-                val preview = view?.findViewById<android.widget.ImageView>(R.id.attachedImagePreview)
-                container?.visibility = android.view.View.VISIBLE
-                attachmentStrip?.visibility = android.view.View.VISIBLE
-                preview?.setImageBitmap(finalBmp)
-                applyComposerSendStopState(aiRequestHandler.isGenerating())
+                    val container = view?.findViewById<android.view.View>(R.id.attachedImageContainer)
+                    val preview = view?.findViewById<android.widget.ImageView>(R.id.attachedImagePreview)
+                    container?.visibility = android.view.View.VISIBLE
+                    attachmentStrip?.visibility = android.view.View.VISIBLE
+                    preview?.setImageBitmap(shrunk.previewBitmap)
+                    applyComposerSendStopState(aiRequestHandler.isGenerating())
+                    showSnackbar(shrunk.feedbackMessage)
+                } else {
+                    showSnackbar("Unable to decode selected image")
+                }
+            } catch (e: Exception) {
+                if (isAdded) showSnackbar("Failed to attach image: ${e.message}")
             }
-        } catch (e: Exception) {
-            showSnackbar("Failed to attach image: ${e.message}")
         }
     }
 
@@ -3535,49 +3681,82 @@ class ChatFragment : Fragment() {
         }
     }
 
+    private fun formatFileSize(bytes: Long): String {
+        if (bytes < 1024L) return "$bytes B"
+        val kb = bytes / 1024.0
+        if (kb < 1024.0) return String.format(Locale.US, "%.1f KB", kb)
+        val mb = kb / 1024.0
+        return String.format(Locale.US, "%.1f MB", mb)
+    }
+
+    private fun isBinaryAttachmentName(fileName: String, mimeType: String? = null): Boolean {
+        val lower = fileName.lowercase(Locale.ROOT)
+        val binaryExts = listOf(
+            ".apk", ".aab", ".dex", ".so", ".jar", ".zip", ".tar", ".gz", ".xz", ".7z",
+            ".bin", ".exe", ".dll", ".dylib", ".o", ".a", ".class", ".pdf",
+            ".png", ".jpg", ".jpeg", ".webp", ".gif", ".ico", ".mp3", ".mp4", ".wav", ".ogg", ".db"
+        )
+        if (binaryExts.any { lower.endsWith(it) }) return true
+        val m = mimeType?.lowercase(Locale.ROOT).orEmpty()
+        return m.contains("android.package-archive") || m.startsWith("image/") || m.startsWith("video/") || m.startsWith("audio/") || m == "application/zip" || m == "application/pdf"
+    }
+
     private fun handleGenericFilePicked(uri: android.net.Uri) {
-        try {
-            val ctx = context ?: return
-            val cr = ctx.contentResolver
-            var fileName = "attached_file"
-            var fileSize = 0L
-            cr.query(uri, null, null, null, null)?.use { cursor ->
-                val nameIndex = cursor.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME)
-                val sizeIndex = cursor.getColumnIndex(android.provider.OpenableColumns.SIZE)
-                if (cursor.moveToFirst()) {
-                    if (nameIndex != -1) fileName = cursor.getString(nameIndex) ?: fileName
-                    if (sizeIndex != -1) fileSize = cursor.getLong(sizeIndex)
-                }
-            }
-
-            val mimeType = cr.getType(uri) ?: "application/octet-stream"
-            val isApkOrBinary = fileName.endsWith(".apk", ignoreCase = true) ||
-                    fileName.endsWith(".dex", ignoreCase = true) ||
-                    fileName.endsWith(".so", ignoreCase = true) ||
-                    fileName.endsWith(".jar", ignoreCase = true) ||
-                    mimeType.contains("android.package-archive")
-
-            if (isApkOrBinary) {
-                val cacheDest = java.io.File(ctx.cacheDir, "attachments/$fileName")
-                cacheDest.parentFile?.mkdirs()
-                cr.openInputStream(uri)?.use { input ->
-                    cacheDest.outputStream().use { output ->
-                        input.copyTo(output)
+        val ctx = context ?: return
+        viewLifecycleOwner.lifecycleScope.launch {
+            try {
+                val chip = withContext(Dispatchers.IO) {
+                    val cr = ctx.contentResolver
+                    var fileName = "attached_file"
+                    var fileSize = 0L
+                    cr.query(uri, null, null, null, null)?.use { cursor ->
+                        val nameIndex = cursor.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME)
+                        val sizeIndex = cursor.getColumnIndex(android.provider.OpenableColumns.SIZE)
+                        if (cursor.moveToFirst()) {
+                            if (nameIndex != -1) fileName = cursor.getString(nameIndex)?.takeIf { it.isNotBlank() } ?: fileName
+                            if (sizeIndex != -1 && !cursor.isNull(sizeIndex)) fileSize = cursor.getLong(sizeIndex)
+                        }
                     }
+                    val safeName = fileName.replace(Regex("""[\\/:*?"<>|]"""), "_")
+                    val mimeType = cr.getType(uri) ?: "application/octet-stream"
+                    val attachDir = File(ctx.cacheDir, "attachments/${System.currentTimeMillis()}")
+                    attachDir.mkdirs()
+                    val cacheDest = File(attachDir, safeName)
+                    cr.openInputStream(uri)?.use { input ->
+                        cacheDest.outputStream().use { output ->
+                            input.copyTo(output)
+                        }
+                    }
+                    val actualSize = if (cacheDest.exists() && cacheDest.length() > 0L) cacheDest.length() else fileSize
+                    var isBinary = isBinaryAttachmentName(safeName, mimeType)
+                    if (!isBinary && cacheDest.exists() && cacheDest.length() > 0L) {
+                        val probe = ByteArray(1024)
+                        val n = cacheDest.inputStream().use { it.read(probe) }
+                        for (i in 0 until n) {
+                            if (probe[i].toInt() == 0) {
+                                isBinary = true
+                                break
+                            }
+                        }
+                    }
+                    MentionChip(
+                        id = "ext:${cacheDest.absolutePath}",
+                        kind = MentionKind.EXTERNAL_FILE,
+                        label = safeName,
+                        relativePath = cacheDest.absolutePath,
+                        sizeBytes = actualSize,
+                        isBinary = isBinary
+                    )
                 }
-                val apkAttachmentText = "\n\n[Attached Target: $fileName (Path: ${cacheDest.absolutePath}, Size: ${fileSize / 1024} KB)]\nPlease analyze, decompile, or reverse engineer this package/binary.\n"
-                promptInput.append(apkAttachmentText)
-                showSnackbar("Attached binary: $fileName")
-            } else {
-                val textContent = cr.openInputStream(uri)?.bufferedReader()?.use { it.readText() } ?: ""
-                val ext = fileName.substringAfterLast('.', "txt")
-                val boundedContent = if (textContent.length > 25000) textContent.take(25000) + "\n...[truncated]" else textContent
-                val attachmentText = "\n\n[Attached File: $fileName]\n```$ext\n$boundedContent\n```\n"
-                promptInput.append(attachmentText)
-                showSnackbar("Attached file: $fileName")
+                if (!isAdded || view == null) return@launch
+                addMentionChip(chip)
+                promptInput.requestFocus()
+                applyComposerSendStopState(aiRequestHandler.isGenerating())
+                val sizeTag = chip.sizeBytes?.let { " (${formatFileSize(it)})" }.orEmpty()
+                showSnackbar("Attached ${chip.label}$sizeTag")
+            } catch (e: Exception) {
+                if (isAdded) showSnackbar("Failed to attach file: ${e.message}")
             }
-        } catch (e: Exception) {
-            showSnackbar("Failed to attach file: ${e.message}")
         }
     }
 
@@ -3585,12 +3764,21 @@ class ChatFragment : Fragment() {
         try {
             val editorFile = com.tom.rv2ide.problems.ProjectProblemRegistry.getInstance().getActiveEditorFile()
             if (editorFile != null && editorFile.exists() && editorFile.isFile) {
-                val content = editorFile.readText()
-                val ext = editorFile.extension
-                val bounded = if (content.length > 25000) content.take(25000) + "\n...[truncated]" else content
-                val attachmentText = "\n\n[Active Editor File: ${editorFile.name} (Path: ${editorFile.path})]\n```$ext\n$bounded\n```\n"
-                promptInput.append(attachmentText)
-                showSnackbar("Attached current editor file: ${editorFile.name}")
+                val root = userRootProject.takeIf { it.isNotBlank() }?.let { File(it) }
+                val rel = root?.let {
+                    try { editorFile.relativeTo(it).path.replace('\\', '/') } catch (_: Throwable) { editorFile.name }
+                } ?: editorFile.name
+                addMentionChip(
+                    MentionChip(
+                        id = "active",
+                        kind = MentionKind.ACTIVE,
+                        label = editorFile.name,
+                        relativePath = rel,
+                        sizeBytes = editorFile.length()
+                    )
+                )
+                applyComposerSendStopState(aiRequestHandler.isGenerating())
+                showSnackbar("Attached active editor file: ${editorFile.name}")
             } else {
                 showSnackbar("No active file currently open in editor")
             }
@@ -3641,11 +3829,13 @@ class ChatFragment : Fragment() {
                 attachActiveEditorFile()
             }
         )
-        if (currentPendingImageBase64 != null || currentAttachedFile != null) {
+        if (currentPendingImageBase64 != null || currentAttachedFile != null || attachedMentions.isNotEmpty()) {
             items.add(
                 AttachOption(R.drawable.ic_delete, "Clear Attachments", "Remove all currently attached items", isDanger = true) {
                     clearAttachedImage()
                     clearAttachedFile()
+                    clearAllMentions()
+                    applyComposerSendStopState(aiRequestHandler.isGenerating())
                     showSnackbar("Cleared attachments")
                 }
             )
@@ -3794,7 +3984,8 @@ class ChatFragment : Fragment() {
                     com.tom.rv2ide.artificial.chat.AttachedMentionRef(
                         type = m.kind.name,
                         label = m.label,
-                        relativePath = m.relativePath
+                        relativePath = m.relativePath,
+                        summaryBadge = m.sizeBytes?.let { formatFileSize(it) }
                     )
                 )
             }
@@ -3873,6 +4064,9 @@ class ChatFragment : Fragment() {
         if (attached == null || !attached.exists()) return ""
         val root = rootDir ?: (attached.parentFile ?: attached)
         val relPath = try { attached.relativeTo(root).path.replace('\\', '/') } catch (_: Exception) { attached.absolutePath }
+        if (com.tom.rv2ide.artificial.secrets.AcsIgnoreManager.isIgnored(rootDir, attached, context)) {
+            return com.tom.rv2ide.artificial.secrets.AcsIgnoreManager.blockedMessage(relPath)
+        }
         val detail = if (attached.isDirectory) {
             val list = com.tom.rv2ide.artificial.coding.ProjectDependencyInspector.listDirectory(root, relPath, 35)
             "Directory contents:\n" + list.joinToString("\n")
@@ -3903,6 +4097,7 @@ $detail
     ) {
 
         val activeProv = agentsHelper.getProvider()
+        com.tom.rv2ide.crash.CrashBreadcrumbs.add("Sent AI prompt ($activeProv)")
         if (aiAgent.getCurrentProviderId() != activeProv) {
             aiAgent.setProvider(activeProv)
             aiAgent.reinitializeWithSelectedModel()
@@ -3971,8 +4166,8 @@ $detail
         }
         if (effective.isEmpty()) return ""
 
-        val totalBudget = 12000
-        val perItemBudget = (10500 / effective.size.coerceAtLeast(1)).coerceIn(1000, 3500)
+        val totalBudget = 24000
+        val perItemBudget = (22000 / effective.size.coerceAtLeast(1)).coerceIn(2000, 16000)
         var usedChars = 0
 
         return buildString {
@@ -3991,9 +4186,13 @@ $detail
                             val rel = projectRoot?.let {
                                 try { f.relativeTo(it).path.replace('\\', '/') } catch (_: Throwable) { f.name }
                             } ?: f.name
-                            val ext = f.extension.ifBlank { "txt" }
-                            val snippet = readBoundedFileSnippet(f, activeCursorLine, itemBudget)
-                            "[Mention @active: $rel${activeCursorLine?.let { "#L$it" } ?: ""}]\n```$ext\n$snippet\n```"
+                            if (com.tom.rv2ide.artificial.secrets.AcsIgnoreManager.isIgnored(projectRoot, f, context)) {
+                                "[Mention @active: ${com.tom.rv2ide.artificial.secrets.AcsIgnoreManager.blockedMessage(rel)}]"
+                            } else {
+                                val ext = f.extension.ifBlank { "txt" }
+                                val snippet = readBoundedFileSnippet(f, activeCursorLine, itemBudget)
+                                "[Mention @active: $rel${activeCursorLine?.let { "#L$it" } ?: ""}]\n```$ext\n$snippet\n```"
+                            }
                         } else {
                             "[Mention @active: No active editor file open]"
                         }
@@ -4018,11 +4217,31 @@ $detail
                             else -> null
                         }
                         if (target != null && target.isFile) {
-                            val ext = target.extension.ifBlank { "txt" }
-                            val text = readBoundedFileSnippet(target, null, itemBudget)
-                            "[Mention @$rel]\n```$ext\n$text\n```"
+                            if (com.tom.rv2ide.artificial.secrets.AcsIgnoreManager.isIgnored(projectRoot, target, context)) {
+                                "[Mention @$rel: ${com.tom.rv2ide.artificial.secrets.AcsIgnoreManager.blockedMessage(rel)}]"
+                            } else {
+                                val ext = target.extension.ifBlank { "txt" }
+                                val text = readBoundedFileSnippet(target, null, itemBudget)
+                                "[Mention @$rel]\n```$ext\n$text\n```"
+                            }
                         } else {
                             "[Mention @$rel: file not found]"
+                        }
+                    }
+                    MentionKind.EXTERNAL_FILE -> {
+                        val path = m.relativePath ?: m.label
+                        val target = File(path)
+                        if (target.exists() && target.isFile) {
+                            val sizeLabel = formatFileSize(m.sizeBytes ?: target.length())
+                            if (m.isBinary || isBinaryAttachmentName(m.label)) {
+                                "[Attached External Binary: ${m.label} (Path: ${target.absolutePath}, Size: $sizeLabel)]\nPlease analyze, inspect, or decompile this binary/archive using available tools if needed."
+                            } else {
+                                val ext = target.extension.ifBlank { "txt" }
+                                val text = readBoundedFileSnippet(target, null, itemBudget)
+                                "[Attached External File: ${m.label} (Path: ${target.absolutePath}, Size: $sizeLabel)]\n```$ext\n$text\n```"
+                            }
+                        } else {
+                            "[Attached External File ${m.label}: file not found]"
                         }
                     }
                 }
@@ -4278,6 +4497,202 @@ $detail
 
         if (hasMessages && !userScrolledUp) {
             scrollToLatest(smooth = false)
+        }
+        updateJumpToPromptVisibility(allMessages)
+    }
+
+    private fun updateJumpToPromptVisibility(allMessages: List<ChatMessageItem>) {
+        val btn = jumpToPromptBtn ?: return
+        val hasUserPrompts = allMessages.size >= 2 && allMessages.any { it.role == com.tom.rv2ide.artificial.transport.ChatRole.USER }
+        btn.visibility = if (hasUserPrompts) View.VISIBLE else View.GONE
+    }
+
+    private fun showJumpToPromptSheet() {
+        val ctx = context ?: return
+        val conv = sessionManager.getActiveConversation(userRootProject)
+        val allMessages = conv.messages
+        data class PromptEntry(
+            val promptNumber: Int,
+            val message: ChatMessageItem,
+            val preview: String
+        )
+        val entries = mutableListOf<PromptEntry>()
+        var num = 0
+        for (msg in allMessages) {
+            if (msg.role == com.tom.rv2ide.artificial.transport.ChatRole.USER) {
+                num++
+                val text = msg.content.trim().replace(Regex("""\s+"""), " ")
+                val preview = when {
+                    text.isNotEmpty() -> text
+                    msg.attachedMentions.isNotEmpty() -> "📎 ${msg.attachedMentions.joinToString(", ") { it.label }}"
+                    !msg.imageBase64.isNullOrBlank() -> "🖼 Image prompt"
+                    else -> "(Empty prompt)"
+                }
+                entries.add(PromptEntry(num, msg, preview))
+            }
+        }
+        if (entries.isEmpty()) {
+            showSnackbar("No previous prompts in this chat")
+            return
+        }
+
+        val sheet = com.google.android.material.bottomsheet.BottomSheetDialog(ctx)
+        val d = resources.displayMetrics.density
+        fun px(v: Int) = (v * d).toInt()
+
+        val root = LinearLayout(ctx).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(px(14), px(14), px(14), px(16))
+            background = com.tom.rv2ide.artificial.dialogs.ObsidianDialogHelper.roundedSurface(
+                ctx,
+                com.tom.rv2ide.artificial.dialogs.ObsidianDialogHelper.BG_CANVAS,
+                com.tom.rv2ide.artificial.dialogs.ObsidianDialogHelper.STROKE_HAIRLINE,
+                12,
+                1
+            )
+        }
+        root.addView(
+            com.tom.rv2ide.artificial.dialogs.ObsidianDialogHelper.createHeader(
+                ctx = ctx,
+                title = "Jump to Prompt (${entries.size})",
+                subtitle = "Tap any user prompt to scroll directly to it",
+                onClose = { sheet.dismiss() }
+            )
+        )
+
+        val dateFmt = SimpleDateFormat("HH:mm", Locale.getDefault())
+        val dayFmt = SimpleDateFormat("MMM d, HH:mm", Locale.getDefault())
+        val todayCal = java.util.Calendar.getInstance()
+
+        val rv = RecyclerView(ctx).apply {
+            layoutManager = LinearLayoutManager(ctx)
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                (340 * d).toInt()
+            ).apply {
+                topMargin = px(10)
+            }
+        }
+        rv.adapter = object : RecyclerView.Adapter<RecyclerView.ViewHolder>() {
+            override fun getItemCount(): Int = entries.size
+
+            override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): RecyclerView.ViewHolder {
+                val row = LinearLayout(ctx).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    setPadding(px(10), px(9), px(10), px(9))
+                    background = com.tom.rv2ide.artificial.dialogs.ObsidianDialogHelper.rippleSurface(
+                        ctx,
+                        com.tom.rv2ide.artificial.dialogs.ObsidianDialogHelper.BG_SURFACE,
+                        com.tom.rv2ide.artificial.dialogs.ObsidianDialogHelper.STROKE_HAIRLINE,
+                        8
+                    )
+                    layoutParams = RecyclerView.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT
+                    ).apply {
+                        bottomMargin = px(6)
+                    }
+                    isClickable = true
+                    isFocusable = true
+                }
+                val numBadge = TextView(ctx).apply {
+                    textSize = 11f
+                    typeface = Typeface.MONOSPACE
+                    setTypeface(typeface, Typeface.BOLD)
+                    setTextColor(com.tom.rv2ide.artificial.dialogs.ObsidianDialogHelper.ACCENT_INDIGO)
+                    gravity = Gravity.CENTER
+                    setPadding(px(6), px(3), px(6), px(3))
+                    background = com.tom.rv2ide.artificial.dialogs.ObsidianDialogHelper.roundedSurface(
+                        ctx,
+                        com.tom.rv2ide.artificial.dialogs.ObsidianDialogHelper.BG_INDIGO_FILL,
+                        com.tom.rv2ide.artificial.dialogs.ObsidianDialogHelper.STROKE_INDIGO,
+                        6,
+                        1
+                    )
+                    layoutParams = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT
+                    ).apply { marginEnd = px(9) }
+                }
+                val previewTv = TextView(ctx).apply {
+                    textSize = 12.5f
+                    setTextColor(com.tom.rv2ide.artificial.dialogs.ObsidianDialogHelper.TEXT_PRIMARY)
+                    maxLines = 2
+                    ellipsize = android.text.TextUtils.TruncateAt.END
+                    layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                        marginEnd = px(8)
+                    }
+                }
+                val timeTv = TextView(ctx).apply {
+                    textSize = 10.5f
+                    typeface = Typeface.MONOSPACE
+                    setTextColor(com.tom.rv2ide.artificial.dialogs.ObsidianDialogHelper.TEXT_MUTED)
+                    maxLines = 1
+                }
+                row.addView(numBadge)
+                row.addView(previewTv)
+                row.addView(timeTv)
+                return object : RecyclerView.ViewHolder(row) {}
+            }
+
+            override fun onBindViewHolder(holder: RecyclerView.ViewHolder, position: Int) {
+                val item = entries[position]
+                val row = holder.itemView as LinearLayout
+                val numBadge = row.getChildAt(0) as TextView
+                val previewTv = row.getChildAt(1) as TextView
+                val timeTv = row.getChildAt(2) as TextView
+                numBadge.text = "#${item.promptNumber}"
+                previewTv.text = item.preview
+                val msgCal = java.util.Calendar.getInstance().apply { timeInMillis = item.message.timestamp }
+                val sameDay = todayCal.get(java.util.Calendar.YEAR) == msgCal.get(java.util.Calendar.YEAR) &&
+                    todayCal.get(java.util.Calendar.DAY_OF_YEAR) == msgCal.get(java.util.Calendar.DAY_OF_YEAR)
+                timeTv.text = if (sameDay) dateFmt.format(Date(item.message.timestamp)) else dayFmt.format(Date(item.message.timestamp))
+                row.setOnClickListener {
+                    sheet.dismiss()
+                    jumpToUserMessage(item.message, allMessages)
+                }
+            }
+        }
+        rv.scrollToPosition(entries.lastIndex)
+        root.addView(rv)
+        sheet.setContentView(root)
+        sheet.show()
+    }
+
+    private fun jumpToUserMessage(targetMsg: ChatMessageItem, allMessages: List<ChatMessageItem>) {
+        val lm = chatRecyclerView.layoutManager as? LinearLayoutManager ?: return
+        val existingPos = chatMessageAdapter.findAdapterPositionByMessageId(targetMsg.id)
+        if (existingPos >= 0) {
+            val isLast = existingPos >= chatMessageAdapter.itemCount - 1
+            userScrolledUp = !isLast
+            jumpToLatestBtn.visibility = if (userScrolledUp && chatMessageAdapter.itemCount > 1) View.VISIBLE else View.GONE
+            lm.scrollToPositionWithOffset(existingPos, (10 * resources.displayMetrics.density).toInt())
+            return
+        }
+
+        val fullIdx = allMessages.indexOfFirst { it.id == targetMsg.id }
+        if (fullIdx < 0) return
+        val neededLimit = (allMessages.size - fullIdx + 4).coerceAtLeast(visibleMessageLimit)
+        visibleMessageLimit = neededLimit
+        val sliced = if (allMessages.size > visibleMessageLimit) allMessages.takeLast(visibleMessageLimit) else allMessages
+        val remaining = (allMessages.size - sliced.size).coerceAtLeast(0)
+        val appCtx = context?.applicationContext
+        if (appCtx != null) {
+            viewLifecycleOwner.lifecycleScope.launch(Dispatchers.Default) {
+                chatMessageAdapter.prewarmMarkdownCache(appCtx, sliced)
+            }
+        }
+        chatMessageAdapter.submitMessages(sliced, remaining)
+        chatRecyclerView.post {
+            if (!isAdded) return@post
+            val pos = chatMessageAdapter.findAdapterPositionByMessageId(targetMsg.id)
+            if (pos >= 0) {
+                val isLast = pos >= chatMessageAdapter.itemCount - 1
+                userScrolledUp = !isLast
+                jumpToLatestBtn.visibility = if (userScrolledUp && chatMessageAdapter.itemCount > 1) View.VISIBLE else View.GONE
+                lm.scrollToPositionWithOffset(pos, (10 * resources.displayMetrics.density).toInt())
+            }
         }
     }
 
@@ -5723,29 +6138,35 @@ $detail
 
 
     private fun openFileInEditor(filePathOrName: String) {
-        if (userRootProject.isBlank()) {
+        val parsed = FileTypeIconHelper.parseFileReference(filePathOrName)
+        val cleanPath = parsed.cleanPath
+        val targetLine = parsed.startLine
+        val directCandidate = File(cleanPath)
+        if (userRootProject.isBlank() && !(directCandidate.isAbsolute && directCandidate.exists() && directCandidate.isFile)) {
             showSnackbar("Project path not set")
             return
         }
 
-        val parsed = FileTypeIconHelper.parseFileReference(filePathOrName)
-        val cleanPath = parsed.cleanPath
-        val targetLine = parsed.startLine
-
         lifecycleScope.launch {
             try {
-                val projectRoot = File(userRootProject)
+                val projectRoot = userRootProject.takeIf { it.isNotBlank() }?.let { File(it) }
                 val file = withContext(Dispatchers.IO) {
                     val directFile = File(cleanPath)
                     when {
                         directFile.isAbsolute && directFile.exists() && directFile.isFile -> directFile
-                        File(projectRoot, cleanPath).let { it.exists() && it.isFile } -> File(projectRoot, cleanPath)
-                        else -> findFileInProject(projectRoot, cleanPath)
+                        projectRoot != null && File(projectRoot, cleanPath).let { it.exists() && it.isFile } -> File(projectRoot, cleanPath)
+                        projectRoot != null -> findFileInProject(projectRoot, cleanPath)
+                        else -> null
                     }
                 }
 
                 if (file == null) {
                     showSnackbar("File not found: $cleanPath")
+                    return@launch
+                }
+
+                if (isBinaryAttachmentName(file.name)) {
+                    showBinaryAttachmentInfoDialog(file)
                     return@launch
                 }
 
@@ -5769,6 +6190,36 @@ $detail
                 showSnackbar("Error opening file: ${e.message}")
             }
         }
+    }
+
+    private fun showBinaryAttachmentInfoDialog(file: File) {
+        val ctx = context ?: return
+        var dlg: androidx.appcompat.app.AlertDialog? = null
+        val shell = com.tom.rv2ide.artificial.dialogs.ObsidianDialogHelper.createDialogShell(ctx, 16)
+        shell.addView(
+            com.tom.rv2ide.artificial.dialogs.ObsidianDialogHelper.createHeader(
+                ctx = ctx,
+                title = file.name,
+                subtitle = "Binary attachment · ${formatFileSize(file.length())}",
+                onClose = { dlg?.dismiss() }
+            )
+        )
+        shell.addView(TextView(ctx).apply {
+            text = file.absolutePath
+            textSize = 11.5f
+            typeface = Typeface.MONOSPACE
+            setTextColor(com.tom.rv2ide.artificial.dialogs.ObsidianDialogHelper.TEXT_SECONDARY)
+            setPadding(0, com.tom.rv2ide.artificial.dialogs.ObsidianDialogHelper.dp(ctx, 10), 0, com.tom.rv2ide.artificial.dialogs.ObsidianDialogHelper.dp(ctx, 12))
+            setTextIsSelectable(true)
+        })
+        val copyBtn = com.tom.rv2ide.artificial.dialogs.ObsidianDialogHelper.createButton(ctx, "Copy Path", primary = true) {
+            val cb = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
+            cb?.setPrimaryClip(android.content.ClipData.newPlainText("File path", file.absolutePath))
+            showSnackbar("Path copied")
+            dlg?.dismiss()
+        }
+        shell.addView(copyBtn)
+        dlg = com.tom.rv2ide.artificial.dialogs.ObsidianDialogHelper.showCustomDialog(ctx, shell, 0.88f)
     }
 
     private fun findFileInProject(projectRoot: File, filePathOrName: String): File? {
@@ -6178,7 +6629,7 @@ $detail
 
                 lifecycleScope.launch(Dispatchers.IO) {
                     try {
-                        val result = com.tom.rv2ide.artificial.coding.AutonomousRollbackManager.rollbackSession(
+                        val result = com.tom.rv2ide.artificial.coding.AutonomousRollbackManager.rollbackSessionWithShadowFallback(
                             sessionId = sessionId,
                             projectRootOverride = projectRoot
                         )

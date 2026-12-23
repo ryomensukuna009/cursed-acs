@@ -114,6 +114,10 @@ class IDEApplication : TermuxApplication() {
     instance = this
     uncaughtExceptionHandler = Thread.getDefaultUncaughtExceptionHandler()
     Thread.setDefaultUncaughtExceptionHandler { thread, th -> handleCrash(thread, th) }
+    runCatching {
+      registerActivityLifecycleCallbacks(com.tom.rv2ide.crash.CrashBreadcrumbs.activityCallbacks)
+      com.tom.rv2ide.crash.CrashBreadcrumbs.add("App started")
+    }
 
     super.onCreate()
 
@@ -356,13 +360,21 @@ class IDEApplication : TermuxApplication() {
   }
 
   private fun handleCrash(thread: Thread, th: Throwable) {
-    // writeException(th)
-
     try {
+      val rawTrace = runCatching { getFullStackTrace(th) }.getOrElse { th.toString() }
+      val scrubbedTrace = runCatching {
+        com.tom.rv2ide.crash.CrashReportScrubber.scrub(this, rawTrace)
+      }.getOrDefault(rawTrace)
+      val breadcrumbs = runCatching {
+        val list = com.tom.rv2ide.crash.CrashBreadcrumbs.lines()
+        val rawBc = if (list.isEmpty()) "No recent actions recorded." else list.joinToString("\n")
+        com.tom.rv2ide.crash.CrashReportScrubber.scrub(this, rawBc)
+      }.getOrDefault("")
 
       val intent = Intent()
       intent.action = CrashHandlerActivity.REPORT_ACTION
-      intent.putExtra(CrashHandlerActivity.TRACE_KEY, getFullStackTrace(th))
+      intent.putExtra(CrashHandlerActivity.TRACE_KEY, scrubbedTrace)
+      intent.putExtra(CrashHandlerActivity.BREADCRUMBS_KEY, breadcrumbs)
       intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
       startActivity(intent)
       if (uncaughtExceptionHandler != null) {

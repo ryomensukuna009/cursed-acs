@@ -311,6 +311,9 @@ object ActionPolicyGate {
 
     private val sessionApprovedOnce = ConcurrentHashMap.newKeySet<String>()
 
+    // Session-scoped allowlist of external folders keyed by "<projectRootCanon>::<externalFolderCanon>"
+    private val sessionAllowedExternalFolders = ConcurrentHashMap.newKeySet<String>()
+
     // Serialize interactive approval prompts so parallel distinct-file edits never stack dialogs
     private val approvalDialogMutex = Mutex()
 
@@ -448,7 +451,213 @@ object ActionPolicyGate {
     fun clearSessionApprovals() {
 
         sessionApprovedOnce.clear()
+        sessionAllowedExternalFolders.clear()
 
+    }
+
+    fun resolveCanonicalTarget(rawPath: String, projectRoot: File?): File {
+        val cleaned = rawPath.trim().removeSurrounding("\"").removeSurrounding("'")
+        val expanded = if (cleaned.startsWith("~/") || cleaned == "~") {
+            val home = try { com.tom.rv2ide.utils.Environment.HOME?.absolutePath } catch (_: Throwable) { null }
+            if (!home.isNullOrBlank()) {
+                if (cleaned == "~") home else home.trimEnd('/') + cleaned.removePrefix("~")
+            } else cleaned
+        } else cleaned
+        val rawFile = File(expanded)
+        val candidate = if (rawFile.isAbsolute || projectRoot == null) rawFile else File(projectRoot, expanded)
+        return runCatching { candidate.canonicalFile }.getOrDefault(candidate.absoluteFile)
+    }
+
+    fun isPathOutsideProject(target: File, projectRoot: File?): Boolean {
+        if (projectRoot == null || !projectRoot.exists()) return false
+        val rootCanon = runCatching { projectRoot.canonicalPath }.getOrDefault(projectRoot.absolutePath)
+        val targetCanon = runCatching { target.canonicalPath }.getOrDefault(target.absolutePath)
+        return targetCanon != rootCanon && !targetCanon.startsWith(rootCanon + File.separator)
+    }
+
+    fun isPathOutsideProject(rawPath: String, projectRoot: File?): Boolean {
+        if (projectRoot == null || !projectRoot.exists()) return false
+        val cleaned = rawPath.trim()
+        if (cleaned.isEmpty() || cleaned == ".") return false
+        val target = resolveCanonicalTarget(cleaned, projectRoot)
+        return isPathOutsideProject(target, projectRoot)
+    }
+
+    fun extractOutOfWorkspacePathsFromCommand(
+        command: String,
+        workingDir: File?,
+        projectRoot: File?
+    ): List<File> {
+        if (projectRoot == null || !projectRoot.exists()) return emptyList()
+        val found = LinkedHashMap<String, File>()
+        if (workingDir != null && isPathOutsideProject(workingDir, projectRoot)) {
+            val canon = runCatching { workingDir.canonicalFile }.getOrDefault(workingDir.absoluteFile)
+            found[canon.path] = canon
+        }
+        val safeSystemPrefixes = listOf(
+            "/dev/null", "/dev/zero", "/dev/urandom", "/dev/random", "/dev/stdin", "/dev/stdout", "/dev/stderr",
+            "/proc/", "/sys/", "/system/bin/", "/system/xbin/", "/apex/", "/usr/bin/", "/bin/", "/sbin/"
+        )
+        val tokenRegex = Regex(""""([^"]+)"|'([^']+)'|(\S+)""")
+        for (m in tokenRegex.findAll(command)) {
+            var tok = (m.groupValues[1].ifEmpty { m.groupValues[2].ifEmpty { m.groupValues[3] } }).trim()
+            if (tok.isEmpty() || tok.startsWith("-") || tok.contains("://")) continue
+            if (tok.contains('=')) {
+                val rhs = tok.substringAfter('=')
+                if (rhs.startsWith("/") || rhs.startsWith("~/") || rhs.startsWith("../")) {
+                    tok = rhs
+                } else continue
+            }
+            val looksLikeExternalPath = tok.startsWith("/") || tok.startsWith("~/") || tok == "~" ||
+                tok == ".." || tok.startsWith("../") || tok.contains("/../")
+            if (!looksLikeExternalPath) continue
+            if (safeSystemPrefixes.any { tok == it.trimEnd('/') || tok.startsWith(it) }) continue
+            val resolved = resolveCanonicalTarget(tok, workingDir ?: projectRoot)
+            if (isPathOutsideProject(resolved, projectRoot)) {
+                found[resolved.path] = resolved
+            }
+        }
+        return found.values.toList()
+    }
+
+    private fun isExternalFolderAllowedForSession(rootKey: String, targetCanon: File): Boolean {
+        var cur: File? = if (targetCanon.isDirectory) targetCanon else targetCanon.parentFile
+        while (cur != null) {
+            val p = runCatching { cur.canonicalPath }.getOrDefault(cur.absolutePath)
+            if (sessionAllowedExternalFolders.contains("$rootKey::$p")) return true
+            cur = cur.parentFile
+        }
+        return false
+    }
+
+    suspend fun requestOutOfWorkspaceAccess(
+        actionLabel: String,
+        targetPath: String,
+        projectRoot: File?,
+        engineLabel: String = "AI Agent"
+    ): Boolean {
+        val currentActivity = BaseApplication.getCurrentActivity()
+        val context = currentActivity ?: BaseApplication.getBaseInstance() ?: return false
+        val targetCanon = resolveCanonicalTarget(targetPath, projectRoot)
+        if (projectRoot != null && !isPathOutsideProject(targetCanon, projectRoot)) {
+            return true
+        }
+        val executionMode = AgentExecutionMode.getSavedMode(context)
+        val isWriteOrMutation = actionLabel.contains("edit", ignoreCase = true) ||
+            actionLabel.contains("write", ignoreCase = true) ||
+            actionLabel.contains("create", ignoreCase = true) ||
+            actionLabel.contains("delete", ignoreCase = true) ||
+            actionLabel.contains("command", ignoreCase = true)
+        if (executionMode == AgentExecutionMode.PLAN_MODE && isWriteOrMutation) {
+            return false
+        }
+
+        val rootKey = projectRoot?.let { runCatching { it.canonicalPath }.getOrDefault(it.absolutePath) } ?: "<none>"
+        if (isExternalFolderAllowedForSession(rootKey, targetCanon)) {
+            return true
+        }
+        val folderCanon = if (targetCanon.isDirectory) {
+            targetCanon.path
+        } else {
+            targetCanon.parentFile?.let { runCatching { it.canonicalPath }.getOrDefault(it.absolutePath) } ?: targetCanon.path
+        }
+
+        return approvalDialogMutex.withLock {
+            if (isExternalFolderAllowedForSession(rootKey, targetCanon)) {
+                return@withLock true
+            }
+            if (!isAppInForeground(context)) {
+                val notifRes = requestApprovalViaNotification(
+                    context = context,
+                    title = "Outside-Project $actionLabel ($engineLabel)",
+                    body = targetCanon.path
+                )
+                return@withLock notifRes == UserApprovalResult.ALLOW_ONCE || notifRes == UserApprovalResult.ALLOW_ALWAYS
+            }
+
+            withContext(Dispatchers.Main) {
+                suspendCancellableCoroutine { continuation ->
+                    try {
+                        val activity = BaseApplication.getCurrentActivity()
+                        if (activity == null || activity.isFinishing || activity.isDestroyed) {
+                            if (continuation.isActive) continuation.resume(false)
+                            return@suspendCancellableCoroutine
+                        }
+                        val dialogView = LayoutInflater.from(activity).inflate(R.layout.dialog_approval_request, null)
+                        val tvTitle = dialogView.findViewById<TextView>(R.id.tvApprovalTitle)
+                        val tvEnginePill = dialogView.findViewById<TextView>(R.id.tvApprovalEnginePill)
+                        val ivIcon = dialogView.findViewById<android.widget.ImageView>(R.id.ivApprovalIcon)
+                        val iconBox = dialogView.findViewById<View>(R.id.layoutApprovalIconBox)
+                        val tvAction = dialogView.findViewById<TextView>(R.id.tvApprovalAction)
+                        val tvRisk = dialogView.findViewById<TextView>(R.id.tvApprovalRisk)
+                        val tvTarget = dialogView.findViewById<TextView>(R.id.tvApprovalTarget)
+                        val tvScope = dialogView.findViewById<TextView>(R.id.tvApprovalScope)
+                        val tvLineStats = dialogView.findViewById<TextView>(R.id.tvApprovalLineStats)
+                        val scrollDiff = dialogView.findViewById<View>(R.id.scrollViewDiff)
+                        val scrollFiles = dialogView.findViewById<View>(R.id.scrollApprovalFiles)
+                        val tvSessionHint = dialogView.findViewById<TextView>(R.id.tvApprovalSessionHint)
+                        val btnHold = dialogView.findViewById<View>(R.id.btnApprovalHold)
+                        val btnApprove = dialogView.findViewById<com.google.android.material.button.MaterialButton>(R.id.btnApprovalApproveOnce)
+                        val btnAlways = dialogView.findViewById<com.google.android.material.button.MaterialButton>(R.id.btnApprovalApproveAlways)
+                        val btnRefuse = dialogView.findViewById<View>(R.id.btnApprovalRefuse)
+
+                        scrollFiles?.visibility = View.GONE
+                        scrollDiff?.visibility = View.GONE
+                        tvLineStats?.visibility = View.GONE
+                        btnHold?.visibility = View.GONE
+
+                        tvTitle?.text = "Outside-Project File Access"
+                        tvEnginePill?.text = "$engineLabel · boundary"
+                        tvRisk?.text = "OUT OF PROJECT"
+                        tvRisk?.backgroundTintList = android.content.res.ColorStateList.valueOf(Color.parseColor("#33171A"))
+                        tvRisk?.setTextColor(Color.parseColor("#F85149"))
+                        ivIcon?.setImageResource(com.tom.rv2ide.resources.R.drawable.ic_warning)
+                        ivIcon?.imageTintList = android.content.res.ColorStateList.valueOf(Color.parseColor("#F85149"))
+                        iconBox?.backgroundTintList = android.content.res.ColorStateList.valueOf(Color.parseColor("#33171A"))
+
+                        tvAction?.text = "$actionLabel · ${targetCanon.name.ifBlank { targetCanon.path }}"
+                        tvTarget?.text = targetCanon.path
+                        tvScope?.text = "Opened project: ${projectRoot?.name ?: "None"}\nFolder grant: $folderCanon"
+                        btnApprove?.text = "Allow Once"
+                        btnAlways?.text = "Allow Folder"
+                        tvSessionHint?.text = "Allow Folder permits access inside $folderCanon for this session"
+
+                        val dialog = MaterialAlertDialogBuilder(activity)
+                            .setView(dialogView)
+                            .setCancelable(true)
+                            .create()
+                        dialog.window?.setBackgroundDrawable(android.graphics.drawable.ColorDrawable(Color.TRANSPARENT))
+
+                        continuation.invokeOnCancellation {
+                            runCatching { dialog.dismiss() }
+                        }
+                        dialog.setOnCancelListener {
+                            if (continuation.isActive) continuation.resume(false)
+                        }
+                        btnApprove?.setOnClickListener {
+                            dialog.dismiss()
+                            if (continuation.isActive) continuation.resume(true)
+                        }
+                        btnAlways?.setOnClickListener {
+                            sessionAllowedExternalFolders.add("$rootKey::$folderCanon")
+                            dialog.dismiss()
+                            if (continuation.isActive) continuation.resume(true)
+                        }
+                        btnRefuse?.setOnClickListener {
+                            dialog.dismiss()
+                            if (continuation.isActive) continuation.resume(false)
+                        }
+
+                        dialog.show()
+                        val maxW = (activity.resources.displayMetrics.widthPixels * 0.92f).toInt()
+                        dialog.window?.setLayout(maxW, ViewGroup.LayoutParams.WRAP_CONTENT)
+                    } catch (e: Exception) {
+                        log.error("ActionPolicyGate: Exception showing outside-project guard dialog.", e)
+                        if (continuation.isActive) continuation.resume(false)
+                    }
+                }
+            }
+        }
     }
 
 

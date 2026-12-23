@@ -21,6 +21,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.Call
 import okhttp3.Credentials
+import okhttp3.Dns
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -30,6 +31,8 @@ import org.json.JSONObject
 import java.io.BufferedReader
 import java.io.File
 import java.io.InputStreamReader
+import java.net.Inet4Address
+import java.net.InetAddress
 import java.util.UUID
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -64,17 +67,44 @@ class OpenCodeClient(private val context: Context) {
     private fun isValidOpenCodeSessionId(id: String?): Boolean =
         !id.isNullOrBlank() && id.startsWith("ses_")
 
-    private fun getMappedServerSessionId(chatSessionId: String): String? =
-        sessionPrefs.getString("map_$chatSessionId", null)?.takeIf { isValidOpenCodeSessionId(it) }
+    private fun workspaceMapKey(chatSessionId: String, projectRoot: File?): String =
+        "map_${engineMgr.computeWorkspaceHash(projectRoot)}_$chatSessionId"
 
-    private fun saveMappedServerSessionId(chatSessionId: String, serverSessionId: String) {
+    private fun getMappedServerSessionId(chatSessionId: String, projectRoot: File?): String? {
+        val mapped = sessionPrefs.getString(workspaceMapKey(chatSessionId, projectRoot), null)
+            ?.takeIf { isValidOpenCodeSessionId(it) } ?: return null
+        val expectedCanon = engineMgr.canonicalProjectPath(projectRoot)
+        if (expectedCanon.isNotBlank()) {
+            val savedProj = sessionPrefs.getString("proj_of_server_$mapped", null)
+            if (savedProj != expectedCanon) {
+                clearMappedServerSessionId(chatSessionId, projectRoot)
+                return null
+            }
+        }
+        return mapped
+    }
+
+    private fun saveMappedServerSessionId(chatSessionId: String, projectRoot: File?, serverSessionId: String) {
         if (isValidOpenCodeSessionId(serverSessionId)) {
-            sessionPrefs.edit().putString("map_$chatSessionId", serverSessionId).apply()
+            val canon = engineMgr.canonicalProjectPath(projectRoot)
+            sessionPrefs.edit()
+                .putString(workspaceMapKey(chatSessionId, projectRoot), serverSessionId)
+                .apply {
+                    if (canon.isNotBlank()) putString("proj_of_server_$serverSessionId", canon)
+                }
+                .apply()
         }
     }
 
-    private fun clearMappedServerSessionId(chatSessionId: String) {
-        sessionPrefs.edit().remove("map_$chatSessionId").apply()
+    private fun clearMappedServerSessionId(chatSessionId: String, projectRoot: File?) {
+        val key = workspaceMapKey(chatSessionId, projectRoot)
+        val existing = sessionPrefs.getString(key, null)
+        sessionPrefs.edit()
+            .remove(key)
+            .apply {
+                if (!existing.isNullOrBlank()) remove("proj_of_server_$existing")
+            }
+            .apply()
     }
 
     private fun resolveOpenCodeTargetModel(providerId: String, modelId: String): Pair<String, String> {
@@ -107,22 +137,46 @@ class OpenCodeClient(private val context: Context) {
     @Volatile
     private var activeStreamCall: Call? = null
 
+    private val ipv4FirstDns = object : Dns {
+        override fun lookup(hostname: String): List<InetAddress> {
+            return Dns.SYSTEM.lookup(hostname).sortedBy { if (it is Inet4Address) 0 else 1 }
+        }
+    }
+
     private val client = OkHttpClient.Builder()
+        .dns(ipv4FirstDns)
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(180, TimeUnit.SECONDS)
         .build()
 
     private val sseClient = OkHttpClient.Builder()
+        .dns(ipv4FirstDns)
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(40, TimeUnit.SECONDS)
         .build()
+
+    private data class OpenCodeToolCallState(
+        val id: String,
+        var toolName: String = "",
+        val inputBuf: StringBuilder = StringBuilder(),
+        var inputObj: JSONObject? = null,
+        val outputBuf: StringBuilder = StringBuilder(),
+        var errorText: String = "",
+        var subtitle: String = "",
+        var startedAtMs: Long = System.currentTimeMillis(),
+        var status: ActivityEventStatus = ActivityEventStatus.RUNNING
+    )
 
     private fun extractOpenCodeErrorMessage(obj: JSONObject?): String {
         if (obj == null) return ""
         val errObj = obj.optJSONObject("error")
         val direct = errObj?.optString("message", "")?.trim().orEmpty()
             .ifBlank { obj.optString("message", "").trim() }
-        if (direct.isNotBlank()) return direct
+        val cause = errObj?.optString("cause", "")?.trim().orEmpty()
+            .ifBlank { obj.optString("cause", "").trim() }
+        if (direct.isNotBlank()) {
+            return if (cause.isNotBlank() && !direct.contains(cause)) "$direct ($cause)" else direct
+        }
         val respBody = errObj?.optJSONObject("response")?.optString("body", "")?.trim().orEmpty()
         if (respBody.isNotBlank()) {
             val nested = runCatching {
@@ -133,7 +187,190 @@ class OpenCodeClient(private val context: Context) {
             if (!nested.isNullOrBlank()) return nested
             return respBody.take(260)
         }
-        return ""
+        return cause
+    }
+
+    private fun parseToolInputObject(container: JSONObject?): Pair<JSONObject?, String> {
+        if (container == null) return null to ""
+        val candidateKeys = listOf("input", "args", "arguments", "parameters", "rawInput")
+        for (k in candidateKeys) {
+            val raw = container.opt(k) ?: continue
+            if (raw === JSONObject.NULL) continue
+            when (raw) {
+                is JSONObject -> if (raw.length() > 0) return raw to raw.toString(2)
+                is String -> {
+                    val trimmed = raw.trim()
+                    if (trimmed.isNotEmpty()) {
+                        val parsed = runCatching { JSONObject(trimmed) }.getOrNull()
+                        if (parsed != null) return parsed to parsed.toString(2)
+                        return null to trimmed
+                    }
+                }
+            }
+        }
+        return null to ""
+    }
+
+    private fun resolveToolNameFromPayload(props: JSONObject, existingName: String = ""): String {
+        val candidates = listOf(
+            props.optString("name", ""),
+            props.optString("tool", ""),
+            props.optString("toolName", ""),
+            props.optJSONObject("call")?.optString("name", "").orEmpty(),
+            props.optJSONObject("call")?.optString("tool", "").orEmpty(),
+            props.optJSONObject("part")?.optString("tool", "").orEmpty(),
+            props.optJSONObject("part")?.optString("name", "").orEmpty(),
+            props.optJSONObject("metadata")?.optString("tool", "").orEmpty(),
+            props.optJSONObject("metadata")?.optString("name", "").orEmpty(),
+            existingName
+        )
+        for (c in candidates) {
+            val t = c.trim()
+            if (t.isNotBlank() && !t.equals("tool", ignoreCase = true) && !t.equals("step", ignoreCase = true)) {
+                return t
+            }
+        }
+        return existingName.takeIf { it.isNotBlank() } ?: ""
+    }
+
+    private fun inferToolNameFromInput(inputObj: JSONObject?, rawInput: String): String {
+        if (inputObj != null) {
+            return when {
+                inputObj.has("command") || inputObj.has("cmd") -> "bash"
+                inputObj.has("patch") || inputObj.has("oldString") || inputObj.has("old_string") || inputObj.has("newString") -> "edit"
+                inputObj.has("content") && (inputObj.has("filePath") || inputObj.has("path")) -> "write"
+                inputObj.has("pattern") || inputObj.has("query") -> "grep"
+                inputObj.has("url") -> "webfetch"
+                inputObj.has("todos") -> "todowrite"
+                inputObj.has("filePath") || inputObj.has("path") || inputObj.has("file") -> "read"
+                else -> "action"
+            }
+        }
+        return if (rawInput.isNotBlank()) "action" else "tool"
+    }
+
+    private fun buildOpenCodeActivityEvent(
+        state: OpenCodeToolCallState,
+        props: JSONObject?,
+        projectRoot: File?,
+        durationMs: Long
+    ): AgentActivityEvent {
+        val metaObj = props?.optJSONObject("metadata")
+        val parsedFromBuf = if (state.inputObj != null) state.inputObj else {
+            val bufStr = state.inputBuf.toString().trim()
+            if (bufStr.startsWith("{")) runCatching { JSONObject(bufStr) }.getOrNull() else null
+        }
+        val inp = parsedFromBuf
+        val rawInputText = when {
+            inp != null && inp.length() > 0 -> runCatching { inp.toString(2) }.getOrDefault(inp.toString())
+            state.inputBuf.isNotBlank() -> state.inputBuf.toString().trim()
+            else -> ""
+        }
+        val effectiveToolName = state.toolName.takeIf {
+            it.isNotBlank() && !it.equals("tool", ignoreCase = true)
+        } ?: inferToolNameFromInput(inp, rawInputText)
+        state.toolName = effectiveToolName
+
+        val rawFilePath = sequenceOf(
+            inp?.optString("filePath", ""),
+            inp?.optString("path", ""),
+            inp?.optString("file", ""),
+            metaObj?.optString("filePath", ""),
+            metaObj?.optString("filepath", ""),
+            metaObj?.optString("path", "")
+        ).firstOrNull { !it.isNullOrBlank() }?.trim()
+
+        val resolvedAbsFilePath = rawFilePath?.let { p ->
+            val f = File(p)
+            if (f.isAbsolute || projectRoot == null) f.absolutePath else File(projectRoot, p).absolutePath
+        }
+
+        val rawCommand = sequenceOf(
+            inp?.optString("command", ""),
+            inp?.optString("cmd", ""),
+            metaObj?.optString("command", "")
+        ).firstOrNull { !it.isNullOrBlank() }?.trim()
+
+        val rawQuery = sequenceOf(
+            inp?.optString("pattern", ""),
+            inp?.optString("query", ""),
+            inp?.optString("url", ""),
+            inp?.optString("glob", ""),
+            metaObj?.optString("pattern", "")
+        ).firstOrNull { !it.isNullOrBlank() }?.trim()
+
+        val metaTitle = sequenceOf(
+            metaObj?.optString("title", ""),
+            props?.optString("title", ""),
+            state.subtitle
+        ).firstOrNull { !it.isNullOrBlank() }?.trim().orEmpty()
+
+        val primaryTarget = sequenceOf(
+            rawFilePath?.let { File(it).name },
+            rawCommand,
+            rawQuery,
+            metaTitle
+        ).firstOrNull { !it.isNullOrBlank() }?.take(72).orEmpty()
+
+        val metaMap = mutableMapOf("openCodeTool" to "true")
+        val lower = effectiveToolName.lowercase()
+        when {
+            lower == "ls" || lower == "list" || lower == "list_directory" || lower == "list_dir" -> {
+                metaMap["canonicalTool"] = "list_directory"
+            }
+            lower == "webfetch" || lower == "websearch" || lower == "web_search" -> {
+                metaMap["canonicalTool"] = "web_search"
+            }
+            lower.startsWith("cursed_acs_mcp_") || lower.contains("mcp") -> {
+                metaMap["mcpServer"] = "cursed_acs_mcp"
+                metaMap["mcpTool"] = effectiveToolName.removePrefix("cursed_acs_mcp_")
+            }
+        }
+        val offset = inp?.optInt("offset", -1)?.takeIf { it > 0 }
+            ?: inp?.optInt("startLine", -1)?.takeIf { it > 0 }
+        val limit = inp?.optInt("limit", -1)?.takeIf { it > 0 }
+        val endLine = inp?.optInt("endLine", -1)?.takeIf { it > 0 }
+        if (offset != null) {
+            metaMap["range"] = when {
+                endLine != null -> "L$offset-L$endLine"
+                limit != null -> "L$offset-L${offset + limit - 1}"
+                else -> "L$offset"
+            }
+        }
+
+        val evType = mapToolEventType(effectiveToolName)
+        val displayTitle = when (evType) {
+            ActivityEventType.FILE_READ -> rawFilePath?.let { "Read ${File(it).name}" } ?: effectiveToolName
+            ActivityEventType.FILE_WRITE -> rawFilePath?.let { "Edit ${File(it).name}" } ?: effectiveToolName
+            ActivityEventType.TERMINAL_COMMAND -> rawCommand?.let { "Run ${it.take(40)}" } ?: effectiveToolName
+            ActivityEventType.SEARCH -> rawQuery?.let { "Search ${it.take(40)}" } ?: effectiveToolName
+            else -> if (primaryTarget.isNotBlank()) "$effectiveToolName $primaryTarget" else effectiveToolName
+        }
+
+        val outCombined = when {
+            state.status == ActivityEventStatus.FAILED && state.errorText.isNotBlank() -> {
+                if (state.outputBuf.isNotBlank()) "${state.errorText}\n\n${state.outputBuf}" else state.errorText
+            }
+            state.outputBuf.isNotBlank() -> state.outputBuf.toString()
+            else -> ""
+        }.trim()
+
+        return AgentActivityEvent(
+            id = state.id,
+            eventType = evType,
+            title = displayTitle,
+            subtitle = primaryTarget.ifBlank { null },
+            toolCallId = state.id,
+            toolName = effectiveToolName,
+            filePath = resolvedAbsFilePath,
+            command = rawCommand,
+            input = rawInputText.takeIf { it.isNotBlank() }?.take(2000),
+            output = outCombined.takeIf { it.isNotBlank() }?.take(2500),
+            error = state.errorText.takeIf { it.isNotBlank() },
+            durationMs = durationMs.coerceAtLeast(0L),
+            status = state.status,
+            metadata = metaMap
+        )
     }
 
     private fun extractContentText(contentArr: JSONArray?): String {
@@ -354,10 +591,39 @@ class OpenCodeClient(private val context: Context) {
             val promptSent = AtomicBoolean(false)
             val textParts = LinkedHashMap<String, StringBuilder>()
             val reasoningParts = LinkedHashMap<String, StringBuilder>()
+            val reasoningStartMs = HashMap<String, Long>()
+            val toolStates = LinkedHashMap<String, OpenCodeToolCallState>()
             val seenToolIds = HashSet<String>()
             var activeAssistantMsgId = ""
             var lastStepError: String? = null
             var turnDone = false
+
+            fun finalizeRunningEventsOnSuccess() {
+                val now = System.currentTimeMillis()
+                for ((rKey, rBuf) in reasoningParts) {
+                    val txt = rBuf.toString().trim()
+                    if (txt.isNotBlank()) {
+                        val dur = now - (reasoningStartMs[rKey] ?: now)
+                        callback.onActivityEvent(
+                            AgentActivityEvent(
+                                id = "oc_think_$rKey",
+                                eventType = ActivityEventType.THINKING,
+                                title = "Thought",
+                                content = txt,
+                                durationMs = dur.coerceAtLeast(0L),
+                                status = ActivityEventStatus.COMPLETED
+                            )
+                        )
+                    }
+                }
+                for (st in toolStates.values) {
+                    if (st.status == ActivityEventStatus.RUNNING) {
+                        st.status = ActivityEventStatus.COMPLETED
+                        val dur = now - st.startedAtMs
+                        callback.onActivityEvent(buildOpenCodeActivityEvent(st, null, projectRoot, dur))
+                    }
+                }
+            }
 
             fun rebuildAccumulatedFromParts() {
                 accumulatedText.setLength(0)
@@ -424,7 +690,7 @@ class OpenCodeClient(private val context: Context) {
                                     "ok" -> return@Thread
                                     "retry" -> {
                                         retriedSession = true
-                                        clearMappedServerSessionId(chatSessionId)
+                                        clearMappedServerSessionId(chatSessionId, projectRoot)
                                         val freshId = ensureOpenCodeSession(
                                             srv = srv,
                                             auth = auth,
@@ -515,6 +781,7 @@ class OpenCodeClient(private val context: Context) {
                                             val msgKey = props.optString("assistantMessageID", activeAssistantMsgId).ifBlank { "default" }
                                             val ord = props.optLong("ordinal", 0L)
                                             val rKey = "$msgKey:reasoning:$ord"
+                                            val startTs = reasoningStartMs.getOrPut(rKey) { System.currentTimeMillis() }
                                             val rBuf = reasoningParts.getOrPut(rKey) { StringBuilder() }
                                             when {
                                                 evType.endsWith(".delta") -> rBuf.append(props.optString("delta", ""))
@@ -527,57 +794,101 @@ class OpenCodeClient(private val context: Context) {
                                                 }
                                             }
                                             val thinkStr = rBuf.toString()
-                                            if (thinkStr.isNotBlank()) {
+                                            val dur = (System.currentTimeMillis() - startTs).coerceAtLeast(0L)
+                                            if (thinkStr.isNotBlank() || evType.endsWith(".ended")) {
                                                 callback.onActivityEvent(
                                                     AgentActivityEvent(
                                                         id = "oc_think_$rKey",
                                                         eventType = ActivityEventType.THINKING,
                                                         title = if (evType.endsWith(".ended")) "Thought" else "Thinking...",
                                                         content = thinkStr,
+                                                        durationMs = dur,
                                                         status = if (evType.endsWith(".ended")) ActivityEventStatus.COMPLETED else ActivityEventStatus.RUNNING
                                                     )
                                                 )
                                             }
                                         }
                                         evType == "session.tool.input.started" ||
+                                            evType == "session.tool.input.delta" ||
                                             evType == "session.tool.input.ended" ||
                                             evType == "session.tool.called" ||
                                             evType == "session.tool.progress" ||
                                             evType == "session.tool.success" ||
                                             evType == "session.tool.failed" -> {
-                                            val tid = props.optString("id", "").ifBlank { props.optString("callID", "tool_$toolCount") }
-                                            val tName = props.optString("name", "").ifBlank { props.optString("tool", "tool") }
+                                            val tid = sequenceOf(
+                                                props.optString("callID", ""),
+                                                props.optString("toolCallID", ""),
+                                                props.optString("call_id", ""),
+                                                props.optString("id", ""),
+                                                props.optJSONObject("call")?.optString("id", "").orEmpty(),
+                                                props.optJSONObject("part")?.optString("callID", "").orEmpty()
+                                            ).firstOrNull { it.isNotBlank() } ?: "tool_$toolCount"
+
+                                            val state = toolStates.getOrPut(tid) {
+                                                OpenCodeToolCallState(id = tid, startedAtMs = System.currentTimeMillis())
+                                            }
+                                            val resolvedName = resolveToolNameFromPayload(props, state.toolName)
+                                            if (resolvedName.isNotBlank()) state.toolName = resolvedName
                                             if (seenToolIds.add(tid)) toolCount++
-                                            val evStatus = when (evType) {
-                                                "session.tool.success" -> ActivityEventStatus.COMPLETED
-                                                "session.tool.failed" -> ActivityEventStatus.FAILED
-                                                else -> ActivityEventStatus.RUNNING
-                                            }
-                                            val inputObj = props.optJSONObject("input")
-                                            val subtitle = inputObj?.let { inp ->
-                                                inp.optString("filePath").ifBlank { inp.optString("path") }.ifBlank { inp.optString("command") }.take(64)
-                                            }.orEmpty()
-                                            val outText = when (evType) {
-                                                "session.tool.progress" -> props.optJSONObject("metadata")?.let { md ->
-                                                    md.optString("output").ifBlank { md.optString("stdout") }
-                                                }.orEmpty()
-                                                "session.tool.success" -> extractContentText(props.optJSONArray("content"))
-                                                "session.tool.failed" -> extractOpenCodeErrorMessage(props).ifBlank {
-                                                    extractContentText(props.optJSONArray("content"))
+
+                                            if (evType == "session.tool.input.delta") {
+                                                val deltaChunk = props.optString("delta", "")
+                                                    .ifEmpty { props.optString("inputTextDelta", "") }
+                                                if (deltaChunk.isNotEmpty()) {
+                                                    state.inputBuf.append(deltaChunk)
                                                 }
-                                                else -> ""
+                                            } else {
+                                                val (parsedObj, rawText) = parseToolInputObject(props)
+                                                if (parsedObj != null) state.inputObj = parsedObj
+                                                if (rawText.isNotBlank()) {
+                                                    state.inputBuf.setLength(0)
+                                                    state.inputBuf.append(rawText)
+                                                }
                                             }
-                                            callback.onToolStatus("OpenCode · $tName")
-                                            callback.onActivityEvent(
-                                                AgentActivityEvent(
-                                                    id = tid,
-                                                    eventType = mapToolEventType(tName),
-                                                    title = tName,
-                                                    subtitle = subtitle,
-                                                    output = outText.takeIf { it.isNotBlank() }?.take(1200),
-                                                    status = evStatus
-                                                )
-                                            )
+
+                                            when (evType) {
+                                                "session.tool.progress" -> {
+                                                    val md = props.optJSONObject("metadata")
+                                                    val chunk = md?.optString("output", "").orEmpty()
+                                                        .ifBlank { md?.optString("stdout", "").orEmpty() }
+                                                        .ifBlank { props.optString("output", "") }
+                                                    if (chunk.isNotBlank()) {
+                                                        state.outputBuf.setLength(0)
+                                                        state.outputBuf.append(chunk)
+                                                    }
+                                                }
+                                                "session.tool.success" -> {
+                                                    state.status = ActivityEventStatus.COMPLETED
+                                                    val outContent = extractContentText(props.optJSONArray("content"))
+                                                        .ifBlank { props.optString("output", "") }
+                                                        .ifBlank { props.optJSONObject("metadata")?.optString("output", "").orEmpty() }
+                                                    if (outContent.isNotBlank()) {
+                                                        state.outputBuf.setLength(0)
+                                                        state.outputBuf.append(outContent)
+                                                    }
+                                                }
+                                                "session.tool.failed" -> {
+                                                    state.status = ActivityEventStatus.FAILED
+                                                    val errTxt = extractOpenCodeErrorMessage(props)
+                                                        .ifBlank { extractContentText(props.optJSONArray("content")) }
+                                                        .ifBlank { props.optString("error", "") }
+                                                    if (errTxt.isNotBlank()) state.errorText = errTxt
+                                                }
+                                            }
+
+                                            val durMs = if (state.status == ActivityEventStatus.RUNNING) {
+                                                0L
+                                            } else {
+                                                (System.currentTimeMillis() - state.startedAtMs).coerceAtLeast(0L)
+                                            }
+                                            val actEv = buildOpenCodeActivityEvent(state, props, projectRoot, durMs)
+                                            val statusBanner = if (!actEv.subtitle.isNullOrBlank()) {
+                                                "OpenCode · ${actEv.toolName ?: actEv.title} (${actEv.subtitle})"
+                                            } else {
+                                                "OpenCode · ${actEv.toolName ?: actEv.title}"
+                                            }
+                                            callback.onToolStatus(statusBanner)
+                                            callback.onActivityEvent(actEv)
                                         }
                                         evType == "session.retry.scheduled" -> {
                                             val attempt = props.optLong("attempt", 2L).toInt()
@@ -604,6 +915,7 @@ class OpenCodeClient(private val context: Context) {
                                         evType == "session.execution.succeeded" ||
                                             evType == "session.execution.interrupted" ||
                                             evType == "session.idle" -> {
+                                            finalizeRunningEventsOnSuccess()
                                             turnDone = true
                                             break
                                         }
@@ -643,26 +955,39 @@ class OpenCodeClient(private val context: Context) {
                                                     }
                                                 }
                                                 "tool" -> {
-                                                    val tid = part.optString("id", "").ifBlank { part.optString("callID", "tool_$toolCount") }
-                                                    val tName = part.optString("tool", part.optString("name", "tool"))
+                                                    val tid = part.optString("callID", "").ifBlank { part.optString("id", "tool_$toolCount") }
                                                     val stateObj = part.optJSONObject("state")
-                                                    val stStr = stateObj?.optString("status", "").orEmpty()
-                                                    if (seenToolIds.add(tid)) toolCount++
-                                                    val evStatus = when (stStr.lowercase()) {
-                                                        "completed", "done" -> ActivityEventStatus.COMPLETED
-                                                        "error", "failed" -> ActivityEventStatus.FAILED
-                                                        else -> ActivityEventStatus.RUNNING
+                                                    val st = toolStates.getOrPut(tid) { OpenCodeToolCallState(id = tid) }
+                                                    val tName = resolveToolNameFromPayload(part, st.toolName)
+                                                    if (tName.isNotBlank()) st.toolName = tName
+                                                    if (stateObj != null) {
+                                                        val (inpObj, inpRaw) = parseToolInputObject(stateObj)
+                                                        if (inpObj != null) st.inputObj = inpObj
+                                                        if (inpRaw.isNotBlank()) {
+                                                            st.inputBuf.setLength(0)
+                                                            st.inputBuf.append(inpRaw)
+                                                        }
+                                                        val outS = stateObj.optString("output", "")
+                                                            .ifBlank { stateObj.optJSONObject("metadata")?.optString("output", "").orEmpty() }
+                                                        if (outS.isNotBlank()) {
+                                                            st.outputBuf.setLength(0)
+                                                            st.outputBuf.append(outS)
+                                                        }
+                                                        val errS = stateObj.optString("error", "")
+                                                        if (errS.isNotBlank()) st.errorText = errS
+                                                        val titleS = stateObj.optString("title", "")
+                                                        if (titleS.isNotBlank()) st.subtitle = titleS
+                                                        st.status = when (stateObj.optString("status", "").lowercase()) {
+                                                            "completed", "done", "success" -> ActivityEventStatus.COMPLETED
+                                                            "error", "failed" -> ActivityEventStatus.FAILED
+                                                            else -> ActivityEventStatus.RUNNING
+                                                        }
                                                     }
-                                                    callback.onToolStatus("OpenCode · $tName")
-                                                    callback.onActivityEvent(
-                                                        AgentActivityEvent(
-                                                            id = tid,
-                                                            eventType = mapToolEventType(tName),
-                                                            title = tName,
-                                                            subtitle = stateObj?.optString("title", "").orEmpty(),
-                                                            status = evStatus
-                                                        )
-                                                    )
+                                                    if (seenToolIds.add(tid)) toolCount++
+                                                    val durMs = if (st.status == ActivityEventStatus.RUNNING) 0L else (System.currentTimeMillis() - st.startedAtMs).coerceAtLeast(0L)
+                                                    val actEv = buildOpenCodeActivityEvent(st, stateObj ?: part, projectRoot, durMs)
+                                                    callback.onToolStatus("OpenCode · ${actEv.toolName ?: actEv.title}")
+                                                    callback.onActivityEvent(actEv)
                                                 }
                                             }
                                         }
@@ -800,20 +1125,34 @@ class OpenCodeClient(private val context: Context) {
         projectRoot: File?,
         forceCreate: Boolean = false
     ): String {
+        val canonicalProj = engineMgr.canonicalProjectPath(projectRoot)
+        val mustForceFresh = forceCreate || engineMgr.consumeFreshSessionRequired(projectRoot)
         val modelObj = JSONObject()
             .put("id", ocModelId.ifBlank { "default" })
             .put("providerID", ocProviderId)
-        if (!forceCreate) {
-            val mapped = getMappedServerSessionId(chatSessionId)
+        if (!mustForceFresh) {
+            val mapped = getMappedServerSessionId(chatSessionId, projectRoot)
             if (mapped != null) {
-                // Verify session still exists on running server and sync target model
+                // Verify session still exists on running server, belongs to this project root, and sync target model
                 val checkReq = Request.Builder()
                     .url("${srv.baseUrl}/api/session/$mapped")
                     .header("Authorization", auth)
                     .get()
                     .build()
                 val valid = runCatching {
-                    client.newCall(checkReq).execute().use { it.isSuccessful }
+                    client.newCall(checkReq).execute().use { resp ->
+                        if (!resp.isSuccessful) return@use false
+                        if (canonicalProj.isBlank()) return@use true
+                        val body = resp.body?.string().orEmpty()
+                        val rootJson = runCatching { JSONObject(body) }.getOrNull() ?: return@use false
+                        val dataObj = rootJson.optJSONObject("data") ?: rootJson
+                        val srvDir = dataObj.optJSONObject("location")?.optString("directory", "").orEmpty()
+                            .ifBlank { dataObj.optString("directory", "") }
+                        if (srvDir.isBlank()) true else {
+                            val srvCanon = runCatching { File(srvDir).canonicalPath }.getOrDefault(srvDir)
+                            srvCanon == canonicalProj
+                        }
+                    }
                 }.getOrDefault(false)
                 if (valid) {
                     runCatching {
@@ -827,8 +1166,10 @@ class OpenCodeClient(private val context: Context) {
                     }
                     return mapped
                 }
-                clearMappedServerSessionId(chatSessionId)
+                clearMappedServerSessionId(chatSessionId, projectRoot)
             }
+        } else {
+            clearMappedServerSessionId(chatSessionId, projectRoot)
         }
 
         val mode = AgentExecutionMode.getSavedMode(appContext)
@@ -840,6 +1181,7 @@ class OpenCodeClient(private val context: Context) {
                     put(permRule("*", "allow"))
                     put(permRule("edit", "deny"))
                     put(permRule("shell", "deny"))
+                    put(permRule("external_directory", "ask"))
                 }
                 AgentExecutionMode.SIDE_AGENT -> {
                     put(permRule("shell", "ask"))
@@ -850,13 +1192,14 @@ class OpenCodeClient(private val context: Context) {
                 }
                 else -> {
                     put(permRule("*", "allow"))
+                    put(permRule("external_directory", "ask"))
                 }
             }
         }
         val body = JSONObject().apply {
             // Never pass CURSED's local UUID as OpenCode's session ID: OpenCode issues its own `ses_...` ID.
             if (projectRoot != null && projectRoot.exists()) {
-                put("location", JSONObject().put("directory", projectRoot.absolutePath))
+                put("location", JSONObject().put("directory", canonicalProj.ifBlank { projectRoot.absolutePath }))
             }
             put("model", modelObj)
             put("permissions", permsArr)
@@ -873,7 +1216,7 @@ class OpenCodeClient(private val context: Context) {
                 val createdId = (root?.optJSONObject("data")?.optString("id", "").orEmpty().trim())
                     .ifBlank { root?.optString("id", "").orEmpty().trim() }
                 if (isValidOpenCodeSessionId(createdId)) {
-                    saveMappedServerSessionId(chatSessionId, createdId)
+                    saveMappedServerSessionId(chatSessionId, projectRoot, createdId)
                     return createdId
                 }
             }
@@ -894,17 +1237,43 @@ class OpenCodeClient(private val context: Context) {
         val permType = props.optString("action", "").ifBlank {
             props.optString("permission", props.optString("type", "action"))
         }.lowercase()
-        val resourcesDetail = props.optJSONArray("resources")?.let { arr ->
-            (0 until arr.length()).mapNotNull { arr.optString(it).takeIf { s -> s.isNotBlank() } }.joinToString(", ")
+        val resourcesList = props.optJSONArray("resources")?.let { arr ->
+            (0 until arr.length()).mapNotNull { arr.optString(it).takeIf { s -> s.isNotBlank() } }
         }.orEmpty()
+        val resourcesDetail = resourcesList.joinToString(", ")
+        val metaObj = props.optJSONObject("metadata")
+        val candidatePath = sequenceOf(
+            resourcesList.firstOrNull(),
+            metaObj?.optString("filepath", ""),
+            metaObj?.optString("filePath", ""),
+            metaObj?.optString("path", ""),
+            metaObj?.optString("parentDir", "")
+        ).firstOrNull { !it.isNullOrBlank() }?.trim()
         val detail = props.optString("title", "").ifBlank {
-            props.optString("message", "").ifBlank { resourcesDetail.ifBlank { permType } }
+            props.optString("message", "").ifBlank { resourcesDetail.ifBlank { candidatePath ?: permType } }
         }
         val mode = AgentExecutionMode.getSavedMode(appContext)
         val isBuildCmd = permType.contains("build") || detail.contains("android_host_build", true) ||
             detail.contains("gradle", true) || detail.contains("ndk-build", true)
+        val isExternalDirPerm = permType.contains("external_directory") ||
+            (candidatePath != null && ActionPolicyGate.isPathOutsideProject(candidatePath, projectRoot))
 
         val approved = when {
+            isExternalDirPerm -> {
+                val targetPath = candidatePath ?: detail
+                val actionLabel = when {
+                    permType.contains("edit") || permType.contains("write") -> "Edit / Write File"
+                    permType.contains("list") || permType.contains("glob") -> "List Directory"
+                    permType.contains("bash") || permType.contains("shell") -> "Terminal Access"
+                    else -> "Read / Access Path"
+                }
+                ActionPolicyGate.requestOutOfWorkspaceAccess(
+                    actionLabel = actionLabel,
+                    targetPath = targetPath,
+                    projectRoot = projectRoot,
+                    engineLabel = "OpenCode"
+                )
+            }
             isBuildCmd -> {
                 ActionPolicyGate.requestPreBuildConfirmation(
                     projectName = projectRoot?.name ?: "Project",
@@ -946,11 +1315,11 @@ class OpenCodeClient(private val context: Context) {
     private fun mapToolEventType(toolName: String): ActivityEventType {
         val n = toolName.lowercase()
         return when {
-            n.contains("read") || n.contains("view") -> ActivityEventType.FILE_READ
-            n.contains("write") || n.contains("edit") || n.contains("patch") -> ActivityEventType.FILE_WRITE
-            n.contains("grep") || n.contains("search") || n.contains("glob") -> ActivityEventType.SEARCH
-            n.contains("bash") || n.contains("shell") || n.contains("term") -> ActivityEventType.TERMINAL_COMMAND
-            else -> ActivityEventType.TASK_PROGRESS
+            n.contains("read") || n.contains("view") || n == "cat" -> ActivityEventType.FILE_READ
+            n.contains("write") || n.contains("edit") || n.contains("patch") || n == "apply_patch" || n == "multiedit" -> ActivityEventType.FILE_WRITE
+            n.contains("grep") || n.contains("search") || n.contains("glob") || n == "find" -> ActivityEventType.SEARCH
+            n.contains("bash") || n.contains("shell") || n.contains("term") || n.contains("exec") -> ActivityEventType.TERMINAL_COMMAND
+            else -> ActivityEventType.TOOL_CALL
         }
     }
 

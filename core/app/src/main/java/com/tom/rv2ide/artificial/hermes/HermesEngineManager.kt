@@ -688,6 +688,7 @@ class HermesEngineManager private constructor(context: Context) {
                 cmd.add("-b")
                 cmd.add("${workDir.absolutePath}:${workDir.absolutePath}")
             }
+            val acsBin = File(home, ".acs/bin").also { it.mkdirs() }.absolutePath
             val envArgs = mutableListOf(
                 "-w", workDir.absolutePath,
                 "/usr/bin/env", "-i",
@@ -702,7 +703,7 @@ class HermesEngineManager private constructor(context: Context) {
                 "PYTHONUNBUFFERED=1",
                 "HERMES_VERIFY_ON_STOP=0",
                 "TERM=xterm-256color",
-                "PATH=/opt/hermes-venv/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+                "PATH=/opt/hermes-venv/bin:$acsBin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
             )
             if (androidHome != null) {
                 envArgs.add("ANDROID_HOME=${androidHome.absolutePath}")

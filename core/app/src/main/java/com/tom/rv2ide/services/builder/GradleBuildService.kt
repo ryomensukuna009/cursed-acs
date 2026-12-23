@@ -615,13 +615,22 @@ class GradleBuildService :
   ): CompletableFuture<InitializeResult> {
     checkServerStarted()
     Objects.requireNonNull(params)
+    runCatching {
+      com.tom.rv2ide.builder.gradle.GradleBuildCoordinator.runPreFlightHousekeeping(
+          File(params.directory)
+      )
+    }
     return performBuildTasks(server!!.initialize(params)).thenApply { result ->
       result
     }
   }
- 
+
   override fun executeTasks(vararg tasks: String): CompletableFuture<TaskExecutionResult> {
     checkServerStarted()
+    runCatching {
+      val projDir = runCatching { ProjectManagerImpl.getInstance().projectDir }.getOrNull()
+      com.tom.rv2ide.builder.gradle.GradleBuildCoordinator.runPreFlightHousekeeping(projDir)
+    }
     val message = TaskExecutionMessage(listOf(*tasks))
     return performBuildTasks(server!!.executeTasks(message))
   }

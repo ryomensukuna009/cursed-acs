@@ -26,6 +26,6 @@ internal data class FileContextMenuItemClickEvent(val option: SheetOption) : Eve
 
 data class ExpandTreeNodeRequestEvent(val node: TreeNode) : Event()
 
-class ListProjectFilesRequestEvent : Event()
+class ListProjectFilesRequestEvent @JvmOverloads constructor(val expandDir: File? = null) : Event()
 
 data class OpenFileRequestEvent(val file: File) : Event()

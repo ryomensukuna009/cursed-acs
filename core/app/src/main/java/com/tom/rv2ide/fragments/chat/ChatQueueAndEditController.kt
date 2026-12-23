@@ -138,23 +138,40 @@ internal class ChatQueueAndEditController(
     }
 
     fun updateComposerQueueButtons(isRunning: Boolean, hasTextInput: Boolean) {
-        val showLiveActions = isRunning && hasTextInput
-        btnSteerQueue?.visibility = if (showLiveActions) View.VISIBLE else View.GONE
-        btnSteerInterrupt?.visibility = if (showLiveActions) View.VISIBLE else View.GONE
+        val sid = activeSessionIdProvider()
+        val queuedCount = if (sid.isNotBlank()) aiRequestHandler.getQueuedPrompts(sid).size else 0
+        val showSteer = isRunning && hasTextInput
+        val showQueue = (isRunning && hasTextInput) || (!hasTextInput && queuedCount > 0)
+        btnSteerInterrupt?.visibility = if (showSteer) View.VISIBLE else View.GONE
+        btnSteerQueue?.apply {
+            visibility = if (showQueue) View.VISIBLE else View.GONE
+            text = if (hasTextInput) {
+                if (queuedCount > 0) "+ Queue ($queuedCount)" else "+ Queue"
+            } else {
+                "Queue ($queuedCount)"
+            }
+        }
     }
 
     fun enqueuePromptFromComposer() {
         val input = promptInput ?: return
         val text = input.text?.toString()?.trim().orEmpty()
-        if (text.isEmpty()) return
         val sid = activeSessionIdProvider().takeIf { it.isNotBlank() } ?: return
+        if (text.isEmpty()) {
+            val existing = aiRequestHandler.getQueuedPrompts(sid)
+            if (existing.isNotEmpty()) {
+                isPersistentQueueExpanded = !isPersistentQueueExpanded
+                renderPersistentQueueStrip(existing)
+            }
+            return
+        }
         val added = aiRequestHandler.enqueuePrompt(text, sid)
         if (!added) {
             onShowSnackbar("Queue is full (max ${MessageQueueManager.MAX_QUEUE_PER_SESSION} items)")
             return
         }
         clearComposerDraft(input)
-        onApplyComposerState(true)
+        onApplyComposerState(aiRequestHandler.isSessionGenerating(sid))
     }
 
     fun interruptAndSendFromComposer() {

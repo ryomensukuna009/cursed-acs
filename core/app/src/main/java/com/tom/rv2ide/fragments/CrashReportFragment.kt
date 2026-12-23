@@ -22,28 +22,33 @@ import android.os.Bundle
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
+import android.widget.Toast
 import androidx.fragment.app.Fragment
 import com.blankj.utilcode.util.ClipboardUtils
 import com.tom.rv2ide.buildinfo.BuildInfo
+import com.tom.rv2ide.crash.CrashBreadcrumbs
+import com.tom.rv2ide.crash.CrashReportScrubber
 import com.tom.rv2ide.databinding.LayoutCrashReportBinding
-import com.tom.rv2ide.resources.R
 import com.tom.rv2ide.utils.BuildInfoUtils
 
 class CrashReportFragment : Fragment() {
 
   private var binding: LayoutCrashReportBinding? = null
   private var closeAppOnClick = true
+  private var breadcrumbsExpanded = false
+  private var stacktraceExpanded = true
 
   companion object {
 
     const val KEY_TITLE = "crash_title"
     const val KEY_MESSAGE = "crash_message"
     const val KEY_TRACE = "crash_trace"
+    const val KEY_BREADCRUMBS = "crash_breadcrumbs"
     const val KEY_CLOSE_APP_ON_CLICK = "close_on_app_click"
 
     @JvmStatic
     fun newInstance(trace: String): CrashReportFragment {
-      return newInstance(null, null, trace, true)
+      return newInstance(null, null, trace, "", true)
     }
 
     @JvmStatic
@@ -53,10 +58,22 @@ class CrashReportFragment : Fragment() {
         trace: String,
         closeAppOnClick: Boolean,
     ): CrashReportFragment {
+      return newInstance(title, message, trace, "", closeAppOnClick)
+    }
+
+    @JvmStatic
+    fun newInstance(
+        title: String?,
+        message: String?,
+        trace: String,
+        breadcrumbs: String?,
+        closeAppOnClick: Boolean,
+    ): CrashReportFragment {
       val frag = CrashReportFragment()
       val args =
           Bundle().apply {
             putString(KEY_TRACE, trace)
+            putString(KEY_BREADCRUMBS, breadcrumbs.orEmpty())
             putBoolean(KEY_CLOSE_APP_ON_CLICK, closeAppOnClick)
             title?.let { putString(KEY_TITLE, it) }
             message?.let { putString(KEY_MESSAGE, it) }
@@ -76,31 +93,43 @@ class CrashReportFragment : Fragment() {
 
   override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
     super.onViewCreated(view, savedInstanceState)
+    val ctx = requireContext()
     val args = requireArguments()
-    closeAppOnClick = args.getBoolean(KEY_CLOSE_APP_ON_CLICK)
-    var title: String? = getString(R.string.msg_ide_crashed)
-    var message: String? = getString(R.string.msg_report_crash)
-    if (args.containsKey(KEY_TITLE)) {
-      title = args.getString(KEY_TITLE)
-    }
+    closeAppOnClick = args.getBoolean(KEY_CLOSE_APP_ON_CLICK, true)
 
-    if (args.containsKey(KEY_MESSAGE)) {
-      message = args.getString(KEY_MESSAGE)
-    }
+    val rawTrace = args.getString(KEY_TRACE).orEmpty().ifBlank { "No stacktrace was provided." }
+    val scrubbedTrace = CrashReportScrubber.scrub(ctx, rawTrace)
 
-    val trace: String =
-        if (args.containsKey(KEY_TRACE)) {
-          buildReportText(args.getString(KEY_TRACE))
-        } else {
-          "No stack strace was provided for the report"
-        }
+    val rawBreadcrumbs = args.getString(KEY_BREADCRUMBS).orEmpty().ifBlank {
+      val lines = CrashBreadcrumbs.lines()
+      if (lines.isEmpty()) "No recent user actions recorded." else lines.joinToString("\n")
+    }
+    val scrubbedBreadcrumbs = CrashReportScrubber.scrub(ctx, rawBreadcrumbs)
+    val diagnosis = CrashBreadcrumbs.diagnose(scrubbedTrace)
+    val fullReport = CrashReportScrubber.scrub(ctx, buildReportText(scrubbedTrace, scrubbedBreadcrumbs))
 
     binding!!.apply {
-      crashTitle.text = title
-      crashSubtitle.text = message
-      logText.text = trace
+      args.getString(KEY_TITLE)?.takeIf { it.isNotBlank() }?.let { crashTitle.text = it }
+      args.getString(KEY_MESSAGE)?.takeIf { it.isNotBlank() }?.let { crashSubtitle.text = it }
 
-      val report: String = trace
+      tvDiagnosisTitle.text = diagnosis.title
+      tvDiagnosisHint.text = diagnosis.hint
+      tvDiagnosisError.text = diagnosis.errorSummary
+      tvBreadcrumbs.text = scrubbedBreadcrumbs
+      logText.text = fullReport
+
+      headerBreadcrumbs.setOnClickListener {
+        breadcrumbsExpanded = !breadcrumbsExpanded
+        breadcrumbsContainer.visibility = if (breadcrumbsExpanded) View.VISIBLE else View.GONE
+        tvBreadcrumbsToggle.text = if (breadcrumbsExpanded) "Hide" else "Show"
+      }
+
+      headerStacktrace.setOnClickListener {
+        stacktraceExpanded = !stacktraceExpanded
+        logTextWrapper.visibility = if (stacktraceExpanded) View.VISIBLE else View.GONE
+        tvStacktraceToggle.text = if (stacktraceExpanded) "Hide" else "Show"
+      }
+
       closeButton.setOnClickListener {
         if (closeAppOnClick) {
           requireActivity().finishAffinity()
@@ -109,28 +138,54 @@ class CrashReportFragment : Fragment() {
         }
       }
 
-      reportButton.setOnClickListener { reportTrace(report) }
+      restartButton.setOnClickListener { restartApp() }
+
+      copyButton.setOnClickListener {
+        ClipboardUtils.copyText("CURSED ACS Scrubbed Crash Report", fullReport)
+        Toast.makeText(ctx, "Scrubbed crash report copied", Toast.LENGTH_SHORT).show()
+      }
+
+      reportButton.setOnClickListener { reportTrace(fullReport, diagnosis.title) }
     }
   }
 
-  private fun reportTrace(report: String) {
-    ClipboardUtils.copyText("AndroidCodeStudio CrashLog", report)
-    val url = BuildInfo.REPO_URL + "/issues"
-    val intent = Intent()
-    intent.action = Intent.ACTION_VIEW
-    intent.data = Uri.parse(url)
-    intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-    startActivity(intent)
+  private fun restartApp() {
+    val act = activity ?: return
+    val launch = act.packageManager.getLaunchIntentForPackage(act.packageName)
+    if (launch != null) {
+      launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
+      startActivity(launch)
+    }
+    act.finishAndRemoveTask()
   }
 
-  private fun buildReportText(trace: String?): String {
-    return """
-AndroidCodeStudio Crash Report
-${BuildInfoUtils.getBuildInfoHeader()}
+  private fun reportTrace(report: String, diagnosisTitle: String) {
+    ClipboardUtils.copyText("CURSED ACS Scrubbed Crash Report", report)
+    val base = BuildInfo.REPO_URL.trimEnd('/') + "/issues/new"
+    val issueTitle = Uri.encode("Crash: $diagnosisTitle")
+    val bodySnippet = Uri.encode("```\n${report.take(3500)}\n```")
+    val fullUrl = "$base?title=$issueTitle&body=$bodySnippet"
+    val targetUrl = if (fullUrl.length <= 7000) fullUrl else "${BuildInfo.REPO_URL.trimEnd('/')}/issues"
+    runCatching {
+      val intent = Intent(Intent.ACTION_VIEW, Uri.parse(targetUrl)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+      startActivity(intent)
+      Toast.makeText(requireContext(), "Scrubbed report copied — paste into issue", Toast.LENGTH_LONG).show()
+    }.onFailure {
+      Toast.makeText(requireContext(), "Report copied (no browser found)", Toast.LENGTH_SHORT).show()
+    }
+  }
 
-Stacktrace:
-$trace
-    """
+  private fun buildReportText(scrubbedTrace: String, scrubbedBreadcrumbs: String): String {
+    return buildString {
+      appendLine("AndroidCodeStudio Scrubbed Crash Report")
+      appendLine(BuildInfoUtils.getBuildInfoHeader())
+      appendLine()
+      appendLine("Last User Actions:")
+      appendLine(scrubbedBreadcrumbs)
+      appendLine()
+      appendLine("Stacktrace:")
+      append(scrubbedTrace)
+    }
   }
 
   override fun onDestroyView() {

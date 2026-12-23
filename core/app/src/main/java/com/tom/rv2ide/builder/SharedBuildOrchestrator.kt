@@ -239,6 +239,12 @@ object SharedBuildOrchestrator {
     fun setActiveProjectDir(dir: File?) {
         explicitProjectDir = dir
         log.info("SharedBuildOrchestrator active project set to: {}", dir?.absolutePath)
+        if (dir != null) {
+            runCatching {
+                val ctx = com.tom.rv2ide.app.IDEApplication.instance.applicationContext
+                com.tom.rv2ide.artificial.opencode.OpenCodeEngineManager.getInstance(ctx).onProjectOpened(dir, forceFresh = false)
+            }
+        }
     }
 
     fun getActiveProjectDir(): File? {

@@ -219,6 +219,17 @@ class ChatMessageAdapter(
     val displayedMessageCount: Int get() = items.size
     private val hasLoadEarlierHeader: Boolean get() = remainingEarlierCount > 0
     private fun headerOffset(): Int = if (hasLoadEarlierHeader) 1 else 0
+    private val stableIdMap = HashMap<String, Long>()
+    private var nextStableId = 1L
+
+    init {
+        setHasStableIds(true)
+    }
+
+    fun findAdapterPositionByMessageId(messageId: String): Int {
+        val idx = items.indexOfFirst { it.id == messageId }
+        return if (idx >= 0) idx + headerOffset() else -1
+    }
 
 
 
@@ -337,6 +348,11 @@ class ChatMessageAdapter(
             return ExtractedThoughts(null, content)
         }
 
+        val cacheKey = "${content.length}_${content.hashCode()}"
+        extractedThoughtsCache.get(cacheKey)?.let { cached ->
+            if (cached.first == content) return cached.second
+        }
+
         val thoughtParts = mutableListOf<String>()
         var clean = content
 
@@ -374,7 +390,9 @@ class ChatMessageAdapter(
         }
 
         val thoughtText = thoughtParts.joinToString("\n\n").trim().ifEmpty { null }
-        return ExtractedThoughts(thoughtText, clean.trim())
+        val result = ExtractedThoughts(thoughtText, clean.trim())
+        extractedThoughtsCache.put(cacheKey, content to result)
+        return result
     }
 
 
@@ -396,6 +414,8 @@ class ChatMessageAdapter(
         private val DETAILS_TAG_REGEX = Regex("""(?s)<details>\s*<summary>(.*?)</summary>(.*?)</details>""")
 
         private val parsedBlocksCache = LruCache<String, List<MarkdownBlock>>(128)
+        private val extractedThoughtsCache = LruCache<String, Pair<String, ExtractedThoughts>>(256)
+        private val checklistStepsCache = LruCache<String, List<ChecklistStep>>(256)
 
         private fun getCachedMarkdownBlocks(cleanBody: String): List<MarkdownBlock> {
             val key = "${cleanBody.length}_${cleanBody.hashCode()}"
@@ -581,14 +601,12 @@ class ChatMessageAdapter(
      */
     fun prewarmMarkdownCache(ctx: Context, messages: List<ChatMessageItem>) {
         if (messages.isEmpty()) return
-        for (msg in messages) {
-            if (msg.role != ChatRole.ASSISTANT || msg.isStreaming) continue
-            val content = msg.content
-            if (content.isBlank() || content.length > 32_000) continue
-            val blocks = getCachedMarkdownBlocks(content)
+        fun warmSegment(msgId: String, markdownText: String) {
+            if (markdownText.isBlank() || markdownText.length > 32_000) return
+            val blocks = getCachedMarkdownBlocks(markdownText)
             for (b in blocks) {
                 if (b is MarkdownBlock.TextBlock && b.text.isNotBlank() && b.text.length <= 16_000) {
-                    val key = "${msg.id}_${b.text.length}_${b.text.hashCode()}"
+                    val key = "${msgId}_${b.text.length}_${b.text.hashCode()}"
                     if (renderedFileSpannableCache.get(key) == null) {
                         val rendered = runCatching {
                             ChatMarkdownRenderer.renderTextSpannable(
@@ -602,7 +620,41 @@ class ChatMessageAdapter(
                             renderedFileSpannableCache.put(key, SpannedString(rendered))
                         }
                     }
+                } else if (b is MarkdownBlock.TableBlock) {
+                    for (h in b.headers) {
+                        val k = "_${h.length}_${h.hashCode()}"
+                        if (h.isNotBlank() && renderedFileSpannableCache.get(k) == null) {
+                            runCatching {
+                                ChatMarkdownRenderer.renderTextSpannable(h, context = ctx, onFileClick = onOpenFile, isKnownProjectFile = isKnownProjectFile)
+                            }.getOrNull()?.let { renderedFileSpannableCache.put(k, SpannedString(it)) }
+                        }
+                    }
+                    for (row in b.rows) {
+                        for (cell in row) {
+                            val k = "_${cell.length}_${cell.hashCode()}"
+                            if (cell.isNotBlank() && renderedFileSpannableCache.get(k) == null) {
+                                runCatching {
+                                    ChatMarkdownRenderer.renderTextSpannable(cell, context = ctx, onFileClick = onOpenFile, isKnownProjectFile = isKnownProjectFile)
+                                }.getOrNull()?.let { renderedFileSpannableCache.put(k, SpannedString(it)) }
+                            }
+                        }
+                    }
                 }
+            }
+        }
+        for (msg in messages) {
+            if (msg.role != ChatRole.ASSISTANT || msg.isStreaming) continue
+            val content = msg.content
+            if (content.isNotBlank() && content.length <= 64_000) {
+                val (_, cleanBody) = extractThoughtContent(content)
+                if (msg.blocks.isNotEmpty()) {
+                    for (blk in msg.blocks) {
+                        if (blk is AssistantBlock.MarkdownSegment) {
+                            warmSegment(msg.id, blk.text.trim())
+                        }
+                    }
+                }
+                warmSegment(msg.id, cleanBody)
             }
         }
     }
@@ -816,6 +868,15 @@ class ChatMessageAdapter(
 
     override fun getItemCount(): Int = items.size + headerOffset()
 
+    override fun getItemId(position: Int): Long {
+        if (hasLoadEarlierHeader && position == 0) return -2L
+        val msgIdx = position - headerOffset()
+        if (msgIdx in items.indices) {
+            return stableIdMap.getOrPut(items[msgIdx].id) { nextStableId++ }
+        }
+        return RecyclerView.NO_ID
+    }
+
     override fun getItemViewType(position: Int): Int {
         return if (hasLoadEarlierHeader && position == 0) VIEW_TYPE_LOAD_EARLIER else VIEW_TYPE_MESSAGE
     }
@@ -961,12 +1022,39 @@ class ChatMessageAdapter(
 
     override fun onViewRecycled(holder: RecyclerView.ViewHolder) {
         if (holder is MessageViewHolder) {
-            holder.stopLiveStatusTimer()
+            holder.recycleHeavyViews()
             clearSelectableTextSelection(holder.itemView)
             clearPendingImageLoads(holder.itemView)
             holder.wasDetached = false
         }
         super.onViewRecycled(holder)
+    }
+
+    private fun createChevronIconView(
+        ctx: Context,
+        tintColor: Int = Color.parseColor("#8B949E"),
+        sizeDp: Int = 14
+    ): ImageView {
+        val sz = dp(ctx, sizeDp)
+        return ImageView(ctx).apply {
+            layoutParams = LinearLayout.LayoutParams(sz, sz).apply {
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            setImageResource(R.drawable.ic_chevron_right)
+            imageTintList = android.content.res.ColorStateList.valueOf(tintColor)
+            scaleType = ImageView.ScaleType.FIT_CENTER
+        }
+    }
+
+    private fun setChevronExpanded(iv: ImageView?, expanded: Boolean, animate: Boolean = false) {
+        iv ?: return
+        val target = if (expanded) 90f else 0f
+        if (animate) {
+            iv.animate().rotation(target).setDuration(120L).start()
+        } else {
+            iv.animate().cancel()
+            iv.rotation = target
+        }
     }
 
     private fun clearPendingImageLoads(view: View) {
@@ -1244,7 +1332,7 @@ class ChatMessageAdapter(
         private var activityBarContainer: LinearLayout? = null
         private var activityBarIndicator: View? = null
         private var activityBarStatusView: TextView? = null
-        private var activityBarChevronView: TextView? = null
+        private var activityBarChevronView: ImageView? = null
         private var activityStepCounterView: TextView? = null
         private var activityBarDivider: View? = null
         private var checklistCardView: LinearLayout? = null
@@ -1346,6 +1434,36 @@ class ChatMessageAdapter(
             liveStatusDot?.alpha = 1f
         }
 
+        fun recycleHeavyViews() {
+            stopLiveStatusTimer()
+            boundMessageId = null
+            currentBoundItem = null
+            currentBoundEvents = emptyList()
+            currentBoundThoughtText = null
+            streamingTextView = null
+            streamingTelemetryView = null
+            thinkingPlaceholderView = null
+            activityBarContainer = null
+            activityBarIndicator = null
+            activityBarStatusView = null
+            activityBarChevronView = null
+            activityStepCounterView = null
+            activityBarDivider = null
+            checklistCardView = null
+            activityStepsContainer = null
+            inlineBodyContainer = null
+            inlineGuideLineView = null
+            inlineThinkingTextView = null
+            liveStatusRow = null
+            liveStatusDot = null
+            liveStatusLabel = null
+            activeThinkingTitleTv = null
+            thinkingContentViewsById.clear()
+            thinkingWrappersById.clear()
+            root.setTag(R.id.tag_activity_event_id, null)
+            root.removeAllViews()
+        }
+
         private fun refreshLiveStatusRow(item: ChatMessageItem, visibleStreamText: String) {
             currentBoundItem = item
             val row = liveStatusRow ?: return
@@ -1444,6 +1562,18 @@ class ChatMessageAdapter(
             if (s.startsWith("Test Execution: PASSED", ignoreCase = true)) s = "Tests passed"
             if (s.startsWith("Test Execution: FAILED", ignoreCase = true)) s = "Tests failed"
             return s
+        }
+
+        private fun getCachedChecklistSteps(
+            item: ChatMessageItem,
+            events: List<AgentActivityEvent>
+        ): List<ChecklistStep> {
+            if (item.isStreaming) return extractChecklistSteps(item, events)
+            val key = "${item.id}_${events.size}_${item.completionReport?.hashCode() ?: 0}_${item.isError}_${item.isCancelled}"
+            checklistStepsCache.get(key)?.let { return it }
+            return extractChecklistSteps(item, events).also {
+                checklistStepsCache.put(key, it)
+            }
         }
 
         private fun extractChecklistSteps(
@@ -1889,14 +2019,40 @@ class ChatMessageAdapter(
                     }
                 }
                 else -> {
-                    val t = event.title.ifBlank { "Step" }
-                    val parts = t.split(' ', limit = 2)
-                    if (parts.size == 2) {
-                        verb = parts[0]
-                        target = parts[1]
-                    } else {
-                        verb = "Step"
-                        target = t
+                    val toolLabel = event.toolName?.trim()?.takeIf { it.isNotBlank() && !it.equals("tool", ignoreCase = true) }
+                    val detailTarget = sequenceOf(
+                        fileName,
+                        event.command?.trim(),
+                        event.subtitle?.trim(),
+                        event.input?.trim()?.replace('\n', ' ')
+                    ).firstOrNull { !it.isNullOrBlank() }?.take(64).orEmpty()
+                    val t = event.title.trim()
+                    when {
+                        toolLabel != null && detailTarget.isNotBlank() && !detailTarget.equals(toolLabel, ignoreCase = true) -> {
+                            verb = toolLabel
+                            target = detailTarget
+                        }
+                        t.isNotBlank() && !t.equals("tool", ignoreCase = true) -> {
+                            val parts = t.split(' ', limit = 2)
+                            if (parts.size == 2) {
+                                verb = parts[0]
+                                target = parts[1]
+                            } else if (detailTarget.isNotBlank() && !detailTarget.equals(t, ignoreCase = true)) {
+                                verb = t
+                                target = detailTarget
+                            } else {
+                                verb = if (event.eventType == ActivityEventType.TOOL_CALL) "Tool" else "Step"
+                                target = t
+                            }
+                        }
+                        detailTarget.isNotBlank() -> {
+                            verb = toolLabel ?: "Tool"
+                            target = detailTarget
+                        }
+                        else -> {
+                            verb = "Tool"
+                            target = toolLabel ?: t.ifBlank { "action" }
+                        }
                     }
                 }
             }
@@ -2050,58 +2206,14 @@ class ChatMessageAdapter(
             }
         }
 
-        private fun createThinkingPhaseWrapper(
+        private fun ensureThinkingBodyInflated(
             ctx: Context,
-            ev: AgentActivityEvent,
-            isMessageStreaming: Boolean
+            wrapper: LinearLayout,
+            eventId: String
         ): LinearLayout {
-            val wrapper = LinearLayout(ctx).apply {
-                orientation = LinearLayout.VERTICAL
-                layoutParams = LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                    ViewGroup.LayoutParams.WRAP_CONTENT
-                ).apply {
-                    bottomMargin = dp(ctx, 2)
-                }
+            if (wrapper.childCount >= 2) {
+                return wrapper.getChildAt(1) as LinearLayout
             }
-
-            val headerRow = LinearLayout(ctx).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-                minimumHeight = dp(ctx, 28)
-                isClickable = true
-                isFocusable = true
-                setBackgroundResource(R.drawable.bg_ai_icon_flat_6dp)
-                setPadding(0, dp(ctx, 2), dp(ctx, 4), dp(ctx, 2))
-            }
-
-            val iconTv = TextView(ctx).apply {
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
-                gravity = Gravity.CENTER_HORIZONTAL
-                text = "✦"
-                layoutParams = LinearLayout.LayoutParams(dp(ctx, 14), ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                    marginEnd = dp(ctx, 5)
-                }
-            }
-            val titleTv = TextView(ctx).apply {
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-                setTextColor(Color.parseColor("#9AA3B2"))
-                maxLines = 1
-                ellipsize = android.text.TextUtils.TruncateAt.END
-                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                    marginEnd = dp(ctx, 5)
-                }
-            }
-            val chevronTv = TextView(ctx).apply {
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
-                setTextColor(Color.parseColor("#6B7280"))
-            }
-            headerRow.addView(iconTv)
-            headerRow.addView(titleTv)
-            headerRow.addView(chevronTv)
-            wrapper.addView(headerRow)
-
-            // Body container with #12151B tint + 2dp #3A4660 left accent border inside BoundedNestedScrollView
             val bodyBox = LinearLayout(ctx).apply {
                 orientation = LinearLayout.HORIZONTAL
                 background = GradientDrawable().apply {
@@ -2141,24 +2253,86 @@ class ChatMessageAdapter(
             bodyBox.addView(leftAccent)
             bodyBox.addView(scrollView)
             wrapper.addView(bodyBox)
+            thinkingContentViewsById[eventId] = contentTv to scrollView
+            return bodyBox
+        }
 
-            thinkingContentViewsById[ev.id] = contentTv to scrollView
+        private fun createThinkingPhaseWrapper(
+            ctx: Context,
+            ev: AgentActivityEvent,
+            isMessageStreaming: Boolean
+        ): LinearLayout {
+            val wrapper = LinearLayout(ctx).apply {
+                orientation = LinearLayout.VERTICAL
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply {
+                    bottomMargin = dp(ctx, 2)
+                }
+            }
+
+            val headerRow = LinearLayout(ctx).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                minimumHeight = dp(ctx, 28)
+                isClickable = true
+                isFocusable = true
+                setBackgroundResource(R.drawable.bg_ai_icon_flat_6dp)
+                setPadding(0, dp(ctx, 2), dp(ctx, 4), dp(ctx, 2))
+            }
+
+            val iconTv = TextView(ctx).apply {
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+                gravity = Gravity.CENTER_HORIZONTAL
+                text = "✦"
+                layoutParams = LinearLayout.LayoutParams(dp(ctx, 14), ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    marginEnd = dp(ctx, 5)
+                }
+            }
+            val titleTv = TextView(ctx).apply {
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                setTextColor(Color.parseColor("#9AA3B2"))
+                includeFontPadding = false
+                maxLines = 1
+                ellipsize = android.text.TextUtils.TruncateAt.END
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    marginEnd = dp(ctx, 4)
+                    gravity = Gravity.CENTER_VERTICAL
+                }
+            }
+            val chevronIv = createChevronIconView(ctx, Color.parseColor("#6B7280"), 14)
+            headerRow.addView(iconTv)
+            headerRow.addView(titleTv)
+            headerRow.addView(chevronIv)
+            wrapper.addView(headerRow)
+
             thinkingWrappersById[ev.id] = wrapper
 
             headerRow.setOnClickListener {
                 val curEv = wrapper.getTag(R.id.tag_activity_event_obj) as? AgentActivityEvent ?: ev
-                val currentlyVisible = bodyBox.visibility == View.VISIBLE
+                val existingBody = if (wrapper.childCount >= 2) wrapper.getChildAt(1) as LinearLayout else null
+                val currentlyVisible = existingBody != null && existingBody.visibility == View.VISIBLE
                 if (currentlyVisible) {
                     expandedActivityEventIds.remove(curEv.id)
                     userCollapsedActivityEventIds.add(curEv.id)
-                    bodyBox.visibility = View.GONE
-                    chevronTv.text = "▸"
+                    existingBody?.visibility = View.GONE
+                    setChevronExpanded(chevronIv, false, animate = true)
                 } else {
                     userCollapsedActivityEventIds.remove(curEv.id)
                     expandedActivityEventIds.add(curEv.id)
-                    scrollView.maxHeightPx = dp(ctx, 240)
-                    bodyBox.visibility = View.VISIBLE
-                    chevronTv.text = "▾"
+                    val bodyBox = ensureThinkingBodyInflated(ctx, wrapper, curEv.id)
+                    val scrollView = bodyBox.getChildAt(1) as BoundedNestedScrollView
+                    val contentTv = scrollView.getChildAt(0) as TextView
+                    val thoughtText = curEv.content?.trim().orEmpty()
+                    val isRunning = curEv.status == ActivityEventStatus.RUNNING && boundIsStreaming
+                    scrollView.maxHeightPx = dp(ctx, if (isRunning) 130 else 240)
+                    if (contentTv.text?.toString() != thoughtText) {
+                        contentTv.setText(thoughtText, TextView.BufferType.EDITABLE)
+                    }
+                    contentTv.setTextIsSelectable(!isRunning)
+                    bodyBox.visibility = if (thoughtText.isNotBlank()) View.VISIBLE else View.GONE
+                    setChevronExpanded(chevronIv, bodyBox.visibility == View.VISIBLE, animate = true)
                 }
             }
 
@@ -2176,10 +2350,7 @@ class ChatMessageAdapter(
             val headerRow = wrapper.getChildAt(0) as LinearLayout
             val iconTv = headerRow.getChildAt(0) as TextView
             val titleTv = headerRow.getChildAt(1) as TextView
-            val chevronTv = headerRow.getChildAt(2) as TextView
-            val bodyBox = wrapper.getChildAt(1) as LinearLayout
-            val scrollView = bodyBox.getChildAt(1) as BoundedNestedScrollView
-            val contentTv = scrollView.getChildAt(0) as TextView
+            val chevronIv = headerRow.getChildAt(2) as ImageView
 
             val isRunning = ev.status == ActivityEventStatus.RUNNING && isMessageStreaming
             iconTv.setTextColor(Color.parseColor(if (isRunning) "#6E8BFF" else "#8B949E"))
@@ -2201,12 +2372,24 @@ class ChatMessageAdapter(
             }
             if (titleTv.text?.toString() != displayTitle) titleTv.text = displayTitle
 
-            val thoughtText = ev.content?.trim().orEmpty()
             val shouldShowBody = if (isRunning) {
                 !userCollapsedActivityEventIds.contains(ev.id)
             } else {
                 expandedActivityEventIds.contains(ev.id)
             }
+
+            if (!shouldShowBody || ev.content.isNullOrBlank()) {
+                if (wrapper.childCount >= 2) {
+                    wrapper.getChildAt(1).visibility = View.GONE
+                }
+                setChevronExpanded(chevronIv, false)
+                return
+            }
+
+            val thoughtText = ev.content.trim()
+            val bodyBox = ensureThinkingBodyInflated(ctx, wrapper, ev.id)
+            val scrollView = bodyBox.getChildAt(1) as BoundedNestedScrollView
+            val contentTv = scrollView.getChildAt(0) as TextView
             scrollView.maxHeightPx = dp(ctx, if (isRunning) 130 else 240)
 
             val prevText = contentTv.text?.toString().orEmpty()
@@ -2216,16 +2399,41 @@ class ChatMessageAdapter(
                 } else {
                     contentTv.setText(thoughtText, TextView.BufferType.EDITABLE)
                 }
-                if (isRunning && shouldShowBody) {
+                if (isRunning) {
                     scrollView.post {
                         scrollView.fullScroll(View.FOCUS_DOWN)
                     }
                 }
             }
             contentTv.setTextIsSelectable(!isRunning)
+            bodyBox.visibility = View.VISIBLE
+            setChevronExpanded(chevronIv, true)
+        }
 
-            bodyBox.visibility = if (shouldShowBody && thoughtText.isNotBlank()) View.VISIBLE else View.GONE
-            chevronTv.text = if (bodyBox.visibility == View.VISIBLE) "▾" else "▸"
+        private fun ensureToolDrawerInflated(ctx: Context, wrapper: LinearLayout): LinearLayout {
+            if (wrapper.childCount >= 2) {
+                return wrapper.getChildAt(1) as LinearLayout
+            }
+            val drawerContainer = LinearLayout(ctx).apply {
+                orientation = LinearLayout.VERTICAL
+                visibility = View.GONE
+                background = GradientDrawable().apply {
+                    shape = GradientDrawable.RECTANGLE
+                    cornerRadius = dp(ctx, 6).toFloat()
+                    setColor(Color.parseColor("#12151B"))
+                    setStroke(dp(ctx, 1), Color.parseColor("#232936"))
+                }
+                setPadding(dp(ctx, 10), dp(ctx, 8), dp(ctx, 10), dp(ctx, 8))
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply {
+                    topMargin = dp(ctx, 2)
+                    bottomMargin = dp(ctx, 5)
+                }
+            }
+            wrapper.addView(drawerContainer)
+            return drawerContainer
         }
 
         private fun createToolRowWrapper(
@@ -2319,10 +2527,7 @@ class ChatMessageAdapter(
                     marginEnd = dp(ctx, 4)
                 }
             }
-            val chevronTv = TextView(ctx).apply {
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
-                setTextColor(Color.parseColor("#6B7280"))
-            }
+            val chevronIv = createChevronIconView(ctx, Color.parseColor("#6B7280"), 14)
             row.addView(iconTv)
             row.addView(verbTv)
             row.addView(langIconIv)
@@ -2330,42 +2535,24 @@ class ChatMessageAdapter(
             row.addView(addedTv)
             row.addView(removedTv)
             row.addView(statusTv)
-            row.addView(chevronTv)
+            row.addView(chevronIv)
             wrapper.addView(row)
-
-            // Expandable inline Tool Inspector Drawer (populated lazily when expanded)
-            val drawerContainer = LinearLayout(ctx).apply {
-                orientation = LinearLayout.VERTICAL
-                visibility = View.GONE
-                background = GradientDrawable().apply {
-                    shape = GradientDrawable.RECTANGLE
-                    cornerRadius = dp(ctx, 6).toFloat()
-                    setColor(Color.parseColor("#12151B"))
-                    setStroke(dp(ctx, 1), Color.parseColor("#232936"))
-                }
-                setPadding(dp(ctx, 10), dp(ctx, 8), dp(ctx, 10), dp(ctx, 8))
-                layoutParams = LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                    ViewGroup.LayoutParams.WRAP_CONTENT
-                ).apply {
-                    topMargin = dp(ctx, 2)
-                    bottomMargin = dp(ctx, 5)
-                }
-            }
-            wrapper.addView(drawerContainer)
 
             row.setOnClickListener {
                 val curEv = wrapper.getTag(R.id.tag_activity_event_obj) as? AgentActivityEvent ?: ev
-                val willExpand = drawerContainer.visibility != View.VISIBLE
+                val existingDrawer = if (wrapper.childCount >= 2) wrapper.getChildAt(1) as LinearLayout else null
+                val willExpand = existingDrawer == null || existingDrawer.visibility != View.VISIBLE
                 if (willExpand) {
                     expandedActivityEventIds.add(curEv.id)
+                    val drawerContainer = ensureToolDrawerInflated(ctx, wrapper)
                     populateToolInspectorDrawer(ctx, drawerContainer, curEv, tlTheme)
                     drawerContainer.visibility = View.VISIBLE
-                    chevronTv.text = "▾"
+                    setChevronExpanded(chevronIv, true, animate = true)
                 } else {
                     expandedActivityEventIds.remove(curEv.id)
-                    drawerContainer.visibility = View.GONE
-                    chevronTv.text = "›"
+                    existingDrawer?.visibility = View.GONE
+                    existingDrawer?.removeAllViews()
+                    setChevronExpanded(chevronIv, false, animate = true)
                 }
             }
 
@@ -2388,8 +2575,7 @@ class ChatMessageAdapter(
             val addedTv = row.getChildAt(4) as TextView
             val removedTv = row.getChildAt(5) as TextView
             val statusTv = row.getChildAt(6) as TextView
-            val chevronTv = row.getChildAt(7) as TextView
-            val drawerContainer = wrapper.getChildAt(1) as LinearLayout
+            val chevronIv = row.getChildAt(7) as ImageView
 
             val canonical = ev.metadata["canonicalTool"].orEmpty()
             val fp = ev.filePath?.takeIf { it.isNotBlank() }
@@ -2514,12 +2700,15 @@ class ChatMessageAdapter(
             }
 
             val isExpanded = expandedActivityEventIds.contains(ev.id)
-            chevronTv.text = if (isExpanded) "▾" else "›"
+            setChevronExpanded(chevronIv, isExpanded)
             if (isExpanded) {
+                val drawerContainer = ensureToolDrawerInflated(ctx, wrapper)
                 populateToolInspectorDrawer(ctx, drawerContainer, ev, tlTheme)
                 drawerContainer.visibility = View.VISIBLE
-            } else {
-                drawerContainer.visibility = View.GONE
+            } else if (wrapper.childCount >= 2) {
+                val existingDrawer = wrapper.getChildAt(1) as LinearLayout
+                existingDrawer.visibility = View.GONE
+                if (existingDrawer.childCount > 0) existingDrawer.removeAllViews()
             }
         }
 
@@ -2623,10 +2812,19 @@ class ChatMessageAdapter(
             }
 
             val rawOutputStr = (ev.output?.takeIf { it.isNotBlank() } ?: ev.content?.takeIf { it.isNotBlank() } ?: "").trim()
+            val rawInputStr = ev.input?.trim()?.takeIf { it.isNotBlank() }
             val isMcp = ev.metadata.containsKey("mcpServer") || ev.title.startsWith("MCP · ")
-            val bodyStr = if (isMcp && !ev.input.isNullOrBlank()) {
+            val showInputSection = rawInputStr != null && (
+                isMcp ||
+                    ev.metadata["openCodeTool"] == "true" ||
+                    ev.eventType == ActivityEventType.TOOL_CALL ||
+                    rawOutputStr.isEmpty() ||
+                    rawInputStr.length > 60 ||
+                    rawInputStr.contains('\n')
+                )
+            val bodyStr = if (showInputSection && rawInputStr != null) {
                 buildString {
-                    append("Arguments:\n").append(ev.input.trim().take(1200))
+                    append(if (isMcp) "Arguments:\n" else "Input:\n").append(rawInputStr.take(1500))
                     if (rawOutputStr.isNotEmpty()) {
                         append("\n\nOutput:\n").append(rawOutputStr)
                     }
@@ -2720,19 +2918,13 @@ class ChatMessageAdapter(
                     ViewGroup.LayoutParams.WRAP_CONTENT
                 )
             }
-            val linesCol = LinearLayout(ctx).apply {
-                orientation = LinearLayout.VERTICAL
-                layoutParams = LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.WRAP_CONTENT,
-                    ViewGroup.LayoutParams.WRAP_CONTENT
-                )
-            }
 
             val hunkRegex = Regex("""^@@\s*-(\d+)(?:,\d+)?\s*\+(\d+)(?:,\d+)?\s*@@""")
             var oldLine = 0
             var newLine = 0
             val lines = unifiedDiff.lines().take(240)
-            for (line in lines) {
+            val fullSsb = android.text.SpannableStringBuilder()
+            lines.forEachIndexed { idx, line ->
                 val isAdd = line.startsWith("+") && !line.startsWith("+++")
                 val isDel = line.startsWith("-") && !line.startsWith("---")
                 val isHunk = line.startsWith("@@")
@@ -2757,18 +2949,18 @@ class ChatMessageAdapter(
                     }
                 }
 
-                val ssb = android.text.SpannableStringBuilder()
+                val lineStart = fullSsb.length
                 if (lineNumPrefix.isNotEmpty()) {
-                    ssb.append(lineNumPrefix)
-                    ssb.setSpan(
+                    fullSsb.append(lineNumPrefix)
+                    fullSsb.setSpan(
                         android.text.style.ForegroundColorSpan(Color.parseColor("#6B7280")),
-                        0,
-                        lineNumPrefix.length,
+                        lineStart,
+                        fullSsb.length,
                         android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
                     )
                 }
-                val contentStart = ssb.length
-                ssb.append(line.ifEmpty { " " })
+                val contentStart = fullSsb.length
+                fullSsb.append(line.ifEmpty { " " })
                 val contentColor = when {
                     isAdd -> Color.parseColor("#3FB950")
                     isDel -> Color.parseColor("#F85149")
@@ -2776,28 +2968,40 @@ class ChatMessageAdapter(
                     isHeader -> Color.parseColor("#9AA3B2")
                     else -> Color.parseColor("#8B949E")
                 }
-                ssb.setSpan(
+                fullSsb.setSpan(
                     android.text.style.ForegroundColorSpan(contentColor),
                     contentStart,
-                    ssb.length,
+                    fullSsb.length,
                     android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
                 )
-
-                val tv = TextView(ctx).apply {
-                    text = ssb
-                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
-                    typeface = Typeface.MONOSPACE
-                    setPadding(dp(ctx, 6), dp(ctx, 1.5f.toInt().coerceAtLeast(1)), dp(ctx, 8), dp(ctx, 1))
-                    when {
-                        isAdd -> setBackgroundColor(Color.parseColor("#112419"))
-                        isDel -> setBackgroundColor(Color.parseColor("#261316"))
-                        isHunk -> setBackgroundColor(Color.parseColor("#1A2238"))
-                    }
-                    setTextIsSelectable(true)
+                val bgHex = when {
+                    isAdd -> Color.parseColor("#112419")
+                    isDel -> Color.parseColor("#261316")
+                    isHunk -> Color.parseColor("#1A2238")
+                    else -> 0
                 }
-                linesCol.addView(tv)
+                if (bgHex != 0) {
+                    fullSsb.setSpan(
+                        DiffLineBgSpan(bgHex),
+                        lineStart,
+                        fullSsb.length,
+                        android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
+                    )
+                }
+                if (idx < lines.lastIndex) {
+                    fullSsb.append('\n')
+                }
             }
-            hScroll.addView(linesCol)
+
+            val diffTv = TextView(ctx).apply {
+                text = fullSsb
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+                typeface = Typeface.MONOSPACE
+                setLineSpacing(0f, 1.24f)
+                setPadding(dp(ctx, 6), dp(ctx, 3), dp(ctx, 8), dp(ctx, 3))
+                setTextIsSelectable(true)
+            }
+            hScroll.addView(diffTv)
             scroll.addView(hScroll)
             return scroll
         }
@@ -2988,8 +3192,14 @@ class ChatMessageAdapter(
                             counterTv.visibility = View.GONE
                         }
                     }
+                    val isInlineExpanded = if (isInlineStyle) !userCollapsedTimelineMessageIds.contains(item.id) else userExpandedTimelineMessageIds.contains(item.id)
                     checklistCardView?.let { card ->
-                        populateChecklistCard(ctx, card, steps)
+                        if (isInlineExpanded) {
+                            populateChecklistCard(ctx, card, steps)
+                        } else if (card.childCount > 0) {
+                            card.removeAllViews()
+                            card.visibility = View.GONE
+                        }
                     }
                     (activityBarIndicator?.background as? GradientDrawable)?.setColor(
                         resolveActivityIndicatorColor(item, events, tlTheme)
@@ -3004,7 +3214,7 @@ class ChatMessageAdapter(
                         inlineBodyContainer?.let { body ->
                             body.visibility = if (isExpanded) View.VISIBLE else View.GONE
                         }
-                        activityBarChevronView?.text = if (isExpanded) "⌄" else "›"
+                        setChevronExpanded(activityBarChevronView, isExpanded)
                         if (isExpanded) {
                             activityStepsContainer?.let { stepsContainer ->
                                 if (stepsPopulatedFingerprint != fingerprint || stepsContainer.childCount == 0) {
@@ -3194,23 +3404,55 @@ class ChatMessageAdapter(
 
             val imgBase64 = item.imageBase64
             if (!imgBase64.isNullOrBlank()) {
-                val targetSizePx = dp(ctx, 180)
-                val decodeBoundPx = targetSizePx.coerceAtLeast(512)
+                val thumbW = dp(ctx, 128)
+                val thumbH = dp(ctx, 96)
+                val decodeBoundPx = thumbW.coerceAtLeast(384)
                 val requestTag = "${item.id}_${imgBase64.length}_${imgBase64.hashCode()}"
                 val cacheKey = "${requestTag}_$decodeBoundPx"
 
-                val imgView = com.google.android.material.imageview.ShapeableImageView(ctx).apply {
-                    layoutParams = LinearLayout.LayoutParams(targetSizePx, targetSizePx).apply {
-                        bottomMargin = dp(ctx, 8)
+                val thumbStripScroll = HorizontalScrollView(ctx).apply {
+                    isHorizontalScrollBarEnabled = false
+                    layoutParams = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT
+                    ).apply {
+                        if (item.attachedMentions.isNotEmpty() || item.content.isNotBlank()) {
+                            bottomMargin = dp(ctx, 8)
+                        }
                     }
+                }
+                val thumbStrip = LinearLayout(ctx).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                }
+
+                val imgFrame = FrameLayout(ctx).apply {
+                    layoutParams = LinearLayout.LayoutParams(thumbW, thumbH)
+                    background = GradientDrawable().apply {
+                        shape = GradientDrawable.RECTANGLE
+                        cornerRadius = dp(ctx, 8).toFloat()
+                        setColor(Color.parseColor("#16191F"))
+                        setStroke(dp(ctx, 1), Color.parseColor("#2E3545"))
+                    }
+                    setPadding(dp(ctx, 1), dp(ctx, 1), dp(ctx, 1), dp(ctx, 1))
+                }
+
+                val imgView = com.google.android.material.imageview.ShapeableImageView(ctx).apply {
+                    layoutParams = FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.MATCH_PARENT
+                    )
                     scaleType = ImageView.ScaleType.CENTER_CROP
                     shapeAppearanceModel = shapeAppearanceModel.toBuilder()
-                        .setAllCornerSizes(dp(ctx, 6).toFloat())
+                        .setAllCornerSizes(dp(ctx, 7).toFloat())
                         .build()
                     setBackgroundColor(Color.parseColor("#16191F"))
                     tag = requestTag
                 }
-                inner.addView(imgView)
+                imgFrame.addView(imgView)
+                thumbStrip.addView(imgFrame)
+                thumbStripScroll.addView(thumbStrip)
+                inner.addView(thumbStripScroll)
 
                 val cachedBmp = imageBitmapCache.get(cacheKey)
                 if (cachedBmp != null && !cachedBmp.isRecycled) {
@@ -3218,7 +3460,7 @@ class ChatMessageAdapter(
                     imgView.isClickable = true
                     imgView.isFocusable = true
                     imgView.setOnClickListener {
-                        showImagePreviewDialog(ctx, cachedBmp)
+                        showFullScreenZoomableImageDialog(ctx, imgBase64)
                     }
                 } else {
                     val job = getImageDecodeScope().launch {
@@ -3236,7 +3478,7 @@ class ChatMessageAdapter(
                                 imgView.isClickable = true
                                 imgView.isFocusable = true
                                 imgView.setOnClickListener {
-                                    showImagePreviewDialog(imgView.context, decoded)
+                                    showFullScreenZoomableImageDialog(imgView.context, imgBase64)
                                 }
                             }
                         }
@@ -3269,7 +3511,8 @@ class ChatMessageAdapter(
                             setStroke(dp(ctx, 1), Color.parseColor("#2E3545"))
                         }
                         val targetToOpen = m.relativePath ?: m.label.removePrefix("@")
-                        val canOpen = (m.type == "FILE" || m.type == "ACTIVE") && targetToOpen.isNotBlank()
+                        val upperType = m.type.uppercase(Locale.ROOT)
+                        val canOpen = (upperType == "FILE" || upperType == "ACTIVE" || upperType == "EXTERNAL_FILE") && targetToOpen.isNotBlank()
                         if (canOpen) {
                             isClickable = true
                             isFocusable = true
@@ -3310,8 +3553,25 @@ class ChatMessageAdapter(
                         setTextColor(Color.parseColor("#E2E8F0"))
                         maxLines = 1
                         ellipsize = android.text.TextUtils.TruncateAt.MIDDLE
+                        layoutParams = LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.WRAP_CONTENT,
+                            ViewGroup.LayoutParams.WRAP_CONTENT
+                        ).apply {
+                            if (!m.summaryBadge.isNullOrBlank()) marginEnd = dp(ctx, 5)
+                        }
                     }
                     chipBox.addView(chipLabelTv)
+
+                    if (!m.summaryBadge.isNullOrBlank()) {
+                        val sizeTv = TextView(ctx).apply {
+                            text = m.summaryBadge
+                            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+                            typeface = Typeface.MONOSPACE
+                            setTextColor(Color.parseColor("#8B949E"))
+                            maxLines = 1
+                        }
+                        chipBox.addView(sizeTv)
+                    }
                     wrapContainer.addView(chipBox)
                 }
                 inner.addView(wrapContainer)
@@ -3638,19 +3898,18 @@ class ChatMessageAdapter(
                                 text = groupLabel
                                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
                                 setTextColor(tlTheme.secondaryText)
+                                includeFontPadding = false
                                 maxLines = 1
                                 ellipsize = android.text.TextUtils.TruncateAt.END
                                 layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                                    marginEnd = dp(ctx, 5)
+                                    marginEnd = dp(ctx, 4)
+                                    gravity = Gravity.CENTER_VERTICAL
                                 }
                             }
                             headerRowClick.addView(labelTv)
-                            val chevTv = TextView(ctx).apply {
-                                text = if (isExpanded) "⌄" else "›"
-                                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
-                                setTextColor(Color.parseColor("#8B949E"))
-                            }
-                            headerRowClick.addView(chevTv)
+                            val chevIv = createChevronIconView(ctx, Color.parseColor("#8B949E"), 14)
+                            setChevronExpanded(chevIv, isExpanded)
+                            headerRowClick.addView(chevIv)
                             groupContainer.addView(headerRowClick)
 
                             val stepsBox = LinearLayout(ctx).apply {
@@ -3683,7 +3942,7 @@ class ChatMessageAdapter(
                                         updateInlineStepRowsInPlace(ctx, stepsBox, blk.steps, tlTheme, isMessageStreaming = isActiveGroup, capScopeId = blk.id)
                                     }
                                     stepsBox.visibility = View.VISIBLE
-                                    chevTv.text = "⌄"
+                                    setChevronExpanded(chevIv, true, animate = true)
                                 } else {
                                     if (isActiveGroup && isInlineStyle) {
                                         userCollapsedInterleavedGroupIds.add(groupKey)
@@ -3691,7 +3950,10 @@ class ChatMessageAdapter(
                                         userExpandedInterleavedGroupIds.remove(groupKey)
                                     }
                                     stepsBox.visibility = View.GONE
-                                    chevTv.text = "›"
+                                    if (!isActiveGroup) {
+                                        stepsBox.removeAllViews()
+                                    }
+                                    setChevronExpanded(chevIv, false, animate = true)
                                 }
                             }
                             inner.addView(groupContainer)
@@ -3779,6 +4041,7 @@ class ChatMessageAdapter(
                     val barStatusTv = TextView(ctx).apply {
                         setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
                         setTextColor(tlTheme.secondaryText)
+                        includeFontPadding = false
                         maxLines = 1
                         ellipsize = android.text.TextUtils.TruncateAt.END
                         text = summaryStr
@@ -3786,16 +4049,15 @@ class ChatMessageAdapter(
                             ViewGroup.LayoutParams.WRAP_CONTENT,
                             ViewGroup.LayoutParams.WRAP_CONTENT
                         ).apply {
-                            marginEnd = dp(ctx, 5)
+                            marginEnd = dp(ctx, 4)
+                            gravity = Gravity.CENTER_VERTICAL
                         }
                     }
                     activityBarStatusView = barStatusTv
                     headerClickRow.addView(barStatusTv)
 
-                    val barChevron = TextView(ctx).apply {
-                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
-                        setTextColor(Color.parseColor("#8B949E"))
-                        setPadding(dp(ctx, 2), 0, dp(ctx, 6), 0)
+                    val barChevron = createChevronIconView(ctx, Color.parseColor("#8B949E"), 14).apply {
+                        (layoutParams as LinearLayout.LayoutParams).marginEnd = dp(ctx, 4)
                     }
                     activityBarChevronView = barChevron
                     headerClickRow.addView(barChevron)
@@ -3804,7 +4066,7 @@ class ChatMessageAdapter(
                         layoutParams = LinearLayout.LayoutParams(0, 0, 1f)
                     })
 
-                    val checklistSteps = extractChecklistSteps(item, events)
+                    val checklistSteps = getCachedChecklistSteps(item, events)
                     val stepCounterInfo = formatStepCounterText(checklistSteps)
                     val stepCounterTv = TextView(ctx).apply {
                         setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
@@ -3877,7 +4139,6 @@ class ChatMessageAdapter(
                         visibility = View.GONE
                     }
                     checklistCardView = checklistCard
-                    populateChecklistCard(ctx, checklistCard, checklistSteps)
                     bodyCol.addView(checklistCard)
 
                     val stepsContainer = LinearLayout(ctx).apply {
@@ -3901,9 +4162,10 @@ class ChatMessageAdapter(
                         userExpandedTimelineMessageIds.contains(item.id)
                     }
                     bodyRow.visibility = if (isExpanded) View.VISIBLE else View.GONE
-                    barChevron.text = if (isExpanded) "⌄" else "›"
+                    setChevronExpanded(barChevron, isExpanded)
 
                     if (isExpanded && hasActivityContent) {
+                        populateChecklistCard(ctx, checklistCard, checklistSteps)
                         updateInlineStepRowsInPlace(ctx, stepsContainer, events, tlTheme, isMessageStreaming = item.isStreaming)
                         stepsPopulatedFingerprint = fingerprint
                     }
@@ -3916,6 +4178,9 @@ class ChatMessageAdapter(
                             } else {
                                 userExpandedTimelineMessageIds.add(item.id)
                             }
+                            if (checklistCard.childCount == 0 && checklistSteps.size >= 2) {
+                                populateChecklistCard(ctx, checklistCard, checklistSteps)
+                            }
                             val latestEvents = currentBoundEvents
                             val latestFingerprint = computeEventsFingerprint(latestEvents)
                             if (stepsPopulatedFingerprint != latestFingerprint || stepsContainer.childCount == 0) {
@@ -3923,7 +4188,7 @@ class ChatMessageAdapter(
                                 stepsPopulatedFingerprint = latestFingerprint
                             }
                             bodyRow.visibility = View.VISIBLE
-                            barChevron.text = "⌄"
+                            setChevronExpanded(barChevron, true, animate = true)
                         } else {
                             if (item.isStreaming) {
                                 userCollapsedTimelineMessageIds.add(item.id)
@@ -3931,7 +4196,12 @@ class ChatMessageAdapter(
                                 userExpandedTimelineMessageIds.remove(item.id)
                             }
                             bodyRow.visibility = View.GONE
-                            barChevron.text = "›"
+                            if (!item.isStreaming) {
+                                stepsContainer.removeAllViews()
+                                checklistCard.removeAllViews()
+                                stepsPopulatedFingerprint = 0
+                            }
+                            setChevronExpanded(barChevron, false, animate = true)
                         }
                     }
 
@@ -3988,6 +4258,7 @@ class ChatMessageAdapter(
                     val barStatusTv = TextView(ctx).apply {
                         setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
                         setTextColor(tlTheme.secondaryText)
+                        includeFontPadding = false
                         maxLines = 1
                         ellipsize = android.text.TextUtils.TruncateAt.END
                         text = summaryStr
@@ -3995,16 +4266,15 @@ class ChatMessageAdapter(
                             ViewGroup.LayoutParams.WRAP_CONTENT,
                             ViewGroup.LayoutParams.WRAP_CONTENT
                         ).apply {
-                            marginEnd = dp(ctx, 5)
+                            marginEnd = dp(ctx, 4)
+                            gravity = Gravity.CENTER_VERTICAL
                         }
                     }
                     activityBarStatusView = barStatusTv
                     headerClickRow.addView(barStatusTv)
 
-                    val barChevron = TextView(ctx).apply {
-                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
-                        setTextColor(Color.parseColor("#9AA3B2"))
-                        setPadding(dp(ctx, 2), 0, dp(ctx, 6), 0)
+                    val barChevron = createChevronIconView(ctx, Color.parseColor("#9AA3B2"), 14).apply {
+                        (layoutParams as LinearLayout.LayoutParams).marginEnd = dp(ctx, 4)
                     }
                     activityBarChevronView = barChevron
                     headerClickRow.addView(barChevron)
@@ -4013,7 +4283,7 @@ class ChatMessageAdapter(
                         layoutParams = LinearLayout.LayoutParams(0, 0, 1f)
                     })
 
-                    val checklistSteps = extractChecklistSteps(item, events)
+                    val checklistSteps = getCachedChecklistSteps(item, events)
                     val stepCounterInfo = formatStepCounterText(checklistSteps)
                     val stepCounterTv = TextView(ctx).apply {
                         setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
@@ -4066,7 +4336,6 @@ class ChatMessageAdapter(
                         visibility = View.GONE
                     }
                     checklistCardView = checklistCard
-                    populateChecklistCard(ctx, checklistCard, checklistSteps)
                     barShell.addView(checklistCard)
                     activityStepsContainer = stepsContainer
                     barShell.addView(stepsContainer)
@@ -4076,9 +4345,10 @@ class ChatMessageAdapter(
                     checklistCard.visibility = if (isExpanded && checklistSteps.size >= 2) View.VISIBLE else View.GONE
                     stepsContainer.visibility = if (isExpanded) View.VISIBLE else View.GONE
                     barDivider.visibility = if (isExpanded) View.VISIBLE else View.GONE
-                    barChevron.text = if (isExpanded) "⌄" else "›"
+                    setChevronExpanded(barChevron, isExpanded)
 
                     if (isExpanded && hasActivityContent) {
+                        populateChecklistCard(ctx, checklistCard, checklistSteps)
                         updateInlineStepRowsInPlace(ctx, stepsContainer, events, tlTheme, isMessageStreaming = item.isStreaming)
                         stepsPopulatedFingerprint = fingerprint
                     }
@@ -4087,6 +4357,9 @@ class ChatMessageAdapter(
                         val willExpand = stepsContainer.visibility != View.VISIBLE
                         if (willExpand) {
                             userExpandedTimelineMessageIds.add(item.id)
+                            if (checklistCard.childCount == 0 && checklistSteps.size >= 2) {
+                                populateChecklistCard(ctx, checklistCard, checklistSteps)
+                            }
                             val latestEvents = currentBoundEvents
                             val latestFingerprint = computeEventsFingerprint(latestEvents)
                             if (stepsPopulatedFingerprint != latestFingerprint || stepsContainer.childCount == 0) {
@@ -4096,13 +4369,18 @@ class ChatMessageAdapter(
                             if (checklistCard.childCount > 0) checklistCard.visibility = View.VISIBLE
                             stepsContainer.visibility = View.VISIBLE
                             barDivider.visibility = View.VISIBLE
-                            barChevron.text = "⌄"
+                            setChevronExpanded(barChevron, true, animate = true)
                         } else {
                             userExpandedTimelineMessageIds.remove(item.id)
                             checklistCard.visibility = View.GONE
                             stepsContainer.visibility = View.GONE
                             barDivider.visibility = View.GONE
-                            barChevron.text = "›"
+                            if (!item.isStreaming) {
+                                stepsContainer.removeAllViews()
+                                checklistCard.removeAllViews()
+                                stepsPopulatedFingerprint = 0
+                            }
+                            setChevronExpanded(barChevron, false, animate = true)
                         }
                     }
 
@@ -5007,22 +5285,15 @@ class ChatMessageAdapter(
             }
             headerRow.addView(titleTv)
 
-            val detailsText = report.formatSummaryText()
-            val detailsTv = TextView(ctx).apply {
-                text = detailsText
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-                setTextColor(Color.parseColor("#CBD5E1"))
-                setLineSpacing(0f, 1.26f)
-                visibility = View.GONE
-                layoutParams = LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                    ViewGroup.LayoutParams.WRAP_CONTENT
-                ).apply {
-                    topMargin = dp(ctx, 6)
-                }
-            }
+            var detailsTv: TextView? = null
+            val hasReportDetails = report.isRolledBack ||
+                report.validationPassed ||
+                report.remainingErrors.isNotEmpty() ||
+                report.filesModified.isNotEmpty() ||
+                report.mainChangesSummary.isNotBlank() ||
+                report.goalOrRootCause.isNotBlank()
 
-            if (detailsText.isNotBlank()) {
+            if (hasReportDetails) {
                 val detailsBtn = TextView(ctx).apply {
                     text = "Details"
                     setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
@@ -5039,7 +5310,26 @@ class ChatMessageAdapter(
                     isFocusable = true
                     setOnClickListener {
                         isReportExpanded = !isReportExpanded
-                        detailsTv.visibility = if (isReportExpanded) View.VISIBLE else View.GONE
+                        if (isReportExpanded && detailsTv == null) {
+                            val summary = report.formatSummaryText()
+                            if (summary.isNotBlank()) {
+                                val tv = TextView(ctx).apply {
+                                    text = summary
+                                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                                    setTextColor(Color.parseColor("#CBD5E1"))
+                                    setLineSpacing(0f, 1.26f)
+                                    layoutParams = LinearLayout.LayoutParams(
+                                        ViewGroup.LayoutParams.MATCH_PARENT,
+                                        ViewGroup.LayoutParams.WRAP_CONTENT
+                                    ).apply {
+                                        topMargin = dp(ctx, 6)
+                                    }
+                                }
+                                box.addView(tv)
+                                detailsTv = tv
+                            }
+                        }
+                        detailsTv?.visibility = if (isReportExpanded) View.VISIBLE else View.GONE
                         text = if (isReportExpanded) "Hide" else "Details"
                     }
                 }
@@ -5047,7 +5337,6 @@ class ChatMessageAdapter(
             }
 
             box.addView(headerRow)
-            box.addView(detailsTv)
             return box
         }
 
@@ -5135,9 +5424,11 @@ class ChatMessageAdapter(
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
                 setTextColor(Color.parseColor("#E6EDF3"))
                 setTypeface(typeface, Typeface.BOLD)
+                includeFontPadding = false
                 maxLines = 1
                 layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                     marginEnd = dp(ctx, 8)
+                    gravity = Gravity.CENTER_VERTICAL
                 }
             }
             headerRow.addView(labelTv)
@@ -5149,8 +5440,10 @@ class ChatMessageAdapter(
                         setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
                         typeface = Typeface.MONOSPACE
                         setTextColor(Color.parseColor("#3FB950"))
+                        maxLines = 1
                         layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                             marginEnd = dp(ctx, 5)
+                            gravity = Gravity.CENTER_VERTICAL
                         }
                     }
                     headerRow.addView(addTv)
@@ -5161,21 +5454,19 @@ class ChatMessageAdapter(
                         setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
                         typeface = Typeface.MONOSPACE
                         setTextColor(Color.parseColor("#F85149"))
+                        maxLines = 1
                         layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                             marginEnd = dp(ctx, 6)
+                            gravity = Gravity.CENTER_VERTICAL
                         }
                     }
                     headerRow.addView(remTv)
                 }
             }
 
-            val chevronTv = TextView(ctx).apply {
-                text = if (isExpanded) "⌄" else "›"
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
-                setTextColor(Color.parseColor("#9AA3B2"))
-                setPadding(dp(ctx, 2), 0, dp(ctx, 4), 0)
-            }
-            headerRow.addView(chevronTv)
+            val chevronIv = createChevronIconView(ctx, Color.parseColor("#9AA3B2"), 14)
+            setChevronExpanded(chevronIv, isExpanded)
+            headerRow.addView(chevronIv)
 
             val spacer = View(ctx).apply {
                 layoutParams = LinearLayout.LayoutParams(0, 0, 1f)
@@ -5238,7 +5529,11 @@ class ChatMessageAdapter(
                 headerRow.addView(revertedTag)
             } else if (onRevert != null) {
                 val revertBtn = TextView(ctx).apply {
-                    text = "Revert"
+                    text = if (com.tom.rv2ide.artificial.rollback.ShadowGitCheckpointManager.isGitAvailable()) {
+                        "↺ Revert"
+                    } else {
+                        "Revert"
+                    }
                     setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
                     setTextColor(Color.parseColor("#F85149"))
                     setTypeface(typeface, Typeface.BOLD)
@@ -5451,12 +5746,12 @@ class ChatMessageAdapter(
                     if (filesListCol.childCount == 0) populateFilesList()
                     listDivider.visibility = View.VISIBLE
                     filesListCol.visibility = View.VISIBLE
-                    chevronTv.text = "⌄"
+                    setChevronExpanded(chevronIv, true, animate = true)
                 } else {
                     expandedEditedFilesMessageIds.remove(messageId)
                     listDivider.visibility = View.GONE
                     filesListCol.visibility = View.GONE
-                    chevronTv.text = "›"
+                    setChevronExpanded(chevronIv, false, animate = true)
                 }
             }
 
@@ -5577,47 +5872,58 @@ class ChatMessageAdapter(
                 visibility = View.GONE
             }
 
-            val header = TextView(ctx).apply {
-                text = "▸ Sources (${citations.size})"
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-                setTextColor(Color.parseColor("#6E8BFF"))
-                setTypeface(typeface, Typeface.BOLD)
+            val headerRow = LinearLayout(ctx).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
                 setPadding(0, dp(ctx, 2), 0, dp(ctx, 2))
                 isClickable = true
                 isFocusable = true
-                setOnClickListener {
-                    if (citationsList.visibility == View.VISIBLE) {
-                        citationsList.visibility = View.GONE
-                        text = "▸ Sources (${citations.size})"
-                    } else {
-                        citationsList.visibility = View.VISIBLE
-                        text = "▾ Sources (${citations.size})"
-                    }
-                }
             }
+            val chevronIv = createChevronIconView(ctx, Color.parseColor("#6E8BFF"), 14).apply {
+                (layoutParams as LinearLayout.LayoutParams).marginEnd = dp(ctx, 4)
+            }
+            val headerTitle = TextView(ctx).apply {
+                text = "Sources (${citations.size})"
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                setTextColor(Color.parseColor("#6E8BFF"))
+                setTypeface(typeface, Typeface.BOLD)
+                includeFontPadding = false
+            }
+            headerRow.addView(chevronIv)
+            headerRow.addView(headerTitle)
 
-            box.addView(header)
-            box.addView(citationsList)
-
-            citations.forEachIndexed { idx, citation ->
-                val itemTv = TextView(ctx).apply {
-                    text = "[${idx + 1}] ${citation.title}\n${citation.url}"
-                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
-                    setTextColor(Color.parseColor("#9AA3B2"))
-                    gravity = Gravity.CENTER_VERTICAL
-                    setPadding(dp(ctx, 4), dp(ctx, 6), dp(ctx, 4), dp(ctx, 6))
-                    setOnClickListener {
-                        try {
-                            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(citation.url))
-                            ctx.startActivity(intent)
-                        } catch (_: Exception) {
-                            copyToClipboard(ctx, "Source URL", citation.url)
+            headerRow.setOnClickListener {
+                if (citationsList.visibility == View.VISIBLE) {
+                    citationsList.visibility = View.GONE
+                    setChevronExpanded(chevronIv, false, animate = true)
+                } else {
+                    if (citationsList.childCount == 0) {
+                        citations.forEachIndexed { idx, citation ->
+                            val itemTv = TextView(ctx).apply {
+                                text = "[${idx + 1}] ${citation.title}\n${citation.url}"
+                                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+                                setTextColor(Color.parseColor("#9AA3B2"))
+                                gravity = Gravity.CENTER_VERTICAL
+                                setPadding(dp(ctx, 4), dp(ctx, 6), dp(ctx, 4), dp(ctx, 6))
+                                setOnClickListener {
+                                    try {
+                                        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(citation.url))
+                                        ctx.startActivity(intent)
+                                    } catch (_: Exception) {
+                                        copyToClipboard(ctx, "Source URL", citation.url)
+                                    }
+                                }
+                            }
+                            citationsList.addView(itemTv)
                         }
                     }
+                    citationsList.visibility = View.VISIBLE
+                    setChevronExpanded(chevronIv, true, animate = true)
                 }
-                citationsList.addView(itemTv)
             }
 
+            box.addView(headerRow)
+            box.addView(citationsList)
             return box
         }
 
@@ -6105,30 +6411,241 @@ class ChatMessageAdapter(
 
 
 
-    private fun showImagePreviewDialog(context: Context, bmp: android.graphics.Bitmap) {
-        val dialog = com.google.android.material.dialog.MaterialAlertDialogBuilder(context)
-            .create()
-        val scroll = android.widget.ScrollView(context).apply {
+    private class DiffLineBgSpan(private val bgColor: Int) : android.text.style.LineBackgroundSpan {
+        override fun drawBackground(
+            canvas: android.graphics.Canvas,
+            paint: android.graphics.Paint,
+            left: Int,
+            right: Int,
+            top: Int,
+            baseline: Int,
+            bottom: Int,
+            text: CharSequence,
+            start: Int,
+            end: Int,
+            lineNumber: Int
+        ) {
+            val oldColor = paint.color
+            paint.color = bgColor
+            canvas.drawRect(left.toFloat(), top.toFloat(), right.toFloat(), bottom.toFloat(), paint)
+            paint.color = oldColor
+        }
+    }
+
+    private class ZoomableImageView(context: Context) : androidx.appcompat.widget.AppCompatImageView(context) {
+        private val imgMatrix = android.graphics.Matrix()
+        private val savedMatrix = android.graphics.Matrix()
+        private val matrixVals = FloatArray(9)
+        private var baseScale = 1f
+        private var currentScale = 1f
+        private var lastX = 0f
+        private var lastY = 0f
+        private var isDragging = false
+
+        private val scaleDetector = android.view.ScaleGestureDetector(
+            context,
+            object : android.view.ScaleGestureDetector.SimpleOnScaleGestureListener() {
+                override fun onScale(detector: android.view.ScaleGestureDetector): Boolean {
+                    val prevScale = currentScale
+                    val desired = (currentScale * detector.scaleFactor).coerceIn(1f, 5f)
+                    val factor = desired / prevScale
+                    currentScale = desired
+                    imgMatrix.postScale(factor, factor, detector.focusX, detector.focusY)
+                    clampTranslation()
+                    imageMatrix = imgMatrix
+                    return true
+                }
+            }
+        )
+
+        private val gestureDetector = android.view.GestureDetector(
+            context,
+            object : android.view.GestureDetector.SimpleOnGestureListener() {
+                override fun onDoubleTap(e: MotionEvent): Boolean {
+                    val targetScale = if (currentScale > 1.25f) 1f else 2.5f
+                    val factor = targetScale / currentScale
+                    currentScale = targetScale
+                    if (targetScale == 1f) {
+                        fitToView()
+                    } else {
+                        imgMatrix.postScale(factor, factor, e.x, e.y)
+                        clampTranslation()
+                        imageMatrix = imgMatrix
+                    }
+                    return true
+                }
+            }
+        )
+
+        init {
+            scaleType = ScaleType.MATRIX
+        }
+
+        override fun setImageBitmap(bm: Bitmap?) {
+            super.setImageBitmap(bm)
+            post { fitToView() }
+        }
+
+        override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+            super.onSizeChanged(w, h, oldw, oldh)
+            fitToView()
+        }
+
+        private fun fitToView() {
+            val d = drawable ?: return
+            val vw = width.toFloat()
+            val vh = height.toFloat()
+            val dw = d.intrinsicWidth.toFloat()
+            val dh = d.intrinsicHeight.toFloat()
+            if (vw <= 0f || vh <= 0f || dw <= 0f || dh <= 0f) return
+            imgMatrix.reset()
+            baseScale = minOf(vw / dw, vh / dh)
+            currentScale = 1f
+            val dx = (vw - dw * baseScale) / 2f
+            val dy = (vh - dh * baseScale) / 2f
+            imgMatrix.postScale(baseScale, baseScale)
+            imgMatrix.postTranslate(dx, dy)
+            imageMatrix = imgMatrix
+        }
+
+        private fun clampTranslation() {
+            val d = drawable ?: return
+            val vw = width.toFloat()
+            val vh = height.toFloat()
+            val contentW = d.intrinsicWidth * baseScale * currentScale
+            val contentH = d.intrinsicHeight * baseScale * currentScale
+            imgMatrix.getValues(matrixVals)
+            var tx = matrixVals[android.graphics.Matrix.MTRANS_X]
+            var ty = matrixVals[android.graphics.Matrix.MTRANS_Y]
+            tx = if (contentW <= vw) (vw - contentW) / 2f else tx.coerceIn(vw - contentW, 0f)
+            ty = if (contentH <= vh) (vh - contentH) / 2f else ty.coerceIn(vh - contentH, 0f)
+            matrixVals[android.graphics.Matrix.MTRANS_X] = tx
+            matrixVals[android.graphics.Matrix.MTRANS_Y] = ty
+            imgMatrix.setValues(matrixVals)
+        }
+
+        override fun onTouchEvent(event: MotionEvent): Boolean {
+            scaleDetector.onTouchEvent(event)
+            gestureDetector.onTouchEvent(event)
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    savedMatrix.set(imgMatrix)
+                    lastX = event.x
+                    lastY = event.y
+                    isDragging = true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    if (isDragging && !scaleDetector.isInProgress && currentScale > 1.01f) {
+                        val dx = event.x - lastX
+                        val dy = event.y - lastY
+                        imgMatrix.postTranslate(dx, dy)
+                        clampTranslation()
+                        imageMatrix = imgMatrix
+                        lastX = event.x
+                        lastY = event.y
+                    }
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    isDragging = false
+                }
+            }
+            return true
+        }
+    }
+
+    private fun showFullScreenZoomableImageDialog(context: Context, imageBase64: String) {
+        val dialog = android.app.Dialog(context, android.R.style.Theme_Black_NoTitleBar_Fullscreen)
+        val rootFrame = FrameLayout(context).apply {
+            setBackgroundColor(Color.parseColor("#F2090B0F"))
             layoutParams = ViewGroup.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
+                ViewGroup.LayoutParams.MATCH_PARENT
             )
         }
-        val img = android.widget.ImageView(context).apply {
-            layoutParams = ViewGroup.LayoutParams(
+        val zoomView = ZoomableImageView(context).apply {
+            layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
+                ViewGroup.LayoutParams.MATCH_PARENT
             )
-            adjustViewBounds = true
-            scaleType = android.widget.ImageView.ScaleType.FIT_CENTER
-            setImageBitmap(bmp)
-            val pad = dp(context, 16)
-            setPadding(pad, pad, pad, pad)
         }
-        scroll.addView(img)
-        dialog.setView(scroll)
-        dialog.setButton(android.content.DialogInterface.BUTTON_POSITIVE, context.getString(android.R.string.ok)) { d, _ ->
-            d.dismiss()
+        val spinner = android.widget.ProgressBar(context).apply {
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.CENTER
+            )
+        }
+        val closeBtn = FrameLayout(context).apply {
+            val sz = dp(context, 38)
+            layoutParams = FrameLayout.LayoutParams(sz, sz, Gravity.TOP or Gravity.END).apply {
+                topMargin = dp(context, 16)
+                marginEnd = dp(context, 16)
+            }
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dp(context, 8).toFloat()
+                setColor(Color.parseColor("#CC1D212A"))
+                setStroke(dp(context, 1), Color.parseColor("#3E485C"))
+            }
+            isClickable = true
+            isFocusable = true
+            contentDescription = "Close image preview"
+            setOnClickListener { dialog.dismiss() }
+        }
+        closeBtn.addView(ImageView(context).apply {
+            layoutParams = FrameLayout.LayoutParams(dp(context, 18), dp(context, 18), Gravity.CENTER)
+            setImageResource(R.drawable.ic_clear)
+            imageTintList = android.content.res.ColorStateList.valueOf(Color.parseColor("#F1F3F5"))
+        })
+        val hintTv = TextView(context).apply {
+            text = "Pinch or double-tap to zoom"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            setTextColor(Color.parseColor("#9AA3B2"))
+            setPadding(dp(context, 12), dp(context, 6), dp(context, 12), dp(context, 6))
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dp(context, 6).toFloat()
+                setColor(Color.parseColor("#AA16191F"))
+            }
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+            ).apply {
+                bottomMargin = dp(context, 20)
+            }
+        }
+
+        rootFrame.addView(zoomView)
+        rootFrame.addView(spinner)
+        rootFrame.addView(closeBtn)
+        rootFrame.addView(hintTv)
+        dialog.setContentView(rootFrame)
+
+        val dm = context.resources.displayMetrics
+        val maxDim = maxOf(dm.widthPixels, dm.heightPixels).coerceAtLeast(1080)
+        val fullCacheKey = "full_${imageBase64.length}_${imageBase64.hashCode()}_$maxDim"
+        val cachedFull = imageBitmapCache.get(fullCacheKey)
+        if (cachedFull != null && !cachedFull.isRecycled) {
+            spinner.visibility = View.GONE
+            zoomView.setImageBitmap(cachedFull)
+        } else {
+            val decodeJob = getImageDecodeScope().launch {
+                val bmp = withContext(Dispatchers.Default) {
+                    runCatching { decodeDownsampledBitmap(imageBase64, maxDim, maxDim) }.getOrNull()
+                }
+                if (bmp != null) {
+                    imageBitmapCache.put(fullCacheKey, bmp)
+                    if (dialog.isShowing) {
+                        spinner.visibility = View.GONE
+                        zoomView.setImageBitmap(bmp)
+                    }
+                } else if (dialog.isShowing) {
+                    spinner.visibility = View.GONE
+                    Toast.makeText(context, "Unable to decode image", Toast.LENGTH_SHORT).show()
+                }
+            }
+            dialog.setOnDismissListener { decodeJob.cancel() }
         }
         dialog.show()
     }

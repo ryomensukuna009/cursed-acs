@@ -2753,7 +2753,8 @@ class ToolOrchestrator(
         sessionId: String?,
         modifiedFilesTracker: MutableSet<String>?,
         executionTracker: ToolExecutionTracker?,
-        onEvent: (StreamEvent) -> Unit
+        onEvent: (StreamEvent) -> Unit,
+        outOfWorkspaceApproved: Boolean = false
     ): ToolResultMessage {
         if (!changeSet.isValid || changeSet.edits.isEmpty()) {
             return ToolResultMessage(
@@ -2780,10 +2781,14 @@ class ToolOrchestrator(
             )
         }
 
-        val gateResult = ActionPolicyGate.checkAndRequestChangeSetApproval(
-            edits = changeSet.edits,
-            projectRoot = root
-        )
+        val gateResult = if (outOfWorkspaceApproved) {
+            UserApprovalResult.ALLOW_ONCE
+        } else {
+            ActionPolicyGate.checkAndRequestChangeSetApproval(
+                edits = changeSet.edits,
+                projectRoot = root
+            )
+        }
         if (gateResult == UserApprovalResult.REFUSE || gateResult == UserApprovalResult.DENIED_BY_POLICY) {
             return ToolResultMessage(
                 toolCallId = toolCall.id,
@@ -3308,12 +3313,35 @@ class ToolOrchestrator(
                         mutationOccurred = false
                     )
                 }
+                val isOutOfProj = ActionPolicyGate.isPathOutsideProject(filePath, root)
+                if (isOutOfProj) {
+                    val targetCanon = ActionPolicyGate.resolveCanonicalTarget(filePath, root)
+                    val approved = ActionPolicyGate.requestOutOfWorkspaceAccess(
+                        actionLabel = "Create / Write File",
+                        targetPath = targetCanon.path,
+                        projectRoot = root,
+                        engineLabel = "CURSED"
+                    )
+                    if (!approved) {
+                        return ToolResultMessage(
+                            toolCallId = toolCall.id,
+                            toolName = toolCall.name,
+                            content = "Action refused by user: creating outside-project file '${targetCanon.path}' was denied.",
+                            isError = true,
+                            status = ToolExecutionStatus.AUTHORIZATION_DENIED,
+                            executionStarted = false,
+                            mutationOccurred = false,
+                            isRecoverable = false
+                        )
+                    }
+                }
                 onEvent(StreamEvent.StatusUpdate("Validating & writing $filePath..."))
                 val changeSet = TransactionalFileCoordinator.prepareFullFileWriteChangeSet(
                     projectRoot = root,
                     rawPath = filePath,
                     content = content,
-                    allowEmpty = true
+                    allowEmpty = true,
+                    allowOutOfWorkspace = isOutOfProj
                 )
                 executeValidatedChangeSet(
                     toolCall = toolCall,
@@ -3323,7 +3351,8 @@ class ToolOrchestrator(
                     sessionId = sessionId,
                     modifiedFilesTracker = modifiedFilesTracker,
                     executionTracker = executionTracker,
-                    onEvent = onEvent
+                    onEvent = onEvent,
+                    outOfWorkspaceApproved = isOutOfProj
                 )
             }
 
@@ -3367,17 +3396,38 @@ class ToolOrchestrator(
                 val rawTargetFile = File(targetPath).let { if (it.isAbsolute) it else File(root, targetPath.removePrefix("/").removePrefix("\\")) }
                 val rootCanon = try { root.canonicalPath } catch (_: Exception) { root.absolutePath }
                 val targetCanon = try { rawTargetFile.canonicalPath } catch (_: Exception) { rawTargetFile.absolutePath }
-                if (targetCanon == rootCanon || !targetCanon.startsWith(rootCanon + File.separator)) {
+                if (targetCanon == rootCanon) {
                     return ToolResultMessage(
                         toolCallId = toolCall.id,
                         toolName = toolCall.name,
-                        content = "Blocked: Target '$targetPath' is outside project workspace or targets the project root.",
+                        content = "Blocked: Cannot delete the project root directory itself ('$targetPath').",
                         isError = true,
                         status = ToolExecutionStatus.AUTHORIZATION_DENIED,
                         executionStarted = false,
                         mutationOccurred = false,
                         isRecoverable = false
                     )
+                }
+                val isOutOfProj = !targetCanon.startsWith(rootCanon + File.separator)
+                if (isOutOfProj) {
+                    val approvedOut = ActionPolicyGate.requestOutOfWorkspaceAccess(
+                        actionLabel = "Delete File",
+                        targetPath = targetCanon,
+                        projectRoot = root,
+                        engineLabel = "CURSED"
+                    )
+                    if (!approvedOut) {
+                        return ToolResultMessage(
+                            toolCallId = toolCall.id,
+                            toolName = toolCall.name,
+                            content = "Action refused by user: deletion of outside-project path '$targetCanon' was denied.",
+                            isError = true,
+                            status = ToolExecutionStatus.AUTHORIZATION_DENIED,
+                            executionStarted = false,
+                            mutationOccurred = false,
+                            isRecoverable = false
+                        )
+                    }
                 }
                 if (!rawTargetFile.exists()) {
                     return ToolResultMessage(
@@ -3390,25 +3440,27 @@ class ToolOrchestrator(
                         mutationOccurred = false
                     )
                 }
-                val relPath = rawTargetFile.relativeTo(root).path.replace('\\', '/')
+                val relPath = rawTargetFile.relativeToOrNull(root)?.path?.replace('\\', '/') ?: targetCanon
                 val isDir = rawTargetFile.isDirectory
-                val gateResult = ActionPolicyGate.checkAndRequestApproval(
-                    actionType = ActionType.DELETE_FILE,
-                    targetDetail = rawTargetFile.absolutePath,
-                    projectRoot = root,
-                    proposedDiff = "Delete ${if (isDir) "directory" else "file"}: $relPath"
-                )
-                if (gateResult == UserApprovalResult.REFUSE || gateResult == UserApprovalResult.DENIED_BY_POLICY) {
-                    return ToolResultMessage(
-                        toolCallId = toolCall.id,
-                        toolName = toolCall.name,
-                        content = "Action refused by user/policy: deletion of '$relPath' was denied.",
-                        isError = true,
-                        status = ToolExecutionStatus.AUTHORIZATION_DENIED,
-                        executionStarted = false,
-                        mutationOccurred = false,
-                        isRecoverable = false
+                if (!isOutOfProj) {
+                    val gateResult = ActionPolicyGate.checkAndRequestApproval(
+                        actionType = ActionType.DELETE_FILE,
+                        targetDetail = rawTargetFile.absolutePath,
+                        projectRoot = root,
+                        proposedDiff = "Delete ${if (isDir) "directory" else "file"}: $relPath"
                     )
+                    if (gateResult == UserApprovalResult.REFUSE || gateResult == UserApprovalResult.DENIED_BY_POLICY) {
+                        return ToolResultMessage(
+                            toolCallId = toolCall.id,
+                            toolName = toolCall.name,
+                            content = "Action refused by user/policy: deletion of '$relPath' was denied.",
+                            isError = true,
+                            status = ToolExecutionStatus.AUTHORIZATION_DENIED,
+                            executionStarted = false,
+                            mutationOccurred = false,
+                            isRecoverable = false
+                        )
+                    }
                 }
                 try {
                     if (!isDir && sessionId != null) {
@@ -3496,10 +3548,33 @@ class ToolOrchestrator(
                 val candidateFile = File(rawPath).let { if (it.isAbsolute) it else File(root, rawPath) }
                 val resolvedFile = if (candidateFile.exists() && candidateFile.isFile) {
                     candidateFile
-                } else {
+                } else if (!ActionPolicyGate.isPathOutsideProject(rawPath, root)) {
                     val cleanRel = rawPath.replace('\\', '/').trimStart('/')
                     root.walkTopDown().maxDepth(6).firstOrNull {
                         it.isFile && (it.name == File(rawPath).name || it.relativeToOrNull(root)?.path?.replace('\\', '/') == cleanRel)
+                    }
+                } else {
+                    null
+                }
+                if (ActionPolicyGate.isPathOutsideProject(resolvedFile ?: candidateFile, root)) {
+                    val targetCanon = ActionPolicyGate.resolveCanonicalTarget(rawPath, root)
+                    val approved = ActionPolicyGate.requestOutOfWorkspaceAccess(
+                        actionLabel = "Read File",
+                        targetPath = targetCanon.path,
+                        projectRoot = root,
+                        engineLabel = "CURSED"
+                    )
+                    if (!approved) {
+                        return ToolResultMessage(
+                            toolCallId = toolCall.id,
+                            toolName = toolCall.name,
+                            content = "Action refused by user: reading outside-project file '${targetCanon.path}' was denied.",
+                            isError = true,
+                            status = ToolExecutionStatus.AUTHORIZATION_DENIED,
+                            executionStarted = false,
+                            mutationOccurred = false,
+                            isRecoverable = false
+                        )
                     }
                 }
                 if (resolvedFile == null || !resolvedFile.exists() || !resolvedFile.isFile) {
@@ -3513,7 +3588,19 @@ class ToolOrchestrator(
                         mutationOccurred = false
                     )
                 }
-                filesInspectedTracker?.add(resolvedFile.relativeToOrNull(root)?.path?.replace('\\', '/') ?: resolvedFile.name)
+                val relPathCheck = resolvedFile.relativeToOrNull(root)?.path?.replace('\\', '/') ?: resolvedFile.name
+                if (com.tom.rv2ide.artificial.secrets.AcsIgnoreManager.isIgnored(root, resolvedFile)) {
+                    return ToolResultMessage(
+                        toolCallId = toolCall.id,
+                        toolName = toolCall.name,
+                        content = com.tom.rv2ide.artificial.secrets.AcsIgnoreManager.blockedMessage(relPathCheck),
+                        isError = true,
+                        status = ToolExecutionStatus.AUTHORIZATION_DENIED,
+                        executionStarted = true,
+                        mutationOccurred = false
+                    )
+                }
+                filesInspectedTracker?.add(relPathCheck)
                 if (args.has("startLine") || args.has("endLine")) {
                     val startLine = args.optInt("startLine", 1).coerceAtLeast(1)
                     val endLine = if (args.has("endLine")) args.optInt("endLine", startLine + 149) else (startLine + 149)
@@ -3597,10 +3684,33 @@ class ToolOrchestrator(
                 val candidateFile = File(rawPath).let { if (it.isAbsolute) it else File(root, rawPath) }
                 val resolvedFile = if (candidateFile.exists() && candidateFile.isFile) {
                     candidateFile
-                } else {
+                } else if (!ActionPolicyGate.isPathOutsideProject(rawPath, root)) {
                     val cleanRel = rawPath.replace('\\', '/').trimStart('/')
                     root.walkTopDown().maxDepth(6).firstOrNull {
                         it.isFile && (it.name == File(rawPath).name || it.relativeToOrNull(root)?.path?.replace('\\', '/') == cleanRel)
+                    }
+                } else {
+                    null
+                }
+                if (ActionPolicyGate.isPathOutsideProject(resolvedFile ?: candidateFile, root)) {
+                    val targetCanon = ActionPolicyGate.resolveCanonicalTarget(rawPath, root)
+                    val approved = ActionPolicyGate.requestOutOfWorkspaceAccess(
+                        actionLabel = "Read File Range",
+                        targetPath = targetCanon.path,
+                        projectRoot = root,
+                        engineLabel = "CURSED"
+                    )
+                    if (!approved) {
+                        return ToolResultMessage(
+                            toolCallId = toolCall.id,
+                            toolName = toolCall.name,
+                            content = "Action refused by user: reading outside-project file '${targetCanon.path}' was denied.",
+                            isError = true,
+                            status = ToolExecutionStatus.AUTHORIZATION_DENIED,
+                            executionStarted = false,
+                            mutationOccurred = false,
+                            isRecoverable = false
+                        )
                     }
                 }
                 if (resolvedFile == null || !resolvedFile.exists() || !resolvedFile.isFile) {
@@ -3614,7 +3724,19 @@ class ToolOrchestrator(
                         mutationOccurred = false
                     )
                 }
-                filesInspectedTracker?.add(resolvedFile.relativeToOrNull(root)?.path?.replace('\\', '/') ?: resolvedFile.name)
+                val relRangeCheck = resolvedFile.relativeToOrNull(root)?.path?.replace('\\', '/') ?: resolvedFile.name
+                if (com.tom.rv2ide.artificial.secrets.AcsIgnoreManager.isIgnored(root, resolvedFile)) {
+                    return ToolResultMessage(
+                        toolCallId = toolCall.id,
+                        toolName = toolCall.name,
+                        content = com.tom.rv2ide.artificial.secrets.AcsIgnoreManager.blockedMessage(relRangeCheck),
+                        isError = true,
+                        status = ToolExecutionStatus.AUTHORIZATION_DENIED,
+                        executionStarted = true,
+                        mutationOccurred = false
+                    )
+                }
+                filesInspectedTracker?.add(relRangeCheck)
                 onEvent(StreamEvent.StatusUpdate("Reading lines $startLine-$endLine of ${resolvedFile.name}..."))
                 val content = ProjectDependencyInspector.readFileRange(resolvedFile, startLine, endLine)
                 ToolResultMessage(
@@ -3844,6 +3966,29 @@ class ToolOrchestrator(
                     codeTrimmed.contains("FILE_TO_PATCH:") ||
                     codeTrimmed.contains("[FILE:")
 
+                val isOutOfProj = singlePath.isNotEmpty() && ActionPolicyGate.isPathOutsideProject(singlePath, root)
+                if (isOutOfProj) {
+                    val targetCanon = ActionPolicyGate.resolveCanonicalTarget(singlePath, root)
+                    val approved = ActionPolicyGate.requestOutOfWorkspaceAccess(
+                        actionLabel = "Edit / Write File",
+                        targetPath = targetCanon.path,
+                        projectRoot = root,
+                        engineLabel = "CURSED"
+                    )
+                    if (!approved) {
+                        return ToolResultMessage(
+                            toolCallId = toolCall.id,
+                            toolName = toolCall.name,
+                            content = "Action refused by user: editing outside-project file '${targetCanon.path}' was denied.",
+                            isError = true,
+                            status = ToolExecutionStatus.AUTHORIZATION_DENIED,
+                            executionStarted = false,
+                            mutationOccurred = false,
+                            isRecoverable = false
+                        )
+                    }
+                }
+
                 onEvent(StreamEvent.StatusUpdate("Validating & applying file modifications..."))
                 val changeSet = when {
                     singlePath.isNotEmpty() && searchBlock.isNotEmpty() && hasReplaceKey -> {
@@ -3851,7 +3996,8 @@ class ToolOrchestrator(
                             projectRoot = root,
                             rawPath = singlePath,
                             searchBlock = searchBlock,
-                            replaceBlock = replaceBlock
+                            replaceBlock = replaceBlock,
+                            allowOutOfWorkspace = isOutOfProj
                         )
                     }
                     singlePath.isNotEmpty() && (rawCodePayload.isNotEmpty() || allowEmpty) && !hasBlockMarkers -> {
@@ -3859,7 +4005,8 @@ class ToolOrchestrator(
                             projectRoot = root,
                             rawPath = singlePath,
                             content = rawCodePayload,
-                            allowEmpty = allowEmpty
+                            allowEmpty = allowEmpty,
+                            allowOutOfWorkspace = isOutOfProj
                         )
                     }
                     codeTrimmed.isNotEmpty() -> {
@@ -3886,7 +4033,8 @@ class ToolOrchestrator(
                     sessionId = sessionId,
                     modifiedFilesTracker = modifiedFilesTracker,
                     executionTracker = executionTracker,
-                    onEvent = onEvent
+                    onEvent = onEvent,
+                    outOfWorkspaceApproved = isOutOfProj
                 )
             }
 
@@ -4176,9 +4324,12 @@ class ToolOrchestrator(
                 }
 
                 val root = projectRootProvider()
-                val targetDir = if (workingDirArg.isNotEmpty() && root != null) {
-                    val candidate = File(root, workingDirArg)
-                    if (candidate.exists() && candidate.isDirectory) candidate else root
+                val rawWorkingDir = if (workingDirArg.isNotEmpty() && root != null) {
+                    val f = File(workingDirArg)
+                    if (f.isAbsolute) f else File(root, workingDirArg)
+                } else null
+                val targetDir = if (rawWorkingDir != null && rawWorkingDir.exists() && rawWorkingDir.isDirectory) {
+                    rawWorkingDir
                 } else {
                     root ?: File("/")
                 }
@@ -4194,6 +4345,27 @@ class ToolOrchestrator(
                         mutationOccurred = false,
                         isRecoverable = false
                     )
+                }
+                val externalCmdPaths = ActionPolicyGate.extractOutOfWorkspacePathsFromCommand(cmd, targetDir, root)
+                for (extPath in externalCmdPaths) {
+                    val approved = ActionPolicyGate.requestOutOfWorkspaceAccess(
+                        actionLabel = "Run Command",
+                        targetPath = extPath.path,
+                        projectRoot = root,
+                        engineLabel = "CURSED"
+                    )
+                    if (!approved) {
+                        return ToolResultMessage(
+                            toolCallId = toolCall.id,
+                            toolName = toolCall.name,
+                            content = "Action refused by user: terminal command accessing outside-project path '${extPath.path}' was denied.",
+                            isError = true,
+                            status = ToolExecutionStatus.AUTHORIZATION_DENIED,
+                            executionStarted = false,
+                            mutationOccurred = false,
+                            isRecoverable = false
+                        )
+                    }
                 }
                 if (TerminalCommandClassifier.isBuildCommand(cmd)) {
                     if (turnBuildGate.buildDeclinedForCurrentTurn) {

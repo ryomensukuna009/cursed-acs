@@ -36,10 +36,16 @@ internal object EditorSidebarActions {
 
   private val fragmentCache = mutableMapOf<String, Fragment>()
   private var selectActionCallback: ((String) -> Unit)? = null
+  private var backNavigationCallback: (() -> Boolean)? = null
 
   @JvmStatic
   fun switchToSecondaryAction(actionId: String) {
     selectActionCallback?.invoke(actionId)
+  }
+
+  @JvmStatic
+  fun navigateBackToPrevious(): Boolean {
+    return backNavigationCallback?.invoke() == true
   }
 
   @JvmStatic
@@ -168,7 +174,56 @@ internal object EditorSidebarActions {
             }
 
     var currentFragmentId: String? = null
+    var previousFragmentId: String? = FileTreeSidebarAction.ID
     lateinit var adapter: SidebarNavigationAdapter
+
+    fun showActionFragment(action: SidebarActionItem, recordHistory: Boolean) {
+      val fragmentManager = sidebarFragment.childFragmentManager
+      if (fragmentManager.isStateSaved) return
+      val existingFragment = fragmentManager.findFragmentByTag(action.id)
+      val fragment = if (existingFragment != null && existingFragment.isAdded) {
+        existingFragment
+      } else {
+        action.fragmentClass!!.java.newInstance()
+      }
+
+      val transaction = fragmentManager.beginTransaction()
+      fragmentManager.fragments.forEach { existing ->
+        if (existing.isAdded) {
+          transaction.hide(existing)
+        }
+      }
+
+      if (fragment.isAdded) {
+        transaction.show(fragment)
+      } else {
+        transaction.add(binding.fragmentContainer.id, fragment, action.id)
+      }
+
+      transaction.commitNow()
+      if (recordHistory && currentFragmentId != null && currentFragmentId != action.id) {
+        previousFragmentId = currentFragmentId
+      }
+      currentFragmentId = action.id
+      updateTitleVisibility(action.label, action.id)
+      updateSubtitleVisibility(action.subtitle, action.id)
+      val updatedItems =
+          navigationItems.map { navItem ->
+            navItem.copy(isSelected = navItem.id == action.id)
+          }
+      adapter.submitList(updatedItems)
+    }
+
+    backNavigationCallback = {
+      val fallbackId = previousFragmentId?.takeIf { it != currentFragmentId } ?: FileTreeSidebarAction.ID
+      val targetAction = registry.getActions(ActionItem.Location.EDITOR_SIDEBAR)[fallbackId] as? SidebarActionItem
+      if (targetAction != null && targetAction.fragmentClass != null && currentFragmentId != fallbackId) {
+        showActionFragment(targetAction, recordHistory = false)
+        true
+      } else {
+        false
+      }
+    }
 
     selectActionCallback = { targetActionId ->
       val action = registry.getActions(ActionItem.Location.EDITOR_SIDEBAR)[targetActionId] as? SidebarActionItem
@@ -176,36 +231,7 @@ internal object EditorSidebarActions {
         if (action.fragmentClass == null) {
           (registry as DefaultActionsRegistry).executeAction(action, data)
         } else {
-          val fragmentManager = sidebarFragment.childFragmentManager
-          val existingFragment = fragmentManager.findFragmentByTag(action.id)
-          val fragment = if (existingFragment != null && existingFragment.isAdded) {
-            existingFragment
-          } else {
-            action.fragmentClass!!.java.newInstance()
-          }
-
-          val transaction = fragmentManager.beginTransaction()
-          fragmentManager.fragments.forEach { existing ->
-            if (existing.isAdded) {
-              transaction.hide(existing)
-            }
-          }
-
-          if (fragment.isAdded) {
-            transaction.show(fragment)
-          } else {
-            transaction.add(binding.fragmentContainer.id, fragment, action.id)
-          }
-
-          transaction.commitNow()
-          currentFragmentId = action.id
-          updateTitleVisibility(action.label, action.id)
-          updateSubtitleVisibility(action.subtitle, action.id)
-          val updatedItems =
-              navigationItems.map { navItem -> 
-                navItem.copy(isSelected = navItem.id == action.id) 
-              }
-          adapter.submitList(updatedItems)
+          showActionFragment(action, recordHistory = true)
         }
       }
     }

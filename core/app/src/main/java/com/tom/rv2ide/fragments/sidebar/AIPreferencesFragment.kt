@@ -86,12 +86,18 @@ class AIPreferencesFragment(
     private lateinit var configureWebSearchBtn: MaterialButton
     private lateinit var autoSwitchToggle: MaterialSwitch
     private lateinit var codeCompletionToggle: MaterialSwitch
+    private var backgroundCloningToggle: MaterialSwitch? = null
+    private var backgroundCloningSummaryText: TextView? = null
     private lateinit var activityStyleSummaryText: TextView
     private lateinit var activityStyleSelectorBtn: MaterialButton
     private var backupModelSummaryText: TextView? = null
     private var backupModelSelectorBtn: MaterialButton? = null
     private var manageRulesBtn: MaterialButton? = null
     private var rulesSummaryText: TextView? = null
+    private var secretGuardToggle: MaterialSwitch? = null
+    private var secretGuardSummaryText: TextView? = null
+    private var editAcsIgnoreBtn: MaterialButton? = null
+    private var btnRunSelfDiagnostics: MaterialButton? = null
     private lateinit var currentProviderText: MaterialTextView
     private lateinit var currentModelText: MaterialTextView
 
@@ -163,6 +169,7 @@ class AIPreferencesFragment(
 
     override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
         super.onViewCreated(view, savedInstanceState)
+        com.tom.rv2ide.crash.CrashBreadcrumbs.add("Opened AI Settings")
 
         initializeViews(view)
         setupProviderDropdown()
@@ -248,14 +255,28 @@ class AIPreferencesFragment(
         configureWebSearchBtn = view.findViewById(R.id.configureWebSearchBtn)
         autoSwitchToggle = view.findViewById(R.id.autoSwitchToggle)
         codeCompletionToggle = view.findViewById(R.id.codeCompletionToggle)
+        backgroundCloningToggle = view.findViewById(R.id.backgroundCloningToggle)
+        backgroundCloningSummaryText = view.findViewById(R.id.backgroundCloningSummaryText)
         activityStyleSummaryText = view.findViewById(R.id.activityStyleSummaryText)
         activityStyleSelectorBtn = view.findViewById(R.id.activityStyleSelectorBtn)
         backupModelSummaryText = view.findViewById(R.id.backupModelSummaryText)
         backupModelSelectorBtn = view.findViewById(R.id.backupModelSelectorBtn)
         manageRulesBtn = view.findViewById(R.id.manageRulesBtn)
         rulesSummaryText = view.findViewById(R.id.rulesSummaryText)
+        secretGuardToggle = view.findViewById(R.id.secretGuardToggle)
+        secretGuardSummaryText = view.findViewById(R.id.secretGuardSummaryText)
+        editAcsIgnoreBtn = view.findViewById(R.id.editAcsIgnoreBtn)
+        btnRunSelfDiagnostics = view.findViewById(R.id.btnRunSelfDiagnostics)
         currentProviderText = view.findViewById(R.id.currentProviderText)
         currentModelText = view.findViewById(R.id.currentModelText)
+
+        btnRunSelfDiagnostics?.setOnClickListener {
+            com.tom.rv2ide.crash.CrashBreadcrumbs.add("Ran Self-Diagnostics Doctor")
+            com.tom.rv2ide.artificial.diagnostics.SelfDiagnosticsDoctor.showDoctorModal(
+                requireContext(),
+                viewLifecycleOwner.lifecycleScope
+            )
+        }
 
         view.findViewById<MaterialButton>(R.id.btnBackToAgent)?.setOnClickListener {
             val artFrag = (parentFragment as? ArtificialFragment)
@@ -624,6 +645,23 @@ class AIPreferencesFragment(
             showSnackbar(if (isChecked) "✅ Code completion enabled" else "❌ Code completion disabled")
         }
 
+        val bgCloneEnabled = com.tom.rv2ide.preferences.internal.GeneralPreferences.backgroundProjectCloning
+        backgroundCloningToggle?.isChecked = bgCloneEnabled
+        backgroundCloningSummaryText?.text = if (bgCloneEnabled) {
+            "Git cloning runs safely in the background with status notification"
+        } else {
+            "Foreground-only cloning (zero silent background cloning)"
+        }
+        backgroundCloningToggle?.setOnCheckedChangeListener { _, isChecked ->
+            com.tom.rv2ide.preferences.internal.GeneralPreferences.backgroundProjectCloning = isChecked
+            backgroundCloningSummaryText?.text = if (isChecked) {
+                "Git cloning runs safely in the background with status notification"
+            } else {
+                "Foreground-only cloning (zero silent background cloning)"
+            }
+            showSnackbar(if (isChecked) "Background Project Cloning enabled" else "Background Project Cloning disabled")
+        }
+
         updateActivityStyleUi()
         activityStyleSelectorBtn.setOnClickListener {
             showActivityStylePickerDialog()
@@ -659,6 +697,108 @@ class AIPreferencesFragment(
                 }
             )
         }
+
+        val ctx = context
+        if (ctx != null) {
+            val guardEnabled = com.tom.rv2ide.artificial.secrets.AcsIgnoreManager.isEnabled(ctx)
+            secretGuardToggle?.isChecked = guardEnabled
+            updateSecretGuardSummaryUi()
+        }
+        secretGuardToggle?.setOnCheckedChangeListener { _, isChecked ->
+            val c = context ?: return@setOnCheckedChangeListener
+            com.tom.rv2ide.artificial.secrets.AcsIgnoreManager.setEnabled(c, isChecked)
+            updateSecretGuardSummaryUi()
+            showSnackbar(if (isChecked) "🛡️ Secret Guard & .acsignore enabled" else "⚠️ Secret Guard & .acsignore disabled")
+        }
+        editAcsIgnoreBtn?.setOnClickListener {
+            showAcsIgnoreEditorDialog()
+        }
+    }
+
+    private fun updateSecretGuardSummaryUi() {
+        val c = context ?: return
+        val enabled = com.tom.rv2ide.artificial.secrets.AcsIgnoreManager.isEnabled(c)
+        val proj = resolveActiveProjectRoot()
+        val extraCount = com.tom.rv2ide.artificial.secrets.AcsIgnoreManager.getUserPatternsCount(proj)
+        secretGuardSummaryText?.text = if (!enabled) {
+            "Disabled (API keys & .acsignore files are not guarded)"
+        } else if (proj != null && com.tom.rv2ide.artificial.secrets.AcsIgnoreManager.getIgnoreFile(proj).exists()) {
+            "Active · Scrubbing secrets + $extraCount .acsignore rule(s)"
+        } else {
+            "Active · Scrubbing secrets + default excludes (local.properties, *.jks, .env)"
+        }
+    }
+
+    private fun showAcsIgnoreEditorDialog() {
+        val ctx = context ?: return
+        val projectDir = resolveActiveProjectRoot()
+        if (projectDir == null || !projectDir.exists()) {
+            showSnackbar("Open a project first to create or edit .acsignore")
+            return
+        }
+        val ignoreFile = com.tom.rv2ide.artificial.secrets.AcsIgnoreManager.getIgnoreFile(projectDir)
+        val initialText = if (ignoreFile.exists()) {
+            runCatching { ignoreFile.readText(Charsets.UTF_8) }.getOrDefault("")
+        } else {
+            com.tom.rv2ide.artificial.secrets.AcsIgnoreManager.getDefaultIgnoreTemplate()
+        }
+        val d = resources.displayMetrics.density
+        fun px(v: Int) = (v * d).toInt()
+        var dialog: androidx.appcompat.app.AlertDialog? = null
+        val shell = com.tom.rv2ide.artificial.dialogs.ObsidianDialogHelper.createDialogShell(ctx, 16)
+        shell.addView(
+            com.tom.rv2ide.artificial.dialogs.ObsidianDialogHelper.createHeader(
+                ctx,
+                "Edit .acsignore",
+                ignoreFile.absolutePath
+            ) { dialog?.dismiss() }
+        )
+        val input = com.tom.rv2ide.artificial.dialogs.ObsidianDialogHelper.createInput(
+            ctx,
+            "local.properties\n*.jks\n.env",
+            initialText,
+            minLines = 6,
+            maxLines = 12
+        ).apply {
+            typeface = android.graphics.Typeface.MONOSPACE
+            textSize = 12f
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = px(12) }
+        }
+        shell.addView(input)
+        val btnRow = LinearLayout(ctx).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.END
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = px(12) }
+        }
+        val cancelBtn = com.tom.rv2ide.artificial.dialogs.ObsidianDialogHelper.createButton(
+            ctx, "Cancel", primary = false
+        ) { dialog?.dismiss() }.apply {
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, px(36)).apply { marginEnd = px(8) }
+        }
+        val saveBtn = com.tom.rv2ide.artificial.dialogs.ObsidianDialogHelper.createButton(
+            ctx, "Save .acsignore", primary = true
+        ) {
+            runCatching {
+                ignoreFile.writeText(input.text?.toString().orEmpty(), Charsets.UTF_8)
+                updateSecretGuardSummaryUi()
+                showSnackbar("Saved .acsignore (${projectDir.name})")
+            }.onFailure {
+                showSnackbar("Failed to save .acsignore: ${it.message}")
+            }
+            dialog?.dismiss()
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, px(36))
+        }
+        btnRow.addView(cancelBtn)
+        btnRow.addView(saveBtn)
+        shell.addView(btnRow)
+        dialog = com.tom.rv2ide.artificial.dialogs.ObsidianDialogHelper.showCustomDialog(ctx, shell, 0.92f)
     }
 
     private fun updateRulesSummaryUi() {

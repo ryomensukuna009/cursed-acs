@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/ryomensukuna009/cursed-acs/releases"><img src="https://img.shields.io/badge/Release-v2.0.0--Beta-crimson?style=flat-square" alt="Release"></a>
+  <a href="https://github.com/ryomensukuna009/cursed-acs/releases"><img src="https://img.shields.io/badge/Release-v4.0.0-crimson?style=flat-square" alt="Release"></a>
   <img src="https://img.shields.io/badge/Platform-Android%208.0%2B%20(API%2026%2B)-brightgreen?style=flat-square&logo=android" alt="Platform">
   <img src="https://img.shields.io/badge/Architecture-arm64--v8a%20%7C%20armeabi--v7a-blue?style=flat-square" alt="Architecture">
   <img src="https://img.shields.io/badge/Build%20System-Gradle%208.x%20%2B%20AGP-orange?style=flat-square&logo=gradle" alt="Gradle">
@@ -19,7 +19,26 @@
 
 ---
 
-## ⚡ What's New in V2.0
+## 🚀 What's New in v4.0.0
+
+### Core Build Stabilization & Toolchain Architecture (Fix 42)
+- **Strict Gradle vs. Offline NDK Pipeline Isolation:** Extracted shared build infrastructure (`BuildCommonInfra.kt` — `BuildToolchainRegistry`, `BuildEnvAssembler`, `BuildProcessRunner`, `BuildLogBus`) while strictly isolating Gradle (`GradleBuildCoordinator.kt`, `ToolingServerRunner`, `GradleBuildService`) from Offline NDK (`NdkNativeBuilder`) so neither pipeline mutates or leaks environment variables (`GRADLE_HOME`, `JAVA_HOME`, `ANDROID_NDK_ROOT`, `OFFLINE_NDK_HOME`, `NDK_ROOT`).
+- **End-to-End Fresh Project Build Fixes:** Fixed project templates & wrappers to target `gradle-8.13-bin.zip`, aligned NDK version resolution via `source.properties` `Pkg.Revision` (preventing `[CXX1104]` mismatches), synced active `BuildPreferences.gradleInstallationDir` when healing flattened wrapper distributions, and added automatic pre-flight healing in `GradleBuildCoordinator` for stale `jars-9` locks, 0-byte instrumented JARs, and corrupted `jars-9/<hash>/init` script caches.
+- **Hardened Gradle `"Download & Use"` Lifecycle:** Enforced `Content-Length` completeness and `.sha256` checksum verification, `lib/gradle-launcher*.jar` archive validation, atomic staging-to-target installation, preserved download progress state across async disk-size refreshes, clean partial-file cancellation/recovery, and Retry flows synchronized with JDK 17 + NDK defaults.
+
+### AI Diagnostics, Queuing & Stability
+- **Diagnostics UI & `SelfDiagnosticsDoctor` Accuracy:** Fixed `Run Diagnostics (5s)` single-line alignment in AI Settings; aligned toolchain status icons strictly with active `BuildMode` (eliminating contradictory warning icons on healthy `OK` checks); enhanced `OAuth Accounts & API Key Pools` to pinpoint exact expired OAuth accounts or invalid/exhausted keys with actionable remediation hints.
+- **Non-Destructive Chat Queue (`Q` / `+ Queue`) & Live `⚡ Steer`:** Standardized vertical alignment and touch targets across `btnSteerInterrupt`, `btnSteerQueue`, and `btnComposerSend`; queueing prompts appends strictly in FIFO order, empty-composer Queue clicks inspect/expand the persistent queue strip, and live `⚡ Steer` interrupts generation without overwriting or dropping queued follow-ups across **CURSED**, **Hermes**, and **OpenCode**.
+- **Explicit Background Project Cloning Toggle:** Added persisted `Background Project Cloning` setting (`GeneralPreferences.backgroundProjectCloning` / `idepref_general_background_cloning`) governing foreground-only vs. background notification cloning in `MainFragment` and `MoreToolsSidebarAction`.
+- **Tab-Switching NPE Guards & OOM Hardening:** Added `isAdded`/`_binding`/`viewLifecycleOwner` and adapter index guards across `EditorBottomSheet`, `BuildOutputFragment`, `AppLogFragment`, and `LogViewFragment`; enforced bounded ring buffers (`BuildOutputFragment` 4,000 lines, `AppLogFragment` 2,500 lines), `MAX_SAFE_EDITOR_CHARS` (`4,000,000`) read guards in `ContentReadWrite.kt`, and `onTrimMemory` cleanup hooks.
+- **UI & Storage Footprint Optimizations:** Added top-bar **Back** navigation (`btn_back`) to **Build Variants & Flavors**; stripped `3.50 MB` (`3,670,162` bytes) of bundled `icons.zip` bloat from the APK and made **Asset Studio** & **Sub-Module Maker** cleanly opt-in via **Optional Add-ons** (keeping Debug `arm64-v8a` APK well under `200 MB`).
+
+### Reliability, Checkpoints & Safety (Fix 41)
+- **Shadow Git Checkpoints, Secret Protection & Diagnostics:** Added shadow Git checkpoints, `.acsignore` + `LocalSecretRedactor` scrubbing, CrashBuddy scrubbed crash reporting, `ImageShrinker`, `SelfDiagnosticsDoctor`, and on-demand `rg` (ripgrep) binary installation with zero APK bloat.
+
+---
+
+## ⚡ Previous Highlights (V2.0)
 
 - **🚀 Direct OAuth & Account Integration:** Full ChatGPT subscriber account login via direct Codex wire protocol (`backend-api/codex/responses`) and xAI Grok login with seamless session persistence via hardware Keystore.
 - **🎨 Unified Theming & Ergonomics:** Seamless layout parity across **Violet**, **Cyan**, and **Crimson** themes with standardized button positioning and clean prompt composer cards.

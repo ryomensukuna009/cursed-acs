@@ -48,11 +48,14 @@ import com.tom.rv2ide.actions.file.CloseOtherFilesAction
 import com.tom.rv2ide.actions.file.FormatCodeAction
 import com.tom.rv2ide.actions.file.SaveFileAction
 import com.tom.rv2ide.actions.file.SendFileToAiAction
+import com.tom.rv2ide.actions.filetree.CopyFileAction
 import com.tom.rv2ide.actions.filetree.CopyPathAction
+import com.tom.rv2ide.actions.filetree.CutFileAction
 import com.tom.rv2ide.actions.filetree.DeleteAction
 import com.tom.rv2ide.actions.filetree.NewFileAction
 import com.tom.rv2ide.actions.filetree.NewFolderAction
 import com.tom.rv2ide.actions.filetree.OpenWithAction
+import com.tom.rv2ide.actions.filetree.PasteFileAction
 import com.tom.rv2ide.actions.filetree.RenameAction
 import com.tom.rv2ide.actions.text.RedoAction
 import com.tom.rv2ide.actions.text.UndoAction
@@ -111,13 +114,16 @@ class EditorActivityActions {
       registry.registerAction(CloseAllFilesAction(context, order++))
 
       // file tree actions
-      registry.registerAction(com.tom.rv2ide.actions.filetree.AttachToAgentAction(context, order++))
-      registry.registerAction(CopyPathAction(context, order++))
-      registry.registerAction(DeleteAction(context, order++))
       registry.registerAction(NewFileAction(context, order++))
       registry.registerAction(NewFolderAction(context, order++))
-      registry.registerAction(OpenWithAction(context, order++))
       registry.registerAction(RenameAction(context, order++))
+      registry.registerAction(CopyFileAction(context, order++))
+      registry.registerAction(CutFileAction(context, order++))
+      registry.registerAction(PasteFileAction(context, order++))
+      registry.registerAction(DeleteAction(context, order++))
+      registry.registerAction(CopyPathAction(context, order++))
+      registry.registerAction(OpenWithAction(context, order++))
+      registry.registerAction(com.tom.rv2ide.actions.filetree.AttachToAgentAction(context, order++))
     }
 
     @JvmStatic

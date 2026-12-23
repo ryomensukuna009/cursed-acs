@@ -19,7 +19,7 @@ package com.tom.rv2ide.templates
 
 /** @author Akash Yadav */
 const val ANDROID_GRADLE_PLUGIN_VERSION = "8.13.0"
-const val GRADLE_DISTRIBUTION_VERSION = "8.13.0"
+const val GRADLE_DISTRIBUTION_VERSION = "8.13"
 const val GRADLE_WRAPPER_DISTRIBUTION_VERSION = "8.13"
 const val KOTLIN_VERSION = "2.1.0"
 

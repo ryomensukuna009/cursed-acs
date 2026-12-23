@@ -24,13 +24,20 @@ import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.InputStreamReader
+import java.net.Inet4Address
 import java.net.InetAddress
 import java.net.ServerSocket
+import java.security.KeyStore
 import java.security.MessageDigest
 import java.security.SecureRandom
+import java.security.cert.X509Certificate
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import javax.net.ssl.TrustManagerFactory
+import javax.net.ssl.X509TrustManager
+import okhttp3.Dns
 
 enum class OpenCodeInstallStatus {
     NOT_INSTALLED,
@@ -67,7 +74,14 @@ class OpenCodeEngineManager private constructor(context: Context) {
 
     private val appContext = context.applicationContext ?: context
     private val prefs = PreferenceManager.getDefaultSharedPreferences(appContext)
+    private val ipv4FirstDns = object : Dns {
+        override fun lookup(hostname: String): List<InetAddress> {
+            return Dns.SYSTEM.lookup(hostname).sortedBy { if (it is Inet4Address) 0 else 1 }
+        }
+    }
+
     private val httpClient = OkHttpClient.Builder()
+        .dns(ipv4FirstDns)
         .connectTimeout(25, TimeUnit.SECONDS)
         .readTimeout(120, TimeUnit.SECONDS)
         .followRedirects(true)
@@ -78,6 +92,7 @@ class OpenCodeEngineManager private constructor(context: Context) {
         private set
 
     private val daemonLock = Any()
+    private val recentServerLogs = ArrayDeque<String>()
 
     @Volatile
     private var daemonProcess: Process? = null
@@ -90,6 +105,17 @@ class OpenCodeEngineManager private constructor(context: Context) {
 
     @Volatile
     private var daemonConfigHash: String = ""
+
+    @Volatile
+    private var daemonWorkspacePath: String = ""
+
+    @Volatile
+    private var daemonEnvHash: String = ""
+
+    @Volatile
+    private var lastOpenedProjectCanonPath: String = ""
+
+    private val freshSessionPendingForProjects = ConcurrentHashMap.newKeySet<String>()
 
     data class RunningServer(
         val baseUrl: String,
@@ -116,6 +142,34 @@ class OpenCodeEngineManager private constructor(context: Context) {
     fun getInstalledVersion(): String = prefs.getString(PREF_INSTALLED_VERSION, "")?.trim().orEmpty()
 
     fun getInstalledVariant(): String = prefs.getString(PREF_INSTALLED_VARIANT, "glibc")?.trim().orEmpty()
+
+    fun hasGlibcMinLoader(): Boolean =
+        File(getGlibcLibDir(), "ld-linux-aarch64.so.1").exists() && File(getGlibcLibDir(), "libc.so.6").exists()
+
+    fun pingRunningServerInfo(): Pair<Boolean, String> {
+        val port = daemonPort
+        val proc = daemonProcess
+        if (port <= 0 || proc == null || !proc.isAlive) {
+            return false to "Daemon idle (starts on demand)"
+        }
+        return try {
+            val probeClient = OkHttpClient.Builder()
+                .connectTimeout(1, TimeUnit.SECONDS)
+                .readTimeout(2, TimeUnit.SECONDS)
+                .build()
+            val req = Request.Builder()
+                .url("http://127.0.0.1:$port/api/info")
+                .header("Authorization", Credentials.basic("opencode", daemonPassword))
+                .get()
+                .build()
+            probeClient.newCall(req).execute().use { resp ->
+                if (resp.isSuccessful) true to "Live /api/info OK (127.0.0.1:$port)"
+                else false to "HTTP ${resp.code} on 127.0.0.1:$port"
+            }
+        } catch (t: Throwable) {
+            false to (t.message ?: "Ping error")
+        }
+    }
 
     private fun getGlibcRootDir(): File = File(getEngineRootDir(), "glibc").also { if (!it.exists()) it.mkdirs() }
     private fun getGlibcLibDir(): File = File(getGlibcRootDir(), "lib").also { if (!it.exists()) it.mkdirs() }
@@ -558,6 +612,9 @@ class OpenCodeEngineManager private constructor(context: Context) {
 
     private fun buildEnvironment(password: String? = null, includeConfig: Boolean = true): Map<String, String> {
         val env = HashMap<String, String>()
+        val acsBin = File(getHomeDir(), ".acs/bin").also { it.mkdirs() }.absolutePath
+        val basePath = System.getenv("PATH")?.takeIf { it.isNotBlank() } ?: "/usr/local/bin:/usr/bin:/bin"
+        env["PATH"] = "$acsBin:$basePath"
         env["HOME"] = getHomeDir().absolutePath
         env["TMPDIR"] = getTmpDir().absolutePath
         env["OPENCODE_DISABLE_AUTOUPDATE"] = "1"
@@ -568,6 +625,20 @@ class OpenCodeEngineManager private constructor(context: Context) {
         env["XDG_CACHE_HOME"] = File(getEngineRootDir(), "xdg/cache").also { it.mkdirs() }.absolutePath
         if (includeConfig) {
             env["OPENCODE_CONFIG"] = getConfigFile().absolutePath
+            runCatching {
+                val forwardProxyUrl = LocalAgentLlmProxy.getInstance(appContext).getForwardProxyUrl()
+                env["HTTP_PROXY"] = forwardProxyUrl
+                env["HTTPS_PROXY"] = forwardProxyUrl
+                env["ALL_PROXY"] = forwardProxyUrl
+                env["http_proxy"] = forwardProxyUrl
+                env["https_proxy"] = forwardProxyUrl
+                env["all_proxy"] = forwardProxyUrl
+                env["NO_PROXY"] = "127.0.0.1,localhost,::1"
+                env["no_proxy"] = "127.0.0.1,localhost,::1"
+                env["NODE_USE_ENV_PROXY"] = "1"
+            }.onFailure {
+                Log.w(TAG, "Failed to start forward proxy for OpenCode: ${it.message}")
+            }
         }
         if (!password.isNullOrBlank()) {
             env["OPENCODE_PASSWORD"] = password
@@ -575,17 +646,115 @@ class OpenCodeEngineManager private constructor(context: Context) {
         }
         resolveCaCertFile()?.let { cert ->
             env["SSL_CERT_FILE"] = cert.absolutePath
+            env["NODE_EXTRA_CA_CERTS"] = cert.absolutePath
+            env["CURL_CA_BUNDLE"] = cert.absolutePath
+            env["REQUESTS_CA_BUNDLE"] = cert.absolutePath
+            env["DENO_CERT"] = cert.absolutePath
+        }
+        resolveCaCertDir()?.let { certDir ->
+            env["SSL_CERT_DIR"] = certDir.absolutePath
         }
         return env
     }
 
+    private fun resolveCaCertDir(): File? {
+        return listOf(
+            File("/apex/com.android.conscrypt/cacerts"),
+            File("/system/etc/security/cacerts")
+        ).firstOrNull { it.exists() && it.isDirectory }
+    }
+
     private fun resolveCaCertFile(): File? {
+        val bundledTarget = File(getEngineRootDir(), "certs/ca-certificates.crt")
+        val maxAgeMs = 7L * 24L * 60L * 60L * 1000L
+        if (bundledTarget.exists() && bundledTarget.isFile && bundledTarget.length() > 4096L &&
+            (System.currentTimeMillis() - bundledTarget.lastModified()) < maxAgeMs
+        ) {
+            return bundledTarget
+        }
+
+        // Export Android system + user trusted CA certificates into a PEM bundle so OpenCode's
+        // glibc/OpenSSL/BoringSSL runtime verifies TLS reliably even without Hermes rootfs/Termux.
+        val generatedFromTrustStore = runCatching {
+            val tmf = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm())
+            tmf.init(null as KeyStore?)
+            val certs = tmf.trustManagers
+                .filterIsInstance<X509TrustManager>()
+                .flatMap { it.acceptedIssuers.asList() }
+            if (certs.isEmpty()) return@runCatching null
+            bundledTarget.parentFile?.mkdirs()
+            val pem = StringBuilder()
+            val seen = HashSet<String>()
+            for (cert: X509Certificate in certs) {
+                val b64 = Base64.encodeToString(cert.encoded, Base64.NO_WRAP)
+                if (!seen.add(b64)) continue
+                pem.appendLine("-----BEGIN CERTIFICATE-----")
+                var idx = 0
+                while (idx < b64.length) {
+                    val end = minOf(idx + 64, b64.length)
+                    pem.appendLine(b64.substring(idx, end))
+                    idx = end
+                }
+                pem.appendLine("-----END CERTIFICATE-----")
+            }
+            if (pem.isEmpty()) return@runCatching null
+            bundledTarget.writeText(pem.toString(), Charsets.UTF_8)
+            bundledTarget
+        }.getOrNull()
+        if (generatedFromTrustStore != null && generatedFromTrustStore.exists() && generatedFromTrustStore.length() > 0L) {
+            return generatedFromTrustStore
+        }
+
         val candidates = listOf(
             File(getHomeDir(), ".acs/engines/hermes/rootfs/etc/ssl/certs/ca-certificates.crt"),
-            File("/system/etc/security/cacerts"),
-            File("/data/data/com.termux/files/usr/etc/tls/cert.pem")
+            File("/data/data/com.termux/files/usr/etc/tls/cert.pem"),
+            bundledTarget
         )
-        return candidates.firstOrNull { it.exists() && it.isFile }
+        return candidates.firstOrNull { it.exists() && it.isFile && it.length() > 0L }
+    }
+
+    fun getRecentServerLogs(maxLines: Int = 20): String {
+        synchronized(recentServerLogs) {
+            if (recentServerLogs.isEmpty()) return ""
+            val start = (recentServerLogs.size - maxLines).coerceAtLeast(0)
+            return recentServerLogs.drop(start).joinToString("\n")
+        }
+    }
+
+    fun canonicalProjectPath(projectRoot: File?): String {
+        val dir = projectRoot?.takeIf { it.exists() } ?: return ""
+        return runCatching { dir.canonicalPath }.getOrDefault(dir.absolutePath)
+    }
+
+    fun computeWorkspaceHash(projectRoot: File?): String {
+        val key = canonicalProjectPath(projectRoot).ifBlank { "no_project" }
+        val digest = MessageDigest.getInstance("SHA-256").digest(key.toByteArray(Charsets.UTF_8))
+        return digest.take(8).joinToString("") { "%02x".format(it) }
+    }
+
+    fun onProjectOpened(projectRoot: File?, forceFresh: Boolean = false) {
+        val canon = canonicalProjectPath(projectRoot)
+        if (canon.isBlank()) return
+        val changed = synchronized(daemonLock) {
+            if (!forceFresh && canon == lastOpenedProjectCanonPath) {
+                false
+            } else {
+                lastOpenedProjectCanonPath = canon
+                true
+            }
+        }
+        if (changed) {
+            freshSessionPendingForProjects.add(canon)
+            stopDaemon()
+            runCatching { com.tom.rv2ide.artificial.policy.ActionPolicyGate.clearSessionApprovals() }
+            Log.i(TAG, "Project opened ('$canon', forceFresh=$forceFresh): stopped OpenCode daemon and armed fresh session isolation")
+        }
+    }
+
+    fun consumeFreshSessionRequired(projectRoot: File?): Boolean {
+        val canon = canonicalProjectPath(projectRoot)
+        if (canon.isBlank()) return false
+        return freshSessionPendingForProjects.remove(canon)
     }
 
     private fun runQuickVersionCheck(): String {
@@ -673,13 +842,19 @@ class OpenCodeEngineManager private constructor(context: Context) {
     ): RunningServer = withContext(Dispatchers.IO) {
         check(isReady()) { "OpenCode is not installed yet. Download it from Packages Configurations → Misc." }
         val cfgHash = writeProxyConfig(modelId)
+        val requestedWorkDir = workspaceDir?.takeIf { it.exists() && it.isDirectory }
+        val requestedWorkCanon = requestedWorkDir?.let { runCatching { it.canonicalPath }.getOrDefault(it.absolutePath) }
+        val expectedForwardUrl = runCatching { LocalAgentLlmProxy.getInstance(appContext).getForwardProxyUrl() }.getOrDefault("")
+        val expectedEnvHash = (expectedForwardUrl + "|" + resolveCaCertFile()?.absolutePath.orEmpty()).hashCode().toString()
 
         synchronized(daemonLock) {
             val existing = daemonProcess
-            if (existing != null && existing.isAlive && daemonPort > 0 && daemonConfigHash == cfgHash) {
+            val workspaceMatches = requestedWorkCanon == null || daemonWorkspacePath == requestedWorkCanon
+            val envMatches = daemonEnvHash == expectedEnvHash
+            if (existing != null && existing.isAlive && daemonPort > 0 && daemonConfigHash == cfgHash && workspaceMatches && envMatches) {
                 return@withContext RunningServer("http://127.0.0.1:$daemonPort", daemonPassword, daemonPort)
             }
-            if (existing != null && existing.isAlive && daemonPort > 0 && daemonConfigHash != cfgHash) {
+            if (existing != null && existing.isAlive && daemonPort > 0 && daemonConfigHash != cfgHash && workspaceMatches && envMatches) {
                 // Reload running server config quietly without cold restart when possible
                 val reloaded = tryReloadServer("http://127.0.0.1:$daemonPort", daemonPassword)
                 if (reloaded) {
@@ -691,20 +866,26 @@ class OpenCodeEngineManager private constructor(context: Context) {
 
             val port = ServerSocket(0, 16, InetAddress.getByName("127.0.0.1")).use { it.localPort }
             val password = randomHex(20)
-            val workDir = workspaceDir?.takeIf { it.exists() && it.isDirectory } ?: getHomeDir()
+            val workDir = requestedWorkDir ?: getHomeDir()
+            val workCanon = runCatching { workDir.canonicalPath }.getOrDefault(workDir.absolutePath)
+            val envMap = buildEnvironment(password = password, includeConfig = true)
+            val envHash = (envMap["HTTP_PROXY"].orEmpty() + "|" + envMap["SSL_CERT_FILE"].orEmpty()).hashCode().toString()
 
             val cmd = buildCommand(listOf("serve", "--hostname", "127.0.0.1", "--port", port.toString()))
             val pb = ProcessBuilder(cmd).apply {
                 directory(workDir)
                 redirectErrorStream(true)
                 environment().remove("LD_PRELOAD")
-                environment().putAll(buildEnvironment(password = password, includeConfig = true))
+                environment().putAll(envMap)
             }
             val proc = pb.start()
             daemonProcess = proc
             daemonPort = port
             daemonPassword = password
             daemonConfigHash = cfgHash
+            daemonWorkspacePath = workCanon
+            daemonEnvHash = envHash
+            synchronized(recentServerLogs) { recentServerLogs.clear() }
 
             val recentLogs = mutableListOf<String>()
             Thread({
@@ -716,6 +897,10 @@ class OpenCodeEngineManager private constructor(context: Context) {
                                 synchronized(recentLogs) {
                                     recentLogs.add(line)
                                     if (recentLogs.size > 30) recentLogs.removeAt(0)
+                                }
+                                synchronized(recentServerLogs) {
+                                    recentServerLogs.addLast(line)
+                                    while (recentServerLogs.size > 60) recentServerLogs.removeFirst()
                                 }
                             }
                         }
@@ -808,6 +993,8 @@ class OpenCodeEngineManager private constructor(context: Context) {
         daemonPort = -1
         daemonPassword = ""
         daemonConfigHash = ""
+        daemonWorkspacePath = ""
+        daemonEnvHash = ""
         if (p != null) {
             runCatching { ProcessTreeKiller.killProcessTree(p) }
         }

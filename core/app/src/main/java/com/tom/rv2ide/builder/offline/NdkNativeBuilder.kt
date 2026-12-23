@@ -160,13 +160,19 @@ class NdkNativeBuilder {
 
     listener?.onStageLog(OfflineBuildStage.NATIVE, "Invoking ndk-build for target ABI(s): $requestedAbi...")
 
-    // 4. Execute ndk-build
+    // 4. Execute ndk-build using strictly isolated Offline NDK environment (zero Gradle/SDK-NDK contamination)
     val processBuilder = ProcessBuilder(cmd)
         .directory(effectiveProjectDir)
         .redirectErrorStream(false)
 
     val env = processBuilder.environment()
-    Environment.putEnvironment(env, false)
+    val isolatedEnv =
+        com.tom.rv2ide.builder.common.BuildEnvAssembler.assembleOfflineNdkEnvironment(
+            offlineNdkDir = activeNdkDir,
+            workingTempDir = workspace.nativeOutDir,
+        )
+    env.clear()
+    env.putAll(isolatedEnv)
     val ndkPathEntries = buildList {
       add(File(activeNdkDir, "bin").absolutePath)
       listOf("linux-arm64", "linux-aarch64", "android-aarch64", "android-arm", "linux-x86_64").forEach { host ->
@@ -176,12 +182,10 @@ class NdkNativeBuilder {
       add(Environment.BIN_DIR.absolutePath)
     }
     val currentPath = env["PATH"] ?: "/system/bin"
-    env["PATH"] = (ndkPathEntries + currentPath).joinToString(":")
+    env["PATH"] = (ndkPathEntries + currentPath).distinct().joinToString(":")
     env["ANDROID_NDK_ROOT"] = activeNdkDir.absolutePath
     env["NDK_ROOT"] = activeNdkDir.absolutePath
     env["SHELL"] = shBinary
-    env["HOME"] = Environment.HOME.absolutePath
-    env["TMPDIR"] = workspace.nativeOutDir.absolutePath
 
     val process = com.tom.rv2ide.artificial.tools.ProcessTreeKiller.startIsolated(processBuilder)
     com.tom.rv2ide.builder.SharedBuildOrchestrator.registerActiveProcess(process)

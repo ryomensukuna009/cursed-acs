@@ -24,6 +24,7 @@ import com.tom.rv2ide.activities.IdeConfigurations.getCpuArchitecture
 import com.tom.rv2ide.app.BaseApplication
 import com.tom.rv2ide.app.configuration.IJdkDistributionProvider
 import com.tom.rv2ide.artificial.tools.ProcessTreeKiller
+import com.tom.rv2ide.ndk.NdkArchiveImporter
 import com.tom.rv2ide.ndk.NdkResolver
 import com.tom.rv2ide.ndk.SafeNdkDeleteResult
 import com.tom.rv2ide.ndk.SafeNdkDeleter
@@ -348,11 +349,21 @@ object MultiVersionToolchainManager {
     val url = "https://services.gradle.org/distributions/gradle-$cleanVer-bin.zip"
 
     return try {
+      onProgress(DownloadProgress(0L, 0L, 0, "Checking Gradle $cleanVer checksum..."))
+      val expectedSha256 =
+          runCatching {
+                ToolchainDownloadClient.fetchText("$url.sha256", cancelSignal)
+                    .trim()
+                    .takeIf { it.matches(Regex("^[0-9a-fA-F]{64}$")) }
+              }
+              .getOrNull()
+
       ToolchainDownloadClient.downloadToFile(
           url = url,
           destFile = tmpZip,
           cancelSignal = cancelSignal,
           phaseLabel = "Downloading Gradle $cleanVer",
+          expectedSha256 = expectedSha256,
           onProgress = onProgress,
       )
 
@@ -364,6 +375,13 @@ object MultiVersionToolchainManager {
       val extractedRoot =
           findGradleRootInDir(stagingDir)
               ?: throw IOException("Extracted Gradle archive did not contain bin/gradle")
+      val libDir = File(extractedRoot, "lib")
+      val hasLauncherJar =
+          libDir.isDirectory &&
+              (libDir.listFiles()?.any { it.name.startsWith("gradle-launcher") && it.extension == "jar" } == true)
+      if (!hasLauncherJar) {
+        throw IOException("Extracted Gradle $cleanVer is incomplete (missing lib/gradle-launcher*.jar)")
+      }
 
       val finalStage = if (extractedRoot != stagingDir) extractedRoot else stagingDir
       ToolchainDownloadClient.moveAtomically(finalStage, targetDir)
@@ -371,17 +389,92 @@ object MultiVersionToolchainManager {
       val gradleBin = File(targetDir, "bin/gradle")
       gradleBin.setExecutable(true, false)
 
+      // Clean any corrupt flattened wrapper directories & stale jars-9 locks before activating
+      runCatching {
+        com.tom.rv2ide.builder.gradle.GradleBuildCoordinator.runPreFlightHousekeeping(projectRoot = null)
+      }
+
       val shouldActivate = activateOnSuccess || getActiveGradleHome() == null || scanInstalledGradleDirs().size == 1
       if (shouldActivate) {
         setActiveGradle(cleanVer)
       }
 
-      ToolchainActionResult(true, cleanVer, targetDir, "Gradle $cleanVer installed successfully.")
+      ToolchainActionResult(true, cleanVer, targetDir, "Gradle $cleanVer installed & activated.")
     } catch (c: CancellationException) {
       ToolchainActionResult(false, cleanVer, message = "Download cancelled.", cancelled = true)
     } catch (t: Throwable) {
       log.error("Failed to install Gradle $cleanVer", t)
       ToolchainActionResult(false, cleanVer, message = "Failed to install Gradle $cleanVer: ${t.message}")
+    } finally {
+      tmpZip.delete()
+      if (stagingDir.exists()) stagingDir.deleteRecursively()
+    }
+  }
+
+  fun downloadCustomGradle(
+      versionOrUrl: String,
+      cancelSignal: AtomicBoolean,
+      activateOnSuccess: Boolean = true,
+      onProgress: (DownloadProgress) -> Unit,
+  ): ToolchainActionResult {
+    val clean = versionOrUrl.trim()
+    if (!isHttpUrl(clean)) {
+      return downloadGradle(clean, cancelSignal, activateOnSuccess, onProgress)
+    }
+
+    val managedBase = getManagedGradleBaseDir().apply { mkdirs() }
+    val tmpZip = File(Environment.TMP_DIR ?: managedBase, "gradle-custom-${System.currentTimeMillis()}.zip")
+    val stagingDir = File(managedBase, ".tmp-custom-${System.currentTimeMillis()}")
+
+    return try {
+      ToolchainDownloadClient.downloadToFile(
+          url = clean,
+          destFile = tmpZip,
+          cancelSignal = cancelSignal,
+          phaseLabel = "Downloading custom Gradle",
+          onProgress = onProgress,
+      )
+      onProgress(DownloadProgress(tmpZip.length(), tmpZip.length(), 100, "Extracting custom Gradle"))
+      extractArchiveAuto(tmpZip, clean, stagingDir, cancelSignal) { msg ->
+        onProgress(DownloadProgress(tmpZip.length(), tmpZip.length(), 100, msg))
+      }
+
+      val extractedRoot =
+          findGradleRootInDir(stagingDir)
+              ?: throw IOException("Extracted Gradle archive did not contain bin/gradle")
+      val libDir = File(extractedRoot, "lib")
+      val launcherJar =
+          libDir.listFiles()?.firstOrNull { it.name.startsWith("gradle-launcher") && it.extension == "jar" }
+              ?: throw IOException("Extracted Gradle archive is incomplete (missing lib/gradle-launcher*.jar)")
+
+      val detectedVer =
+          extractGradleVersionFromName(extractedRoot.name)
+              ?: Regex("""gradle-launcher-([0-9]+(?:\.[0-9]+)+(?:-[a-zA-Z0-9.]+)?)\.jar""")
+                  .find(launcherJar.name)?.groupValues?.getOrNull(1)
+              ?: extractGradleVersionFromName(clean.substringAfterLast('/'))
+              ?: "custom-${System.currentTimeMillis()}"
+
+      val targetDir = File(managedBase, detectedVer)
+      val finalStage = if (extractedRoot != stagingDir) extractedRoot else stagingDir
+      ToolchainDownloadClient.moveAtomically(finalStage, targetDir)
+      File(targetDir, "bin/gradle").setExecutable(true, false)
+      ToolchainDownloadClient.invalidateDirectorySizeCache(targetDir)
+
+      runCatching {
+        com.tom.rv2ide.builder.gradle.GradleBuildCoordinator.runPreFlightHousekeeping(projectRoot = null)
+      }
+
+      val shouldActivate = activateOnSuccess || getActiveGradleHome() == null || scanInstalledGradleDirs().size == 1
+      if (shouldActivate) {
+        setActiveGradle(detectedVer)
+      }
+
+      ToolchainActionResult(true, detectedVer, targetDir, "Gradle $detectedVer installed & activated.")
+    } catch (c: CancellationException) {
+      ToolchainActionResult(false, clean, message = "Download cancelled.", cancelled = true)
+    } catch (t: Throwable) {
+      log.error("Failed to install custom Gradle from $clean", t)
+      ToolchainActionResult(false, clean, message = "Failed to install custom Gradle: ${t.message}")
     } finally {
       tmpZip.delete()
       if (stagingDir.exists()) stagingDir.deleteRecursively()
@@ -932,6 +1025,114 @@ object MultiVersionToolchainManager {
     } catch (t: Throwable) {
       log.error("Failed to install JDK $major", t)
       ToolchainActionResult(false, major, message = "Failed to install JDK $major: ${t.message}")
+    }
+  }
+
+  /**
+   * Installs a custom OpenJDK version (e.g. `17`, `21`, `11`, `25` via APT) OR downloads,
+   * validates (`bin/java -version`), extracts, and activates a custom JDK archive from a direct URL.
+   */
+  fun installCustomJdk(
+      versionOrUrl: String,
+      customName: String? = null,
+      cancelSignal: AtomicBoolean,
+      onProgress: (DownloadProgress) -> Unit,
+  ): ToolchainActionResult {
+    val cleanInput = versionOrUrl.trim()
+    if (cleanInput.isEmpty()) {
+      return ToolchainActionResult(false, "", message = "Enter a JDK version or archive URL.")
+    }
+
+    if (!isHttpUrl(cleanInput)) {
+      val cleanedVer = cleanInput.removePrefix("openjdk-").removePrefix("java-").trim()
+      val major = extractMajorJavaVersion(cleanedVer)
+      if (!major.matches(Regex("""^\d+$"""))) {
+        return ToolchainActionResult(
+            false,
+            cleanInput,
+            message = "Invalid JDK version '$cleanInput'. Enter a major version (e.g. 17, 21) or an https:// archive URL.",
+        )
+      }
+      return installJdk(major, cancelSignal, onProgress)
+    }
+
+    val jvmBase = getJvmBaseDir().apply { mkdirs() }
+    val ext = guessArchiveExtension(cleanInput)
+    val tmpArchive = File(Environment.TMP_DIR ?: jvmBase, "custom-jdk-${System.currentTimeMillis()}$ext")
+    val stagingDir = File(jvmBase, ".tmp-jdk-${System.currentTimeMillis()}")
+
+    return try {
+      ToolchainDownloadClient.downloadToFile(
+          url = cleanInput,
+          destFile = tmpArchive,
+          cancelSignal = cancelSignal,
+          phaseLabel = "Downloading custom JDK",
+          onProgress = onProgress,
+      )
+
+      if (cancelSignal.get()) throw CancellationException("Download cancelled")
+      onProgress(DownloadProgress(tmpArchive.length(), tmpArchive.length(), 100, "Extracting custom JDK"))
+      extractArchiveAuto(tmpArchive, cleanInput, stagingDir, cancelSignal) { msg ->
+        onProgress(DownloadProgress(tmpArchive.length(), tmpArchive.length(), 100, msg))
+      }
+
+      if (cancelSignal.get()) throw CancellationException("Extraction cancelled")
+      onProgress(DownloadProgress(tmpArchive.length(), tmpArchive.length(), 100, "Validating custom JDK"))
+      val extractedRoot =
+          findJdkRootInDir(stagingDir)
+              ?: throw IOException("Extracted archive does not contain a valid JDK (missing bin/java)")
+
+      ToolchainDownloadClient.markBinariesExecutable(extractedRoot)
+      val javaBin = File(extractedRoot, "bin/java")
+      javaBin.setExecutable(true, false)
+      File(extractedRoot, "bin/javac").takeIf { it.exists() }?.setExecutable(true, false)
+
+      val verCheck =
+          runPrefixCommandCaptured(
+              listOf(javaBin.absolutePath, "-version"),
+              timeoutSeconds = 20L,
+              cancelSignal = cancelSignal,
+          )
+      if (verCheck.exitCode != 0) {
+        val detail = verCheck.output.trim().take(240).ifEmpty { "exit ${verCheck.exitCode}" }
+        throw IOException("Custom JDK failed `bin/java -version` check ($detail). Ensure the archive targets Android ARM64/Bionic.")
+      }
+
+      val parsedVer =
+          parseJdkReleaseVersion(extractedRoot)
+              ?: Regex("""version\s+"([^"]+)"""").find(verCheck.output)?.groupValues?.getOrNull(1)
+      val major = parsedVer?.let { extractMajorJavaVersion(it) }?.takeIf { it.isNotBlank() } ?: "custom"
+
+      val desiredName =
+          customName?.trim()?.takeIf { it.isNotEmpty() }?.let(::sanitizeFolderName)
+              ?: extractedRoot.takeIf { it != stagingDir }?.name?.let(::sanitizeFolderName)
+              ?: "java-$major-custom"
+      val targetDir = resolveUniqueTargetDir(jvmBase, desiredName)
+
+      val finalStage = if (extractedRoot != stagingDir) extractedRoot else stagingDir
+      ToolchainDownloadClient.moveAtomically(finalStage, targetDir)
+      ToolchainDownloadClient.invalidateDirectorySizeCache(targetDir)
+
+      if (!setActiveJdk(targetDir)) {
+        throw IOException("Custom JDK extracted to ${targetDir.name}, but activation failed.")
+      }
+
+      val displayVer = parsedVer ?: targetDir.name
+      onProgress(DownloadProgress(100L, 100L, 100, "Activated JDK $displayVer"))
+      ToolchainActionResult(
+          success = true,
+          version = displayVer,
+          installDir = targetDir,
+          message = "Custom JDK $displayVer installed in ${targetDir.name} & activated.",
+      )
+    } catch (c: CancellationException) {
+      ToolchainActionResult(false, cleanInput, message = "Custom JDK download cancelled.", cancelled = true)
+    } catch (t: Throwable) {
+      log.error("Failed to install custom JDK from {}", cleanInput, t)
+      ToolchainActionResult(false, cleanInput, message = "Failed to install custom JDK: ${t.message}")
+    } finally {
+      tmpArchive.delete()
+      if (stagingDir.exists()) stagingDir.deleteRecursively()
     }
   }
 
@@ -1545,6 +1746,100 @@ object MultiVersionToolchainManager {
     }
   }
 
+  /**
+   * Downloads, validates, extracts, and activates a custom Online NDK from either an ACS manifest
+   * version OR a direct `.zip` / `.tar.gz` / `.tgz` / `.tar.xz` / `.txz` URL into `$ANDROID_HOME/ndk/`.
+   */
+  fun downloadCustomOnlineNdk(
+      versionOrUrl: String,
+      customName: String? = null,
+      cancelSignal: AtomicBoolean,
+      activateOnSuccess: Boolean = true,
+      onProgress: (DownloadProgress) -> Unit,
+  ): ToolchainActionResult {
+    val cleanInput = versionOrUrl.trim()
+    if (cleanInput.isEmpty()) {
+      return ToolchainActionResult(false, "", message = "Enter an NDK version or archive URL.")
+    }
+
+    if (!isHttpUrl(cleanInput)) {
+      return downloadOnlineNdk(cleanInput, cancelSignal, activateOnSuccess, onProgress)
+    }
+
+    val onlineBase = NdkResolver.getOnlineSdkNdkBaseDir().apply { mkdirs() }
+    val ext = guessArchiveExtension(cleanInput)
+    val tmpArchive = File(Environment.TMP_DIR ?: onlineBase, "custom-ndk-${System.currentTimeMillis()}$ext")
+    val stagingDir = File(onlineBase, ".tmp-custom-ndk-${System.currentTimeMillis()}")
+
+    return try {
+      ToolchainDownloadClient.downloadToFile(
+          url = cleanInput,
+          destFile = tmpArchive,
+          cancelSignal = cancelSignal,
+          phaseLabel = "Downloading custom NDK",
+          onProgress = onProgress,
+      )
+
+      if (cancelSignal.get()) throw CancellationException("Download cancelled")
+      onProgress(DownloadProgress(tmpArchive.length(), tmpArchive.length(), 100, "Extracting custom NDK"))
+      extractArchiveAuto(tmpArchive, cleanInput, stagingDir, cancelSignal) { msg ->
+        onProgress(DownloadProgress(tmpArchive.length(), tmpArchive.length(), 100, msg))
+      }
+
+      if (cancelSignal.get()) throw CancellationException("Extraction cancelled")
+      onProgress(DownloadProgress(tmpArchive.length(), tmpArchive.length(), 100, "Validating custom NDK"))
+      val resolvedRoot = NdkResolver.resolveEffectiveNdkRoot(stagingDir)
+      val sourceRoot =
+          when {
+            SafeNdkDeleter.isValidNdkDir(resolvedRoot) -> resolvedRoot
+            else ->
+                stagingDir.walkTopDown().maxDepth(2).firstOrNull {
+                  it != stagingDir && it.isDirectory && SafeNdkDeleter.isValidNdkDir(it)
+                }
+                    ?: throw IOException("Extracted archive is missing valid Android NDK markers (source.properties, ndk-build, or toolchains)")
+          }
+
+      val pkgRevision = readNdkRevisionFromProperties(sourceRoot)
+      val urlStem =
+          cleanInput
+              .substringBefore('?')
+              .substringAfterLast('/')
+              .replace(Regex("""\.(tar\.gz|tar\.xz|tar\.bz2|tgz|txz|zip)$""", RegexOption.IGNORE_CASE), "")
+      val desiredName =
+          customName?.trim()?.takeIf { it.isNotEmpty() }?.let(::sanitizeFolderName)
+              ?: pkgRevision?.let(::sanitizeFolderName)
+              ?: sourceRoot.takeIf { it != stagingDir }?.name?.let(::sanitizeFolderName)
+              ?: urlStem.takeIf { it.isNotBlank() }?.let(::sanitizeFolderName)
+              ?: "custom-ndk"
+      val targetDir = resolveUniqueTargetDir(onlineBase, desiredName)
+
+      ToolchainDownloadClient.moveAtomically(sourceRoot, targetDir)
+      ensureNdkBuildWrapper(targetDir)
+      runCatching { NdkArchiveImporter().ensureExecutablePermissions(targetDir) }
+      ToolchainDownloadClient.invalidateDirectorySizeCache(targetDir)
+
+      val shouldActivate = activateOnSuccess || getActiveOnlineNdkVersion().isNullOrBlank()
+      if (shouldActivate) {
+        setActiveOnlineNdk(targetDir.name)
+      }
+
+      ToolchainActionResult(
+          success = true,
+          version = targetDir.name,
+          installDir = targetDir,
+          message = "Custom Online NDK ${targetDir.name} installed in android-sdk/ndk/${targetDir.name} & activated.",
+      )
+    } catch (c: CancellationException) {
+      ToolchainActionResult(false, cleanInput, message = "Download cancelled.", cancelled = true)
+    } catch (t: Throwable) {
+      log.error("Failed to install custom Online NDK from {}", cleanInput, t)
+      ToolchainActionResult(false, cleanInput, message = "Failed to install custom NDK: ${t.message}")
+    } finally {
+      tmpArchive.delete()
+      if (stagingDir.exists()) stagingDir.deleteRecursively()
+    }
+  }
+
   fun deleteOnlineNdk(version: String): SafeNdkDeleteResult {
     val deleter =
         SafeNdkDeleter(
@@ -1980,6 +2275,83 @@ object MultiVersionToolchainManager {
       }
     }
     return null
+  }
+
+  private fun isHttpUrl(value: String): Boolean =
+      value.startsWith("https://", ignoreCase = true) || value.startsWith("http://", ignoreCase = true)
+
+  private fun guessArchiveExtension(url: String): String {
+    val path = url.substringBefore('?').substringBefore('#').lowercase()
+    return when {
+      path.endsWith(".tar.xz") -> ".tar.xz"
+      path.endsWith(".txz") -> ".txz"
+      path.endsWith(".tar.gz") -> ".tar.gz"
+      path.endsWith(".tgz") -> ".tgz"
+      path.endsWith(".tar.bz2") -> ".tar.bz2"
+      path.endsWith(".zip") -> ".zip"
+      else -> ".tar.gz"
+    }
+  }
+
+  private fun extractArchiveAuto(
+      archiveFile: File,
+      sourceHint: String,
+      stagingDir: File,
+      cancelSignal: AtomicBoolean,
+      onProgress: ((String) -> Unit)? = null,
+  ) {
+    val isZipMagic =
+        runCatching {
+          FileInputStream(archiveFile).use { fis ->
+            val hdr = ByteArray(2)
+            fis.read(hdr) == 2 && hdr[0] == 0x50.toByte() && hdr[1] == 0x4B.toByte()
+          }
+        }.getOrDefault(false)
+
+    if (isZipMagic || archiveFile.name.endsWith(".zip", ignoreCase = true) || sourceHint.substringBefore('?').endsWith(".zip", ignoreCase = true)) {
+      ToolchainDownloadClient.extractZipSafely(archiveFile, stagingDir, cancelSignal, onProgress)
+    } else {
+      ToolchainDownloadClient.extractTarSafely(archiveFile, stagingDir, cancelSignal)
+    }
+  }
+
+  private fun findJdkRootInDir(dir: File): File? {
+    if (isValidJdkDir(dir)) return dir
+    val candidates =
+        dir.walkTopDown()
+            .maxDepth(3)
+            .filter { it.isDirectory && isValidJdkDir(it) }
+            .toList()
+    return candidates.firstOrNull { File(it, "release").isFile && File(it, "bin/javac").isFile }
+        ?: candidates.firstOrNull { File(it, "bin/javac").isFile }
+        ?: candidates.firstOrNull()
+  }
+
+  private fun readNdkRevisionFromProperties(ndkDir: File): String? {
+    val srcProps = File(ndkDir, "source.properties")
+    if (!srcProps.isFile) return null
+    return try {
+      val props = Properties()
+      FileInputStream(srcProps).use { props.load(it) }
+      props.getProperty("Pkg.Revision")?.trim()?.takeIf { it.isNotEmpty() }
+    } catch (_: Throwable) {
+      null
+    }
+  }
+
+  private fun sanitizeFolderName(name: String): String {
+    val clean = name.replace(Regex("""[^a-zA-Z0-9._-]"""), "_").trim('.', '_')
+    return clean.ifEmpty { "custom" }
+  }
+
+  private fun resolveUniqueTargetDir(baseDir: File, desiredName: String): File {
+    var candidate = File(baseDir, desiredName)
+    var idx = 2
+    while (candidate.exists()) {
+      candidate = File(baseDir, "$desiredName-$idx")
+      idx++
+    }
+    return candidate
   }
 
   // ---------------------------------------------------------------------------

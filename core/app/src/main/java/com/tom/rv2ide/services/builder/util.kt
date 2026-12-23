@@ -50,11 +50,33 @@ fun findAnyInstalledGradleHome(): File? {
  * 4. Gradle wrapper fallback.
  */
 fun resolveGradleDistributionParamsForProject(projectDir: File?): GradleDistributionParams {
-  // 1. Per-project or global active Gradle resolved via ProjectToolchainResolver
+  // Run isolated Gradle housekeeping (fix broken wrapper dists & stale jars-9 locks)
+  val preflight =
+      try {
+        com.tom.rv2ide.builder.gradle.GradleBuildCoordinator.runPreFlightHousekeeping(projectDir)
+      } catch (_: Throwable) {
+        null
+      }
+
+  // 1. Per-project or global active Gradle resolved via ProjectToolchainResolver (with AGP compat check)
   try {
     val resolvedHome = ProjectToolchainResolver.resolveEffectiveGradleHome(projectDir)
+    val agpVer = projectDir?.let { com.tom.rv2ide.builder.gradle.GradleBuildCoordinator.parseAgpVersion(it) }
+    val minForAgp = com.tom.rv2ide.builder.gradle.GradleBuildCoordinator.minimumGradleForAgp(agpVer)
     if (resolvedHome != null && resolvedHome.exists()) {
-      return GradleDistributionParams.forInstallationDir(resolvedHome.absolutePath)
+      val tooOld =
+          minForAgp != null &&
+              com.tom.rv2ide.builder.gradle.GradleBuildCoordinator.compareVersions(
+                  resolvedHome.name, minForAgp) < 0
+      if (!tooOld) {
+        return GradleDistributionParams.forInstallationDir(resolvedHome.absolutePath)
+      }
+      val compat = preflight?.resolvedGradleHome
+      if (compat != null && compat.exists()) {
+        return GradleDistributionParams.forInstallationDir(compat.absolutePath)
+      }
+    } else if (preflight?.resolvedGradleHome != null && preflight.resolvedGradleHome.exists()) {
+      return GradleDistributionParams.forInstallationDir(preflight.resolvedGradleHome.absolutePath)
     }
   } catch (_: Throwable) {}
 

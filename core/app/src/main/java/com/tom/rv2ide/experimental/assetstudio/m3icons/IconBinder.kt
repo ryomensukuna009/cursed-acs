@@ -54,19 +54,25 @@ object IconBinder {
             val result = withContext(Dispatchers.IO) {
                 try {
                     val context = binding.root.context
-                    val zipInputStream = ZipInputStream(context.assets.open("icons.zip"))
-                    var xmlContent: String? = null
-
-                    var entry = zipInputStream.nextEntry
-                    while (entry != null) {
-                        if (entry.name == icon.url) {
-                            xmlContent = zipInputStream.bufferedReader().use { it.readText() }
-                            break
-                        }
-                        zipInputStream.closeEntry()
-                        entry = zipInputStream.nextEntry
+                    val localPack = java.io.File(context.filesDir, "optional_addons/icons.zip")
+                    val stream =
+                        if (localPack.isFile && localPack.length() > 0L) localPack.inputStream()
+                        else runCatching { context.assets.open("icons.zip") }.getOrNull()
+                    if (stream == null) {
+                        return@withContext Pair(null, null)
                     }
-                    zipInputStream.close()
+                    var xmlContent: String? = null
+                    ZipInputStream(stream).use { zipInputStream ->
+                        var entry = zipInputStream.nextEntry
+                        while (entry != null) {
+                            if (entry.name == icon.url) {
+                                xmlContent = zipInputStream.bufferedReader().use { it.readText() }
+                                break
+                            }
+                            zipInputStream.closeEntry()
+                            entry = zipInputStream.nextEntry
+                        }
+                    }
 
                     if (xmlContent != null) {
                         val bitmap = VectorRenderer.createBitmapFromXml(xmlContent, 96, context = context)

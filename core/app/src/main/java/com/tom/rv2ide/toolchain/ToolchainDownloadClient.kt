@@ -79,6 +79,7 @@ object ToolchainDownloadClient {
       destFile: File,
       cancelSignal: AtomicBoolean,
       phaseLabel: String = "Downloading",
+      expectedSha256: String? = null,
       onProgress: (DownloadProgress) -> Unit,
   ) {
     destFile.parentFile?.mkdirs()
@@ -88,6 +89,7 @@ object ToolchainDownloadClient {
 
     val request = Request.Builder().url(url).get().build()
     val call: Call = httpClient.newCall(request)
+    var expectedLen = -1L
 
     try {
       call.execute().use { response ->
@@ -100,6 +102,7 @@ object ToolchainDownloadClient {
         }
         val body = response.body ?: throw IOException("Empty response body")
         val totalBytes = body.contentLength()
+        expectedLen = totalBytes
         val buffer = ByteArray(16 * 1024)
         var downloaded = 0L
         var lastEmitMs = 0L
@@ -130,6 +133,12 @@ object ToolchainDownloadClient {
       if (cancelSignal.get()) throw CancellationException("Download cancelled")
       if (!partFile.exists() || partFile.length() == 0L) {
         throw IOException("Downloaded file is empty")
+      }
+      if (expectedLen > 0L && partFile.length() < expectedLen) {
+        throw IOException("Incomplete download (${partFile.length()} of $expectedLen bytes)")
+      }
+      if (!expectedSha256.isNullOrBlank() && !verifySha256(partFile, expectedSha256)) {
+        throw IOException("Integrity check (SHA-256) failed for ${destFile.name}")
       }
       if (!partFile.renameTo(destFile)) {
         partFile.copyTo(destFile, overwrite = true)

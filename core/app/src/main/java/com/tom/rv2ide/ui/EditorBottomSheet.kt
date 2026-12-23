@@ -132,7 +132,7 @@ constructor(
     binding.tabs.addOnTabSelectedListener(
         object : OnTabSelectedListener {
           override fun onTabSelected(tab: Tab) {
-            val fragment: Fragment = pagerAdapter.getFragmentAtIndex(tab.position)
+            val fragment: Fragment? = pagerAdapter.getFragmentAtIndex(tab.position)
             if (fragment is ShareableOutputFragment) {
               binding.clearFab.show()
               binding.shareOutputFab.show()
@@ -146,18 +146,20 @@ constructor(
               }
             }
           }
-    
+
           override fun onTabUnselected(tab: Tab) {}
-    
+
           override fun onTabReselected(tab: Tab) {}
         }
     )
 
     binding.shareOutputFab.setOnClickListener {
-      val fragment = pagerAdapter.getFragmentAtIndex(binding.tabs.selectedTabPosition)
+      val selectedIdx = binding.tabs.selectedTabPosition
+      if (selectedIdx < 0) return@setOnClickListener
+      val fragment = pagerAdapter.getFragmentAtIndex(selectedIdx)
 
       if (fragment !is ShareableOutputFragment) {
-        log.error("Unknown fragment: {}", fragment)
+        log.error("Unknown fragment at tab {}: {}", selectedIdx, fragment)
         return@setOnClickListener
       }
 
@@ -174,12 +176,14 @@ constructor(
 
     TooltipCompat.setTooltipText(binding.clearFab, context.getString(string.title_clear_output))
     binding.clearFab.setOnClickListener {
-      val fragment: Fragment = pagerAdapter.getFragmentAtIndex(binding.tabs.selectedTabPosition)
+      val selectedIdx = binding.tabs.selectedTabPosition
+      if (selectedIdx < 0) return@setOnClickListener
+      val fragment: Fragment? = pagerAdapter.getFragmentAtIndex(selectedIdx)
       if (fragment !is ShareableOutputFragment) {
-        log.error("Unknown fragment: {}", fragment)
+        log.error("Unknown fragment at tab {}: {}", selectedIdx, fragment)
         return@setOnClickListener
       }
-      (fragment as ShareableOutputFragment).clearOutput()
+      fragment.clearOutput()
     }
 
     binding.headerContainer.setOnClickListener {
@@ -247,7 +251,7 @@ constructor(
     pagerAdapter.logFragment?.setSheetVisible(expanded)
     if (newState == BottomSheetBehavior.STATE_EXPANDED) {
       val selectedTab = binding.tabs.selectedTabPosition
-      val fragment = pagerAdapter.getFragmentAtIndex(selectedTab)
+      val fragment = if (selectedTab >= 0) pagerAdapter.getFragmentAtIndex(selectedTab) else null
       val isOutputFragment = fragment is ShareableOutputFragment
       if (!isOutputFragment) {
         binding.headerContainer.visibility = View.GONE
@@ -271,7 +275,7 @@ constructor(
     val clamped = sheetOffset.coerceIn(0f, 1f)
     if (clamped >= COLLAPSE_HEADER_AT_OFFSET) {
       val selectedTab = binding.tabs.selectedTabPosition
-      val fragment = pagerAdapter.getFragmentAtIndex(selectedTab)
+      val fragment = if (selectedTab >= 0) pagerAdapter.getFragmentAtIndex(selectedTab) else null
       if (fragment !is ShareableOutputFragment) {
         val fade = (1f - ((clamped - COLLAPSE_HEADER_AT_OFFSET) / (1f - COLLAPSE_HEADER_AT_OFFSET))).coerceIn(0f, 1f)
         binding.headerContainer.alpha = fade
@@ -364,7 +368,7 @@ constructor(
   
     val activity = context as Activity
     val selectedTab = binding.tabs.selectedTabPosition
-    val fragment = pagerAdapter.getFragmentAtIndex(selectedTab)
+    val fragment = if (selectedTab >= 0) pagerAdapter.getFragmentAtIndex(selectedTab) else null
     
     val isOutputFragment = fragment is ShareableOutputFragment
     
@@ -384,6 +388,13 @@ constructor(
     }
   }
   
+  fun onTrimMemory(level: Int) {
+    if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) {
+      pagerAdapter.buildOutputFragment?.trimMemory(keepLatestLines = 500)
+      pagerAdapter.logFragment?.trimMemory()
+    }
+  }
+
   fun setStatus(text: CharSequence, @GravityInt gravity: Int) {
     runOnUiThread {
       binding.buildStatus.let {

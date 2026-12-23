@@ -174,7 +174,13 @@ open class UnifiedTransportClient(
             } catch (_: Throwable) {}
         }
 
-        var built = adapter.buildHttpRequest(normalizedRequest, effectiveApiKey)
+        val (redactedRequest, _) = com.tom.rv2ide.artificial.secrets.LocalSecretRedactor.redactOutboundRequest(
+            request = normalizedRequest,
+            context = appContext,
+            notifyUi = true
+        )
+
+        var built = adapter.buildHttpRequest(redactedRequest, effectiveApiKey)
         var secrets = listOfNotNull(effectiveApiKey?.takeIf { it.isNotBlank() })
 
         EndpointSecurityValidator.validateEndpointUrl(

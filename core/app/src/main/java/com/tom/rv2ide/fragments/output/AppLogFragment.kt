@@ -74,8 +74,8 @@ class AppLogFragment :
         const val MAX_CHUNK_SIZE = 10000
         const val LOG_FREQUENCY = 50L
         const val LOG_DELAY = 100L
-        const val TRIM_ON_LINE_COUNT = 5000
-        const val MAX_LINE_COUNT = TRIM_ON_LINE_COUNT - 300
+        const val TRIM_ON_LINE_COUNT = 3000
+        const val MAX_LINE_COUNT = 2500
 
         private const val LOGWIRE_HEADER = """
 ╔═══════════════════════════════════════════════════════════╗
@@ -123,11 +123,17 @@ class AppLogFragment :
         object : Runnable {
             override fun run() {
                 cacheLock.withLock {
-                    if (cacheLineTrack.size == MAX_LINE_COUNT) {
-                        cache.delete(0, cacheLineTrack.poll()!!)
+                    if (cacheLineTrack.size >= MAX_LINE_COUNT) {
+                        val dropLen = (cacheLineTrack.poll() ?: 0).coerceIn(0, cache.length)
+                        if (dropLen > 0) {
+                            cache.delete(0, dropLen)
+                        }
                     }
 
                     cacheLineTrack.clear()
+                    if (!isAdded || view == null || _binding == null) {
+                        return@withLock
+                    }
 
                     if (cache.length < MAX_CHUNK_SIZE) {
                         append(cache)
@@ -165,6 +171,11 @@ class AppLogFragment :
             }
 
             activity?.runOnUiThread {
+                if (!isAdded || view == null || _binding == null) return@runOnUiThread
+                if (allLogs.size >= MAX_LINE_COUNT) {
+                    val dropCount = (allLogs.size - MAX_LINE_COUNT + 1).coerceAtLeast(1)
+                    allLogs.subList(0, dropCount).clear()
+                }
                 allLogs.add(log)
                 if (shouldDisplayLog(log)) {
                     appendLogToEditor(log)
@@ -355,6 +366,7 @@ class AppLogFragment :
                 cache.append(lineStr)
                 if (cache.length > MAX_CHUNK_SIZE * 6) {
                     cache.delete(0, cache.length - MAX_CHUNK_SIZE * 4)
+                    cacheLineTrack.clear()
                 }
                 if (sheetVisible) {
                     logHandler.postDelayed(logRunnable, LOG_DELAY)
@@ -549,8 +561,23 @@ class AppLogFragment :
         logHandler.removeCallbacks(logRunnable)
         if (isBound) {
             logService?.removeListener(logListener)
-            requireContext().unbindService(serviceConnection)
+            runCatching {
+                val appCtx = context?.applicationContext ?: context
+                appCtx?.unbindService(serviceConnection)
+            }
             isBound = false
+        }
+    }
+
+    fun trimMemory() {
+        cacheLock.withLock {
+            if (cache.length > MAX_CHUNK_SIZE) {
+                cache.delete(0, cache.length - MAX_CHUNK_SIZE)
+            }
+            cacheLineTrack.clear()
+        }
+        if (allLogs.size > 500) {
+            allLogs.subList(0, allLogs.size - 500).clear()
         }
     }
 

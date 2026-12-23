@@ -21,6 +21,45 @@
   android:layout_width="match_parent"
   android:layout_height="match_parent">
 
+  <LinearLayout
+    android:id="@+id/top_bar"
+    android:layout_width="0dp"
+    android:layout_height="wrap_content"
+    android:gravity="center_vertical"
+    android:minHeight="48dp"
+    android:orientation="horizontal"
+    android:paddingStart="4dp"
+    android:paddingEnd="12dp"
+    android:paddingVertical="4dp"
+    app:layout_constraintEnd_toEndOf="parent"
+    app:layout_constraintStart_toStartOf="parent"
+    app:layout_constraintTop_toTopOf="parent">
+
+    <ImageButton
+      android:id="@+id/btn_back"
+      android:layout_width="48dp"
+      android:layout_height="48dp"
+      android:background="?attr/selectableItemBackgroundBorderless"
+      android:contentDescription="Back"
+      android:padding="12dp"
+      android:scaleType="centerInside"
+      android:src="@drawable/ic_arrow_back"
+      app:tint="?attr/colorOnSurface" />
+
+    <com.google.android.material.textview.MaterialTextView
+      android:id="@+id/tv_variants_title"
+      android:layout_width="0dp"
+      android:layout_height="wrap_content"
+      android:layout_marginStart="4dp"
+      android:layout_weight="1"
+      android:ellipsize="end"
+      android:maxLines="1"
+      android:text="Build Variants &amp; Flavors"
+      android:textAppearance="?attr/textAppearanceTitleSmall"
+      android:textColor="?attr/colorOnSurface"
+      android:textStyle="bold" />
+  </LinearLayout>
+
   <androidx.recyclerview.widget.RecyclerView
     android:id="@+id/variants_list"
     android:layout_width="0dp"
@@ -35,7 +74,7 @@
     app:layout_constraintBottom_toTopOf="@id/apply"
     app:layout_constraintEnd_toEndOf="parent"
     app:layout_constraintStart_toStartOf="parent"
-    app:layout_constraintTop_toTopOf="parent"
+    app:layout_constraintTop_toBottomOf="@id/top_bar"
     tools:listitem="@layout/layout_build_variant_item" />
 
   <com.google.android.material.button.MaterialButton

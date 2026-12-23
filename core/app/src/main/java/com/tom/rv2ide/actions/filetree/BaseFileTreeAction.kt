@@ -80,8 +80,8 @@ abstract class BaseFileTreeAction(
     return this
   }
 
-  protected fun requestFileListing() {
-    EventBus.getDefault().post(ListProjectFilesRequestEvent())
+  protected fun requestFileListing(expandDir: File? = null) {
+    EventBus.getDefault().post(ListProjectFilesRequestEvent(expandDir))
   }
 
   protected fun requestExpandNode(node: TreeNode) {

@@ -45,6 +45,30 @@
             android:textSize="14sp"
             android:textStyle="bold" />
 
+        <com.google.android.material.button.MaterialButton
+            android:id="@+id/btnRunSelfDiagnostics"
+            style="@style/Widget.Material3.Button.OutlinedButton"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:gravity="center"
+            android:includeFontPadding="false"
+            android:insetTop="0dp"
+            android:insetBottom="0dp"
+            android:maxLines="1"
+            android:minWidth="0dp"
+            android:minHeight="32dp"
+            android:paddingHorizontal="10dp"
+            android:paddingVertical="6dp"
+            android:singleLine="true"
+            android:text="🩺 Run Diagnostics (5s)"
+            android:textAllCaps="false"
+            android:textColor="@color/ai_text_primary"
+            android:textSize="10.5sp"
+            app:backgroundTint="@color/ai_surface_elevated"
+            app:cornerRadius="6dp"
+            app:strokeColor="@color/ai_stroke_hairline"
+            app:strokeWidth="1dp" />
+
     </LinearLayout>
 
     <!-- Top 4 Navigation Tabs -->
@@ -451,6 +475,51 @@
                     android:background="@color/ai_stroke_hairline" />
 
                 <LinearLayout
+                    android:id="@+id/backgroundCloningRow"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal"
+                    android:paddingVertical="10dp">
+
+                    <LinearLayout
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_marginEnd="12dp"
+                        android:layout_weight="1"
+                        android:orientation="vertical">
+
+                        <TextView
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:text="Background Project Cloning"
+                            android:textColor="@color/ai_text_primary"
+                            android:textSize="14sp" />
+
+                        <TextView
+                            android:id="@+id/backgroundCloningSummaryText"
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:text="Allow Git cloning to run safely in the background"
+                            android:textColor="@color/ai_text_muted"
+                            android:textSize="12sp" />
+
+                    </LinearLayout>
+
+                    <com.google.android.material.materialswitch.MaterialSwitch
+                        android:id="@+id/backgroundCloningToggle"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content" />
+
+                </LinearLayout>
+
+                <View
+                    android:layout_width="match_parent"
+                    android:layout_height="1dp"
+                    android:layout_marginVertical="4dp"
+                    android:background="@color/ai_stroke_hairline" />
+
+                <LinearLayout
                     android:id="@+id/activityStyleRow"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
@@ -612,6 +681,78 @@
                         android:textColor="@color/ai_text_primary"
                         android:textSize="12sp"
                         app:backgroundTint="@color/ai_surface_chip"
+                        app:cornerRadius="6dp"
+                        app:strokeColor="@color/ai_stroke_hairline"
+                        app:strokeWidth="1dp" />
+
+                </LinearLayout>
+
+                <View
+                    android:layout_width="match_parent"
+                    android:layout_height="1dp"
+                    android:layout_marginVertical="4dp"
+                    android:background="@color/ai_stroke_hairline" />
+
+                <!-- Secret Guard & .acsignore -->
+                <LinearLayout
+                    android:id="@+id/secretGuardRow"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginBottom="4dp"
+                    android:orientation="vertical"
+                    android:paddingVertical="10dp">
+
+                    <LinearLayout
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:gravity="center_vertical"
+                        android:orientation="horizontal">
+
+                        <LinearLayout
+                            android:layout_width="0dp"
+                            android:layout_height="wrap_content"
+                            android:layout_marginEnd="12dp"
+                            android:layout_weight="1"
+                            android:orientation="vertical">
+
+                            <TextView
+                                android:layout_width="wrap_content"
+                                android:layout_height="wrap_content"
+                                android:text="Secret Guard &amp; .acsignore"
+                                android:textColor="@color/ai_text_primary"
+                                android:textSize="14sp" />
+
+                            <TextView
+                                android:id="@+id/secretGuardSummaryText"
+                                android:layout_width="wrap_content"
+                                android:layout_height="wrap_content"
+                                android:text="Scrubs API keys/tokens before send &amp; enforces .acsignore"
+                                android:textColor="@color/ai_text_muted"
+                                android:textSize="12sp" />
+
+                        </LinearLayout>
+
+                        <com.google.android.material.materialswitch.MaterialSwitch
+                            android:id="@+id/secretGuardToggle"
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:checked="true" />
+
+                    </LinearLayout>
+
+                    <com.google.android.material.button.MaterialButton
+                        android:id="@+id/editAcsIgnoreBtn"
+                        style="@style/Widget.Material3.Button.OutlinedButton"
+                        android:layout_width="match_parent"
+                        android:layout_height="34dp"
+                        android:layout_marginTop="8dp"
+                        android:insetTop="0dp"
+                        android:insetBottom="0dp"
+                        android:text="Create / Edit .acsignore"
+                        android:textAllCaps="false"
+                        android:textColor="@color/ai_text_primary"
+                        android:textSize="12sp"
+                        app:backgroundTint="@color/ai_surface_elevated"
                         app:cornerRadius="6dp"
                         app:strokeColor="@color/ai_stroke_hairline"
                         app:strokeWidth="1dp" />

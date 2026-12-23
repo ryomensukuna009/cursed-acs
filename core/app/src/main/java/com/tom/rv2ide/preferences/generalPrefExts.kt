@@ -80,6 +80,9 @@ class ProjectConfig(
   init {
     addPreference(OpenLastProject())
     addPreference(ConfirmProjectOpen())
+    addPreference(BackgroundProjectCloning())
+    addPreference(EnableAssetStudioPref())
+    addPreference(EnableSubModuleMakerPref())
   }
 }
 
@@ -371,6 +374,69 @@ class UseSytemShell(
 
   override fun onPreferenceChanged(preference: Preference, newValue: Any?): Boolean {
     GeneralPreferences.useSystemShell = newValue as Boolean? ?: GeneralPreferences.useSystemShell
+    return true
+  }
+}
+
+@Parcelize
+class BackgroundProjectCloning(
+    override val key: String = GeneralPreferences.BACKGROUND_PROJECT_CLONING,
+    override val title: Int = string.title_background_project_cloning,
+    override val summary: Int? = string.msg_background_project_cloning,
+    override val icon: Int? = drawable.ic_open_project,
+) : SwitchPreference() {
+
+  override fun onCreatePreference(context: Context): Preference {
+    val pref = super.onCreatePreference(context) as androidx.preference.SwitchPreference
+    pref.isChecked = GeneralPreferences.backgroundProjectCloning
+    return pref
+  }
+
+  override fun onPreferenceChanged(preference: Preference, newValue: Any?): Boolean {
+    GeneralPreferences.backgroundProjectCloning =
+        newValue as Boolean? ?: GeneralPreferences.backgroundProjectCloning
+    return true
+  }
+}
+
+@Parcelize
+class EnableAssetStudioPref(
+    override val key: String = GeneralPreferences.ENABLE_ASSET_STUDIO,
+    override val title: Int = string.title_enable_asset_studio,
+    override val summary: Int? = string.msg_enable_asset_studio,
+    override val icon: Int? = drawable.ic_open_project,
+) : SwitchPreference() {
+
+  override fun onCreatePreference(context: Context): Preference {
+    val pref = super.onCreatePreference(context) as androidx.preference.SwitchPreference
+    pref.isChecked = GeneralPreferences.enableAssetStudio
+    return pref
+  }
+
+  override fun onPreferenceChanged(preference: Preference, newValue: Any?): Boolean {
+    GeneralPreferences.enableAssetStudio =
+        newValue as Boolean? ?: GeneralPreferences.enableAssetStudio
+    return true
+  }
+}
+
+@Parcelize
+class EnableSubModuleMakerPref(
+    override val key: String = GeneralPreferences.ENABLE_SUB_MODULE_MAKER,
+    override val title: Int = string.title_enable_sub_module_maker,
+    override val summary: Int? = string.msg_enable_sub_module_maker,
+    override val icon: Int? = drawable.ic_open_project,
+) : SwitchPreference() {
+
+  override fun onCreatePreference(context: Context): Preference {
+    val pref = super.onCreatePreference(context) as androidx.preference.SwitchPreference
+    pref.isChecked = GeneralPreferences.enableSubModuleMaker
+    return pref
+  }
+
+  override fun onPreferenceChanged(preference: Preference, newValue: Any?): Boolean {
+    GeneralPreferences.enableSubModuleMaker =
+        newValue as Boolean? ?: GeneralPreferences.enableSubModuleMaker
     return true
   }
 }

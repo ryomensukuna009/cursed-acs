@@ -273,14 +273,15 @@ object TransactionalFileCoordinator {
         projectRoot: File,
         rawPath: String,
         searchBlock: String,
-        replaceBlock: String
+        replaceBlock: String,
+        allowOutOfWorkspace: Boolean = false
     ): ChangeSetValidationResult {
         val canonicalRoot = try {
             projectRoot.canonicalFile
         } catch (_: Exception) {
             projectRoot.absoluteFile
         }
-        val resolved = resolveSafeTargetFile(canonicalRoot, rawPath, allowFilenameFallback = true)
+        val resolved = resolveSafeTargetFile(canonicalRoot, rawPath, allowFilenameFallback = true, allowOutOfWorkspace = allowOutOfWorkspace)
             ?: return ChangeSetValidationResult(
                 isValid = false,
                 edits = emptyList(),
@@ -338,14 +339,15 @@ object TransactionalFileCoordinator {
         projectRoot: File,
         rawPath: String,
         content: String,
-        allowEmpty: Boolean = false
+        allowEmpty: Boolean = false,
+        allowOutOfWorkspace: Boolean = false
     ): ChangeSetValidationResult {
         val canonicalRoot = try {
             projectRoot.canonicalFile
         } catch (_: Exception) {
             projectRoot.absoluteFile
         }
-        val resolved = resolveSafeTargetFile(canonicalRoot, rawPath, allowFilenameFallback = false)
+        val resolved = resolveSafeTargetFile(canonicalRoot, rawPath, allowFilenameFallback = false, allowOutOfWorkspace = allowOutOfWorkspace)
             ?: return ChangeSetValidationResult(
                 isValid = false,
                 edits = emptyList(),
@@ -627,12 +629,13 @@ object TransactionalFileCoordinator {
     private fun resolveSafeTargetFile(
         canonicalRoot: File,
         rawPath: String,
-        allowFilenameFallback: Boolean = true
+        allowFilenameFallback: Boolean = true,
+        allowOutOfWorkspace: Boolean = false
     ): Pair<String, File>? {
         val trimmed = rawPath.trim().removeSurrounding("\"").removeSurrounding("'")
         if (trimmed.isEmpty() || trimmed.contains('\u0000')) return null
         val pathSegments = trimmed.replace('\\', '/').split('/')
-        if (pathSegments.any { it == ".." }) return null
+        if (!allowOutOfWorkspace && pathSegments.any { it == ".." }) return null
 
         val cleanRel = trimmed.replace('\\', '/').removePrefix("./").trimStart('/')
         if (cleanRel.isEmpty()) return null
@@ -643,6 +646,8 @@ object TransactionalFileCoordinator {
             val rootPath = canonicalRoot.path
             if (rawCanonical != null && (rawCanonical.path.startsWith(rootPath + File.separator) || rawCanonical.path == rootPath)) {
                 rawCanonical
+            } else if (allowOutOfWorkspace) {
+                rawCanonical ?: rawFile
             } else {
                 // Handle accidental leading '/' on a project-relative path only if that relative file exists inside projectRoot
                 val relCandidate = File(canonicalRoot, cleanRel)
@@ -650,7 +655,7 @@ object TransactionalFileCoordinator {
             }
         } else {
             val direct = File(canonicalRoot, cleanRel)
-            if (direct.exists()) {
+            if (direct.exists() || allowOutOfWorkspace) {
                 direct
             } else if (allowFilenameFallback && !cleanRel.contains('/')) {
                 val matches = canonicalRoot.walkTopDown()
@@ -672,8 +677,10 @@ object TransactionalFileCoordinator {
 
         val rootPath = canonicalRoot.path
         val candidatePath = canonicalCandidate.path
-        if (!candidatePath.startsWith(rootPath + File.separator) && candidatePath != rootPath) {
-            return null
+        val isInside = candidatePath.startsWith(rootPath + File.separator) || candidatePath == rootPath
+        if (!isInside) {
+            if (!allowOutOfWorkspace) return null
+            return canonicalCandidate.path to canonicalCandidate
         }
 
         val relPath = canonicalCandidate.relativeTo(canonicalRoot).path.replace('\\', '/')

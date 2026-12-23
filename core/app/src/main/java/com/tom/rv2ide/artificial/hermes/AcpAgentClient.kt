@@ -808,7 +808,56 @@ class AcpAgentClient(private val appContext: Context) {
         val mode = AgentExecutionMode.getSavedMode(appContext)
         val isAutoOrTurbo = mode == AgentExecutionMode.AUTONOMOUS || ApprovalManager.isTurbo(appContext)
 
+        val externalPaths = LinkedHashMap<String, File>()
+        for (tf in targetFiles) {
+            if (ActionPolicyGate.isPathOutsideProject(tf, projectRoot)) {
+                val canon = runCatching { tf.canonicalFile }.getOrDefault(tf.absoluteFile)
+                externalPaths[canon.path] = canon
+            }
+        }
+        if (rawInputObj != null) {
+            for (k in listOf("path", "file_path", "filePath", "directory", "dir", "cwd", "working_dir", "target")) {
+                val rawP = rawInputObj.optString(k, "").trim()
+                if (rawP.isNotEmpty() && ActionPolicyGate.isPathOutsideProject(rawP, projectRoot)) {
+                    val canon = ActionPolicyGate.resolveCanonicalTarget(rawP, projectRoot)
+                    externalPaths[canon.path] = canon
+                }
+            }
+        }
+        if (cmdText.isNotBlank()) {
+            for (ext in ActionPolicyGate.extractOutOfWorkspacePathsFromCommand(cmdText, projectRoot, projectRoot)) {
+                externalPaths[ext.path] = ext
+            }
+        }
+
         val approvalResult: UserApprovalResult = runBlocking {
+            if (externalPaths.isNotEmpty()) {
+                val boundaryAction = when {
+                    isDelete -> "Delete File"
+                    isEditOrWrite -> "Edit / Write File"
+                    isReadOnly && (toolName.contains("list") || toolName.contains("glob") || toolName.contains("find") || kind.contains("search")) -> "List / Search Directory"
+                    isReadOnly -> "Read File"
+                    else -> "Run Command"
+                }
+                for (extFile in externalPaths.values) {
+                    val ok = ActionPolicyGate.requestOutOfWorkspaceAccess(
+                        actionLabel = boundaryAction,
+                        targetPath = extFile.path,
+                        projectRoot = projectRoot,
+                        engineLabel = "Hermes"
+                    )
+                    if (!ok) {
+                        turn?.deniedReasons?.add("Outside-project access to ${extFile.path} was denied by user.")
+                        return@runBlocking UserApprovalResult.REFUSE
+                    }
+                }
+                if (isEditOrWrite && mode == AgentExecutionMode.PLAN_MODE) {
+                    turn?.deniedReasons?.add("Plan mode is read-only — switch to Auto/Ask to edit files.")
+                    targetFiles.forEach { f -> turn?.deniedPaths?.add(runCatching { f.canonicalPath }.getOrDefault(f.absolutePath)) }
+                    return@runBlocking UserApprovalResult.DENIED_BY_POLICY
+                }
+                return@runBlocking UserApprovalResult.ALLOW_ONCE
+            }
             when {
                 isReadOnly -> UserApprovalResult.ALLOW_ONCE
 

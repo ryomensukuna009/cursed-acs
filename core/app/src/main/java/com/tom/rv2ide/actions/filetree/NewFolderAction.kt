@@ -75,14 +75,7 @@ class NewFolderAction(context: Context, override val order: Int) :
       }
 
       flashSuccess(R.string.msg_folder_created)
-      if (lastHeld != null) {
-        val node = TreeNode(newDir)
-        node.viewHolder = FileTreeViewHolder(context)
-        lastHeld.addChild(node)
-        requestExpandNode(lastHeld)
-      } else {
-        requestFileListing()
-      }
+      requestFileListing(currentDir)
     }
     builder.setNegativeButton(android.R.string.cancel, null)
     builder.create().show()

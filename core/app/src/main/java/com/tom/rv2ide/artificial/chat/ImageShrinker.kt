@@ -1,0 +1,151 @@
+package com.tom.rv2ide.artificial.chat
+
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.net.Uri
+import android.provider.OpenableColumns
+import android.util.Base64
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import java.io.ByteArrayOutputStream
+import java.util.Locale
+
+data class ShrunkImageResult(
+    val base64: String,
+    val mimeType: String,
+    val previewBitmap: Bitmap,
+    val originalBytes: Long,
+    val finalBytes: Long,
+    val width: Int,
+    val height: Int,
+    val wasCompressed: Boolean,
+    val feedbackMessage: String
+)
+
+/**
+ * Memory-safe image downsampler and compressor for Chat attachments.
+ * - Uses `inJustDecodeBounds` + `inSampleSize` on `Dispatchers.IO` to prevent OOM on large camera/screenshot bitmaps.
+ * - Caps longest edge at `1568px` and strips EXIF metadata via fresh bitmap re-encoding.
+ * - Keeps crisp small UI PNGs (`< 350 KB` and `<= 1568px`) intact as `image/png`; compresses larger photos/screenshots
+ *   with JPEG 82% quality (~150-350 KB typical).
+ */
+object ImageShrinker {
+
+    private const val MAX_DIMENSION_PX = 1568
+    private const val SMALL_PNG_THRESHOLD_BYTES = 350L * 1024L
+    private const val JPEG_QUALITY = 82
+
+    suspend fun shrinkUri(context: Context, uri: Uri): ShrunkImageResult? = withContext(Dispatchers.IO) {
+        val cr = context.contentResolver
+        val rawMime = cr.getType(uri)?.lowercase(Locale.ROOT).orEmpty()
+
+        val rawBytes = cr.openInputStream(uri)?.use { it.readBytes() } ?: return@withContext null
+        if (rawBytes.isEmpty()) return@withContext null
+
+        var originalSize = rawBytes.size.toLong()
+        if (originalSize <= 0L) {
+            cr.query(uri, arrayOf(OpenableColumns.SIZE), null, null, null)?.use { c ->
+                val idx = c.getColumnIndex(OpenableColumns.SIZE)
+                if (idx >= 0 && c.moveToFirst()) {
+                    originalSize = c.getLong(idx).coerceAtLeast(rawBytes.size.toLong())
+                }
+            }
+        }
+
+        val boundsOpts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size, boundsOpts)
+        val origW = boundsOpts.outWidth
+        val origH = boundsOpts.outHeight
+        if (origW <= 0 || origH <= 0) return@withContext null
+
+        // Keep crisp small UI PNGs (< 350 KB, <= 1568px) intact as lossless PNG (re-encoded to strip any metadata chunks)
+        val isPng = rawMime == "image/png" || isPngHeader(rawBytes)
+        if (isPng && originalSize < SMALL_PNG_THRESHOLD_BYTES && origW <= MAX_DIMENSION_PX && origH <= MAX_DIMENSION_PX) {
+            val bmp = BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size) ?: return@withContext null
+            val pngOut = ByteArrayOutputStream()
+            bmp.compress(Bitmap.CompressFormat.PNG, 100, pngOut)
+            val candidateBytes = pngOut.toByteArray()
+            val finalBytes = if (candidateBytes.size <= SMALL_PNG_THRESHOLD_BYTES) candidateBytes else rawBytes
+            val base64 = Base64.encodeToString(finalBytes, Base64.NO_WRAP)
+            return@withContext ShrunkImageResult(
+                base64 = base64,
+                mimeType = "image/png",
+                previewBitmap = bmp,
+                originalBytes = originalSize,
+                finalBytes = finalBytes.size.toLong(),
+                width = bmp.width,
+                height = bmp.height,
+                wasCompressed = finalBytes.size.toLong() < originalSize,
+                feedbackMessage = "PNG attached (${formatSize(finalBytes.size.toLong())}, crisp lossless)"
+            )
+        }
+
+        // Compute power-of-two sample size to keep memory footprint tiny
+        var sampleSize = 1
+        while ((origW / (sampleSize * 2)) >= MAX_DIMENSION_PX || (origH / (sampleSize * 2)) >= MAX_DIMENSION_PX) {
+            sampleSize *= 2
+        }
+
+        val decodeOpts = BitmapFactory.Options().apply {
+            inSampleSize = sampleSize
+            inPreferredConfig = Bitmap.Config.ARGB_8888
+        }
+        val sampledBmp = BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size, decodeOpts)
+            ?: return@withContext null
+
+        val sw = sampledBmp.width
+        val sh = sampledBmp.height
+        val finalBmp = if (sw > MAX_DIMENSION_PX || sh > MAX_DIMENSION_PX) {
+            val scale = minOf(MAX_DIMENSION_PX.toFloat() / sw, MAX_DIMENSION_PX.toFloat() / sh)
+            val targetW = (sw * scale).toInt().coerceAtLeast(1)
+            val targetH = (sh * scale).toInt().coerceAtLeast(1)
+            val scaled = Bitmap.createScaledBitmap(sampledBmp, targetW, targetH, true)
+            if (scaled !== sampledBmp) {
+                sampledBmp.recycle()
+            }
+            scaled
+        } else {
+            sampledBmp
+        }
+
+        // Re-encoding bitmap strips all EXIF metadata automatically
+        val out = ByteArrayOutputStream()
+        finalBmp.compress(Bitmap.CompressFormat.JPEG, JPEG_QUALITY, out)
+        val jpegBytes = out.toByteArray()
+        val base64 = Base64.encodeToString(jpegBytes, Base64.NO_WRAP)
+
+        val finalSize = jpegBytes.size.toLong()
+        val feedback = if (finalSize < originalSize) {
+            "Image compressed: ${formatSize(originalSize)} → ${formatSize(finalSize)}"
+        } else {
+            "Image attached (${formatSize(finalSize)})"
+        }
+
+        ShrunkImageResult(
+            base64 = base64,
+            mimeType = "image/jpeg",
+            previewBitmap = finalBmp,
+            originalBytes = originalSize,
+            finalBytes = finalSize,
+            width = finalBmp.width,
+            height = finalBmp.height,
+            wasCompressed = finalSize < originalSize,
+            feedbackMessage = feedback
+        )
+    }
+
+    private fun isPngHeader(bytes: ByteArray): Boolean {
+        if (bytes.size < 8) return false
+        return bytes[0] == 0x89.toByte() &&
+            bytes[1] == 0x50.toByte() &&
+            bytes[2] == 0x4E.toByte() &&
+            bytes[3] == 0x47.toByte()
+    }
+
+    fun formatSize(bytes: Long): String = when {
+        bytes >= 1024L * 1024L -> String.format(Locale.US, "%.1f MB", bytes / (1024.0 * 1024.0))
+        bytes >= 1024L -> "${bytes / 1024L} KB"
+        else -> "$bytes B"
+    }
+}

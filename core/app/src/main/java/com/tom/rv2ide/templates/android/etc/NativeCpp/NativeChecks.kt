@@ -34,14 +34,31 @@ object Check {
     if (!ndkDir.exists() || !ndkDir.isDirectory) return emptyList()
 
     return GeneralFileUtils.listDirsInDirectory(ndkDir)
-        .map { it.name to versionStringToList(it.name) }
-        .filter { it.second.isNotEmpty() }
+        .mapNotNull { dir ->
+          // Prefer Pkg.Revision from source.properties so AGP ndkVersion never hits [CXX1104]
+          val resolvedVer = readPkgRevision(dir) ?: dir.name
+          val parts = versionStringToList(resolvedVer)
+          if (parts.isEmpty()) null else resolvedVer to parts
+        }
+        .distinctBy { it.first }
         .sortedWith(
             Comparator { a, b ->
               compareVersionLists(b.second, a.second) // reversed for descending
             }
         )
         .map { it.first }
+  }
+
+  private fun readPkgRevision(ndkDir: File): String? {
+    val srcProps = File(ndkDir, "source.properties")
+    if (!srcProps.isFile) return null
+    return try {
+      val props = java.util.Properties()
+      srcProps.inputStream().use { props.load(it) }
+      props.getProperty("Pkg.Revision")?.trim()?.takeIf { it.isNotEmpty() }
+    } catch (_: Throwable) {
+      null
+    }
   }
 
   /**

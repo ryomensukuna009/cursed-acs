@@ -4,6 +4,7 @@ import com.tom.rv2ide.artificial.coding.AcsRepoMap
 import com.tom.rv2ide.artificial.coding.ProjectDependencyInspector
 import com.tom.rv2ide.artificial.coding.ReferenceCategory
 import com.tom.rv2ide.artificial.coding.SymbolKind
+import com.tom.rv2ide.artificial.policy.ActionPolicyGate
 import com.tom.rv2ide.artificial.transport.StreamEvent
 import com.tom.rv2ide.artificial.transport.ToolCall
 import com.tom.rv2ide.artificial.transport.ToolExecutionStatus
@@ -71,11 +72,15 @@ internal object ProjectSearchAndRepoMapTools {
 
             projectDir.walkTopDown()
                 .maxDepth(maxDepth)
-                .onEnter { dir -> dir == projectDir || dir.name !in IGNORED_DIRS }
+                .onEnter { dir ->
+                    dir == projectDir ||
+                        (dir.name !in IGNORED_DIRS && !com.tom.rv2ide.artificial.secrets.AcsIgnoreManager.isIgnored(projectDir, dir))
+                }
                 .forEach { file ->
                     if (!file.isFile) return@forEach
                     val ext = file.extension.lowercase()
                     if (ext in BINARY_EXTS) return@forEach
+                    if (com.tom.rv2ide.artificial.secrets.AcsIgnoreManager.isIgnored(projectDir, file)) return@forEach
                     val rel = file.relativeToOrNull(projectDir)?.path?.replace('\\', '/') ?: return@forEach
                     val name = file.name
                     when {
@@ -121,6 +126,14 @@ internal object ProjectSearchAndRepoMapTools {
         fileExtension: String? = null,
         maxMatches: Int = 50
     ): List<ProjectDependencyInspector.SearchMatch> = coroutineScope {
+        val rgResults = kotlinx.coroutines.withContext(Dispatchers.IO) {
+            runCatching {
+                val ctx = com.tom.rv2ide.app.IDEApplication.instance.applicationContext
+                RipgrepBinaryManager.getInstance(ctx).searchProjectFast(root, query, fileExtension, maxMatches)
+            }.getOrNull()
+        }
+        if (rgResults != null) return@coroutineScope rgResults
+
         val maxFileSizeBytes = 512L * 1024L
         val extFilter = fileExtension?.trim()?.trimStart('.')?.lowercase()?.takeIf { it.isNotEmpty() }
         val queryLower = query.lowercase()
@@ -128,13 +141,17 @@ internal object ProjectSearchAndRepoMapTools {
         val candidates = mutableListOf<File>()
         try {
             root.walkTopDown()
-                .onEnter { dir -> dir.name !in SEARCH_IGNORED_DIRS }
+                .onEnter { dir ->
+                    dir == root ||
+                        (dir.name !in SEARCH_IGNORED_DIRS && !com.tom.rv2ide.artificial.secrets.AcsIgnoreManager.isIgnored(root, dir))
+                }
                 .forEach { file ->
                     if (!file.isFile) return@forEach
                     if (file.length() > maxFileSizeBytes || file.length() == 0L) return@forEach
                     val ext = file.extension.lowercase()
                     if (ext in BINARY_EXTS) return@forEach
                     if (extFilter != null && ext != extFilter) return@forEach
+                    if (com.tom.rv2ide.artificial.secrets.AcsIgnoreManager.isIgnored(root, file)) return@forEach
                     candidates.add(file)
                 }
         } catch (_: Throwable) {}
@@ -181,7 +198,7 @@ internal object ProjectSearchAndRepoMapTools {
         collected.take(maxMatches)
     }
 
-    fun executeListDirectory(
+    suspend fun executeListDirectory(
         toolCall: ToolCall,
         args: JSONObject,
         root: File?,
@@ -190,8 +207,67 @@ internal object ProjectSearchAndRepoMapTools {
         if (root == null || !root.exists()) return noProjectError(toolCall)
         val subDir = args.optString("subDirectory", args.optString("path", "")).takeIf { it.isNotBlank() }
         val limit = if (args.has("limit")) args.optInt("limit", 120) else 120
+        if (subDir != null && ActionPolicyGate.isPathOutsideProject(subDir, root)) {
+            val targetCanon = ActionPolicyGate.resolveCanonicalTarget(subDir, root)
+            val approved = ActionPolicyGate.requestOutOfWorkspaceAccess(
+                actionLabel = "List Directory",
+                targetPath = targetCanon.path,
+                projectRoot = root,
+                engineLabel = "CURSED"
+            )
+            if (!approved) {
+                return ToolResultMessage(
+                    toolCallId = toolCall.id,
+                    toolName = toolCall.name,
+                    content = "Action refused by user: listing outside-project path '${targetCanon.path}' was denied.",
+                    isError = true,
+                    status = ToolExecutionStatus.AUTHORIZATION_DENIED,
+                    executionStarted = false,
+                    mutationOccurred = false,
+                    isRecoverable = false
+                )
+            }
+            onEvent(StreamEvent.StatusUpdate("Listing directory entries in ${targetCanon.path}..."))
+            if (!targetCanon.exists()) {
+                return ToolResultMessage(toolCall.id, toolCall.name, "Directory does not exist: ${targetCanon.path}", true, ToolExecutionStatus.EXECUTION_FAILURE, true, false)
+            }
+            val files = if (targetCanon.isFile) {
+                listOf("[FILE] ${targetCanon.path} (${targetCanon.length()} bytes)")
+            } else {
+                (targetCanon.listFiles() ?: emptyArray())
+                    .sortedWith(compareBy({ !it.isDirectory }, { it.name.lowercase() }))
+                    .take(limit)
+                    .map { entry ->
+                        if (entry.isDirectory) "[DIR]  ${entry.name}/ (${entry.listFiles()?.size ?: 0} items)"
+                        else "[FILE] ${entry.name} (${entry.length()} bytes)"
+                    }
+            }
+            return ToolResultMessage(
+                toolCallId = toolCall.id,
+                toolName = toolCall.name,
+                content = if (files.isEmpty()) "No files or subdirectories found in '${targetCanon.path}'." else "Directory contents (${files.size} items):\n" + files.joinToString("\n"),
+                isError = false,
+                status = ToolExecutionStatus.SUCCESS,
+                executionStarted = true,
+                mutationOccurred = false
+            )
+        }
+        if (subDir != null && com.tom.rv2ide.artificial.secrets.AcsIgnoreManager.isIgnoredRelativePath(root, subDir, isDirectory = true)) {
+            return ToolResultMessage(
+                toolCallId = toolCall.id,
+                toolName = toolCall.name,
+                content = com.tom.rv2ide.artificial.secrets.AcsIgnoreManager.blockedMessage(subDir),
+                isError = true,
+                status = ToolExecutionStatus.AUTHORIZATION_DENIED,
+                executionStarted = true,
+                mutationOccurred = false
+            )
+        }
         onEvent(StreamEvent.StatusUpdate("Listing directory entries in ${subDir ?: root.name}..."))
-        val files = ProjectDependencyInspector.listDirectory(root, subDir, limit)
+        val files = ProjectDependencyInspector.listDirectory(root, subDir, limit).filter { line ->
+            val pathPart = line.removePrefix("[DIR]  ").removePrefix("[FILE] ").substringBefore(" (").trimEnd('/')
+            !com.tom.rv2ide.artificial.secrets.AcsIgnoreManager.isIgnoredRelativePath(root, pathPart, line.startsWith("[DIR]"))
+        }
         return ToolResultMessage(
             toolCallId = toolCall.id,
             toolName = toolCall.name,
@@ -203,7 +279,7 @@ internal object ProjectSearchAndRepoMapTools {
         )
     }
 
-    fun executeInspectFileInfo(
+    suspend fun executeInspectFileInfo(
         toolCall: ToolCall,
         args: JSONObject,
         root: File?,
@@ -212,6 +288,63 @@ internal object ProjectSearchAndRepoMapTools {
         if (root == null || !root.exists()) return noProjectError(toolCall)
         val targetPath = args.optString("filePath", args.optString("path", "")).trim()
         if (targetPath.isEmpty()) return invalidArgError(toolCall, "Error: 'filePath' parameter is required.")
+        if (ActionPolicyGate.isPathOutsideProject(targetPath, root)) {
+            val targetCanon = ActionPolicyGate.resolveCanonicalTarget(targetPath, root)
+            val approved = ActionPolicyGate.requestOutOfWorkspaceAccess(
+                actionLabel = "Inspect File",
+                targetPath = targetCanon.path,
+                projectRoot = root,
+                engineLabel = "CURSED"
+            )
+            if (!approved) {
+                return ToolResultMessage(
+                    toolCallId = toolCall.id,
+                    toolName = toolCall.name,
+                    content = "Action refused by user: inspecting outside-project path '${targetCanon.path}' was denied.",
+                    isError = true,
+                    status = ToolExecutionStatus.AUTHORIZATION_DENIED,
+                    executionStarted = false,
+                    mutationOccurred = false,
+                    isRecoverable = false
+                )
+            }
+            onEvent(StreamEvent.StatusUpdate("Inspecting ${targetCanon.name}..."))
+            val info = if (!targetCanon.exists()) {
+                "Error: Target does not exist at '${targetCanon.path}'"
+            } else if (targetCanon.isDirectory) {
+                val children = targetCanon.listFiles() ?: emptyArray()
+                buildString {
+                    appendLine("=== DIRECTORY METADATA ===")
+                    appendLine("Path: ${targetCanon.path}")
+                    appendLine("Child Count: ${children.size}")
+                    children.take(30).forEach { c ->
+                        appendLine(if (c.isDirectory) "  [DIR]  ${c.name}" else "  [FILE] ${c.name} (${c.length()} bytes)")
+                    }
+                }.trim()
+            } else {
+                "=== FILE METADATA ===\nPath: ${targetCanon.path}\nSize: ${targetCanon.length()} bytes\nCan Read: ${targetCanon.canRead()}, Can Write: ${targetCanon.canWrite()}"
+            }
+            return ToolResultMessage(
+                toolCallId = toolCall.id,
+                toolName = toolCall.name,
+                content = info,
+                isError = info.startsWith("Error:"),
+                status = if (info.startsWith("Error:")) ToolExecutionStatus.EXECUTION_FAILURE else ToolExecutionStatus.SUCCESS,
+                executionStarted = true,
+                mutationOccurred = false
+            )
+        }
+        if (com.tom.rv2ide.artificial.secrets.AcsIgnoreManager.isIgnoredRelativePath(root, targetPath)) {
+            return ToolResultMessage(
+                toolCallId = toolCall.id,
+                toolName = toolCall.name,
+                content = com.tom.rv2ide.artificial.secrets.AcsIgnoreManager.blockedMessage(targetPath),
+                isError = true,
+                status = ToolExecutionStatus.AUTHORIZATION_DENIED,
+                executionStarted = true,
+                mutationOccurred = false
+            )
+        }
         onEvent(StreamEvent.StatusUpdate("Inspecting $targetPath..."))
         val info = ProjectDependencyInspector.inspectFileInfo(root, targetPath)
         return ToolResultMessage(
@@ -373,7 +506,7 @@ internal object ProjectSearchAndRepoMapTools {
         return ToolResultMessage(toolCall.id, toolCall.name, content, false, ToolExecutionStatus.SUCCESS, true, false)
     }
 
-    fun executeGetFileOutline(
+    suspend fun executeGetFileOutline(
         toolCall: ToolCall,
         args: JSONObject,
         root: File?,
@@ -388,10 +521,33 @@ internal object ProjectSearchAndRepoMapTools {
         val candidateFile = File(rawPath).let { if (it.isAbsolute) it else File(root, rawPath) }
         val resolvedFile = if (candidateFile.exists() && candidateFile.isFile) {
             candidateFile
-        } else {
+        } else if (!ActionPolicyGate.isPathOutsideProject(rawPath, root)) {
             val cleanRel = rawPath.replace('\\', '/').trimStart('/')
             root.walkTopDown().maxDepth(6).firstOrNull {
                 it.isFile && (it.name == File(rawPath).name || it.relativeToOrNull(root)?.path?.replace('\\', '/') == cleanRel)
+            }
+        } else {
+            null
+        }
+        if (ActionPolicyGate.isPathOutsideProject(resolvedFile ?: candidateFile, root)) {
+            val targetCanon = ActionPolicyGate.resolveCanonicalTarget(rawPath, root)
+            val approved = ActionPolicyGate.requestOutOfWorkspaceAccess(
+                actionLabel = "Read File Outline",
+                targetPath = targetCanon.path,
+                projectRoot = root,
+                engineLabel = "CURSED"
+            )
+            if (!approved) {
+                return ToolResultMessage(
+                    toolCallId = toolCall.id,
+                    toolName = toolCall.name,
+                    content = "Action refused by user: reading outline of outside-project file '${targetCanon.path}' was denied.",
+                    isError = true,
+                    status = ToolExecutionStatus.AUTHORIZATION_DENIED,
+                    executionStarted = false,
+                    mutationOccurred = false,
+                    isRecoverable = false
+                )
             }
         }
         if (resolvedFile == null || !resolvedFile.exists() || !resolvedFile.isFile) {
@@ -401,6 +557,17 @@ internal object ProjectSearchAndRepoMapTools {
             )
         }
         val relPath = resolvedFile.relativeToOrNull(root)?.path?.replace('\\', '/') ?: resolvedFile.name
+        if (com.tom.rv2ide.artificial.secrets.AcsIgnoreManager.isIgnored(root, resolvedFile)) {
+            return ToolResultMessage(
+                toolCallId = toolCall.id,
+                toolName = toolCall.name,
+                content = com.tom.rv2ide.artificial.secrets.AcsIgnoreManager.blockedMessage(relPath),
+                isError = true,
+                status = ToolExecutionStatus.AUTHORIZATION_DENIED,
+                executionStarted = true,
+                mutationOccurred = false
+            )
+        }
         filesInspectedTracker?.add(relPath)
         onEvent(StreamEvent.StatusUpdate("Generating symbol outline for '$relPath'..."))
         val outline = AcsRepoMap.getFileOutline(root, resolvedFile)

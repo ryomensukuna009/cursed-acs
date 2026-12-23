@@ -5,16 +5,20 @@ import com.tom.rv2ide.artificial.models.ModelCatalogManager
 import com.tom.rv2ide.artificial.providers.DiscoveredModel
 import com.tom.rv2ide.artificial.providers.ModelCapabilities
 import com.tom.rv2ide.artificial.providers.TriStateCapability
+import com.tom.rv2ide.builder.SharedBuildOrchestrator
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import okhttp3.Credentials
+import okhttp3.Dns
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
+import java.net.Inet4Address
+import java.net.InetAddress
 import java.net.URLEncoder
 import java.util.concurrent.TimeUnit
 
@@ -70,7 +74,13 @@ class OpenCodeAuthClient private constructor(context: Context) {
     private val appContext = context.applicationContext ?: context
     private val engineMgr = OpenCodeEngineManager.getInstance(appContext)
     private val jsonType = "application/json; charset=utf-8".toMediaType()
+    private val ipv4FirstDns = object : Dns {
+        override fun lookup(hostname: String): List<InetAddress> {
+            return Dns.SYSTEM.lookup(hostname).sortedBy { if (it is Inet4Address) 0 else 1 }
+        }
+    }
     private val http = OkHttpClient.Builder()
+        .dns(ipv4FirstDns)
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(30, TimeUnit.SECONDS)
         .build()
@@ -86,8 +96,53 @@ class OpenCodeAuthClient private constructor(context: Context) {
     }
 
     private suspend fun serverAuth(): Pair<OpenCodeEngineManager.RunningServer, String> {
-        val srv = engineMgr.ensureServerRunning(modelId = "default", workspaceDir = null)
+        val activeProj = runCatching { SharedBuildOrchestrator.getActiveProjectDir() }.getOrNull()
+        val srv = engineMgr.ensureServerRunning(modelId = "default", workspaceDir = activeProj)
         return Pair(srv, Credentials.basic("opencode", srv.password))
+    }
+
+    private fun extractDetailedError(raw: String, code: Int): String {
+        val base = runCatching {
+            val obj = JSONObject(raw)
+            val errObj = obj.optJSONObject("error")
+            val msg = errObj?.optString("message", "").orEmpty().ifBlank { obj.optString("message", "") }.trim()
+            val cause = errObj?.optString("cause", "").orEmpty()
+                .ifBlank { obj.optString("cause", "") }
+                .ifBlank { obj.optString("detail", "") }
+                .trim()
+            when {
+                msg.isNotBlank() && cause.isNotBlank() && !msg.contains(cause) -> "$msg ($cause)"
+                msg.isNotBlank() -> msg
+                cause.isNotBlank() -> cause
+                else -> ""
+            }
+        }.getOrNull().orEmpty().ifBlank {
+            raw.trim().take(260).ifBlank { "HTTP $code" }
+        }
+        val looksTransport = base.contains("transport", ignoreCase = true) ||
+            base.contains("connect", ignoreCase = true) ||
+            base.contains("tls", ignoreCase = true) ||
+            base.contains("ssl", ignoreCase = true) ||
+            base.contains("fetch", ignoreCase = true)
+        if (looksTransport) {
+            val logTail = engineMgr.getRecentServerLogs(6)
+                .lineSequence()
+                .map { it.trim() }
+                .filter { it.isNotBlank() }
+                .lastOrNull {
+                    it.contains("error", ignoreCase = true) ||
+                        it.contains("fail", ignoreCase = true) ||
+                        it.contains("ssl", ignoreCase = true) ||
+                        it.contains("cert", ignoreCase = true) ||
+                        it.contains("dns", ignoreCase = true) ||
+                        it.contains("proxy", ignoreCase = true) ||
+                        it.contains("opencode.ai", ignoreCase = true)
+                }
+            if (!logTail.isNullOrBlank() && !base.contains(logTail)) {
+                return "$base — $logTail"
+            }
+        }
+        return base
     }
 
     private suspend fun requestJson(
@@ -111,9 +166,7 @@ class OpenCodeAuthClient private constructor(context: Context) {
             http.newCall(req).execute().use { resp ->
                 val raw = resp.body?.string().orEmpty()
                 if (!resp.isSuccessful) {
-                    val errMsg = runCatching { JSONObject(raw).optString("message") }.getOrNull()
-                        ?.takeIf { it.isNotBlank() } ?: "HTTP ${resp.code}"
-                    error(errMsg)
+                    error(extractDetailedError(raw, resp.code))
                 }
                 if (raw.isBlank()) JSONObject() else JSONObject(raw)
             }

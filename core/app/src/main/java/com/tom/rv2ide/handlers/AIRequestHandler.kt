@@ -98,6 +98,7 @@ class AIRequestHandler(
         @Volatile var pendingStreamText: String? = null,
         @Volatile var lastFlushedStreamLen: Int = 0,
         @Volatile var lastToolBannerSnapshot: String? = null,
+        @Volatile var shadowTurnId: String? = null,
         var pendingToolStatus: String? = null,
         var pendingToolBannerText: String? = null,
         val pendingToolHistoryEntries: MutableList<String> = mutableListOf(),
@@ -171,7 +172,6 @@ class AIRequestHandler(
         if (isSessionGenerating(targetId)) {
             cancel(targetId)
         }
-        clearSteeringQueue(targetId)
         runOnMain {
             execute(
                 userRequest = clean,
@@ -753,6 +753,7 @@ class AIRequestHandler(
         // Cancel ONLY any prior active run in this exact session (never touch other chats!)
         activeRunsBySession.remove(resolvedSessionId)?.let { prev ->
             prev.acpClient?.cancel()
+            prev.openCodeClient?.cancel()
             (prev.isolatedAgent as? StreamingToolCapableAgent)?.cancelActiveRequest()
             prev.job?.cancel()
             resetStreamBuffers(prev)
@@ -992,6 +993,28 @@ class AIRequestHandler(
         }
         val engine = sessionManager?.getConversationEngine(run.sessionId)
             ?: com.tom.rv2ide.artificial.chat.AgentEngineType.CURSED
+
+        val projectRoot = try {
+            com.tom.rv2ide.builder.SharedBuildOrchestrator.getActiveProjectDir()
+        } catch (_: Throwable) {
+            null
+        }
+        if (projectRoot != null && projectRoot.exists() && projectRoot.isDirectory) {
+            val turnId = run.userMessageId?.takeIf { it.isNotBlank() } ?: "${run.sessionId}_${run.reqId}"
+            val captured = runCatching {
+                com.tom.rv2ide.artificial.rollback.ShadowGitCheckpointManager.captureBeforeTurn(
+                    workspaceRoot = projectRoot,
+                    turnId = turnId,
+                    engine = engine.name,
+                    promptPreview = run.submittedUserRequest
+                )
+            }.getOrNull()
+            if (captured != null) {
+                run.shadowTurnId = turnId
+                com.tom.rv2ide.artificial.coding.AutonomousRollbackManager.bindActiveShadowTurn(projectRoot, turnId)
+            }
+        }
+
         if (engine == com.tom.rv2ide.artificial.chat.AgentEngineType.HERMES) {
             executeHermesRequest(run, terminalCallbackDispatched)
             return
@@ -1431,17 +1454,16 @@ class AIRequestHandler(
                 return
             }
         }
-        // Auto-dispatch next prompt from persistent per-session queue after a 250ms settle delay
-        val nextQueued = messageQueueManager.dequeueNext(run.sessionId) ?: return
-        val remaining = messageQueueManager.peekAll(run.sessionId)
-        runOnMain { onMessageQueueChanged?.invoke(run.sessionId, remaining) }
+        // Auto-dispatch next prompt from persistent per-session queue after a 250ms settle delay.
+        // Delay BEFORE dequeuing so FIFO head is never re-ordered if a concurrent Steer arrives.
+        if (messageQueueManager.peekAll(run.sessionId).isEmpty()) return
         lifecycleScope.launch(Dispatchers.Main) {
             kotlinx.coroutines.delay(250L)
             if (isSessionGenerating(run.sessionId)) {
-                messageQueueManager.enqueue(run.sessionId, nextQueued)
-                onMessageQueueChanged?.invoke(run.sessionId, messageQueueManager.peekAll(run.sessionId))
                 return@launch
             }
+            val nextQueued = messageQueueManager.dequeueNext(run.sessionId) ?: return@launch
+            onMessageQueueChanged?.invoke(run.sessionId, messageQueueManager.peekAll(run.sessionId))
             execute(
                 userRequest = nextQueued,
                 explicitWebSearch = false,
@@ -1565,8 +1587,19 @@ class AIRequestHandler(
         mods: List<ChatFileModification>
     ) {
         val uId = run.userMessageId ?: return
-        val sid = report?.rollbackSessionId?.takeIf { it.isNotBlank() } ?: return
-        val files = (report.filesModified.takeIf { it.isNotEmpty() } ?: mods.map { it.filePath }).distinct()
+        val sid = report?.rollbackSessionId?.takeIf { it.isNotBlank() }
+            ?: run.shadowTurnId?.takeIf { it.isNotBlank() && mods.isNotEmpty() }
+            ?: return
+        val shadowId = run.shadowTurnId
+        if (!shadowId.isNullOrBlank()) {
+            val projectRoot = runCatching { com.tom.rv2ide.builder.SharedBuildOrchestrator.getActiveProjectDir() }.getOrNull()
+            if (projectRoot != null && projectRoot.exists()) {
+                runCatching {
+                    com.tom.rv2ide.artificial.coding.AutonomousRollbackManager.bindShadowTurnToSession(sid, projectRoot, shadowId)
+                }
+            }
+        }
+        val files = (report?.filesModified?.takeIf { it.isNotEmpty() } ?: mods.map { it.filePath }).distinct()
         if (files.isNotEmpty()) {
             sessionManager?.bindUserCheckpoint(uId, sid, files)
         }

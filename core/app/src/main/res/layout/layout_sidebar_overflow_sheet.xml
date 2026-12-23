@@ -198,6 +198,30 @@
                 android:text="Sub-Module Maker" />
         </LinearLayout>
 
+        <!-- Optional Add-ons Manager Row -->
+        <LinearLayout
+            android:id="@+id/toolOptionalAddons"
+            style="@style/Widget.AndroidIDE.ToolSheetRow">
+            <com.google.android.material.card.MaterialCardView
+                android:layout_width="40dp"
+                android:layout_height="40dp"
+                app:cardCornerRadius="10dp"
+                app:cardElevation="0dp"
+                app:strokeWidth="1dp"
+                app:strokeColor="?attr/colorOutlineVariant"
+                app:cardBackgroundColor="?attr/colorSurfaceVariant">
+                <ImageView
+                    android:layout_width="22dp"
+                    android:layout_height="22dp"
+                    android:layout_gravity="center"
+                    android:src="@drawable/ic_tune"
+                    app:tint="?attr/colorPrimary" />
+            </com.google.android.material.card.MaterialCardView>
+            <com.google.android.material.textview.MaterialTextView
+                style="@style/Widget.AndroidIDE.ToolSheetText"
+                android:text="Optional Add-ons (Asset Studio / Sub-Module)" />
+        </LinearLayout>
+
         <!-- Clear Build Cache Row -->
         <LinearLayout
             android:id="@+id/toolClearBuildCache"

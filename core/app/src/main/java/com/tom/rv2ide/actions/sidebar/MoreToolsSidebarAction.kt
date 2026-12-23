@@ -119,16 +119,59 @@ class MoreToolsSidebarAction(context: Context, override val order: Int) : Abstra
                                             com.tom.rv2ide.utils.flashError("Target directory already exists: " + destDir.name)
                                             return@setOnClickListener
                                         }
-                                        com.tom.rv2ide.utils.flashInfo("Cloning repository: " + repoName)
-                                        // Execute clone via JGit in background
-                                        kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch {
-                                            try {
+                                        val allowBackground =
+                                            com.tom.rv2ide.preferences.internal.GeneralPreferences.backgroundProjectCloning
+                                        val cancelFlag = java.util.concurrent.atomic.AtomicBoolean(false)
+                                        var progressDialog: androidx.appcompat.app.AlertDialog? = null
+                                        val cloneScope =
+                                            if (allowBackground) {
+                                              com.tom.rv2ide.artificial.services.AgentExecutionService.start(
+                                                  activity,
+                                                  "Cloning $repoName..."
+                                              )
+                                              kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO)
+                                            } else {
+                                              val pd =
+                                                  com.google.android.material.dialog.MaterialAlertDialogBuilder(activity)
+                                                      .setTitle("Cloning $repoName")
+                                                      .setMessage("Cloning in foreground (Background Project Cloning is OFF)...")
+                                                      .setCancelable(false)
+                                                      .setNegativeButton(android.R.string.cancel) { d, _ ->
+                                                        cancelFlag.set(true)
+                                                        d.dismiss()
+                                                      }
+                                                      .show()
+                                              progressDialog = pd
+                                              androidx.lifecycle.LifecycleOwner::class.java
+                                                  .cast(activity)
+                                                  .let { owner ->
+                                                    kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO)
+                                                  }
+                                            }
+                                        val job =
+                                            cloneScope.launch {
+                                              try {
                                                 val cloneCmd = org.eclipse.jgit.api.Git.cloneRepository()
                                                     .setURI(url)
                                                     .setDirectory(destDir)
+                                                    .setProgressMonitor(
+                                                        object : org.eclipse.jgit.lib.ProgressMonitor {
+                                                          override fun start(totalTasks: Int) {}
+                                                          override fun beginTask(title: String?, totalWork: Int) {}
+                                                          override fun update(completed: Int) {}
+                                                          override fun endTask() {}
+                                                          override fun showDuration(enabled: Boolean) {}
+                                                          override fun isCancelled(): Boolean = cancelFlag.get()
+                                                        }
+                                                    )
                                                 val git = cloneCmd.call()
                                                 git?.close()
                                                 kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
+                                                    if (allowBackground) {
+                                                      com.tom.rv2ide.artificial.services.AgentExecutionService.stop(activity)
+                                                    } else {
+                                                      runCatching { progressDialog?.dismiss() }
+                                                    }
                                                     com.tom.rv2ide.utils.flashSuccess("Repository cloned to: " + destDir.name)
                                                     com.google.android.material.dialog.MaterialAlertDialogBuilder(activity)
                                                         .setTitle("Repository Cloned")
@@ -139,11 +182,31 @@ class MoreToolsSidebarAction(context: Context, override val order: Int) : Abstra
                                                         .setNegativeButton("Later", null)
                                                         .show()
                                                 }
-                                            } catch (e: Exception) {
-                                                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
-                                                    com.tom.rv2ide.utils.flashError("Clone failed: " + e.message)
+                                              } catch (e: Exception) {
+                                                if (cancelFlag.get()) {
+                                                  runCatching { destDir.deleteRecursively() }
                                                 }
+                                                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
+                                                    if (allowBackground) {
+                                                      com.tom.rv2ide.artificial.services.AgentExecutionService.stop(activity)
+                                                    } else {
+                                                      runCatching { progressDialog?.dismiss() }
+                                                    }
+                                                    if (cancelFlag.get()) {
+                                                      com.tom.rv2ide.utils.flashInfo("Clone cancelled")
+                                                    } else {
+                                                      com.tom.rv2ide.utils.flashError("Clone failed: " + e.message)
+                                                    }
+                                                }
+                                              }
                                             }
+                                        if (!allowBackground) {
+                                          progressDialog?.setOnDismissListener {
+                                            if (job.isActive && !cancelFlag.get()) {
+                                              cancelFlag.set(true)
+                                              job.cancel()
+                                            }
+                                          }
                                         }
                                     }
                                     cloneSheet.setContentView(sheetBinding.root)
@@ -162,14 +225,56 @@ class MoreToolsSidebarAction(context: Context, override val order: Int) : Abstra
             EditorSidebarActions.switchToSecondaryAction("ide.editor.sidebar.buildVariants")
         }
 
+        val assetStudioEnabled = com.tom.rv2ide.preferences.internal.GeneralPreferences.enableAssetStudio
+        val subModuleEnabled = com.tom.rv2ide.preferences.internal.GeneralPreferences.enableSubModuleMaker
+        binding.toolAssetStudio.visibility = if (assetStudioEnabled) android.view.View.VISIBLE else android.view.View.GONE
+        binding.toolSubModules.visibility = if (subModuleEnabled) android.view.View.VISIBLE else android.view.View.GONE
+
         binding.toolAssetStudio.setOnClickListener {
             dialog.dismiss()
+            if (!com.tom.rv2ide.preferences.internal.GeneralPreferences.enableAssetStudio) {
+                com.tom.rv2ide.utils.flashInfo("Asset Studio is disabled. Enable it in Settings → General → Project.")
+                return@setOnClickListener
+            }
             context.startActivity(Intent(context, AssetStudioActivity::class.java))
         }
 
         binding.toolSubModules.setOnClickListener {
             dialog.dismiss()
+            if (!com.tom.rv2ide.preferences.internal.GeneralPreferences.enableSubModuleMaker) {
+                com.tom.rv2ide.utils.flashInfo("Sub-Module Maker is disabled. Enable it in Settings → General → Project.")
+                return@setOnClickListener
+            }
             EditorSidebarActions.switchToSecondaryAction("ide.editor.sidebar.subModule")
+        }
+
+        binding.toolOptionalAddons.setOnClickListener {
+            val prefs = com.tom.rv2ide.preferences.internal.GeneralPreferences
+            val names = arrayOf(
+                "Asset Studio (Icons & Vectors)",
+                "Sub-Module Maker"
+            )
+            val checked = booleanArrayOf(prefs.enableAssetStudio, prefs.enableSubModuleMaker)
+            com.google.android.material.dialog.MaterialAlertDialogBuilder(context)
+                .setTitle("Optional IDE Add-ons")
+                .setMultiChoiceItems(names, checked) { _, which, isChecked ->
+                    checked[which] = isChecked
+                }
+                .setPositiveButton("Apply") { _, _ ->
+                    prefs.enableAssetStudio = checked[0]
+                    prefs.enableSubModuleMaker = checked[1]
+                    if (!checked[0]) {
+                        val addonDir = java.io.File(context.filesDir, "optional_addons")
+                        runCatching { if (addonDir.exists()) addonDir.deleteRecursively() }
+                    }
+                    binding.toolAssetStudio.visibility =
+                        if (prefs.enableAssetStudio) android.view.View.VISIBLE else android.view.View.GONE
+                    binding.toolSubModules.visibility =
+                        if (prefs.enableSubModuleMaker) android.view.View.VISIBLE else android.view.View.GONE
+                    com.tom.rv2ide.utils.flashSuccess("Optional add-ons updated")
+                }
+                .setNegativeButton(android.R.string.cancel, null)
+                .show()
         }
 
         binding.toolClearBuildCache.setOnClickListener {

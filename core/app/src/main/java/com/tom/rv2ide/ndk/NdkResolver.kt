@@ -433,9 +433,28 @@ object NdkResolver {
     }
 
     val offlineBase = getOfflineNdkBaseDir()
-    val gradleNdk = activeNdk
+    val declaredNdkVersion = readDeclaredNdkVersion(projectRoot)
+    var gradleNdk = activeNdk
         ?.takeIf { !isInsideBaseDir(it, offlineBase) && isValidNdkDirectory(it) }
         ?: resolveGradleSdkNdk(projectRoot)?.dir
+
+    // Avoid [CXX1104]: ensure selected ndk.dir Pkg.Revision matches android.ndkVersion if declared
+    if (declaredNdkVersion != null) {
+      val currentRev = gradleNdk?.let { readNdkSourceRevision(it) }
+      if (currentRev != declaredNdkVersion) {
+        val matchingDir = findSdkNdkMatchingRevision(declaredNdkVersion)
+        if (matchingDir != null) {
+          gradleNdk = matchingDir
+        } else if (currentRev != null) {
+          log.warn(
+              "Clearing local.properties ndk.dir because installed revision '{}' differs from build.gradle ndkVersion '{}'",
+              currentRev,
+              declaredNdkVersion
+          )
+          gradleNdk = null
+        }
+      }
+    }
 
     val hasNative = hasNativeFiles(projectRoot)
     val isOnlineNdkSkipped = getSelectedOnlineNdkVersion() == "skip"
@@ -474,5 +493,43 @@ object NdkResolver {
       env["NDK"] = activeNdk.absolutePath
     }
     return env
+  }
+
+  private fun readDeclaredNdkVersion(projectRoot: File): String? {
+    val candidates = listOf("app/build.gradle.kts", "app/build.gradle", "build.gradle.kts", "build.gradle")
+    for (rel in candidates) {
+      val file = File(projectRoot, rel)
+      if (!file.isFile) continue
+      val match =
+          runCatching {
+                Regex("""\bndkVersion\s*=?\s*["']([^"']+)["']""").find(file.readText())
+              }
+              .getOrNull()
+              ?.groupValues
+              ?.getOrNull(1)
+              ?.trim()
+      if (!match.isNullOrEmpty()) return match
+    }
+    return null
+  }
+
+  private fun readNdkSourceRevision(ndkDir: File): String? {
+    val srcProps = File(ndkDir, "source.properties")
+    if (!srcProps.isFile) return null
+    return try {
+      val props = Properties()
+      FileInputStream(srcProps).use { props.load(it) }
+      props.getProperty("Pkg.Revision")?.trim()?.takeIf { it.isNotEmpty() }
+    } catch (_: Throwable) {
+      null
+    }
+  }
+
+  private fun findSdkNdkMatchingRevision(targetRev: String): File? {
+    val base = getOnlineSdkNdkBaseDir()
+    if (!base.isDirectory) return null
+    val dirs = base.listFiles()?.filter { it.isDirectory && isValidNdkDirectory(it) } ?: return null
+    return dirs.firstOrNull { readNdkSourceRevision(it) == targetRev }
+        ?: dirs.firstOrNull { it.name == targetRev }
   }
 }

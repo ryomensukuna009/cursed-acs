@@ -36,9 +36,12 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.InputStream
 import java.io.OutputStream
+import java.net.Inet4Address
 import java.net.InetAddress
+import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
+import java.net.URL
 import java.net.URLDecoder
 import java.nio.charset.StandardCharsets
 import java.security.SecureRandom
@@ -62,6 +65,9 @@ class LocalAgentLlmProxy private constructor(context: Context) {
     private val running = AtomicBoolean(false)
     private var serverSocket: ServerSocket? = null
     private var acceptThread: Thread? = null
+    private val forwardProxyRunning = AtomicBoolean(false)
+    private var forwardProxySocket: ServerSocket? = null
+    private var forwardProxyAcceptThread: Thread? = null
     private val workerPool: ExecutorService = Executors.newCachedThreadPool()
     private val transportClient = UnifiedTransportClient(callerTag = "HERMES")
     private val random = SecureRandom()
@@ -74,6 +80,10 @@ class LocalAgentLlmProxy private constructor(context: Context) {
 
     @Volatile
     var port: Int = -1
+        private set
+
+    @Volatile
+    var forwardProxyPort: Int = -1
         private set
 
     val localToken: String = generateSecretToken()
@@ -146,12 +156,49 @@ class LocalAgentLlmProxy private constructor(context: Context) {
     fun getOpenAiBaseUrl(): String = "http://127.0.0.1:${ensureStarted()}/v1"
     fun getUnifiedLocalMcpUrl(): String = "http://127.0.0.1:${ensureStarted()}/mcp"
     fun getLocalMcpBridgeUrl(serverId: String): String = "http://127.0.0.1:${ensureStarted()}/mcp/$serverId"
+    fun getForwardProxyUrl(): String = "http://127.0.0.1:${ensureForwardProxyStarted()}"
+
+    fun ensureForwardProxyStarted(): Int {
+        val existing = forwardProxySocket
+        if (forwardProxyRunning.get() && existing != null && !existing.isClosed && forwardProxyPort > 0) {
+            return forwardProxyPort
+        }
+        synchronized(this) {
+            val s = forwardProxySocket
+            if (forwardProxyRunning.get() && s != null && !s.isClosed && forwardProxyPort > 0) {
+                return forwardProxyPort
+            }
+            val bound = ServerSocket(0, 64, InetAddress.getByName("127.0.0.1"))
+            forwardProxySocket = bound
+            forwardProxyPort = bound.localPort
+            forwardProxyRunning.set(true)
+            forwardProxyAcceptThread = Thread({
+                while (forwardProxyRunning.get() && !bound.isClosed) {
+                    try {
+                        val client = bound.accept()
+                        workerPool.execute { handleForwardProxyClient(client) }
+                    } catch (_: Throwable) {
+                        if (!forwardProxyRunning.get() || bound.isClosed) break
+                    }
+                }
+            }, "cursed-opencode-net-proxy").apply {
+                isDaemon = true
+                start()
+            }
+            Log.i(TAG, "Loopback CONNECT forward proxy listening on 127.0.0.1:$forwardProxyPort")
+            return forwardProxyPort
+        }
+    }
 
     fun stop() {
         running.set(false)
         try { serverSocket?.close() } catch (_: Throwable) {}
         serverSocket = null
         port = -1
+        forwardProxyRunning.set(false)
+        try { forwardProxySocket?.close() } catch (_: Throwable) {}
+        forwardProxySocket = null
+        forwardProxyPort = -1
     }
 
     private fun handleClient(socket: Socket) {
@@ -358,11 +405,16 @@ class LocalAgentLlmProxy private constructor(context: Context) {
             maxTokens = maxTokens,
             reasoningEffort = effectiveEffort
         )
-        val unifiedRequest = if (isAntigravity) {
+        val rawUnifiedRequest = if (isAntigravity) {
             AntigravityManager.normalizeAntigravityChatRequest(baseUnifiedRequest, appContext)
         } else {
             baseUnifiedRequest
         }
+        val (unifiedRequest, _) = com.tom.rv2ide.artificial.secrets.LocalSecretRedactor.redactOutboundRequest(
+            request = rawUnifiedRequest,
+            context = appContext,
+            notifyUi = true
+        )
 
         if (isAntigravity && BuildConfig.DEBUG) {
             runCatching {
@@ -1001,6 +1053,247 @@ class LocalAgentLlmProxy private constructor(context: Context) {
         val hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n"
         output.write(hdr.toByteArray(StandardCharsets.US_ASCII))
         output.flush()
+    }
+
+    private fun handleForwardProxyClient(clientSock: Socket) {
+        var remoteSock: Socket? = null
+        try {
+            clientSock.soTimeout = 180_000
+            clientSock.tcpNoDelay = true
+            val remoteAddr = clientSock.inetAddress
+            if (remoteAddr == null || !remoteAddr.isLoopbackAddress) {
+                clientSock.close()
+                return
+            }
+            val clientIn = BufferedInputStream(clientSock.getInputStream())
+            val clientOut = clientSock.getOutputStream()
+
+            val headerBytes = ByteArrayOutputStream()
+            var prev = -1
+            var cur: Int
+            var blankLineFound = false
+            var crlfState = 0
+            while (clientIn.read().also { cur = it } != -1) {
+                headerBytes.write(cur)
+                if (headerBytes.size() > 32768) {
+                    clientSock.close()
+                    return
+                }
+                if (cur == '\n'.code) {
+                    if (prev == '\n'.code || (prev == '\r'.code && crlfState == 2)) {
+                        blankLineFound = true
+                        break
+                    }
+                    crlfState = 1
+                } else if (cur == '\r'.code && crlfState == 1) {
+                    crlfState = 2
+                } else {
+                    crlfState = 0
+                }
+                prev = cur
+            }
+            if (!blankLineFound) {
+                clientSock.close()
+                return
+            }
+
+            val rawHead = headerBytes.toString("UTF-8")
+            val lines = rawHead.split("\r\n", "\n").filter { it.isNotEmpty() }
+            if (lines.isEmpty()) {
+                clientSock.close()
+                return
+            }
+            val reqParts = lines[0].split(" ")
+            if (reqParts.size < 2) {
+                clientSock.close()
+                return
+            }
+            val method = reqParts[0].uppercase(Locale.ROOT)
+            val target = reqParts[1].trim()
+
+            if (method == "CONNECT") {
+                val (host, targetPort) = parseHostPort(target, 443) ?: run {
+                    clientOut.write("HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n".toByteArray(StandardCharsets.US_ASCII))
+                    clientOut.flush()
+                    clientSock.close()
+                    return
+                }
+                if (targetPort !in setOf(80, 443, 8080, 8443)) {
+                    Log.w(TAG, "Blocked CONNECT to disallowed port $host:$targetPort")
+                    clientOut.write("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n".toByteArray(StandardCharsets.US_ASCII))
+                    clientOut.flush()
+                    clientSock.close()
+                    return
+                }
+                val upstream = connectOutboundPublicSocket(host, targetPort)
+                remoteSock = upstream
+                upstream.soTimeout = 180_000
+                upstream.tcpNoDelay = true
+                clientOut.write("HTTP/1.1 200 Connection Established\r\n\r\n".toByteArray(StandardCharsets.US_ASCII))
+                clientOut.flush()
+
+                val remoteIn = upstream.getInputStream()
+                val remoteOut = upstream.getOutputStream()
+                val t1 = Thread({
+                    try {
+                        val buf = ByteArray(16384)
+                        while (true) {
+                            val n = clientIn.read(buf)
+                            if (n <= 0) break
+                            remoteOut.write(buf, 0, n)
+                            remoteOut.flush()
+                        }
+                    } catch (_: Throwable) {
+                    } finally {
+                        runCatching { upstream.shutdownOutput() }
+                    }
+                }, "oc-tunnel-up").apply { isDaemon = true; start() }
+
+                try {
+                    val buf = ByteArray(16384)
+                    while (true) {
+                        val n = remoteIn.read(buf)
+                        if (n <= 0) break
+                        clientOut.write(buf, 0, n)
+                        clientOut.flush()
+                    }
+                } catch (_: Throwable) {
+                } finally {
+                    runCatching { clientSock.shutdownOutput() }
+                    runCatching { t1.join(1500) }
+                }
+            } else {
+                // Absolute-URI HTTP forward proxy fallback (http://host/path)
+                val url = runCatching { URL(target) }.getOrNull()
+                if (url == null || !url.protocol.equals("http", ignoreCase = true)) {
+                    clientOut.write("HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n".toByteArray(StandardCharsets.US_ASCII))
+                    clientOut.flush()
+                    clientSock.close()
+                    return
+                }
+                val host = url.host
+                val targetPort = if (url.port > 0) url.port else 80
+                if (targetPort !in setOf(80, 443, 8080, 8443)) {
+                    clientOut.write("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n".toByteArray(StandardCharsets.US_ASCII))
+                    clientOut.flush()
+                    clientSock.close()
+                    return
+                }
+                val upstream = connectOutboundPublicSocket(host, targetPort)
+                remoteSock = upstream
+                upstream.soTimeout = 180_000
+                upstream.tcpNoDelay = true
+                val remoteOut = upstream.getOutputStream()
+                val pathPart = (url.path.ifEmpty { "/" }) + (url.query?.let { "?$it" } ?: "")
+                val rebuilt = StringBuilder("$method $pathPart HTTP/1.1\r\n")
+                var hasHost = false
+                for (i in 1 until lines.size) {
+                    val ln = lines[i]
+                    if (ln.startsWith("Proxy-Connection:", ignoreCase = true) ||
+                        ln.startsWith("Proxy-Authorization:", ignoreCase = true)
+                    ) continue
+                    if (ln.startsWith("Host:", ignoreCase = true)) hasHost = true
+                    if (ln.startsWith("Connection:", ignoreCase = true)) continue
+                    rebuilt.append(ln).append("\r\n")
+                }
+                if (!hasHost) rebuilt.append("Host: ").append(host).append("\r\n")
+                rebuilt.append("Connection: close\r\n\r\n")
+                remoteOut.write(rebuilt.toString().toByteArray(StandardCharsets.US_ASCII))
+                remoteOut.flush()
+
+                val remoteIn = upstream.getInputStream()
+                val buf = ByteArray(16384)
+                while (true) {
+                    val n = remoteIn.read(buf)
+                    if (n <= 0) break
+                    clientOut.write(buf, 0, n)
+                    clientOut.flush()
+                }
+            }
+        } catch (t: Throwable) {
+            Log.w(TAG, "Forward proxy tunnel error: ${t.message}")
+        } finally {
+            runCatching { remoteSock?.close() }
+            runCatching { clientSock.close() }
+        }
+    }
+
+    private fun parseHostPort(authority: String, defaultPort: Int): Pair<String, Int>? {
+        val clean = authority.trim()
+        if (clean.isEmpty()) return null
+        return if (clean.startsWith("[")) {
+            val endBracket = clean.indexOf(']')
+            if (endBracket <= 1) return null
+            val host = clean.substring(1, endBracket)
+            val portPart = clean.substring(endBracket + 1).removePrefix(":")
+            val p = if (portPart.isEmpty()) defaultPort else portPart.toIntOrNull() ?: return null
+            host to p
+        } else {
+            val colon = clean.lastIndexOf(':')
+            if (colon > 0) {
+                val host = clean.substring(0, colon)
+                val p = clean.substring(colon + 1).toIntOrNull() ?: return null
+                host to p
+            } else {
+                clean to defaultPort
+            }
+        }
+    }
+
+    private fun isPublicRoutableAddress(addr: InetAddress): Boolean {
+        return !addr.isLoopbackAddress &&
+            !addr.isAnyLocalAddress &&
+            !addr.isLinkLocalAddress &&
+            !addr.isSiteLocalAddress &&
+            !addr.isMulticastAddress
+    }
+
+    private fun connectOutboundPublicSocket(host: String, port: Int): Socket {
+        // 1. Respect configured JVM/Android upstream HTTP(S) proxy if present (e.g. Wi-Fi proxy)
+        val sysProxyHost = (System.getProperty("https.proxyHost") ?: System.getProperty("http.proxyHost"))?.trim()
+        val sysProxyPort = (System.getProperty("https.proxyPort") ?: System.getProperty("http.proxyPort"))?.toIntOrNull()
+        if (!sysProxyHost.isNullOrBlank() && sysProxyPort != null && sysProxyPort in 1..65535 &&
+            !sysProxyHost.equals("127.0.0.1") && !sysProxyHost.equals("localhost", ignoreCase = true)
+        ) {
+            try {
+                val ps = Socket()
+                ps.connect(InetSocketAddress(sysProxyHost, sysProxyPort), 10_000)
+                val pOut = ps.getOutputStream()
+                pOut.write("CONNECT $host:$port HTTP/1.1\r\nHost: $host:$port\r\n\r\n".toByteArray(StandardCharsets.US_ASCII))
+                pOut.flush()
+                val statusLine = readAsciiLine(ps.getInputStream()) ?: ""
+                while (true) {
+                    val hdr = readAsciiLine(ps.getInputStream()) ?: break
+                    if (hdr.isEmpty()) break
+                }
+                if (statusLine.contains(" 200")) {
+                    return ps
+                }
+                runCatching { ps.close() }
+            } catch (t: Throwable) {
+                Log.w(TAG, "Upstream system proxy CONNECT failed for $host:$port (${t.message}); falling back to direct")
+            }
+        }
+
+        // 2. Direct Android netd DNS lookup with IPv4-first + IPv6 fallback
+        val allAddrs = InetAddress.getAllByName(host)
+        val publicAddrs = allAddrs.filter { isPublicRoutableAddress(it) }
+        if (publicAddrs.isEmpty()) {
+            throw SecurityException("Blocked non-public destination host: $host")
+        }
+        val ordered = publicAddrs.sortedBy { if (it is Inet4Address) 0 else 1 }
+        var lastErr: Throwable? = null
+        for (addr in ordered) {
+            val s = Socket()
+            try {
+                s.connect(InetSocketAddress(addr, port), 10_000)
+                return s
+            } catch (t: Throwable) {
+                lastErr = t
+                runCatching { s.close() }
+            }
+        }
+        throw (lastErr ?: IllegalStateException("Failed to connect to $host:$port"))
     }
 
     private fun generateSecretToken(): String {

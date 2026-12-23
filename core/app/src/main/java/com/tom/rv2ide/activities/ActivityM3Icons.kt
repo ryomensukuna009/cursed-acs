@@ -77,40 +77,57 @@ class ActivityM3Icons : EdgeToEdgeIDEActivity() {
         adapter.updateIcons(filteredIcons)
     }
     
+    private fun openOptionalIconsStream(): java.io.InputStream? {
+        val localPack = java.io.File(filesDir, "optional_addons/icons.zip")
+        if (localPack.isFile && localPack.length() > 0L) {
+            return localPack.inputStream()
+        }
+        return runCatching { assets.open("icons.zip") }.getOrNull()
+    }
+
     private fun loadIcons() {
-        CoroutineScope(Dispatchers.Main).launch {
+        lifecycleScope.launch {
             val icons = withContext(Dispatchers.IO) {
                 try {
+                    val stream = openOptionalIconsStream() ?: return@withContext emptyList<Icon>()
                     val iconList = mutableListOf<Icon>()
-                    val zipInputStream = ZipInputStream(assets.open("icons.zip"))
-                    
-                    var entry = zipInputStream.nextEntry
-                    while (entry != null) {
-                        if (!entry.isDirectory && entry.name.endsWith(".xml")) {
-                            val fileName = entry.name.substringAfterLast("/")
-                            val cleanName = fileName.removeSuffix(".xml")
-                                .removePrefix("baseline_")
-                                .removeSuffix("_24")
-                                .replace("_", " ")
-                            iconList.add(
-                                Icon(
-                                    name = cleanName,
-                                    url = entry.name
+                    ZipInputStream(stream).use { zipInputStream ->
+                        var entry = zipInputStream.nextEntry
+                        while (entry != null) {
+                            if (!entry.isDirectory && entry.name.endsWith(".xml")) {
+                                val fileName = entry.name.substringAfterLast("/")
+                                val cleanName = fileName.removeSuffix(".xml")
+                                    .removePrefix("baseline_")
+                                    .removeSuffix("_24")
+                                    .replace("_", " ")
+                                iconList.add(
+                                    Icon(
+                                        name = cleanName,
+                                        url = entry.name
+                                    )
                                 )
-                            )
+                            }
+                            zipInputStream.closeEntry()
+                            entry = zipInputStream.nextEntry
                         }
-                        zipInputStream.closeEntry()
-                        entry = zipInputStream.nextEntry
                     }
-                    zipInputStream.close()
                     iconList
                 } catch (e: Exception) {
                     e.printStackTrace()
                     emptyList<Icon>()
                 }
             }
-            allIcons = icons
-            adapter.updateIcons(icons)
+            if (!isFinishing && !isDestroyed) {
+                allIcons = icons
+                adapter.updateIcons(icons)
+                if (icons.isEmpty()) {
+                    android.widget.Toast.makeText(
+                        this@ActivityM3Icons,
+                        "Optional Material Icons pack is stripped from APK (saves 3.5 MB). Enable or import icons.zip to browse M3 icons.",
+                        android.widget.Toast.LENGTH_LONG
+                    ).show()
+                }
+            }
         }
     }
 

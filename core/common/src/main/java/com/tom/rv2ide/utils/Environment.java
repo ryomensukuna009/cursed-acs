@@ -215,7 +215,6 @@ public final class Environment {
             if (chosen != null) {
                 env.put("ANDROID_NDK_ROOT", chosen.getAbsolutePath());
                 env.put("ANDROID_NDK_HOME", chosen.getAbsolutePath());
-                env.put("NDK_ROOT", chosen.getAbsolutePath());
             }
         }
         

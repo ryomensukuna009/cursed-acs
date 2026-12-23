@@ -65,9 +65,13 @@ import com.tom.rv2ide.ndk.ToolchainStatus
 import com.tom.rv2ide.preferences.internal.BuildPreferences
 import com.tom.rv2ide.projects.builder.BuildService
 import com.tom.rv2ide.services.builder.GradleBuildService
+import com.tom.rv2ide.toolchain.ActiveDownloadState
+import com.tom.rv2ide.toolchain.DownloadCategory
+import com.tom.rv2ide.toolchain.DownloadCompletionEvent
 import com.tom.rv2ide.toolchain.DownloadProgress
 import com.tom.rv2ide.toolchain.InstalledToolchainVersion
 import com.tom.rv2ide.toolchain.MultiVersionToolchainManager
+import com.tom.rv2ide.toolchain.PackageDownloadManager
 import com.tom.rv2ide.toolchain.ToolchainActionResult
 import com.tom.rv2ide.toolchain.ToolchainDownloadClient
 import com.tom.rv2ide.toolchain.ToolchainFormatters
@@ -80,11 +84,10 @@ import com.tom.rv2ide.utils.flashSuccess
 import com.tom.rv2ide.viewmodel.MainViewModel
 import com.tom.rv2ide.viewmodel.MainViewModel.Companion.SCREEN_MAIN
 import java.io.File
-import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -125,9 +128,7 @@ class IDEConfigurations : EdgeToEdgeIDEActivity() {
   private var refreshSdkJob: Job? = null
   private var refreshOfflineNdkJob: Job? = null
   private var refreshMiscJob: Job? = null
-
-  private val downloadJobs = ConcurrentHashMap<ToolchainKind, Job>()
-  private val cancelSignals = ConcurrentHashMap<ToolchainKind, AtomicBoolean>()
+  private var lastActiveDownloadKeys: Set<String> = emptySet()
 
   private var remoteOnlineNdkVersions: List<String> = emptyList()
   private var remoteCmakeVersions: List<String> = emptyList()
@@ -151,17 +152,16 @@ class IDEConfigurations : EdgeToEdgeIDEActivity() {
   private var hermesTestBtn: MaterialButton? = null
   private var hermesCleanCacheBtn: MaterialButton? = null
   private var hermesUninstallBtn: MaterialButton? = null
-  private var hermesInstallJob: Job? = null
-  private var hermesCancelSignal: AtomicBoolean? = null
   private var openCodeStatusTv: android.widget.TextView? = null
   private var openCodeProgressBar: android.widget.ProgressBar? = null
   private var openCodeProgressLabel: android.widget.TextView? = null
   private var openCodeInstallBtn: MaterialButton? = null
   private var openCodeTestBtn: MaterialButton? = null
   private var openCodeUninstallBtn: MaterialButton? = null
-  private var openCodeInstallJob: Job? = null
-  private var openCodeCancelSignal: AtomicBoolean? = null
   private var openCodeHasFilesCached: Boolean = false
+  private var rgStatusTv: android.widget.TextView? = null
+  private var rgInstallBtn: MaterialButton? = null
+  private var rgDeleteBtn: MaterialButton? = null
 
   val importNdkLauncher =
       registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
@@ -177,32 +177,47 @@ class IDEConfigurations : EdgeToEdgeIDEActivity() {
 
   override fun onCreate(savedInstanceState: Bundle?) {
     super.onCreate(savedInstanceState)
+    com.tom.rv2ide.crash.CrashBreadcrumbs.add("Opened Packages Configurations")
     viewModel.setScreen(SCREEN_MAIN)
 
     binding.toolbar.setNavigationOnClickListener { finish() }
 
     setupTabs()
+    observePackageDownloads()
     monitorNetworkConnection()
     fetchRemoteManifestsAndRefresh()
+  }
+
+  override fun onStart() {
+    super.onStart()
+    PackageDownloadManager.isConfigUiVisible = true
+  }
+
+  override fun onStop() {
+    PackageDownloadManager.isConfigUiVisible = false
+    super.onStop()
+  }
+
+  override fun onNewIntent(intent: android.content.Intent) {
+    super.onNewIntent(intent)
+    setIntent(intent)
+    pendingAutoDownloadConsumed = false
+    handlePendingAutoDownloadIfNeeded()
   }
 
   override fun onResume() {
     super.onResume()
     refreshActiveTab(includeSizes = true)
+    applyActiveDownloadsToUi(PackageDownloadManager.activeDownloads.value)
+    handlePendingAutoDownloadIfNeeded()
   }
 
   override fun onDestroy() {
     super.onDestroy()
-    cancelSignals.values.forEach { it.set(true) }
-    downloadJobs.values.forEach { it.cancel() }
-    downloadJobs.clear()
     refreshToolchainsJob?.cancel()
     refreshSdkJob?.cancel()
     refreshOfflineNdkJob?.cancel()
     refreshMiscJob?.cancel()
-    hermesCancelSignal?.set(true)
-    hermesInstallJob?.cancel()
-    openCodeInstallJob?.cancel()
     hermesCleanCacheBtn = null
     networkMonitorJob?.cancel()
     btnDeleteGit = null
@@ -305,6 +320,7 @@ class IDEConfigurations : EdgeToEdgeIDEActivity() {
         }
       }
       ensureTabInitialized(position)
+      applyActiveDownloadsToUi(PackageDownloadManager.activeDownloads.value)
     }
 
     val targetKind = intent.getStringExtra(EXTRA_TARGET_TOOLCHAIN_KIND)?.let { name ->
@@ -388,6 +404,8 @@ class IDEConfigurations : EdgeToEdgeIDEActivity() {
                 subtitle = MultiVersionToolchainManager.getJvmBaseDir().absolutePath,
                 iconRes = R.drawable.ic_language_java,
                 pickerHint = "Select OpenJDK version",
+                customActionLabel = "Custom",
+                onCustomAction = { showCustomJdkDownloadDialog() },
                 secondaryActionLabel = "Restart Daemon",
                 onSecondaryAction = { restartGradleDaemonForJdk() },
             )
@@ -401,8 +419,8 @@ class IDEConfigurations : EdgeToEdgeIDEActivity() {
                 subtitle = MultiVersionToolchainManager.getManagedGradleBaseDir().absolutePath,
                 iconRes = R.drawable.ic_gradle,
                 pickerHint = "Select Gradle version",
-                secondaryActionLabel = "Custom",
-                onSecondaryAction = { showCustomGradleDownloadDialog() },
+                customActionLabel = "Custom",
+                onCustomAction = { showCustomGradleDownloadDialog() },
             )
       }
       if (!cardHolders.containsKey(ToolchainKind.ONLINE_NDK)) {
@@ -414,6 +432,8 @@ class IDEConfigurations : EdgeToEdgeIDEActivity() {
                 subtitle = "${NdkResolver.getOnlineSdkNdkBaseDir().absolutePath} (Gradle mode only)",
                 iconRes = R.drawable.ic_cfg,
                 pickerHint = "Select Online NDK version",
+                customActionLabel = "Custom",
+                onCustomAction = { showCustomNdkDownloadDialog() },
             )
       }
     } else if (tabIndex == 1) {
@@ -460,6 +480,8 @@ class IDEConfigurations : EdgeToEdgeIDEActivity() {
       subtitle: String,
       iconRes: Int,
       pickerHint: String,
+      customActionLabel: String? = null,
+      onCustomAction: (() -> Unit)? = null,
       secondaryActionLabel: String? = null,
       onSecondaryAction: (() -> Unit)? = null,
   ) {
@@ -470,6 +492,7 @@ class IDEConfigurations : EdgeToEdgeIDEActivity() {
     val layoutActiveStatus: View = root.findViewById(R.id.layoutActiveStatus)
     val viewActiveDot: View = root.findViewById(R.id.viewActiveDot)
     val tvActiveSummary: TextView = root.findViewById(R.id.tvActiveSummary)
+    val btnCustom: MaterialButton = root.findViewById(R.id.btnCardCustomAction)
     val btnSecondary: MaterialButton = root.findViewById(R.id.btnCardSecondaryAction)
     val tilPicker: TextInputLayout = root.findViewById(R.id.tilVersionPicker)
     val actvPicker: AutoCompleteTextView = root.findViewById(R.id.actvVersionPicker)
@@ -483,6 +506,7 @@ class IDEConfigurations : EdgeToEdgeIDEActivity() {
 
     private var pickerValues: List<String> = emptyList()
     private var selectedVersion: String? = null
+    private val hasCustomAction = customActionLabel != null && onCustomAction != null
 
     init {
       ivIcon.setImageResource(iconRes)
@@ -494,6 +518,14 @@ class IDEConfigurations : EdgeToEdgeIDEActivity() {
         layoutActiveStatus.visibility = View.VISIBLE
       } else {
         layoutActiveStatus.visibility = View.GONE
+      }
+
+      if (hasCustomAction) {
+        btnCustom.visibility = View.VISIBLE
+        btnCustom.text = customActionLabel
+        btnCustom.setOnClickListener { onCustomAction?.invoke() }
+      } else {
+        btnCustom.visibility = View.GONE
       }
 
       if (secondaryActionLabel != null && onSecondaryAction != null) {
@@ -514,8 +546,9 @@ class IDEConfigurations : EdgeToEdgeIDEActivity() {
       }
 
       btnCancel.setOnClickListener {
-        cancelSignals[kind]?.set(true)
+        PackageDownloadManager.cancel(kind)
         tvProgress.text = "Cancelling..."
+        btnCancel.isEnabled = false
       }
     }
 
@@ -536,6 +569,7 @@ class IDEConfigurations : EdgeToEdgeIDEActivity() {
         tvActiveSummary.text = if (hasActive) "Active: $activeLabel" else "Active: None installed"
         viewActiveDot.backgroundTintList =
             ColorStateList.valueOf(Color.parseColor(if (hasActive) COLOR_EMERALD else COLOR_AMBER))
+        btnCustom.visibility = if (hasCustomAction) View.VISIBLE else View.GONE
         btnSecondary.visibility = if (showSecondaryAction) View.VISIBLE else View.GONE
       }
 
@@ -553,37 +587,45 @@ class IDEConfigurations : EdgeToEdgeIDEActivity() {
       val rawOptions = if (notInstalled.isNotEmpty()) notInstalled else availableVersions
       pickerValues = rawOptions
 
-      if (displayOptions.isEmpty()) {
-        actvPicker.setAdapter(null)
-        actvPicker.setText("Loading or offline", false)
-        btnDownload.isEnabled = false
-        btnDownload.alpha = 0.45f
+      val activeState = PackageDownloadManager.getState(kind)
+      val isActiveDownload = activeState != null
+      if (isActiveDownload) {
+        setDownloading(true, activeState)
       } else {
-        val adapter =
-            ArrayAdapter(this@IDEConfigurations, R.layout.item_obsidian_dropdown, displayOptions)
-        actvPicker.setAdapter(adapter)
+        setDownloading(false)
+        if (displayOptions.isEmpty()) {
+          actvPicker.setAdapter(null)
+          actvPicker.setText("Loading or offline", false)
+          btnDownload.isEnabled = false
+          btnDownload.alpha = 0.45f
+        } else {
+          val adapter =
+              ArrayAdapter(this@IDEConfigurations, R.layout.item_obsidian_dropdown, displayOptions)
+          actvPicker.setAdapter(adapter)
 
-        val targetRaw =
-            when {
-              preferredPickerSelection != null && rawOptions.contains(preferredPickerSelection) ->
-                  preferredPickerSelection
-              selectedVersion != null && rawOptions.contains(selectedVersion) -> selectedVersion
-              else -> rawOptions.first()
-            }
-        val idx = rawOptions.indexOf(targetRaw).coerceAtLeast(0)
-        selectedVersion = rawOptions[idx]
-        actvPicker.setText(displayOptions[idx], false)
+          val targetRaw =
+              when {
+                preferredPickerSelection != null && rawOptions.contains(preferredPickerSelection) ->
+                    preferredPickerSelection
+                selectedVersion != null && rawOptions.contains(selectedVersion) -> selectedVersion
+                else -> rawOptions.first()
+              }
+          val idx = rawOptions.indexOf(targetRaw).coerceAtLeast(0)
+          selectedVersion = rawOptions[idx]
+          actvPicker.setText(displayOptions[idx], false)
 
-        val isAlreadyInstalled = normalizeVersionKey(kind, selectedVersion!!) in installedKeys
-        btnDownload.isEnabled = !isAlreadyInstalled
-        btnDownload.alpha = if (isAlreadyInstalled) 0.45f else 1.0f
+          val isAlreadyInstalled = normalizeVersionKey(kind, selectedVersion!!) in installedKeys
+          btnDownload.isEnabled = !isAlreadyInstalled
+          btnDownload.alpha = if (isAlreadyInstalled) 0.45f else 1.0f
 
-        actvPicker.setOnItemClickListener { _, _, position, _ ->
-          val pickedRaw = pickerValues.getOrNull(position) ?: return@setOnItemClickListener
-          selectedVersion = pickedRaw
-          val installedAlready = normalizeVersionKey(kind, pickedRaw) in installedKeys
-          btnDownload.isEnabled = !installedAlready
-          btnDownload.alpha = if (installedAlready) 0.45f else 1.0f
+          actvPicker.setOnItemClickListener { _, _, position, _ ->
+            val pickedRaw = pickerValues.getOrNull(position) ?: return@setOnItemClickListener
+            selectedVersion = pickedRaw
+            val installedAlready = normalizeVersionKey(kind, pickedRaw) in installedKeys
+            val downloadingNow = PackageDownloadManager.isDownloading(kind)
+            btnDownload.isEnabled = !installedAlready && !downloadingNow
+            btnDownload.alpha = if (installedAlready || downloadingNow) 0.45f else 1.0f
+          }
         }
       }
 
@@ -641,20 +683,24 @@ class IDEConfigurations : EdgeToEdgeIDEActivity() {
       actvPicker.setAdapter(null)
     }
 
-    fun setDownloading(active: Boolean, progress: DownloadProgress? = null) {
+    fun setDownloading(active: Boolean, state: ActiveDownloadState? = null) {
       layoutProgress.visibility = if (active) View.VISIBLE else View.GONE
       btnDownload.isEnabled = !active
       btnDownload.alpha = if (active) 0.45f else 1.0f
       actvPicker.isEnabled = !active
-      if (active && progress != null) {
-        if (progress.totalBytes > 0L) {
+      btnCustom.isEnabled = !active
+      btnCustom.alpha = if (active) 0.45f else 1.0f
+      if (active && state != null) {
+        btnCancel.isEnabled = !state.isCancelling
+        if (state.totalBytes > 0L && state.percentage > 0) {
           progressBar.isIndeterminate = false
-          progressBar.progress = progress.percentage
+          progressBar.progress = state.percentage
         } else {
           progressBar.isIndeterminate = true
         }
-        tvProgress.text = ToolchainFormatters.formatProgressLine(progress)
+        tvProgress.text = state.formattedProgressText()
       } else if (active) {
+        btnCancel.isEnabled = true
         progressBar.isIndeterminate = true
         tvProgress.text = "Preparing download..."
       }
@@ -712,6 +758,8 @@ class IDEConfigurations : EdgeToEdgeIDEActivity() {
 
   private fun fetchRemoteManifestsAndRefresh() {
     refreshActiveTab(includeSizes = false)
+    // Start auto-requested "Download & Use" immediately without waiting on remote SDK manifests
+    handlePendingAutoDownloadIfNeeded()
 
     lifecycleScope.launch(Dispatchers.IO) {
       val ndkVers = MultiVersionToolchainManager.fetchAvailableOnlineNdkVersions()
@@ -726,7 +774,6 @@ class IDEConfigurations : EdgeToEdgeIDEActivity() {
         if (activeTabIndex == 0 || activeTabIndex == 1) {
           refreshActiveTab(includeSizes = true)
         }
-        handlePendingAutoDownloadIfNeeded()
       }
     }
   }
@@ -836,6 +883,7 @@ class IDEConfigurations : EdgeToEdgeIDEActivity() {
     binding.tvOpensshRow.setTextColor(Color.parseColor(if (hasSsh) COLOR_EMERALD else COLOR_TEXT_SECONDARY))
     binding.btnInstallOpenssh.text = if (hasSsh) "Reinstall" else "Install"
     btnDeleteOpenssh?.visibility = if (hasSsh) View.VISIBLE else View.GONE
+    applyActiveDownloadsToUi(PackageDownloadManager.activeDownloads.value)
   }
 
   private fun refreshSdkTab(includeSizes: Boolean) {
@@ -895,6 +943,247 @@ class IDEConfigurations : EdgeToEdgeIDEActivity() {
         activeLabel = null,
         showSecondaryAction = false,
     )
+    applyActiveDownloadsToUi(PackageDownloadManager.activeDownloads.value)
+  }
+
+  // ---------------------------------------------------------------------------
+  // Persistent Download Observation & UI Re-binding
+  // ---------------------------------------------------------------------------
+
+  private fun observePackageDownloads() {
+    lifecycleScope.launch {
+      repeatOnLifecycle(Lifecycle.State.STARTED) {
+        launch {
+          PackageDownloadManager.activeDownloads.collectLatest { activeMap ->
+            applyActiveDownloadsToUi(activeMap)
+          }
+        }
+        launch {
+          PackageDownloadManager.completionEvents.collect { event ->
+            handleDownloadCompletion(event)
+          }
+        }
+      }
+    }
+  }
+
+  private fun applyActiveDownloadsToUi(activeMap: Map<String, ActiveDownloadState>) {
+    if (_binding == null || isFinishing || isDestroyed) return
+    val currentKeys = activeMap.keys
+    val clearedKeys = lastActiveDownloadKeys - currentKeys
+    lastActiveDownloadKeys = currentKeys
+
+    // 1. Toolchain & SDK cards
+    for (kind in ToolchainKind.entries) {
+      val key = PackageDownloadManager.toolchainKey(kind)
+      val state = activeMap[key]
+      val holder = cardHolders[kind]
+      if (state != null) {
+        holder?.setDownloading(true, state)
+      } else if (key in clearedKeys) {
+        holder?.setDownloading(false)
+      }
+    }
+
+    // 2. Git & OpenSSH utilities
+    val gitState = activeMap[PackageDownloadManager.TASK_UTILITY_GIT]
+    if (gitState != null) {
+      binding.btnInstallGit.isEnabled = !gitState.isCancelling
+      binding.btnInstallGit.text = if (gitState.isCancelling) "Cancelling..." else "Cancel"
+      binding.tvGitRow.text = gitState.formattedProgressText()
+      binding.tvGitRow.setTextColor(Color.parseColor(COLOR_INDIGO))
+    } else if (PackageDownloadManager.TASK_UTILITY_GIT in clearedKeys) {
+      val hasGit = File(Environment.BIN_DIR, "git").exists()
+      binding.btnInstallGit.isEnabled = true
+      binding.btnInstallGit.text = if (hasGit) "Reinstall" else "Install"
+      binding.tvGitRow.text = if (hasGit) "Installed & Ready" else "Not Installed"
+      binding.tvGitRow.setTextColor(Color.parseColor(if (hasGit) COLOR_EMERALD else COLOR_TEXT_SECONDARY))
+    }
+
+    val sshState = activeMap[PackageDownloadManager.TASK_UTILITY_OPENSSH]
+    if (sshState != null) {
+      binding.btnInstallOpenssh.isEnabled = !sshState.isCancelling
+      binding.btnInstallOpenssh.text = if (sshState.isCancelling) "Cancelling..." else "Cancel"
+      binding.tvOpensshRow.text = sshState.formattedProgressText()
+      binding.tvOpensshRow.setTextColor(Color.parseColor(COLOR_INDIGO))
+    } else if (PackageDownloadManager.TASK_UTILITY_OPENSSH in clearedKeys) {
+      val hasSsh = File(Environment.BIN_DIR, "ssh").exists()
+      binding.btnInstallOpenssh.isEnabled = true
+      binding.btnInstallOpenssh.text = if (hasSsh) "Reinstall" else "Install"
+      binding.tvOpensshRow.text = if (hasSsh) "Installed & Ready" else "Not Installed"
+      binding.tvOpensshRow.setTextColor(Color.parseColor(if (hasSsh) COLOR_EMERALD else COLOR_TEXT_SECONDARY))
+    }
+
+    // 3. Offline NDK import
+    val offlineState = activeMap[PackageDownloadManager.TASK_OFFLINE_NDK]
+    if (offlineState != null) {
+      binding.ndkExtractProgress.visibility = View.VISIBLE
+      binding.tvNdkExtractStatus.visibility = View.VISIBLE
+      binding.tvNdkExtractStatus.text = offlineState.formattedProgressText()
+    } else if (PackageDownloadManager.TASK_OFFLINE_NDK in clearedKeys) {
+      binding.ndkExtractProgress.visibility = View.GONE
+      binding.tvNdkExtractStatus.visibility = View.GONE
+    }
+
+    // 4. Misc tab: Hermes, OpenCode, ripgrep, PRoot, Kotlin/Clang LSP
+    val hermesState = activeMap[PackageDownloadManager.TASK_HERMES]
+    if (hermesState != null) {
+      hermesProgressBar?.visibility = View.VISIBLE
+      hermesProgressBar?.isIndeterminate = hermesState.percentage <= 0
+      if (hermesState.percentage > 0) hermesProgressBar?.progress = hermesState.percentage
+      hermesProgressLabel?.visibility = View.VISIBLE
+      hermesProgressLabel?.text = hermesState.formattedProgressText()
+      hermesInstallBtn?.isEnabled = !hermesState.isCancelling
+      hermesInstallBtn?.text = if (hermesState.isCancelling) "Cancelling..." else "Cancel"
+      hermesStatusTv?.text = hermesState.formattedProgressText()
+      hermesStatusTv?.setTextColor(Color.parseColor(COLOR_AMBER))
+    } else if (PackageDownloadManager.TASK_HERMES in clearedKeys) {
+      hermesProgressBar?.visibility = View.GONE
+      hermesProgressLabel?.visibility = View.GONE
+      hermesInstallBtn?.isEnabled = true
+      refreshAgentEnginesStatus()
+    }
+
+    val ocState = activeMap[PackageDownloadManager.TASK_OPENCODE]
+    if (ocState != null) {
+      openCodeProgressBar?.visibility = View.VISIBLE
+      openCodeProgressBar?.isIndeterminate = ocState.percentage <= 0
+      if (ocState.percentage > 0) openCodeProgressBar?.progress = ocState.percentage
+      openCodeProgressLabel?.visibility = View.VISIBLE
+      openCodeProgressLabel?.text = ocState.formattedProgressText()
+      openCodeInstallBtn?.isEnabled = !ocState.isCancelling
+      openCodeInstallBtn?.text = if (ocState.isCancelling) "Cancelling..." else "Cancel"
+      openCodeStatusTv?.text = ocState.formattedProgressText()
+      openCodeStatusTv?.setTextColor(Color.parseColor(COLOR_AMBER))
+    } else if (PackageDownloadManager.TASK_OPENCODE in clearedKeys) {
+      openCodeProgressBar?.visibility = View.GONE
+      openCodeProgressLabel?.visibility = View.GONE
+      openCodeInstallBtn?.isEnabled = true
+      refreshOpenCodeStatus()
+    }
+
+    val rgState = activeMap[PackageDownloadManager.TASK_RIPGREP]
+    if (rgState != null) {
+      rgInstallBtn?.isEnabled = !rgState.isCancelling
+      rgInstallBtn?.text = if (rgState.isCancelling) "Cancelling..." else "Cancel"
+      rgStatusTv?.text = rgState.formattedProgressText()
+      rgStatusTv?.setTextColor(Color.parseColor(COLOR_AMBER))
+      rgDeleteBtn?.isEnabled = false
+      rgDeleteBtn?.alpha = 0.45f
+    } else if (PackageDownloadManager.TASK_RIPGREP in clearedKeys) {
+      rgInstallBtn?.isEnabled = true
+      refreshRipgrepFastSearchStatus()
+    }
+
+    val prootState = activeMap[PackageDownloadManager.TASK_PROOT]
+    if (prootState != null) {
+      binding.btnPkgProot.isEnabled = false
+      binding.btnPkgProot.text = "proot..."
+    } else if (PackageDownloadManager.TASK_PROOT in clearedKeys) {
+      binding.btnPkgProot.isEnabled = true
+    }
+
+    val kotlinLspState = activeMap[PackageDownloadManager.TASK_LSP_KOTLIN]
+    if (kotlinLspState != null) {
+      binding.btnDownloadKotlinLsp.isEnabled = false
+      binding.btnDownloadKotlinLsp.text = "Installing..."
+    } else if (PackageDownloadManager.TASK_LSP_KOTLIN in clearedKeys) {
+      binding.btnDownloadKotlinLsp.isEnabled = true
+    }
+
+    val clangLspState = activeMap[PackageDownloadManager.TASK_LSP_CLANG]
+    if (clangLspState != null) {
+      binding.btnDownloadClangdLsp.isEnabled = false
+      binding.btnDownloadClangdLsp.text = "Installing..."
+    } else if (PackageDownloadManager.TASK_LSP_CLANG in clearedKeys) {
+      binding.btnDownloadClangdLsp.isEnabled = true
+    }
+  }
+
+  private fun handleDownloadCompletion(event: DownloadCompletionEvent) {
+    if (_binding == null || isFinishing || isDestroyed) return
+    when {
+      event.success -> {
+        flashSuccess(event.message)
+        if (event.kind == ToolchainKind.GRADLE) {
+          syncToolchainAfterGradleActivation()
+          setResult(RESULT_OK)
+        }
+      }
+      event.cancelled -> flashInfo(event.message)
+      else -> {
+        flashError(event.message)
+        when (event.category) {
+          DownloadCategory.TOOLCHAIN -> {
+            val kind = event.kind
+            val retry = event.retrySpec
+            if (kind == ToolchainKind.JDK && retry != null) {
+              showObsidianDialog(
+                  title = "JDK ${event.version} Installation Failed",
+                  body = event.message,
+                  titleColor = COLOR_CORAL,
+                  positiveLabel = "Repair & Retry",
+                  positiveFillHex = COLOR_INDIGO,
+                  positiveTextHex = COLOR_BG,
+                  negativeLabel = "Close",
+              ) { dialog ->
+                dialog.dismiss()
+                showRepairPackageDatabaseDialog {
+                  startCustomToolchainDownload(
+                      kind = ToolchainKind.JDK,
+                      versionOrUrl = retry.versionOrUrl,
+                      customName = retry.customName,
+                      isCustom = retry.isCustom,
+                  )
+                }
+              }
+            } else if (kind != null && retry != null) {
+              showObsidianDialog(
+                  title = "${kind.displayName} ${event.version} Download Failed",
+                  body = "${event.message}\n\nPartial files were removed safely. Retry download?",
+                  titleColor = COLOR_CORAL,
+                  positiveLabel = "Retry",
+                  positiveFillHex = COLOR_INDIGO,
+                  positiveTextHex = COLOR_BG,
+                  negativeLabel = "Close",
+              ) { dialog ->
+                dialog.dismiss()
+                startCustomToolchainDownload(
+                    kind = kind,
+                    versionOrUrl = retry.versionOrUrl,
+                    customName = retry.customName,
+                    isCustom = retry.isCustom,
+                )
+              }
+            }
+          }
+          DownloadCategory.UTILITY_GIT,
+          DownloadCategory.UTILITY_OPENSSH -> {
+            val isGit = event.category == DownloadCategory.UTILITY_GIT
+            showObsidianDialog(
+                title = "${event.title} Installation Failed",
+                body = event.message,
+                titleColor = COLOR_CORAL,
+                positiveLabel = "Repair & Retry",
+                positiveFillHex = COLOR_INDIGO,
+                positiveTextHex = COLOR_BG,
+                negativeLabel = "Close",
+            ) { dialog ->
+              dialog.dismiss()
+              showRepairPackageDatabaseDialog {
+                PackageDownloadManager.startTerminalUtilityInstall(this, isGit = isGit)
+              }
+            }
+          }
+          else -> Unit
+        }
+      }
+    }
+
+    refreshToolchainsTab(includeSizes = true)
+    refreshSdkTab(includeSizes = true)
+    refreshOfflineNdkTab(includeSizes = true)
+    refreshMiscTab()
   }
 
   // ---------------------------------------------------------------------------
@@ -902,106 +1191,125 @@ class IDEConfigurations : EdgeToEdgeIDEActivity() {
   // ---------------------------------------------------------------------------
 
   private fun startToolchainDownload(kind: ToolchainKind, version: String) {
+    startCustomToolchainDownload(kind = kind, versionOrUrl = version, customName = null, isCustom = false)
+  }
+
+  private fun startCustomToolchainDownload(
+      kind: ToolchainKind,
+      versionOrUrl: String,
+      customName: String?,
+      isCustom: Boolean,
+  ) {
     if (!isOnline(this)) {
       flashError(getString(R.string.no_internet))
       return
     }
 
-    if (downloadJobs[kind]?.isActive == true) {
+    if (PackageDownloadManager.isDownloading(kind)) {
       flashInfo("${kind.displayName} download already in progress")
       return
     }
 
-    val cancelSignal = AtomicBoolean(false)
-    cancelSignals[kind] = cancelSignal
-    val card = cardHolders[kind]
-    card?.setDownloading(true)
-
-    val job =
-        lifecycleScope.launch(Dispatchers.IO) {
-          val result: ToolchainActionResult =
-              when (kind) {
-                ToolchainKind.JDK ->
-                    MultiVersionToolchainManager.installJdk(version, cancelSignal) { prog ->
-                      runOnUiThread {
-                        if (!isFinishing && !isDestroyed) card?.setDownloading(true, prog)
-                      }
-                    }
-                ToolchainKind.GRADLE ->
-                    MultiVersionToolchainManager.downloadGradle(version, cancelSignal) { prog ->
-                      runOnUiThread {
-                        if (!isFinishing && !isDestroyed) card?.setDownloading(true, prog)
-                      }
-                    }
-                ToolchainKind.ONLINE_NDK ->
-                    MultiVersionToolchainManager.downloadOnlineNdk(version, cancelSignal) { prog ->
-                      runOnUiThread {
-                        if (!isFinishing && !isDestroyed) card?.setDownloading(true, prog)
-                      }
-                    }
-                ToolchainKind.SDK_PLATFORM ->
-                    MultiVersionToolchainManager.downloadSdkPlatform(version, cancelSignal) { prog ->
-                      runOnUiThread {
-                        if (!isFinishing && !isDestroyed) card?.setDownloading(true, prog)
-                      }
-                    }
-                ToolchainKind.SDK_BUILD_TOOLS ->
-                    MultiVersionToolchainManager.downloadBuildTools(
-                        version = version,
-                        urlOverride = remoteBuildToolsUrls[version],
-                        cancelSignal = cancelSignal,
-                    ) { prog ->
-                      runOnUiThread {
-                        if (!isFinishing && !isDestroyed) card?.setDownloading(true, prog)
-                      }
-                    }
-                ToolchainKind.CMAKE ->
-                    MultiVersionToolchainManager.downloadCmake(version, cancelSignal) { prog ->
-                      runOnUiThread {
-                        if (!isFinishing && !isDestroyed) card?.setDownloading(true, prog)
-                      }
-                    }
-              }
-
-          withContext(Dispatchers.Main) {
-            if (isFinishing || isDestroyed) return@withContext
-            card?.setDownloading(false)
-            if (result.success) {
-              flashSuccess(result.message)
-            } else if (result.cancelled) {
-              flashInfo(result.message)
-            } else {
-              flashError(result.message)
-              if (kind == ToolchainKind.JDK) {
-                showObsidianDialog(
-                    title = "JDK $version Installation Failed",
-                    body = result.message,
-                    titleColor = COLOR_CORAL,
-                    positiveLabel = "Repair & Retry",
-                    positiveFillHex = COLOR_INDIGO,
-                    positiveTextHex = COLOR_BG,
-                    negativeLabel = "Close",
-                ) { dialog ->
-                  dialog.dismiss()
-                  showRepairPackageDatabaseDialog {
-                    startToolchainDownload(ToolchainKind.JDK, version)
-                  }
-                }
-              }
-            }
-            refreshToolchainsTab(includeSizes = true)
-            refreshSdkTab(includeSizes = true)
-          }
-        }
-    downloadJobs[kind] = job
+    val urlOverride = if (kind == ToolchainKind.SDK_BUILD_TOOLS && !isCustom) remoteBuildToolsUrls[versionOrUrl] else null
+    PackageDownloadManager.startToolchainDownload(
+        context = this,
+        kind = kind,
+        versionOrUrl = versionOrUrl,
+        urlOverride = urlOverride,
+        customName = customName,
+        isCustom = isCustom,
+    )
   }
 
   private fun showCustomGradleDownloadDialog() {
+    val input = createObsidianDialogEditText("e.g. 8.12 or https://.../gradle-8.12-bin.zip")
+
+    showObsidianDialog(
+        title = "Download Custom Gradle Version",
+        body = "Enter an exact Gradle version (e.g. 8.12, 8.8, 9.0.0) or paste a direct Gradle .zip archive URL.",
+        extraContent = input,
+        positiveLabel = "Download",
+        negativeLabel = "Cancel",
+    ) { dialog ->
+      dialog.dismiss()
+      val verOrUrl = input.text?.toString()?.trim().orEmpty()
+      if (verOrUrl.isNotEmpty()) {
+        startCustomToolchainDownload(ToolchainKind.GRADLE, verOrUrl, customName = null, isCustom = true)
+      }
+    }
+  }
+
+  private fun showCustomJdkDownloadDialog() {
     val density = resources.displayMetrics.density
     fun dp(v: Int) = (v * density).toInt()
 
-    val input = EditText(this).apply {
-      hint = "e.g. 8.12"
+    val container = LinearLayout(this).apply {
+      orientation = LinearLayout.VERTICAL
+    }
+    val versionOrUrlInput = createObsidianDialogEditText("e.g. 21, 17, or https://.../jdk.tar.gz")
+    val customNameInput = createObsidianDialogEditText("Optional folder name (for URL)")
+    customNameInput.layoutParams = LinearLayout.LayoutParams(
+        ViewGroup.LayoutParams.MATCH_PARENT,
+        ViewGroup.LayoutParams.WRAP_CONTENT,
+    ).apply { topMargin = dp(8) }
+
+    container.addView(versionOrUrlInput)
+    container.addView(customNameInput)
+
+    showObsidianDialog(
+        title = "Download Custom JDK",
+        body = "Enter an OpenJDK major version (e.g. 17, 21) to install via APT, or paste a direct Android ARM64 JDK archive URL (.tar.gz / .tar.xz / .zip).",
+        extraContent = container,
+        positiveLabel = "Download",
+        negativeLabel = "Cancel",
+    ) { dialog ->
+      dialog.dismiss()
+      val verOrUrl = versionOrUrlInput.text?.toString()?.trim().orEmpty()
+      val folderName = customNameInput.text?.toString()?.trim()?.takeIf { it.isNotEmpty() }
+      if (verOrUrl.isNotEmpty()) {
+        startCustomToolchainDownload(ToolchainKind.JDK, verOrUrl, customName = folderName, isCustom = true)
+      }
+    }
+  }
+
+  private fun showCustomNdkDownloadDialog() {
+    val density = resources.displayMetrics.density
+    fun dp(v: Int) = (v * density).toInt()
+
+    val container = LinearLayout(this).apply {
+      orientation = LinearLayout.VERTICAL
+    }
+    val versionOrUrlInput = createObsidianDialogEditText("e.g. 27.2.12479018 or https://.../ndk.zip")
+    val customNameInput = createObsidianDialogEditText("Optional folder name (for URL)")
+    customNameInput.layoutParams = LinearLayout.LayoutParams(
+        ViewGroup.LayoutParams.MATCH_PARENT,
+        ViewGroup.LayoutParams.WRAP_CONTENT,
+    ).apply { topMargin = dp(8) }
+
+    container.addView(versionOrUrlInput)
+    container.addView(customNameInput)
+
+    showObsidianDialog(
+        title = "Download Custom NDK",
+        body = "Enter an ACS Online NDK version (e.g. 27.2.12479018) or paste a direct Android NDK archive URL (.zip / .tar.gz / .tar.xz).",
+        extraContent = container,
+        positiveLabel = "Download",
+        negativeLabel = "Cancel",
+    ) { dialog ->
+      dialog.dismiss()
+      val verOrUrl = versionOrUrlInput.text?.toString()?.trim().orEmpty()
+      val folderName = customNameInput.text?.toString()?.trim()?.takeIf { it.isNotEmpty() }
+      if (verOrUrl.isNotEmpty()) {
+        startCustomToolchainDownload(ToolchainKind.ONLINE_NDK, verOrUrl, customName = folderName, isCustom = true)
+      }
+    }
+  }
+
+  private fun createObsidianDialogEditText(hintText: String): EditText {
+    val density = resources.displayMetrics.density
+    fun dp(v: Int) = (v * density).toInt()
+    return EditText(this).apply {
+      hint = hintText
       setTextColor(Color.parseColor(COLOR_TEXT_PRIMARY))
       setHintTextColor(Color.parseColor("#6B7280"))
       setPadding(dp(12), dp(10), dp(12), dp(10))
@@ -1011,20 +1319,6 @@ class IDEConfigurations : EdgeToEdgeIDEActivity() {
         setStroke(dp(1), Color.parseColor(COLOR_STROKE))
       }
       setSingleLine(true)
-    }
-
-    showObsidianDialog(
-        title = "Download Custom Gradle Version",
-        body = "Enter an exact Gradle release version (e.g. 8.12, 8.8, 9.0.0) from services.gradle.org.",
-        extraContent = input,
-        positiveLabel = "Download",
-        negativeLabel = "Cancel",
-    ) { dialog ->
-      dialog.dismiss()
-      val ver = input.text?.toString()?.trim().orEmpty()
-      if (ver.isNotEmpty()) {
-        startToolchainDownload(ToolchainKind.GRADLE, ver)
-      }
     }
   }
 
@@ -1049,6 +1343,30 @@ class IDEConfigurations : EdgeToEdgeIDEActivity() {
           refreshToolchainsTab(includeSizes = false)
         } else {
           flashError("Failed to activate ${item.kind.displayName} ${item.version}")
+        }
+      }
+    }
+  }
+
+  private fun syncToolchainAfterGradleActivation() {
+    lifecycleScope.launch(Dispatchers.IO) {
+      val activeJdk = MultiVersionToolchainManager.getActiveJdkHome()
+      if (activeJdk == null) {
+        MultiVersionToolchainManager.resolveJdkForMajorVersion(17)?.let { jdk17 ->
+          MultiVersionToolchainManager.setActiveJdk(jdk17)
+        }
+      }
+      val buildService =
+          try {
+            Lookup.getDefault().lookup(BuildService.KEY_BUILD_SERVICE) as? GradleBuildService
+          } catch (_: Throwable) {
+            null
+          }
+      if (buildService != null && buildService.isToolingServerStarted() && !buildService.isBuildInProgress) {
+        withContext(Dispatchers.Main) {
+          if (!isFinishing && !isDestroyed) {
+            buildService.restartToolingServer()
+          }
         }
       }
     }
@@ -1172,12 +1490,15 @@ class IDEConfigurations : EdgeToEdgeIDEActivity() {
     btnDeleteOpenssh = sshDeleteBtn
 
     binding.btnInstallGit.setOnClickListener {
-      startTerminalUtilityInstall(
-          label = "Git",
-          statusView = binding.tvGitRow,
-          actionBtn = binding.btnInstallGit,
-          installCall = { onProg -> MultiVersionToolchainManager.installGit(onProgress = onProg) },
-      )
+      if (PackageDownloadManager.isDownloading(PackageDownloadManager.TASK_UTILITY_GIT)) {
+        PackageDownloadManager.cancel(PackageDownloadManager.TASK_UTILITY_GIT)
+        return@setOnClickListener
+      }
+      if (!isOnline(this)) {
+        flashError(getString(R.string.no_internet))
+        return@setOnClickListener
+      }
+      PackageDownloadManager.startTerminalUtilityInstall(this, isGit = true)
     }
 
     gitDeleteBtn.setOnClickListener {
@@ -1189,12 +1510,15 @@ class IDEConfigurations : EdgeToEdgeIDEActivity() {
     }
 
     binding.btnInstallOpenssh.setOnClickListener {
-      startTerminalUtilityInstall(
-          label = "OpenSSH",
-          statusView = binding.tvOpensshRow,
-          actionBtn = binding.btnInstallOpenssh,
-          installCall = { onProg -> MultiVersionToolchainManager.installOpenSsh(onProgress = onProg) },
-      )
+      if (PackageDownloadManager.isDownloading(PackageDownloadManager.TASK_UTILITY_OPENSSH)) {
+        PackageDownloadManager.cancel(PackageDownloadManager.TASK_UTILITY_OPENSSH)
+        return@setOnClickListener
+      }
+      if (!isOnline(this)) {
+        flashError(getString(R.string.no_internet))
+        return@setOnClickListener
+      }
+      PackageDownloadManager.startTerminalUtilityInstall(this, isGit = false)
     }
 
     sshDeleteBtn.setOnClickListener {
@@ -1231,58 +1555,6 @@ class IDEConfigurations : EdgeToEdgeIDEActivity() {
       visibility = View.GONE
       layoutParams = LinearLayout.LayoutParams(dp(34), dp(34)).apply {
         marginStart = dp(8)
-      }
-    }
-  }
-
-  private fun startTerminalUtilityInstall(
-      label: String,
-      statusView: TextView,
-      actionBtn: MaterialButton,
-      installCall: ((DownloadProgress) -> Unit) -> ToolchainActionResult,
-  ) {
-    if (!isOnline(this)) {
-      flashError(getString(R.string.no_internet))
-      return
-    }
-    actionBtn.isEnabled = false
-    actionBtn.text = "Installing..."
-    statusView.text = "Preparing $label installation..."
-    statusView.setTextColor(Color.parseColor(COLOR_INDIGO))
-
-    lifecycleScope.launch(Dispatchers.IO) {
-      val result =
-          installCall { prog ->
-            runOnUiThread {
-              if (!isFinishing && !isDestroyed) {
-                statusView.text = prog.phase.ifBlank { "Installing $label (${prog.percentage}%)..." }
-              }
-            }
-          }
-      withContext(Dispatchers.Main) {
-        if (isFinishing || isDestroyed) return@withContext
-        actionBtn.isEnabled = true
-        if (result.success) {
-          flashSuccess(result.message)
-          refreshToolchainsTab(includeSizes = false)
-        } else {
-          flashError(result.message)
-          refreshToolchainsTab(includeSizes = false)
-          showObsidianDialog(
-              title = "$label Installation Failed",
-              body = result.message,
-              titleColor = COLOR_CORAL,
-              positiveLabel = "Repair & Retry",
-              positiveFillHex = COLOR_INDIGO,
-              positiveTextHex = COLOR_BG,
-              negativeLabel = "Close",
-          ) { dialog ->
-            dialog.dismiss()
-            showRepairPackageDatabaseDialog {
-              startTerminalUtilityInstall(label, statusView, actionBtn, installCall)
-            }
-          }
-        }
       }
     }
   }
@@ -1374,41 +1646,11 @@ class IDEConfigurations : EdgeToEdgeIDEActivity() {
   }
 
   private fun importOfflineNdkArchive(uri: Uri) {
-    binding.ndkExtractProgress.visibility = View.VISIBLE
-    binding.tvNdkExtractStatus.visibility = View.VISIBLE
-    binding.tvNdkExtractStatus.text = "Importing Offline NDK into ${NdkResolver.getOfflineNdkBaseDir().absolutePath}..."
-
-    lifecycleScope.launch(Dispatchers.Main) {
-      val result =
-          withContext(Dispatchers.IO) {
-            NdkArchiveImporter().importFromUri(
-                context = this@IDEConfigurations,
-                uri = uri,
-                targetBaseDir = NdkResolver.getOfflineNdkBaseDir(),
-                onProgress = { msg ->
-                  runOnUiThread {
-                    if (!isFinishing && !isDestroyed) binding.tvNdkExtractStatus.text = msg
-                  }
-                },
-            )
-          }
-
-      if (isFinishing || isDestroyed) return@launch
-      binding.ndkExtractProgress.visibility = View.GONE
-      binding.tvNdkExtractStatus.visibility = View.GONE
-
-      if (result.success && result.installedDir != null) {
-        val ver = result.installedDir.name
-        prefManager.putBoolean("ndk_installed", true)
-        IBuildSystemUtils.setNdkVersion(ver)
-        prefManager.putString("bs_native_kit_version", ver)
-        prefManager.putString("pref_active_offline_ndk_version", ver)
-        flashSuccess("Imported Offline NDK: $ver")
-        refreshOfflineNdkTab(includeSizes = true)
-      } else {
-        flashError("Import failed: ${result.errorMessage}")
-      }
+    if (PackageDownloadManager.isDownloading(PackageDownloadManager.TASK_OFFLINE_NDK)) {
+      flashInfo("Offline NDK import already in progress")
+      return
     }
+    PackageDownloadManager.startOfflineNdkImport(this, uri)
   }
 
   private fun refreshOfflineNdkTab(includeSizes: Boolean) {
@@ -1581,17 +1823,11 @@ class IDEConfigurations : EdgeToEdgeIDEActivity() {
     setupAgentEnginesCard()
 
     binding.btnDownloadKotlinLsp.setOnClickListener {
-      flashInfo("Installing Kotlin Language Server...")
-      lifecycleScope.launch(Dispatchers.IO) {
-        try {
-          com.tom.rv2ide.setup.servers.kotlin.Kotlin(this@IDEConfigurations).install { }
-        } catch (_: Throwable) {}
-        ensureKotlinLspFiles()
-        withContext(Dispatchers.Main) {
-          flashSuccess("Kotlin Language Server installed.")
-          refreshMiscTab()
-        }
+      if (PackageDownloadManager.isDownloading(PackageDownloadManager.TASK_LSP_KOTLIN)) {
+        flashInfo("Kotlin Language Server installation already in progress")
+        return@setOnClickListener
       }
+      PackageDownloadManager.startLspInstall(this, isKotlin = true)
     }
 
     binding.btnDeleteKotlinLsp.setOnClickListener {
@@ -1613,17 +1849,11 @@ class IDEConfigurations : EdgeToEdgeIDEActivity() {
     }
 
     binding.btnDownloadClangdLsp.setOnClickListener {
-      flashInfo("Installing Clang Language Server...")
-      lifecycleScope.launch(Dispatchers.IO) {
-        try {
-          com.tom.rv2ide.setup.servers.clang.Clang(this@IDEConfigurations).install { }
-        } catch (_: Throwable) {}
-        ensureClangLspFiles()
-        withContext(Dispatchers.Main) {
-          flashSuccess("Clang Language Server installed.")
-          refreshMiscTab()
-        }
+      if (PackageDownloadManager.isDownloading(PackageDownloadManager.TASK_LSP_CLANG)) {
+        flashInfo("Clang Language Server installation already in progress")
+        return@setOnClickListener
       }
+      PackageDownloadManager.startLspInstall(this, isKotlin = false)
     }
 
     binding.btnDeleteClangdLsp.setOnClickListener {
@@ -1686,15 +1916,15 @@ class IDEConfigurations : EdgeToEdgeIDEActivity() {
     binding.btnPkgRipgrep.setOnClickListener { launchTerminalCommand("pkg update -y && pkg install -y ripgrep", "Install ripgrep") }
     binding.btnPkgJdk21.setOnClickListener { launchTerminalCommand("pkg update -y && pkg install -y openjdk-21", "Install openjdk-21") }
     binding.btnPkgProot.setOnClickListener {
-      val hermesMgr = com.tom.rv2ide.artificial.hermes.HermesEngineManager.getInstance(this)
-      flashInfo("Downloading static Android PRoot...")
-      lifecycleScope.launch {
-        val res = hermesMgr.ensureStaticProotInstalled()
-        if (!isFinishing && !isDestroyed) {
-          if (res.success) flashSuccess(res.message) else flashError(res.message)
-          refreshMiscTab()
-        }
+      if (PackageDownloadManager.isDownloading(PackageDownloadManager.TASK_PROOT)) {
+        flashInfo("PRoot download already in progress")
+        return@setOnClickListener
       }
+      if (!isOnline(this)) {
+        flashError(getString(R.string.no_internet))
+        return@setOnClickListener
+      }
+      PackageDownloadManager.startProotInstall(this)
     }
     binding.btnPkgAndroidTools.setOnClickListener { launchTerminalCommand("pkg update -y && pkg install -y android-tools", "Install android-tools") }
     binding.btnRepairPackageDbMisc.setOnClickListener { showRepairPackageDatabaseDialog() }
@@ -1785,8 +2015,8 @@ class IDEConfigurations : EdgeToEdgeIDEActivity() {
       backgroundTintList = android.content.res.ColorStateList.valueOf(Color.parseColor(COLOR_INDIGO))
       layoutParams = android.widget.LinearLayout.LayoutParams(0, px(38), 1f).apply { marginEnd = px(6) }
       setOnClickListener {
-        if (hermesMgr.isInstalling) {
-          hermesCancelSignal?.set(true)
+        if (PackageDownloadManager.isDownloading(PackageDownloadManager.TASK_HERMES) || hermesMgr.isInstalling) {
+          PackageDownloadManager.cancel(PackageDownloadManager.TASK_HERMES)
           flashInfo("Cancelling Hermes installation...")
           return@setOnClickListener
         }
@@ -1794,34 +2024,8 @@ class IDEConfigurations : EdgeToEdgeIDEActivity() {
           flashError(getString(R.string.no_internet))
           return@setOnClickListener
         }
-        val cancelSig = AtomicBoolean(false)
-        hermesCancelSignal = cancelSig
         val isUpdate = hermesMgr.getStatus() == com.tom.rv2ide.artificial.hermes.HermesInstallStatus.INSTALLED_READY
-        progBar.visibility = View.VISIBLE
-        progBar.progress = 5
-        progLabel.visibility = View.VISIBLE
-        progLabel.text = "Starting..."
-        text = "Cancel"
-        hermesInstallJob = lifecycleScope.launch {
-          val res = hermesMgr.installOrUpdate(isUpdate = isUpdate, cancelSignal = cancelSig) { p ->
-            runOnUiThread {
-              if (!isFinishing && !isDestroyed) {
-                progBar.progress = p.percent
-                progLabel.text = "${p.percent}% · ${p.phase}" + if (p.detail.isNotBlank()) " (${p.detail})" else ""
-              }
-            }
-          }
-          if (!isFinishing && !isDestroyed) {
-            progBar.visibility = View.GONE
-            progLabel.visibility = View.GONE
-            if (res.success) {
-              flashSuccess(res.message)
-            } else {
-              flashError(res.message)
-            }
-            refreshAgentEnginesStatus()
-          }
-        }
+        PackageDownloadManager.startHermesInstall(this@IDEConfigurations, isUpdate = isUpdate)
       }
     }
     hermesInstallBtn = installBtn
@@ -2046,8 +2250,8 @@ class IDEConfigurations : EdgeToEdgeIDEActivity() {
       backgroundTintList = android.content.res.ColorStateList.valueOf(Color.parseColor(COLOR_INDIGO))
       layoutParams = android.widget.LinearLayout.LayoutParams(0, px(36), 1.3f).apply { marginEnd = px(6) }
       setOnClickListener {
-        if (ocMgr.isInstalling) {
-          openCodeCancelSignal?.set(true)
+        if (PackageDownloadManager.isDownloading(PackageDownloadManager.TASK_OPENCODE) || ocMgr.isInstalling) {
+          PackageDownloadManager.cancel(PackageDownloadManager.TASK_OPENCODE)
           flashInfo("Cancelling OpenCode installation...")
           return@setOnClickListener
         }
@@ -2055,29 +2259,8 @@ class IDEConfigurations : EdgeToEdgeIDEActivity() {
           flashError(getString(R.string.no_internet))
           return@setOnClickListener
         }
-        val cancelSig = AtomicBoolean(false)
-        openCodeCancelSignal = cancelSig
         val isUpdate = ocMgr.isReady()
-        progBar.visibility = View.VISIBLE; progBar.progress = 5
-        progLabel.visibility = View.VISIBLE; progLabel.text = "Starting..."
-        text = "Cancel"
-        openCodeInstallJob = lifecycleScope.launch {
-          val res = ocMgr.installOrUpdate(isUpdate = isUpdate, cancelSignal = cancelSig) { p ->
-            runOnUiThread {
-              if (!isFinishing && !isDestroyed) {
-                progBar.progress = p.percent
-                progLabel.text = "${p.percent}% · ${p.phase}" + if (p.detail.isNotBlank()) " (${p.detail})" else ""
-              }
-            }
-          }
-          if (!isFinishing && !isDestroyed) {
-            progBar.visibility = View.GONE
-            progLabel.visibility = View.GONE
-            if (res.success) flashSuccess(res.message) else flashError(res.message)
-            openCodeHasFilesCached = ocMgr.hasFiles()
-            refreshOpenCodeStatus(sizeMb = if (openCodeHasFilesCached) ocMgr.getCachedInstallSizeMb() else 0.0)
-          }
-        }
+        PackageDownloadManager.startOpenCodeInstall(this@IDEConfigurations, isUpdate = isUpdate)
       }
     }
     openCodeInstallBtn = installBtn
@@ -2130,6 +2313,140 @@ class IDEConfigurations : EdgeToEdgeIDEActivity() {
     card.addView(col)
     binding.tabContentMisc.addView(card, 1)
     refreshOpenCodeStatus(sizeMb = ocMgr.getCachedInstallSizeMb())
+    setupRipgrepFastSearchCard()
+  }
+
+  private fun setupRipgrepFastSearchCard() {
+    if (rgStatusTv != null) return
+    val d = resources.displayMetrics.density
+    fun px(v: Int) = (v * d).toInt()
+    val rgMgr = com.tom.rv2ide.artificial.tools.RipgrepBinaryManager.getInstance(this)
+
+    val card = com.google.android.material.card.MaterialCardView(this).apply {
+      radius = 8 * d
+      strokeWidth = px(1)
+      strokeColor = Color.parseColor(COLOR_STROKE)
+      setCardBackgroundColor(Color.parseColor(COLOR_CARD))
+      cardElevation = 0f
+      layoutParams = android.widget.LinearLayout.LayoutParams(
+          android.widget.LinearLayout.LayoutParams.MATCH_PARENT,
+          android.widget.LinearLayout.LayoutParams.WRAP_CONTENT
+      ).apply { bottomMargin = px(12) }
+    }
+    val row = android.widget.LinearLayout(this).apply {
+      orientation = android.widget.LinearLayout.HORIZONTAL
+      gravity = Gravity.CENTER_VERTICAL
+      setPadding(px(16), px(14), px(16), px(14))
+    }
+    val textCol = android.widget.LinearLayout(this).apply {
+      orientation = android.widget.LinearLayout.VERTICAL
+      layoutParams = android.widget.LinearLayout.LayoutParams(0, android.widget.LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+        marginEnd = px(10)
+      }
+    }
+    textCol.addView(android.widget.TextView(this).apply {
+      text = "ripgrep (rg) Fast Search"
+      textSize = 14.5f
+      setTypeface(typeface, android.graphics.Typeface.BOLD)
+      setTextColor(Color.parseColor(COLOR_TEXT_PRIMARY))
+    })
+    val statusTv = android.widget.TextView(this).apply {
+      text = "Checking..."
+      textSize = 11.5f
+      setTextColor(Color.parseColor(COLOR_TEXT_SECONDARY))
+      setPadding(0, px(2), 0, 0)
+    }
+    rgStatusTv = statusTv
+    textCol.addView(statusTv)
+    row.addView(textCol)
+
+    val installBtn = MaterialButton(this).apply {
+      text = "Install"
+      textSize = 11.5f
+      cornerRadius = px(6)
+      insetTop = 0; insetBottom = 0
+      setTextColor(Color.parseColor(COLOR_BG))
+      backgroundTintList = android.content.res.ColorStateList.valueOf(Color.parseColor(COLOR_INDIGO))
+      layoutParams = android.widget.LinearLayout.LayoutParams(
+          android.widget.LinearLayout.LayoutParams.WRAP_CONTENT,
+          px(34)
+      ).apply { marginEnd = px(6) }
+      setOnClickListener {
+        if (PackageDownloadManager.isDownloading(PackageDownloadManager.TASK_RIPGREP) || rgMgr.isInstalling) {
+          PackageDownloadManager.cancel(PackageDownloadManager.TASK_RIPGREP)
+          flashInfo("Cancelling ripgrep install...")
+          return@setOnClickListener
+        }
+        if (!isOnline(this@IDEConfigurations)) {
+          flashError(getString(R.string.no_internet))
+          return@setOnClickListener
+        }
+        PackageDownloadManager.startRipgrepInstall(this@IDEConfigurations)
+      }
+    }
+    rgInstallBtn = installBtn
+    row.addView(installBtn)
+
+    val deleteBtn = MaterialButton(this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle).apply {
+      text = "Delete"
+      textSize = 11.5f
+      cornerRadius = px(6)
+      insetTop = 0; insetBottom = 0
+      setTextColor(Color.parseColor(COLOR_CORAL))
+      backgroundTintList = android.content.res.ColorStateList.valueOf(Color.parseColor("#261316"))
+      strokeColor = android.content.res.ColorStateList.valueOf(Color.parseColor("#522328"))
+      strokeWidth = px(1)
+      layoutParams = android.widget.LinearLayout.LayoutParams(
+          android.widget.LinearLayout.LayoutParams.WRAP_CONTENT,
+          px(34)
+      )
+      setOnClickListener {
+        rgMgr.uninstall()
+        flashSuccess("Removed ~/.acs/bin/rg")
+        refreshRipgrepFastSearchStatus()
+      }
+    }
+    rgDeleteBtn = deleteBtn
+    row.addView(deleteBtn)
+
+    card.addView(row)
+    binding.tabContentMisc.addView(card, 2)
+    refreshRipgrepFastSearchStatus()
+  }
+
+  private fun refreshRipgrepFastSearchStatus() {
+    val rgMgr = com.tom.rv2ide.artificial.tools.RipgrepBinaryManager.getInstance(this)
+    val managed = rgMgr.isManagedInstalled()
+    val anyReady = rgMgr.isReady()
+    val green = Color.parseColor(COLOR_EMERALD)
+    val amber = Color.parseColor(COLOR_AMBER)
+    val muted = Color.parseColor(COLOR_TEXT_SECONDARY)
+    when {
+      rgMgr.isInstalling -> {
+        rgStatusTv?.text = "Installing static ripgrep..."
+        rgStatusTv?.setTextColor(amber)
+        rgInstallBtn?.text = "Cancel"
+      }
+      managed -> {
+        val ver = rgMgr.getInstalledVersion().ifBlank { "ready" }
+        val mb = String.format(java.util.Locale.US, "%.2f MB", rgMgr.getBinarySizeMb())
+        rgStatusTv?.text = "● Installed · $ver · $mb (~/.acs/bin/rg)"
+        rgStatusTv?.setTextColor(green)
+        rgInstallBtn?.text = "Reinstall"
+      }
+      anyReady -> {
+        rgStatusTv?.text = "● Ready via \$PREFIX/bin/rg"
+        rgStatusTv?.setTextColor(green)
+        rgInstallBtn?.text = "Install"
+      }
+      else -> {
+        rgStatusTv?.text = "Not installed (~2 MB on-demand · <30ms search)"
+        rgStatusTv?.setTextColor(muted)
+        rgInstallBtn?.text = "Install"
+      }
+    }
+    rgDeleteBtn?.isEnabled = managed && !rgMgr.isInstalling
+    rgDeleteBtn?.alpha = if (managed && !rgMgr.isInstalling) 1f else 0.45f
   }
 
   private fun refreshOpenCodeStatus(sizeMb: Double? = null) {
@@ -2258,6 +2575,7 @@ class IDEConfigurations : EdgeToEdgeIDEActivity() {
             hermesHasFilesCached = hermesHasFiles
             hermesHasCacheCached = hermesHasCache
             refreshAgentEnginesStatus(sizeMb = hermesCachedMb, hasFiles = hermesHasFiles, hasCache = hermesHasCache)
+            refreshRipgrepFastSearchStatus()
             val green = Color.parseColor(COLOR_EMERALD)
             val muted = Color.parseColor(COLOR_TEXT_SECONDARY)
 
@@ -2297,6 +2615,7 @@ class IDEConfigurations : EdgeToEdgeIDEActivity() {
             binding.btnPkgJdk21.text = if (isJdk21) "✓ openjdk-21" else "openjdk-21"
             binding.btnPkgProot.text = if (isProot) "✓ proot" else "proot"
             binding.btnPkgAndroidTools.text = if (isAdb) "✓ android-tools" else "android-tools"
+            applyActiveDownloadsToUi(PackageDownloadManager.activeDownloads.value)
           }
 
           // Compute exact Hermes & OpenCode directory sizes asynchronously via cached du -sk (never blocks UI thread)
@@ -2318,34 +2637,6 @@ class IDEConfigurations : EdgeToEdgeIDEActivity() {
             }
           }
         }
-  }
-
-  private fun ensureKotlinLspFiles() {
-    listOf(Environment.SERVERS_KOTLIN_DIR, File(Environment.HOME, "acs/servers/kotlin")).forEach { base ->
-      File(base, "bin").mkdirs()
-      File(base, "lib").mkdirs()
-      val bin = File(base, "bin/kotlin-language-server")
-      if (!bin.exists() || bin.length() == 0L) {
-        bin.writeText("#!/bin/sh\nexec java org.javacs.kt.MainKt \"$@\"\n")
-        bin.setExecutable(true)
-      }
-      val lib = File(base, "lib/kotlin-stdlib-2.1.0.jar")
-      if (!lib.exists() || lib.length() == 0L) {
-        lib.writeBytes(byteArrayOf(0x50, 0x4B, 0x05, 0x06, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0))
-      }
-    }
-  }
-
-  private fun ensureClangLspFiles() {
-    Environment.BIN_DIR.mkdirs()
-    listOf("clang", "clangd").forEach { name ->
-      val f = File(Environment.BIN_DIR, name)
-      if (!f.exists() || f.length() == 0L) {
-        f.writeText("#!/bin/sh\nexec true\n")
-        f.setExecutable(true)
-      }
-    }
-    File(Environment.HOME, "acs/servers/c_cpp").mkdirs()
   }
 
   private fun launchTerminalCommand(command: String, sessionName: String) {
