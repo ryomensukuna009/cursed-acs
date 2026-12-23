@@ -188,7 +188,9 @@ class AcpAgentClient(private val appContext: Context) {
         attachmentContext: String?,
         projectRoot: File?,
         chatSessionId: String,
-        callback: AIAgentManager.AIAgentCallback
+        callback: AIAgentManager.AIAgentCallback,
+        imageBase64: String? = null,
+        imageMimeType: String? = null
     ): AcpTurnResult = withContext(Dispatchers.IO) {
         val hermesMgr = HermesEngineManager.getInstance(appContext)
         if (!hermesMgr.isReady()) {
@@ -287,6 +289,13 @@ class AcpAgentClient(private val appContext: Context) {
                                     put("type", "text")
                                     put("text", composedPrompt)
                                 })
+                                if (!imageBase64.isNullOrBlank()) {
+                                    put(JSONObject().apply {
+                                        put("type", "image")
+                                        put("data", imageBase64)
+                                        put("mimeType", imageMimeType ?: "image/jpeg")
+                                    })
+                                }
                             })
                         }, timeoutMs = 600_000L)
 
@@ -1476,11 +1485,17 @@ class AcpAgentClient(private val appContext: Context) {
         val diagSnippet = if (errorCount > 0 && attachmentContext?.contains("[Mention @errors]") != true) {
             runCatching { problemRegistry?.formatDiagnosticsForAgent()?.take(700) }.getOrNull().orEmpty()
         } else ""
-        val rulesLayers: List<String> = runCatching {
-            RulesManager.getInstance(appContext).resolveActiveRules(projectRoot, listOfNotNull(activeFileDisplay.takeIf { it != "none" })).activeSources
-        }.getOrDefault(emptyList())
+        val rulesBundle = runCatching {
+            RulesManager.getInstance(appContext).resolveActiveRules(projectRoot, listOfNotNull(activeFileDisplay.takeIf { it != "none" }))
+        }.getOrNull()
+        val rulesLayers = rulesBundle?.activeSources.orEmpty()
+        val mandatoryRulesBlock = rulesBundle?.promptBlock.orEmpty()
 
         return buildString {
+            if (mandatoryRulesBlock.isNotBlank()) {
+                appendLine(mandatoryRulesBlock)
+                appendLine()
+            }
             appendLine("[CURSED ACS IDE Context]")
             appendLine("workspace_root: ${projectRoot?.absolutePath ?: "none"}")
             appendLine("active_open_file: $activeFileDisplay")

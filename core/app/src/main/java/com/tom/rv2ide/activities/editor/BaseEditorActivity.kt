@@ -165,6 +165,7 @@ abstract class BaseEditorActivity :
   private var bottomSheetHeaderVisibilitySnapshot: Int = View.VISIBLE
 
   private var autoSaveCoroutineJob: Job? = null
+  private var indexingBanner: IndexingBanner? = null
   private val autoSaveMutex = Mutex()
   private val pendingSaveFiles = ConcurrentHashMap<File, Boolean>()
   private val editorTextWatchers = ConcurrentHashMap<CodeEditorView, TextWatcher>()
@@ -986,28 +987,39 @@ override fun onApplySystemBarInsets(insets: Insets) {
 
     if (BuildPreferences.isKtIndexingNotificationEnabled) {
       // Use IndexingBanner to show progress
-      val indexingBanner = IndexingBanner(this)
-      
+      val banner = IndexingBanner(this)
+      indexingBanner = banner
+
       lifecycleScope.launch {
-        LogStream.outputFlow.collect { logMessage ->
-          if (Index.isIndexing() && !Initialization.isProjectInitializing.value) {
-            indexingBanner.updateMessage(logMessage)
+        try {
+          LogStream.outputFlow.collect { logMessage ->
+            if (BuildPreferences.isKtIndexingNotificationEnabled &&
+                Index.isIndexing() &&
+                !Initialization.isProjectInitializing.value) {
+              banner.updateMessage(logMessage)
+            }
           }
+        } finally {
+          banner.hide()
         }
       }
-      
+
       lifecycleScope.launch {
-        combine(
-          Initialization.isProjectInitializing,
-          Index.isProjectIndexing
-        ) { isInitializing, isIndexing ->
-          !isInitializing && isIndexing
-        }.collect { shouldShowIndexing ->
-          if (shouldShowIndexing) {
-            indexingBanner.show()
-          } else {
-            indexingBanner.hide()
+        try {
+          combine(
+            Initialization.isProjectInitializing,
+            Index.isProjectIndexing
+          ) { isInitializing, isIndexing ->
+            BuildPreferences.isKtIndexingNotificationEnabled && !isInitializing && isIndexing
+          }.collect { shouldShowIndexing ->
+            if (shouldShowIndexing) {
+              banner.show()
+            } else {
+              banner.hide()
+            }
           }
+        } finally {
+          banner.hide()
         }
       }
     }
@@ -1242,6 +1254,7 @@ override fun onApplySystemBarInsets(insets: Insets) {
   override fun onResume() {
     super.onResume()
     invalidateOptionsMenu()
+    syncIndexingBannerState()
 
     try {
       memoryUsageWatcher.listener = memoryUsageListener
@@ -1282,7 +1295,21 @@ override fun onApplySystemBarInsets(insets: Insets) {
     }
   }
 
+  private fun syncIndexingBannerState() {
+    Initialization.setInitializing(editorViewModel.isInitializing)
+    val shouldShow = BuildPreferences.isKtIndexingNotificationEnabled &&
+        !Initialization.isProjectInitializing.value &&
+        Index.isIndexing()
+    if (shouldShow) {
+      indexingBanner?.show()
+    } else {
+      indexingBanner?.hide()
+    }
+  }
+
   override fun onDestroy() {
+    indexingBanner?.hideImmediate()
+    indexingBanner = null
     agentBuildOutputBridge?.let { SharedBuildOrchestrator.removeOutputBridge(it) }
     agentBuildOutputBridge = null
     agentBuildStateListener?.let { SharedBuildOrchestrator.removeStateListener(it) }

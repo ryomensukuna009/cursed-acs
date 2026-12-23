@@ -78,6 +78,8 @@ class AIRequestHandler(
         @Volatile var explicitWebSearch: Boolean = false,
         @Volatile var submittedUserRequest: String = "",
         @Volatile var submittedAttachmentContext: String? = null,
+        @Volatile var submittedImageBase64: String? = null,
+        @Volatile var submittedImageMimeType: String? = null,
         @Volatile var turnRequestStartMs: Long = System.currentTimeMillis(),
         @Volatile var turnFirstTokenMs: Long = 0L,
         @Volatile var lastTokRateFlushMs: Long = 0L,
@@ -778,6 +780,8 @@ class AIRequestHandler(
             explicitWebSearch = explicitWebSearch,
             submittedUserRequest = userRequest,
             submittedAttachmentContext = llmContextPrefix,
+            submittedImageBase64 = imageBase64,
+            submittedImageMimeType = imageMimeType,
             turnRequestStartMs = System.currentTimeMillis(),
             isBackupOverride = keepBackupOverride,
             savedPrimaryProviderId = backupSavedPrimary?.first,
@@ -1747,15 +1751,24 @@ class AIRequestHandler(
             override fun onRetry(attemptNumber: Int, message: String) {}
         }
 
+        val (effectiveAttachCtx, effectiveImgB64, effectiveImgMime) = resolveImageAttachmentForActiveModel(run)
         val llmProxy = com.tom.rv2ide.artificial.hermes.LocalAgentLlmProxy.getInstance(appContext)
-        llmProxy.setActiveTurnRoute(run.providerId, run.modelId, run.sessionId)
+        llmProxy.setActiveTurnRoute(
+            providerId = run.providerId,
+            modelId = run.modelId,
+            chatSessionId = run.sessionId,
+            imageBase64 = effectiveImgB64,
+            imageMimeType = effectiveImgMime
+        )
         val result = try {
             client.executePrompt(
                 userPrompt = run.submittedUserRequest,
-                attachmentContext = run.submittedAttachmentContext,
+                attachmentContext = effectiveAttachCtx,
                 projectRoot = projectRoot,
                 chatSessionId = run.sessionId,
-                callback = callback
+                callback = callback,
+                imageBase64 = effectiveImgB64,
+                imageMimeType = effectiveImgMime
             )
         } finally {
             llmProxy.clearActiveTurnRouteIfSession(run.sessionId)
@@ -1811,6 +1824,28 @@ class AIRequestHandler(
                 }
             }
         }
+    }
+
+    private fun isModelVisionCapable(providerId: String, modelId: String): Boolean {
+        val reg = com.tom.rv2ide.artificial.providers.ProviderRegistryManager.getInstance(appContext)
+        val caps = reg.getEffectiveModelCapabilities(providerId, modelId)
+        return when (caps.supportsVision) {
+            com.tom.rv2ide.artificial.providers.TriStateCapability.SUPPORTED -> true
+            com.tom.rv2ide.artificial.providers.TriStateCapability.UNSUPPORTED -> false
+            com.tom.rv2ide.artificial.providers.TriStateCapability.UNKNOWN ->
+                com.tom.rv2ide.artificial.models.ModelCatalogManager.getInstance(appContext).isVisionSupported(modelId)
+        }
+    }
+
+    private fun resolveImageAttachmentForActiveModel(run: ActiveSessionRun): Triple<String?, String?, String?> {
+        val imgB64 = run.submittedImageBase64?.takeIf { it.isNotBlank() }
+            ?: return Triple(run.submittedAttachmentContext, null, null)
+        if (isModelVisionCapable(run.providerId, run.modelId)) {
+            return Triple(run.submittedAttachmentContext, imgB64, run.submittedImageMimeType)
+        }
+        val notice = "[Image Attachment Notice: The user attached an image, but the active model '${run.modelId}' is strictly text-only and does NOT support image/vision input. Do NOT attempt to run ls, find, cat, or Read on /storage/emulated/0/Pictures or any binary image file. Politely inform the user that '${run.modelId}' does not support images and recommend switching to a vision-capable model.]"
+        val combined = listOfNotNull(notice, run.submittedAttachmentContext?.takeIf { it.isNotBlank() }).joinToString("\n\n")
+        return Triple(combined, null, null)
     }
 
     private suspend fun executeOpenCodeRequest(
@@ -1905,14 +1940,17 @@ class AIRequestHandler(
             override fun onRetry(attemptNumber: Int, message: String) {}
         }
 
+        val (effectiveAttachCtx, effectiveImgB64, effectiveImgMime) = resolveImageAttachmentForActiveModel(run)
         val result = client.executePrompt(
             userPrompt = run.submittedUserRequest,
-            attachmentContext = run.submittedAttachmentContext,
+            attachmentContext = effectiveAttachCtx,
             projectRoot = projectRoot,
             chatSessionId = run.sessionId,
             providerId = run.providerId,
             modelId = run.modelId,
-            callback = callback
+            callback = callback,
+            imageBase64 = effectiveImgB64,
+            imageMimeType = effectiveImgMime
         )
 
         if (!result.rollbackSessionId.isNullOrBlank() && result.modifiedFiles.isNotEmpty()) {

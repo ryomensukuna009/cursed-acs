@@ -537,18 +537,19 @@ class HermesEngineManager private constructor(context: Context) {
         val rulesBundle = RulesManager.getInstance(appContext).resolveActiveRules(projectRoot, activeAndReferencedPaths)
         val pluginRules = runCatching { PluginManager.getInstance(appContext).buildEnabledPluginRulesBlock() }.getOrDefault("")
         val combinedRules = buildString {
-            appendLine(toolchainBlock)
+            // Put mandatory user/project rules (.acsrules, agent.md, AGENTS.md) FIRST at highest priority
             if (rulesBundle.promptBlock.isNotBlank()) {
-                appendLine()
                 appendLine(rulesBundle.promptBlock)
+                appendLine()
             }
             if (pluginRules.isNotBlank() && !rulesBundle.promptBlock.contains(pluginRules)) {
-                appendLine()
                 appendLine("=== ENABLED PLUGINS RULES ===")
                 appendLine(pluginRules)
+                appendLine()
             }
+            appendLine(toolchainBlock)
         }.trim().let { raw ->
-            if (raw.length > 3500) raw.take(3440).trimEnd() + "\n...[rules trimmed]" else raw
+            if (raw.length > 9800) raw.take(9740).trimEnd() + "\n...[rules trimmed]" else raw
         }
         val agentsMd = File(hermesHome, "AGENTS.md")
         if (combinedRules.isNotBlank()) {
@@ -721,6 +722,10 @@ class HermesEngineManager private constructor(context: Context) {
         val env = pb.environment()
         try { Environment.putEnvironment(env, false) } catch (_: Throwable) {}
         applyProotEnvironment(env)
+        val acsBinHost = File(getHomeDir(), ".acs/bin").also { it.mkdirs() }.absolutePath
+        val prefixBinHost = runCatching { Environment.BIN_DIR?.takeIf { it.isDirectory }?.absolutePath }.getOrNull()
+        val existingEnvPath = env["PATH"] ?: System.getenv("PATH") ?: "/usr/local/bin:/usr/bin:/bin"
+        env["PATH"] = listOfNotNull(acsBinHost, prefixBinHost, existingEnvPath).distinct().joinToString(":")
         env["HERMES_HOME"] = hermesHome.absolutePath
         env["OPENAI_BASE_URL"] = openAiBaseUrl
         env["HERMES_BASE_URL"] = openAiBaseUrl
@@ -749,6 +754,7 @@ class HermesEngineManager private constructor(context: Context) {
         val proot = resolveProotBinaryPath() ?: return -1 to "static proot binary missing"
         val rootfs = getRootfsDir()
         val home = getHomeDir()
+        val acsBin = File(home, ".acs/bin").also { it.mkdirs() }.absolutePath
         val cmd = mutableListOf(proot)
         cmd.addAll(resolveSupportedProotFlags(proot))
         cmd.addAll(
@@ -762,7 +768,7 @@ class HermesEngineManager private constructor(context: Context) {
                 "/usr/bin/env", "-i",
                 "HOME=/root",
                 "TERM=xterm-256color",
-                "PATH=/opt/hermes-venv/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+                "PATH=/opt/hermes-venv/bin:$acsBin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
                 "/bin/sh", "-c", shellScript
             )
         )

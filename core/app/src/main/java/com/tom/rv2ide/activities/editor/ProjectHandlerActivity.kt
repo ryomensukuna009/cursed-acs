@@ -816,7 +816,7 @@ abstract class ProjectHandlerActivity : BaseEditorActivity() {
     if (isFromSavedInstance && initialized && !shouldInitialize) {
 
       log.debug("Skipping init process because initialized && !wasInitializing")
-
+      com.tom.rv2ide.projectdata.state.Initialization.setInitializing(false)
       return
 
     }
@@ -1400,6 +1400,8 @@ abstract class ProjectHandlerActivity : BaseEditorActivity() {
   protected open fun preProjectInit() {
     com.tom.rv2ide.actions.build.QuickRunWithCancellationAction.resetCancellation()
     com.tom.rv2ide.builder.SharedBuildOrchestrator.resetCancellation()
+    com.tom.rv2ide.projectdata.state.Initialization.setInitializing(true)
+    com.tom.rv2ide.projectdata.state.lsp.Index.setIsIndexing(false)
     com.tom.rv2ide.problems.ProjectProblemRegistry.getInstance().setBuildState(
         com.tom.rv2ide.fragments.sidebar.BuildState.BUILDING,
         "Initializing project..."
@@ -1414,52 +1416,53 @@ abstract class ProjectHandlerActivity : BaseEditorActivity() {
 
   protected open fun postProjectInit(isSuccessful: Boolean, failure: TaskExecutionResult.Failure?) {
     val manager = ProjectManagerImpl.getInstance()
-    stopAndHideProgressIndicator()
+    try {
+      stopAndHideProgressIndicator()
 
-    if (!isSuccessful) {
-      val initFailed = getString(string.msg_project_initialization_failed)
-      setStatus(initFailed)
+      if (!isSuccessful) {
+        val initFailed = getString(string.msg_project_initialization_failed)
+        setStatus(initFailed)
+        com.tom.rv2ide.problems.ProjectProblemRegistry.getInstance().setBuildState(
+            com.tom.rv2ide.fragments.sidebar.BuildState.BUILD_FAILED,
+            "Project Initialization Failed"
+        )
+
+        val msg =
+            when (failure) {
+              PROJECT_DIRECTORY_INACCESSIBLE -> string.msg_project_dir_inaccessible
+              PROJECT_NOT_DIRECTORY -> string.msg_file_is_not_dir
+              PROJECT_NOT_FOUND -> string.msg_project_dir_doesnt_exist
+              else -> null
+            }?.let { "$initFailed: ${getString(it)}" }
+
+        flashError(msg ?: initFailed)
+
+        editorViewModel.isInitializing = false
+        manager.projectInitialized = false
+        return
+      }
+
+      initialSetup()
+      setStatus(getString(string.msg_project_initialized))
       com.tom.rv2ide.problems.ProjectProblemRegistry.getInstance().setBuildState(
-          com.tom.rv2ide.fragments.sidebar.BuildState.BUILD_FAILED,
-          "Project Initialization Failed"
+          com.tom.rv2ide.fragments.sidebar.BuildState.IDLE,
+          "Project Ready"
       )
-
-      val msg =
-          when (failure) {
-            PROJECT_DIRECTORY_INACCESSIBLE -> string.msg_project_dir_inaccessible
-            PROJECT_NOT_DIRECTORY -> string.msg_file_is_not_dir
-            PROJECT_NOT_FOUND -> string.msg_project_dir_doesnt_exist
-            else -> null
-          }?.let { "$initFailed: ${getString(it)}" }
-
-      flashError(msg ?: initFailed)
-
       editorViewModel.isInitializing = false
-      manager.projectInitialized = false
-      return
+      manager.projectInitialized = true
+
+      if (mFindInProjectDialog?.isShowing == true) {
+        mFindInProjectDialog!!.dismiss()
+      }
+
+      mFindInProjectDialog = null // Create the dialog again if needed
+    } finally {
+      editorViewModel.isInitializing = false
+      com.tom.rv2ide.projectdata.state.Initialization.setInitializing(false)
+      if (!isSuccessful || BuildPreferences.isOfflineNdkBuild) {
+        com.tom.rv2ide.projectdata.state.lsp.Index.setIsIndexing(false)
+      }
     }
-
-    initialSetup()
-    setStatus(getString(string.msg_project_initialized))
-    com.tom.rv2ide.problems.ProjectProblemRegistry.getInstance().setBuildState(
-        com.tom.rv2ide.fragments.sidebar.BuildState.IDLE,
-        "Project Ready"
-    )
-    editorViewModel.isInitializing = false
-    manager.projectInitialized = true
-
-
-
-    if (mFindInProjectDialog?.isShowing == true) {
-
-      mFindInProjectDialog!!.dismiss()
-
-    }
-
-
-
-    mFindInProjectDialog = null // Create the dialog again if needed
-
   }
 
 

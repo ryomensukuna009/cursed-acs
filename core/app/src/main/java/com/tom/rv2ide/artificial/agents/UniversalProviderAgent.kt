@@ -401,10 +401,10 @@ class UniversalProviderAgent(
 
             val compositeSystemPrompt = if (isFastConversational) {
                 buildString {
-                    append(writingRules.useFastConversational())
                     if (projectRulesBlock.isNotBlank()) {
-                        append("\n\n").append(projectRulesBlock)
+                        append(projectRulesBlock).append("\n\n")
                     }
+                    append(writingRules.useFastConversational())
                 }.trim()
             } else {
                 val memoryBlock = capPromptText(
@@ -445,6 +445,8 @@ class UniversalProviderAgent(
                     ""
                 }
                 buildString {
+                    // Highest-priority system/developer layer: mandatory .acsrules & agent.md rules first
+                    if (projectRulesBlock.isNotBlank()) append(projectRulesBlock).append("\n\n")
                     append(writingRules.useThis()).append("\n\n")
                     append(speedRulesBlock).append("\n\n")
                     append(modeInstructionPrompt).append("\n\n")
@@ -452,8 +454,7 @@ class UniversalProviderAgent(
                     if (memoryBlock.isNotBlank()) append(memoryBlock).append("\n\n")
                     if (worldBookBlock.isNotBlank()) append(worldBookBlock).append("\n\n")
                     if (activeSkillDirective.isNotBlank()) append(activeSkillDirective).append("\n\n")
-                    if (skillsBlock.isNotBlank()) append(skillsBlock).append("\n\n")
-                    if (projectRulesBlock.isNotBlank()) append(projectRulesBlock)
+                    if (skillsBlock.isNotBlank()) append(skillsBlock)
                 }.trim()
             }
 

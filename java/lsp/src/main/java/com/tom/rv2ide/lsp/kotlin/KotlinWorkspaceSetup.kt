@@ -106,36 +106,59 @@ class KotlinWorkspaceSetup(private val context: Context, private val workspace: 
     Index.setIsIndexing(true)
     LogStream.emitLineBlocking("Setting up workspace...")
 
-    LspFeatures.setProcessManager(processManager)
-    initializeCompilerService()
-    classpathProvider.initialize(compilerService)
+    var asyncCallbackRegistered = false
+    try {
+      LspFeatures.setProcessManager(processManager)
+      initializeCompilerService()
+      classpathProvider.initialize(compilerService)
 
-    startBuildWatcher(processManager)
+      startBuildWatcher(processManager)
 
-    val currentClasspath = classpathProvider.getClasspathList()
-    val currentHash = indexCache.computeClasspathHash(currentClasspath)
-    val cacheValid = indexCache.isCacheValid(currentHash)
+      val currentClasspath = classpathProvider.getClasspathList()
+      val currentHash = indexCache.computeClasspathHash(currentClasspath)
+      val cacheValid = indexCache.isCacheValid(currentHash)
 
-    KslLogs.info("Cache status: {}", if (cacheValid) "VALID" else "INVALID/MISSING")
-    KslLogs.info(indexCache.getCacheStats())
+      KslLogs.info("Cache status: {}", if (cacheValid) "VALID" else "INVALID/MISSING")
+      KslLogs.info(indexCache.getCacheStats())
 
-    processManager.startServer(classpathProvider)
+      processManager.startServer(classpathProvider)
+      if (!processManager.isRunning()) {
+        KslLogs.warn("Kotlin language server did not start; clearing indexing flag")
+        return
+      }
 
-    val initParams = createInitParams(workspaceRoot)
+      val initParams = createInitParams(workspaceRoot)
 
-    KslLogs.info("Sending initialize request...")
+      KslLogs.info("Sending initialize request...")
+      asyncCallbackRegistered = true
+      processManager.sendRequest("initialize", initParams) { result ->
+        if (result == null) {
+          KslLogs.warn("Kotlin server initialize returned null; clearing indexing flag")
+          Index.setIsIndexing(false)
+          return@sendRequest
+        }
+        try {
+          KslLogs.info("Server initialized successfully")
+          processManager.sendNotification("initialized", JsonObject())
 
-    processManager.sendRequest("initialize", initParams) { result ->
-      KslLogs.info("Server initialized successfully")
-      processManager.sendNotification("initialized", JsonObject())
+          // *** FIX: Send script-specific configuration ***
+          sendScriptConfiguration(processManager)
 
-      // *** FIX: Send script-specific configuration ***
-      sendScriptConfiguration(processManager)
-
-      if (cacheValid) {
-        restoreCachedIndex(processManager)
-      } else {
-        triggerIndexing(processManager, workspaceRoot, currentHash)
+          if (cacheValid) {
+            restoreCachedIndex(processManager)
+          } else {
+            triggerIndexing(processManager, workspaceRoot, currentHash)
+          }
+        } catch (t: Throwable) {
+          KslLogs.error("Failed post-initialize workspace setup", t)
+          Index.setIsIndexing(false)
+        }
+      }
+    } catch (t: Throwable) {
+      KslLogs.error("Failed to setup Kotlin workspace", t)
+    } finally {
+      if (!asyncCallbackRegistered) {
+        Index.setIsIndexing(false)
       }
     }
   }
@@ -269,35 +292,29 @@ class KotlinWorkspaceSetup(private val context: Context, private val workspace: 
     KslLogs.info("Restoring index from cache...")
     Index.setIsIndexing(true)  // Set indexing flag when starting cache restoration
 
-    val cachedSymbols = indexCache.loadCache()
-    if (cachedSymbols != null && cachedSymbols.size() > 0) {
-      // Send cached configuration
-      val configParams =
-          JsonObject().apply {
-            add(
-                "settings",
-                JsonObject().apply {
-                  // add("kotlin", JsonObject().apply {
-                  // addProperty("indexing", "cached")
-                  // add("completion", JsonObject().apply {
-                  // add("snippets", JsonObject().apply {
-                  // addProperty("enabled", true)
-                  // })
-                  // })
-                  // })
-                },
-            )
-          }
-
-      processManager.sendNotification("workspace/didChangeConfiguration", configParams)
-      KslLogs.info("Cache restored with {} symbols - indexing skipped", cachedSymbols.size())
-      Index.setIsIndexing(false)  // Reset flag after cache restoration
-    } else {
-      // Cache load failed, trigger fresh indexing
-      // Index flag will be managed by triggerIndexing
-      val currentClasspath = classpathProvider.getClasspathList()
-      val currentHash = indexCache.computeClasspathHash(currentClasspath)
-      triggerIndexing(processManager, workspace.getProjectDir().toURI().toString(), currentHash)
+    var handedOffToTrigger = false
+    try {
+      val cachedSymbols = indexCache.loadCache()
+      if (cachedSymbols != null && cachedSymbols.size() > 0) {
+        val configParams =
+            JsonObject().apply {
+              add("settings", JsonObject())
+            }
+        processManager.sendNotification("workspace/didChangeConfiguration", configParams)
+        KslLogs.info("Cache restored with {} symbols - indexing skipped", cachedSymbols.size())
+      } else {
+        // Cache load failed, trigger fresh indexing
+        val currentClasspath = classpathProvider.getClasspathList()
+        val currentHash = indexCache.computeClasspathHash(currentClasspath)
+        handedOffToTrigger = true
+        triggerIndexing(processManager, workspace.getProjectDir().toURI().toString(), currentHash)
+      }
+    } catch (t: Throwable) {
+      KslLogs.error("Failed to restore cached index", t)
+    } finally {
+      if (!handedOffToTrigger) {
+        Index.setIsIndexing(false)
+      }
     }
   }
 
@@ -360,6 +377,8 @@ class KotlinWorkspaceSetup(private val context: Context, private val workspace: 
       com.tom.rv2ide.lsp.kotlin.compiler.KotlinSourceFileManager.clearCache()
     } catch (e: Exception) {
       KslLogs.warn("Error cleaning up compiler service", e)
+    } finally {
+      Index.setIsIndexing(false)
     }
   }
 
@@ -377,7 +396,6 @@ class KotlinWorkspaceSetup(private val context: Context, private val workspace: 
       if (mainModule != null) {
         compilerService = KotlinCompilerProvider.get(mainModule)
         KslLogs.info("Initialized compiler service for: {}", mainModule.path)
-        Index.setIsIndexing(true)
         LogStream.emitLineBlocking("Initialized compiler service for: ${mainModule.path}")
       } else {
         KslLogs.warn("No Android module found, using default compiler")

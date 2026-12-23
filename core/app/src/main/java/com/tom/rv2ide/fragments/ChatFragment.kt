@@ -251,6 +251,9 @@ class ChatFragment : Fragment() {
 
     private var composerCard: LinearLayout? = null
     private var attachmentStrip: LinearLayout? = null
+    private var visionWarningBanner: View? = null
+    private var tvVisionWarningText: TextView? = null
+    private var btnVisionSwitchModel: View? = null
     private var btnChatHistory: View? = null
     private var btnChatSettings: View? = null
     private var starterExplainBtn: View? = null
@@ -1006,6 +1009,10 @@ class ChatFragment : Fragment() {
     private fun initializeViews(view: View) {
         composerCard = view.findViewById(R.id.composerCard)
         attachmentStrip = view.findViewById(R.id.attachmentStrip)
+        visionWarningBanner = view.findViewById(R.id.visionWarningBanner)
+        tvVisionWarningText = view.findViewById(R.id.tvVisionWarningText)
+        btnVisionSwitchModel = view.findViewById(R.id.btnVisionSwitchModel)
+        btnVisionSwitchModel?.setOnClickListener { openObsidianModelPicker() }
         btnChatHistory = view.findViewById(R.id.btnChatHistory)
         btnChatSettings = view.findViewById(R.id.btnChatSettings)
         starterExplainBtn = view.findViewById(R.id.starterExplainBtn)
@@ -2863,7 +2870,8 @@ class ChatFragment : Fragment() {
             OverflowRow(R.id.action_activity_style, R.drawable.ic_ai_agent, if (isInline) "Activity: Inline Stream" else "Activity: Compact Bar"),
             OverflowRow(R.id.action_rollback_edits, R.drawable.ic_undo_checkpoint, "Rollback Last Run"),
             OverflowRow(R.id.action_checkpoints_timetravel, R.drawable.ic_undo_checkpoint, "Checkpoints / Time-Travel"),
-            OverflowRow(R.id.action_project_rules, R.drawable.ic_edit, "Project Rules (AGENTS.md)"),
+            OverflowRow(R.id.action_project_rules, R.drawable.ic_edit, "Project Rules (agent.md)"),
+            OverflowRow(R.id.action_import_rules_file, R.drawable.ic_file, "Import Rules from File"),
             OverflowRow(R.id.action_compact_context, R.drawable.ic_clear, "Compact Context"),
             OverflowRow(R.id.action_export_transcript, R.drawable.ic_copy, "Export Transcript"),
             OverflowRow(R.id.action_export_debug_bundle, R.drawable.ic_copy, "Export Debug Bundle"),
@@ -2936,6 +2944,7 @@ class ChatFragment : Fragment() {
                     R.id.action_rollback_edits -> triggerLastSessionRollback()
                     R.id.action_checkpoints_timetravel -> showCheckpointsTimeTravelDialog()
                     R.id.action_project_rules -> showProjectRulesDialog()
+                    R.id.action_import_rules_file -> launchImportRulesFromFileToAgentMd()
                     R.id.action_compact_context -> performManualContextCompaction()
                     R.id.action_export_transcript -> exportCurrentTranscript()
                     R.id.action_export_debug_bundle -> exportRedactedDebugBundle()
@@ -3523,6 +3532,117 @@ class ChatFragment : Fragment() {
         dialog = com.tom.rv2ide.artificial.dialogs.ObsidianDialogHelper.showCustomDialog(ctx, shell, 0.92f)
     }
 
+    private fun launchImportRulesFromFileToAgentMd() {
+        val projectRoot = userRootProject.takeIf { it.isNotBlank() }?.let { File(it) }
+            ?: com.tom.rv2ide.builder.SharedBuildOrchestrator.getActiveProjectDir()
+        if (projectRoot == null || !projectRoot.exists() || !projectRoot.isDirectory) {
+            showSnackbar("Open a project first to import rules into agent.md.")
+            return
+        }
+        pendingRuleImportCallback = { importedText, sourceFileName ->
+            applyImportedRulesToProjectAgentMd(projectRoot, importedText, sourceFileName)
+        }
+        try {
+            openRuleDocumentLauncher.launch(arrayOf("text/markdown", "text/plain", "text/*", "*/*"))
+        } catch (_: Throwable) {
+            pendingRuleImportCallback = null
+            showSnackbar("Unable to open file picker on this device")
+        }
+    }
+
+    private fun applyImportedRulesToProjectAgentMd(
+        projectRoot: File,
+        importedRaw: String,
+        sourceFileName: String
+    ) {
+        val ctx = context ?: return
+        val cleanImported = importedRaw.removePrefix("\uFEFF").replace("\r\n", "\n")
+        if (cleanImported.isBlank()) {
+            showSnackbar("Selected file '$sourceFileName' is empty.")
+            return
+        }
+        val rulesMgr = com.tom.rv2ide.artificial.rules.RulesManager.getInstance(ctx)
+        val targetFile = rulesMgr.resolveProjectAgentMdFile(projectRoot)
+        val existingText = if (targetFile.exists() && targetFile.isFile) {
+            runCatching { targetFile.readText(Charsets.UTF_8) }.getOrDefault("")
+        } else ""
+
+        fun commitWrite(finalContent: String, modeLabel: String) {
+            viewLifecycleOwner.lifecycleScope.launch {
+                val ok = withContext(Dispatchers.IO) {
+                    runCatching {
+                        targetFile.parentFile?.mkdirs()
+                        targetFile.writeText(finalContent, Charsets.UTF_8)
+                        rulesMgr.invalidateCache(targetFile)
+                        rulesMgr.resolveActiveRules(projectRoot, emptyList())
+                        val hermesMgr = com.tom.rv2ide.artificial.hermes.HermesEngineManager.getInstance(ctx)
+                        if (hermesMgr.isReady()) {
+                            runCatching { hermesMgr.syncContextToHermesHome(projectRoot) }
+                        }
+                        val ocMgr = com.tom.rv2ide.artificial.opencode.OpenCodeEngineManager.getInstance(ctx)
+                        if (ocMgr.isReady()) {
+                            runCatching { ocMgr.writeProxyConfig(agentsHelper.getAgent(), projectRoot) }
+                        }
+                        true
+                    }.getOrDefault(false)
+                }
+                if (!isAdded) return@launch
+                if (ok) {
+                    com.tom.rv2ide.editor.sync.EditorSyncManager.notifyFileModified(targetFile)
+                    refreshHeaderBar()
+                    showSnackbar("$modeLabel '$sourceFileName' → ${targetFile.name} & reloaded AI rules")
+                } else {
+                    showSnackbar("Failed to write ${targetFile.name}")
+                }
+            }
+        }
+
+        if (existingText.isBlank()) {
+            commitWrite(cleanImported, "Imported")
+            return
+        }
+
+        var choiceDlg: androidx.appcompat.app.AlertDialog? = null
+        val d = resources.displayMetrics.density
+        fun px(v: Int) = (v * d).toInt()
+        val shell = com.tom.rv2ide.artificial.dialogs.ObsidianDialogHelper.createDialogShell(ctx, 16)
+        shell.addView(
+            com.tom.rv2ide.artificial.dialogs.ObsidianDialogHelper.createHeader(
+                ctx,
+                "Import '$sourceFileName'",
+                "${targetFile.name} already has rules. Append or Replace?"
+            ) { choiceDlg?.dismiss() }
+        )
+        val btnRow = LinearLayout(ctx).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.END
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = px(14) }
+        }
+        val cancelBtn = com.tom.rv2ide.artificial.dialogs.ObsidianDialogHelper.createButton(ctx, "Cancel") {
+            choiceDlg?.dismiss()
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, px(36)).apply { marginEnd = px(6) }
+        }
+        val appendBtn = com.tom.rv2ide.artificial.dialogs.ObsidianDialogHelper.createButton(ctx, "Append", indigo = true, heightDp = 36) {
+            choiceDlg?.dismiss()
+            commitWrite("${existingText.trimEnd()}\n\n$cleanImported", "Appended")
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, px(36)).apply { marginEnd = px(6) }
+        }
+        val replaceBtn = com.tom.rv2ide.artificial.dialogs.ObsidianDialogHelper.createButton(ctx, "Replace", primary = true, heightDp = 36) {
+            choiceDlg?.dismiss()
+            commitWrite(cleanImported, "Replaced")
+        }
+        btnRow.addView(cancelBtn)
+        btnRow.addView(appendBtn)
+        btnRow.addView(replaceBtn)
+        shell.addView(btnRow)
+        choiceDlg = com.tom.rv2ide.artificial.dialogs.ObsidianDialogHelper.showCustomDialog(ctx, shell, 0.88f)
+    }
+
     private fun showProjectRulesDialog() {
         val projectRoot = com.tom.rv2ide.builder.SharedBuildOrchestrator.getActiveProjectDir()
         if (projectRoot == null) {
@@ -3532,17 +3652,18 @@ class ChatFragment : Fragment() {
         val ctx = requireContext()
         val d = resources.displayMetrics.density
         fun px(v: Int) = (v * d).toInt()
-        val rulesFile = java.io.File(projectRoot, "AGENTS.md")
+        val rulesMgr = com.tom.rv2ide.artificial.rules.RulesManager.getInstance(ctx)
+        val rulesFile = rulesMgr.resolveProjectAgentMdFile(projectRoot)
         val initialText = if (rulesFile.exists()) {
-            try { rulesFile.readText() } catch (_: Exception) { "" }
+            try { rulesFile.readText(Charsets.UTF_8) } catch (_: Exception) { "" }
         } else ""
 
         var dialog: androidx.appcompat.app.AlertDialog? = null
         val shell = com.tom.rv2ide.artificial.dialogs.ObsidianDialogHelper.createDialogShell(ctx, 16)
         shell.addView(com.tom.rv2ide.artificial.dialogs.ObsidianDialogHelper.createHeader(
             ctx,
-            "Project Rules (AGENTS.md)",
-            "Loaded into system instructions on every prompt"
+            "Project Rules (${rulesFile.name})",
+            "Loaded at highest priority on every prompt across CURSED, Hermes & OpenCode"
         ) { dialog?.dismiss() })
 
         val input = com.tom.rv2ide.artificial.dialogs.ObsidianDialogHelper.createInput(
@@ -3569,6 +3690,12 @@ class ChatFragment : Fragment() {
                 ViewGroup.LayoutParams.WRAP_CONTENT
             ).apply { topMargin = px(14) }
         }
+        val importBtn = com.tom.rv2ide.artificial.dialogs.ObsidianDialogHelper.createButton(ctx, "Import File", indigo = true, heightDp = 38) {
+            dialog?.dismiss()
+            launchImportRulesFromFileToAgentMd()
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, px(38)).apply { marginEnd = px(8) }
+        }
         val cancelBtn = com.tom.rv2ide.artificial.dialogs.ObsidianDialogHelper.createButton(ctx, "Cancel") {
             dialog?.dismiss()
         }
@@ -3578,13 +3705,17 @@ class ChatFragment : Fragment() {
         val saveBtn = com.tom.rv2ide.artificial.dialogs.ObsidianDialogHelper.createButton(ctx, "Save Rules", primary = true) {
             val text = input.text?.toString().orEmpty()
             try {
-                rulesFile.writeText(text)
-                showSnackbar("Saved AGENTS.md (${text.lines().size} lines)")
+                rulesFile.writeText(text, Charsets.UTF_8)
+                rulesMgr.invalidateCache(rulesFile)
+                com.tom.rv2ide.editor.sync.EditorSyncManager.notifyFileModified(rulesFile)
+                refreshHeaderBar()
+                showSnackbar("Saved ${rulesFile.name} (${text.lines().size} lines) & reloaded AI rules")
             } catch (e: Exception) {
                 showSnackbar("Failed to save rules: ${e.message}")
             }
             dialog?.dismiss()
         }
+        btnRow.addView(importBtn)
         btnRow.addView(cancelBtn)
         btnRow.addView(saveBtn)
         shell.addView(btnRow)
@@ -3651,6 +3782,9 @@ class ChatFragment : Fragment() {
                 if (shrunk != null) {
                     currentPendingImageBase64 = shrunk.base64
                     currentPendingImageMime = shrunk.mimeType
+                    shrunk.cachedFilePath?.let { p ->
+                        com.tom.rv2ide.artificial.policy.ActionPolicyGate.registerUserAttachmentPath(File(p))
+                    }
 
                     val container = view?.findViewById<android.view.View>(R.id.attachedImageContainer)
                     val preview = view?.findViewById<android.widget.ImageView>(R.id.attachedImagePreview)
@@ -3658,6 +3792,7 @@ class ChatFragment : Fragment() {
                     attachmentStrip?.visibility = android.view.View.VISIBLE
                     preview?.setImageBitmap(shrunk.previewBitmap)
                     applyComposerSendStopState(aiRequestHandler.isGenerating())
+                    updateVisionAttachmentWarning()
                     showSnackbar(shrunk.feedbackMessage)
                 } else {
                     showSnackbar("Unable to decode selected image")
@@ -3676,8 +3811,39 @@ class ChatFragment : Fragment() {
         container?.visibility = android.view.View.GONE
         preview?.setImageDrawable(null)
         updateAttachmentStripVisibility()
+        updateVisionAttachmentWarning()
         if (::aiRequestHandler.isInitialized) {
             applyComposerSendStopState(aiRequestHandler.isGenerating())
+        }
+    }
+
+    private fun isCurrentModelVisionSupported(): Boolean {
+        val ctx = context ?: return true
+        val providerId = agentsHelper.getProvider()
+        val modelId = agentsHelper.getAgent()
+        if (modelId.isBlank()) return true
+        val caps = registryManager.getEffectiveModelCapabilities(providerId, modelId)
+        return when (caps.supportsVision) {
+            com.tom.rv2ide.artificial.providers.TriStateCapability.SUPPORTED -> true
+            com.tom.rv2ide.artificial.providers.TriStateCapability.UNSUPPORTED -> false
+            com.tom.rv2ide.artificial.providers.TriStateCapability.UNKNOWN ->
+                com.tom.rv2ide.artificial.models.ModelCatalogManager.getInstance(ctx).isVisionSupported(modelId)
+        }
+    }
+
+    private fun updateVisionAttachmentWarning() {
+        val hasImage = !currentPendingImageBase64.isNullOrBlank()
+        if (!hasImage) {
+            visionWarningBanner?.visibility = View.GONE
+            return
+        }
+        val visionOk = isCurrentModelVisionSupported()
+        if (visionOk) {
+            visionWarningBanner?.visibility = View.GONE
+        } else {
+            val modelName = formatShortModelLabel(agentsHelper.getAgent()).ifBlank { "Selected model" }
+            tvVisionWarningText?.text = "$modelName does not support images — switch to a vision model"
+            visionWarningBanner?.visibility = View.VISIBLE
         }
     }
 
@@ -3703,6 +3869,11 @@ class ChatFragment : Fragment() {
 
     private fun handleGenericFilePicked(uri: android.net.Uri) {
         val ctx = context ?: return
+        val pickedMime = runCatching { ctx.contentResolver.getType(uri)?.lowercase(Locale.ROOT) }.getOrNull().orEmpty()
+        if (pickedMime.startsWith("image/") && currentPendingImageBase64 == null) {
+            handleImagePicked(uri)
+            return
+        }
         viewLifecycleOwner.lifecycleScope.launch {
             try {
                 val chip = withContext(Dispatchers.IO) {
@@ -3719,6 +3890,14 @@ class ChatFragment : Fragment() {
                     }
                     val safeName = fileName.replace(Regex("""[\\/:*?"<>|]"""), "_")
                     val mimeType = cr.getType(uri) ?: "application/octet-stream"
+                    val lowerName = safeName.lowercase(Locale.ROOT)
+                    if ((mimeType.startsWith("image/", ignoreCase = true) ||
+                            lowerName.endsWith(".png") || lowerName.endsWith(".jpg") ||
+                            lowerName.endsWith(".jpeg") || lowerName.endsWith(".webp")) &&
+                        currentPendingImageBase64 == null
+                    ) {
+                        return@withContext null
+                    }
                     val attachDir = File(ctx.cacheDir, "attachments/${System.currentTimeMillis()}")
                     attachDir.mkdirs()
                     val cacheDest = File(attachDir, safeName)
@@ -3727,6 +3906,7 @@ class ChatFragment : Fragment() {
                             input.copyTo(output)
                         }
                     }
+                    com.tom.rv2ide.artificial.policy.ActionPolicyGate.registerUserAttachmentPath(cacheDest)
                     val actualSize = if (cacheDest.exists() && cacheDest.length() > 0L) cacheDest.length() else fileSize
                     var isBinary = isBinaryAttachmentName(safeName, mimeType)
                     if (!isBinary && cacheDest.exists() && cacheDest.length() > 0L) {
@@ -3749,6 +3929,10 @@ class ChatFragment : Fragment() {
                     )
                 }
                 if (!isAdded || view == null) return@launch
+                if (chip == null) {
+                    handleImagePicked(uri)
+                    return@launch
+                }
                 addMentionChip(chip)
                 promptInput.requestFocus()
                 applyComposerSendStopState(aiRequestHandler.isGenerating())
@@ -5284,6 +5468,7 @@ $detail
         if (::aiRequestHandler.isInitialized) {
             applyComposerSendStopState(aiRequestHandler.isGenerating())
         }
+        updateVisionAttachmentWarning()
     }
 
     private fun formatShortModelLabel(modelId: String): String {

@@ -79,10 +79,19 @@ internal class ProxyAntigravityAdapter(
         for (i in 0 until arr.length()) {
             val obj = arr.optJSONObject(i) ?: continue
             val roleStr = obj.optString("role", "user").lowercase(Locale.ROOT)
-            val contentText = extractContentText(obj.opt("content"))
+            val rawContent = obj.opt("content")
+            val contentText = extractContentText(rawContent)
+            val (extractedImgB64, extractedImgMime) = extractFirstImageFromContent(rawContent)
             when (roleStr) {
                 "system", "developer" -> if (contentText.isNotBlank()) sysParts.add(contentText)
-                "user" -> msgs.add(UnifiedChatMessage(role = ChatRole.USER, content = contentText))
+                "user" -> msgs.add(
+                    UnifiedChatMessage(
+                        role = ChatRole.USER,
+                        content = contentText,
+                        imageBase64 = extractedImgB64,
+                        imageMimeType = extractedImgMime
+                    )
+                )
                 "assistant" -> {
                     val tcArr = obj.optJSONArray("tool_calls")
                     val tcs = mutableListOf<ToolCall>()
@@ -132,6 +141,45 @@ internal class ProxyAntigravityAdapter(
         }
         val sys = sysParts.joinToString("\n\n").takeIf { it.isNotBlank() }
         return sys to msgs
+    }
+
+    private fun extractFirstImageFromContent(raw: Any?): Pair<String?, String?> {
+        val arr = raw as? JSONArray ?: return null to null
+        for (i in 0 until arr.length()) {
+            val part = arr.optJSONObject(i) ?: continue
+            val pType = part.optString("type", "").lowercase(Locale.ROOT)
+            val dataUri = when (pType) {
+                "image_url", "input_image" -> {
+                    part.optJSONObject("image_url")?.optString("url", "")
+                        ?.ifBlank { part.optString("image_url", "") }
+                        ?.ifBlank { part.optString("url", "") }
+                }
+                "image" -> {
+                    val src = part.optJSONObject("source")
+                    if (src != null) {
+                        val b64 = src.optString("data", "")
+                        val mime = src.optString("media_type", "image/jpeg")
+                        if (b64.isNotBlank()) return b64 to mime
+                    }
+                    val b64 = part.optString("data", "")
+                    if (b64.isNotBlank()) return b64 to part.optString("mimeType", "image/jpeg")
+                    part.optString("url", "")
+                }
+                "file" -> {
+                    val mime = part.optString("mime", "")
+                    if (mime.startsWith("image/", ignoreCase = true)) {
+                        part.optString("url", "")
+                    } else null
+                }
+                else -> null
+            }.orEmpty().trim()
+            if (dataUri.startsWith("data:", ignoreCase = true) && dataUri.contains(";base64,", ignoreCase = true)) {
+                val mime = dataUri.substringAfter("data:").substringBefore(";").ifBlank { "image/jpeg" }
+                val b64 = dataUri.substringAfter(";base64,").trim()
+                if (b64.isNotBlank()) return b64 to mime
+            }
+        }
+        return null to null
     }
 
     fun extractContentText(raw: Any?): String {
@@ -197,19 +245,19 @@ internal class ProxyAntigravityAdapter(
     fun compactGreetingSystemPromptForAntigravity(raw: String?): String {
         val base = "You are \"Cursed AI\" (Hermes Agent) in CURSED ACS. Reply directly, concisely, and naturally to greetings or casual queries. No tools are attached on this turn."
         if (raw.isNullOrBlank()) return base
-        val rulesMarkers = listOf("=== GLOBAL", "=== PROJECT", "AGENTS.md", ".acsrules")
+        val rulesMarkers = listOf("MANDATORY USER", "=== GLOBAL", "=== PROJECT", "AGENTS.md", "agent.md", ".acsrules", "Layer ")
         val extraRules = raw.split(Regex("\n{2,}"))
             .map { it.trim() }
             .filter { blk -> blk.isNotEmpty() && rulesMarkers.any { m -> blk.contains(m, ignoreCase = true) } }
             .joinToString("\n\n")
-        val combined = if (extraRules.isNotBlank()) "$base\n\n${extraRules.take(400)}" else base
-        return if (combined.length > 800) combined.take(780).trimEnd() + "..." else combined
+        val combined = if (extraRules.isNotBlank()) "${extraRules.take(2400)}\n\n$base" else base
+        return if (combined.length > 2800) combined.take(2780).trimEnd() + "..." else combined
     }
 
     fun slimSystemPromptForAntigravity(
         raw: String?,
         activeProjectRoot: File?,
-        maxChars: Int = 1400
+        maxChars: Int = 6000
     ): String {
         val cursedHeader = "You are \"Cursed AI\", the expert Android software engineering & reverse-engineering assistant in CURSED ACS. Use the provided tools directly to inspect, read, edit, search, and run commands in the active workspace. Verify comment-only or single-line edits with read_file only (never run compilers, ndk-build, or /tmp scripts), and give one concise final summary."
         val workspaceLine = activeProjectRoot?.absolutePath?.let { "Active workspace root: $it" }.orEmpty()
@@ -217,6 +265,7 @@ internal class ProxyAntigravityAdapter(
             return listOf(cursedHeader, workspaceLine).filter { it.isNotBlank() }.joinToString("\n\n")
         }
         val blocks = raw.split(Regex("\n{2,}"))
+        val mandatoryRuleBlocks = ArrayList<String>()
         val priorityBlocks = ArrayList<String>()
         val otherBlocks = ArrayList<String>()
         val seen = HashSet<String>()
@@ -224,7 +273,17 @@ internal class ProxyAntigravityAdapter(
             val trimmed = block.trim()
             if (trimmed.isEmpty()) continue
             val lower = trimmed.lowercase(Locale.ROOT)
-            if (lower.contains("hermes agent") ||
+            val isMandatoryUserRule = lower.contains("mandatory user") ||
+                lower.contains("layer 1") ||
+                lower.contains("layer 2") ||
+                lower.contains("layer 3") ||
+                lower.contains("layer 4") ||
+                lower.contains(".acsrules") ||
+                lower.contains("agent.md") ||
+                lower.contains("agents.md") ||
+                lower.contains("critical directive")
+            if (!isMandatoryUserRule && (
+                lower.contains("hermes agent") ||
                 lower.contains("nous research") ||
                 lower.contains("hermes-agent.nousresearch.com") ||
                 lower.startsWith("# finishing the job") ||
@@ -239,27 +298,33 @@ internal class ProxyAntigravityAdapter(
                 lower.contains("mixture_of_agents") ||
                 lower.contains("hermes-verify-") ||
                 lower.contains("ad-hoc verification")
-            ) {
+            )) {
                 continue
             }
             val normKey = trimmed.replace(Regex("\\s+"), " ")
             if (seen.add(normKey)) {
                 val isPriority = lower.contains("cursed acs") ||
-                    lower.contains("mandatory user") ||
-                    lower.contains("layer ") ||
                     lower.contains("android_host_build") ||
                     lower.contains("offline_ndk") ||
                     lower.contains("execution & build rules")
-                if (isPriority) priorityBlocks.add(trimmed) else otherBlocks.add(trimmed)
+                when {
+                    isMandatoryUserRule -> mandatoryRuleBlocks.add(trimmed)
+                    isPriority -> priorityBlocks.add(trimmed)
+                    else -> otherBlocks.add(trimmed)
+                }
             }
         }
-        val kept = priorityBlocks + otherBlocks
+        val kept = mandatoryRuleBlocks + priorityBlocks + otherBlocks
         val body = buildString {
+            if (mandatoryRuleBlocks.isNotEmpty()) {
+                append(mandatoryRuleBlocks.joinToString("\n\n")).append("\n\n")
+            }
             append(cursedHeader)
             if (workspaceLine.isNotBlank()) append("\n").append(workspaceLine)
-            if (kept.isNotEmpty()) {
+            val nonRuleBlocks = priorityBlocks + otherBlocks
+            if (nonRuleBlocks.isNotEmpty()) {
                 append("\n\n")
-                append(kept.joinToString("\n\n"))
+                append(nonRuleBlocks.joinToString("\n\n"))
             }
         }.trim()
         return if (body.length > maxChars) {

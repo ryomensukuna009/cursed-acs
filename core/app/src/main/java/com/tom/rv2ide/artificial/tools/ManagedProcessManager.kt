@@ -138,8 +138,25 @@ class DefaultProcessLauncher : ProcessLauncher {
         if (workingDir != null && workingDir.exists()) {
             pb.directory(workingDir)
         }
+        val env = pb.environment()
+        if (isAndroid) {
+            try {
+                com.tom.rv2ide.utils.Environment.putEnvironment(env, false)
+            } catch (_: Throwable) {}
+            val homeDir = runCatching { com.tom.rv2ide.utils.Environment.HOME?.absolutePath }.getOrNull()
+                ?: System.getenv("HOME")
+            val acsBin = homeDir?.let { File(it, ".acs/bin").also { d -> d.mkdirs() }.absolutePath }
+            val prefixBin = runCatching { com.tom.rv2ide.utils.Environment.BIN_DIR?.takeIf { it.isDirectory }?.absolutePath }.getOrNull()
+            val javaBin = runCatching { com.tom.rv2ide.utils.Environment.JAVA_HOME?.let { File(it, "bin").takeIf { d -> d.isDirectory }?.absolutePath } }.getOrNull()
+            val existingPath = env["PATH"] ?: System.getenv("PATH") ?: "/system/bin:/system/xbin"
+            env["PATH"] = listOfNotNull(acsBin, prefixBin, javaBin, existingPath, "/system/bin")
+                .flatMap { it.split(':') }
+                .filter { it.isNotBlank() }
+                .distinct()
+                .joinToString(":")
+        }
         if (!environment.isNullOrEmpty()) {
-            pb.environment().putAll(environment)
+            env.putAll(environment)
         }
         pb.redirectErrorStream(true)
         return ProcessTreeKiller.startIsolated(pb)

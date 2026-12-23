@@ -9,6 +9,7 @@ import android.util.Base64
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
+import java.io.File
 import java.util.Locale
 
 data class ShrunkImageResult(
@@ -20,7 +21,8 @@ data class ShrunkImageResult(
     val width: Int,
     val height: Int,
     val wasCompressed: Boolean,
-    val feedbackMessage: String
+    val feedbackMessage: String,
+    val cachedFilePath: String? = null
 )
 
 /**
@@ -68,6 +70,7 @@ object ImageShrinker {
             val candidateBytes = pngOut.toByteArray()
             val finalBytes = if (candidateBytes.size <= SMALL_PNG_THRESHOLD_BYTES) candidateBytes else rawBytes
             val base64 = Base64.encodeToString(finalBytes, Base64.NO_WRAP)
+            val cachedPath = writeImageToAttachmentCache(context, finalBytes, "png")
             return@withContext ShrunkImageResult(
                 base64 = base64,
                 mimeType = "image/png",
@@ -77,7 +80,8 @@ object ImageShrinker {
                 width = bmp.width,
                 height = bmp.height,
                 wasCompressed = finalBytes.size.toLong() < originalSize,
-                feedbackMessage = "PNG attached (${formatSize(finalBytes.size.toLong())}, crisp lossless)"
+                feedbackMessage = "PNG attached (${formatSize(finalBytes.size.toLong())}, crisp lossless)",
+                cachedFilePath = cachedPath
             )
         }
 
@@ -116,6 +120,7 @@ object ImageShrinker {
         val base64 = Base64.encodeToString(jpegBytes, Base64.NO_WRAP)
 
         val finalSize = jpegBytes.size.toLong()
+        val cachedPath = writeImageToAttachmentCache(context, jpegBytes, "jpg")
         val feedback = if (finalSize < originalSize) {
             "Image compressed: ${formatSize(originalSize)} → ${formatSize(finalSize)}"
         } else {
@@ -131,8 +136,25 @@ object ImageShrinker {
             width = finalBmp.width,
             height = finalBmp.height,
             wasCompressed = finalSize < originalSize,
-            feedbackMessage = feedback
+            feedbackMessage = feedback,
+            cachedFilePath = cachedPath
         )
+    }
+
+    private fun writeImageToAttachmentCache(context: Context, bytes: ByteArray, ext: String): String? {
+        return runCatching {
+            val dir = File(context.cacheDir, "attachments/images").apply { mkdirs() }
+            // Prune cached attachment images older than 24 hours
+            val cutoff = System.currentTimeMillis() - 24L * 3600L * 1000L
+            dir.listFiles()?.forEach { old ->
+                if (old.isFile && old.lastModified() < cutoff) {
+                    runCatching { old.delete() }
+                }
+            }
+            val dest = File(dir, "img_${System.currentTimeMillis()}.$ext")
+            dest.writeBytes(bytes)
+            dest.absolutePath
+        }.getOrNull()
     }
 
     private fun isPngHeader(bytes: ByteArray): Boolean {

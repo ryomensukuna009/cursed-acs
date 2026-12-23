@@ -74,26 +74,29 @@ public class SourceFileManager extends ForwardingJavaFileManager<JavacFileManage
     AndroidFsProviderImpl.INSTANCE.init();
 
     if (module == null) {
+      com.tom.rv2ide.projectdata.state.lsp.Index.INSTANCE.setIsIndexing(false);
       return;
     }
 
-    // Must be set before setting classpaths
-    System.setProperty(JavacConfigProvider.PROP_ANDROIDIDE_JAVA_HOME,
-        Environment.JAVA_HOME.getAbsolutePath());
+    try {
+      // Must be set before setting classpaths
+      System.setProperty(JavacConfigProvider.PROP_ANDROIDIDE_JAVA_HOME,
+          Environment.JAVA_HOME.getAbsolutePath());
 
-    com.tom.rv2ide.projectdata.logs.LogStream.INSTANCE.emitLineBlocking("Configuring source paths...");
-    setLocationLogError(StandardLocation.SOURCE_PATH, module.getCompileSourceDirectories());
-    
-    com.tom.rv2ide.projectdata.logs.LogStream.INSTANCE.emitLineBlocking("Configuring classpaths...");
-    setLocationLogError(StandardLocation.CLASS_PATH, configureClasspaths(module));
-    
-    com.tom.rv2ide.projectdata.logs.LogStream.INSTANCE.emitLineBlocking("Indexing project files...");
-    listLocations(EnumSet.of(StandardLocation.CLASS_PATH, StandardLocation.PLATFORM_CLASS_PATH));
-    
-    com.tom.rv2ide.projectdata.logs.LogStream.INSTANCE.emitLineBlocking("File manager initialization complete!");
-    
-    // Clear indexing flag after initialization
-    com.tom.rv2ide.projectdata.state.lsp.Index.INSTANCE.setIsIndexing(false);
+      com.tom.rv2ide.projectdata.logs.LogStream.INSTANCE.emitLineBlocking("Configuring source paths...");
+      setLocationLogError(StandardLocation.SOURCE_PATH, module.getCompileSourceDirectories());
+
+      com.tom.rv2ide.projectdata.logs.LogStream.INSTANCE.emitLineBlocking("Configuring classpaths...");
+      setLocationLogError(StandardLocation.CLASS_PATH, configureClasspaths(module));
+
+      com.tom.rv2ide.projectdata.logs.LogStream.INSTANCE.emitLineBlocking("Indexing project files...");
+      listLocations(EnumSet.of(StandardLocation.CLASS_PATH, StandardLocation.PLATFORM_CLASS_PATH));
+
+      com.tom.rv2ide.projectdata.logs.LogStream.INSTANCE.emitLineBlocking("File manager initialization complete!");
+    } finally {
+      // Clear indexing flag after initialization (or on error)
+      com.tom.rv2ide.projectdata.state.lsp.Index.INSTANCE.setIsIndexing(false);
+    }
   }
 
   @NonNull

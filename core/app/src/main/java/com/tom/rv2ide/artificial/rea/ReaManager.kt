@@ -127,29 +127,48 @@ object ReaManager {
     suspend fun checkInstallationStatus(context: Context): State = withContext(Dispatchers.IO) {
         val installed = mutableSetOf<Component>()
         val filesDir = context.filesDir
-
+        val homeDir = runCatching { com.tom.rv2ide.utils.Environment.HOME }.getOrNull() ?: File(filesDir, "home")
+        val acsBin = File(homeDir, ".acs/bin")
         val termuxPrefix = File(filesDir, "usr")
+        val prefixBin = File(termuxPrefix, "bin")
+
+        fun hasTool(name: String): Boolean =
+            File(acsBin, name).let { it.exists() && it.length() > 0L } ||
+                File(prefixBin, name).let { it.exists() && it.length() > 0L }
+
         val prootUbuntu = File(termuxPrefix, "var/lib/proot-distro/installed-rootfs/$CONTAINER")
-        if (prootUbuntu.exists()) {
+        val hermesProot = File(homeDir, ".acs/engines/hermes/bin/proot")
+        if (prootUbuntu.exists() || hermesProot.exists() || hasTool("proot") || hasTool("proot-distro")) {
             installed.add(Component.CONTAINER)
         }
 
         val launcherFile = File(LAUNCHER)
-        if (launcherFile.exists() && launcherFile.canExecute()) {
+        if ((launcherFile.exists() && launcherFile.canExecute()) || hasTool("node")) {
             installed.add(Component.LAUNCHER)
         }
 
         val jadxFile = File(prootUbuntu, JADX_JAR)
-        if (jadxFile.exists()) {
+        if (jadxFile.exists() || hasTool("jadx")) {
             installed.add(Component.JADX)
         }
+        if (hasTool("apktool")) installed.add(Component.APKTOOL)
+        if (hasTool("node")) installed.add(Component.NODE)
+        if (hasTool("java")) installed.add(Component.JAVA)
+        if (hasTool("adb")) installed.add(Component.ADB)
 
         val defaultTools = BUILTIN_GROUPS.flatMap { it.tools }.distinct().map {
             Tool(name = it, title = it.replace('_', ' ').replaceFirstChar { c -> if (c.isLowerCase()) c.titlecase() else c.toString() }, description = "REA tool: $it")
         }
 
+        val hasSkill = runCatching {
+            val sm = com.tom.rv2ide.artificial.skills.SkillManager.getInstance(context)
+            val proj = runCatching { com.tom.rv2ide.builder.SharedBuildOrchestrator.getActiveProjectDir() }.getOrNull()
+            sm.findSkillByNameOrAlias("rea", proj, includeDisabled = true) != null ||
+                sm.findSkillByNameOrAlias("reverse-engineer-anything", proj, includeDisabled = true) != null
+        }.getOrDefault(false)
+
         val newState = State(
-            ready = installed.contains(Component.CONTAINER) || File(".agents/skills/rea").exists(),
+            ready = installed.isNotEmpty() || hasSkill || File(homeDir, ".acs/skills/rea/SKILL.md").exists(),
             installed = installed,
             tools = defaultTools,
             mode = Mode.ON_DEMAND
@@ -161,6 +180,10 @@ object ReaManager {
     fun getBuiltinGroups(): List<Group> = BUILTIN_GROUPS
 
     fun isReaAvailable(): Boolean {
-        return _state.value.ready || File(".agents/skills/rea/SKILL.md").exists() || File(".agents/skills/reverse-engineer-anything/SKILL.md").exists()
+        val homeDir = runCatching { com.tom.rv2ide.utils.Environment.HOME }.getOrNull()
+        val acsBin = homeDir?.let { File(it, ".acs/bin") }
+        val hasBins = acsBin != null && (File(acsBin, "jadx").exists() || File(acsBin, "apktool").exists() || File(acsBin, "adb").exists())
+        return _state.value.ready || hasBins ||
+            (homeDir != null && (File(homeDir, ".acs/skills/rea/SKILL.md").exists() || File(homeDir, ".agents/skills/rea/SKILL.md").exists()))
     }
 }

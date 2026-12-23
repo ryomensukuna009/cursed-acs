@@ -468,8 +468,34 @@ object ActionPolicyGate {
         return runCatching { candidate.canonicalFile }.getOrDefault(candidate.absoluteFile)
     }
 
+    private val userAttachedCanonicalPaths = ConcurrentHashMap.newKeySet<String>()
+
+    fun registerUserAttachmentPath(file: File?) {
+        if (file == null) return
+        val canon = runCatching { file.canonicalPath }.getOrDefault(file.absolutePath)
+        if (canon.isNotBlank()) userAttachedCanonicalPaths.add(canon)
+    }
+
+    fun isExemptUserAttachmentPath(target: File): Boolean {
+        val targetCanon = runCatching { target.canonicalPath }.getOrDefault(target.absolutePath)
+        if (targetCanon in userAttachedCanonicalPaths) return true
+        val baseApp = runCatching { BaseApplication.getBaseInstance() }.getOrNull()
+        val attachRoots = listOfNotNull(
+            baseApp?.cacheDir?.let { File(it, "attachments") },
+            baseApp?.filesDir?.let { File(it, "attachments") }
+        )
+        for (root in attachRoots) {
+            val rootCanon = runCatching { root.canonicalPath }.getOrDefault(root.absolutePath)
+            if (targetCanon == rootCanon || targetCanon.startsWith(rootCanon + File.separator)) {
+                return true
+            }
+        }
+        return false
+    }
+
     fun isPathOutsideProject(target: File, projectRoot: File?): Boolean {
         if (projectRoot == null || !projectRoot.exists()) return false
+        if (isExemptUserAttachmentPath(target)) return false
         val rootCanon = runCatching { projectRoot.canonicalPath }.getOrDefault(projectRoot.absolutePath)
         val targetCanon = runCatching { target.canonicalPath }.getOrDefault(target.absolutePath)
         return targetCanon != rootCanon && !targetCanon.startsWith(rootCanon + File.separator)
@@ -513,7 +539,7 @@ object ActionPolicyGate {
             if (!looksLikeExternalPath) continue
             if (safeSystemPrefixes.any { tok == it.trimEnd('/') || tok.startsWith(it) }) continue
             val resolved = resolveCanonicalTarget(tok, workingDir ?: projectRoot)
-            if (isPathOutsideProject(resolved, projectRoot)) {
+            if (isPathOutsideProject(resolved, projectRoot) && !isExemptUserAttachmentPath(resolved)) {
                 found[resolved.path] = resolved
             }
         }

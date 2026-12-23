@@ -75,7 +75,9 @@ class LocalAgentLlmProxy private constructor(context: Context) {
     data class ActiveTurnRoute(
         val providerId: String,
         val modelId: String,
-        val chatSessionId: String? = null
+        val chatSessionId: String? = null,
+        val imageBase64: String? = null,
+        val imageMimeType: String? = null
     )
 
     @Volatile
@@ -96,12 +98,26 @@ class LocalAgentLlmProxy private constructor(context: Context) {
     private val antigravityAdapter = ProxyAntigravityAdapter()
     private val mcpBridge = ProxyMcpHttpBridge(appContext) { activeProjectRoot }
 
-    fun setActiveTurnRoute(providerId: String, modelId: String, chatSessionId: String? = null) {
+    fun setActiveTurnRoute(
+        providerId: String,
+        modelId: String,
+        chatSessionId: String? = null,
+        imageBase64: String? = null,
+        imageMimeType: String? = null
+    ) {
         val cleanSession = chatSessionId?.takeIf { it.isNotBlank() }
         if (cleanSession != null) {
             turnTelemetryBySession[cleanSession] = TurnTelemetryState()
         }
-        activeTurnRouteRef.set(ActiveTurnRoute(providerId.trim(), modelId.trim(), cleanSession))
+        activeTurnRouteRef.set(
+            ActiveTurnRoute(
+                providerId = providerId.trim(),
+                modelId = modelId.trim(),
+                chatSessionId = cleanSession,
+                imageBase64 = imageBase64?.takeIf { it.isNotBlank() },
+                imageMimeType = imageMimeType?.takeIf { it.isNotBlank() }
+            )
+        )
     }
 
     fun getTurnTelemetrySnapshot(chatSessionId: String?): TurnTelemetrySnapshot? {
@@ -353,7 +369,24 @@ class LocalAgentLlmProxy private constructor(context: Context) {
             reqJson.optJSONArray("messages"),
             mapToolNamesForAntigravity = isAntigravity
         )
-        val chatMessages = parsedMessages.second
+        val rawChatMessages = parsedMessages.second
+        val routeImgB64 = route?.imageBase64
+        val chatMessages = if (!routeImgB64.isNullOrBlank() &&
+            rawChatMessages.none { !it.imageBase64.isNullOrBlank() } &&
+            com.tom.rv2ide.artificial.models.ModelCatalogManager.getInstance(appContext).isVisionSupported(modelId)
+        ) {
+            val lastUserIdx = rawChatMessages.indexOfLast { it.role == ChatRole.USER }
+            if (lastUserIdx >= 0) {
+                rawChatMessages.mapIndexed { idx, m ->
+                    if (idx == lastUserIdx) m.copy(
+                        imageBase64 = routeImgB64,
+                        imageMimeType = route.imageMimeType ?: "image/jpeg"
+                    ) else m
+                }
+            } else rawChatMessages
+        } else {
+            rawChatMessages
+        }
         val latestUserText = chatMessages.lastOrNull { it.role == ChatRole.USER }?.content.orEmpty()
         val hasToolHistory = chatMessages.any { it.role == ChatRole.TOOL || it.toolCalls.isNotEmpty() }
         val toolSelectionHint = buildString {
@@ -375,7 +408,7 @@ class LocalAgentLlmProxy private constructor(context: Context) {
 
         val systemPrompt = when {
             isAntigravityFastChat -> antigravityAdapter.compactGreetingSystemPromptForAntigravity(parsedMessages.first)
-            isAntigravity -> antigravityAdapter.slimSystemPromptForAntigravity(parsedMessages.first, activeProjectRoot, maxChars = 1400)
+            isAntigravity -> antigravityAdapter.slimSystemPromptForAntigravity(parsedMessages.first, activeProjectRoot, maxChars = 6000)
             else -> parsedMessages.first
         }
         val tools = if (isAntigravityFastChat) {

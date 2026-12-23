@@ -15,9 +15,12 @@ import com.tom.rv2ide.artificial.policy.AgentExecutionMode
 import com.tom.rv2ide.artificial.policy.BuildApprovalDecision
 import com.tom.rv2ide.artificial.policy.UserApprovalResult
 import com.tom.rv2ide.artificial.rules.RulesManager
+import com.tom.rv2ide.artificial.skills.SkillManager
 import com.tom.rv2ide.artificial.tools.RawToolCallFallbackParser
 import com.tom.rv2ide.editor.sync.EditorSyncManager
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import okhttp3.Call
 import okhttp3.Credentials
@@ -523,7 +526,9 @@ class OpenCodeClient(private val context: Context) {
         chatSessionId: String,
         providerId: String,
         modelId: String,
-        callback: AIAgentManager.AIAgentCallback
+        callback: AIAgentManager.AIAgentCallback,
+        imageBase64: String? = null,
+        imageMimeType: String? = null
     ): OpenCodeTurnResult = withContext(Dispatchers.IO) {
         cancelled.set(false)
         val rollbackSessionId = "oc_${UUID.randomUUID().toString().take(12)}"
@@ -533,7 +538,13 @@ class OpenCodeClient(private val context: Context) {
 
         val llmProxy = LocalAgentLlmProxy.getInstance(appContext)
         llmProxy.activeProjectRoot = projectRoot
-        llmProxy.setActiveTurnRoute(providerId, modelId, chatSessionId)
+        llmProxy.setActiveTurnRoute(
+            providerId = providerId,
+            modelId = modelId,
+            chatSessionId = chatSessionId,
+            imageBase64 = imageBase64,
+            imageMimeType = imageMimeType
+        )
 
         val preSnapshot = if (projectRoot != null && projectRoot.exists()) snapshotFileTimestamps(projectRoot) else emptyMap()
         val modifiedFiles = mutableListOf<AIAgentManager.ModificationResult>()
@@ -559,21 +570,35 @@ class OpenCodeClient(private val context: Context) {
             )
             activeSessionId = sessionId
 
-            // Build prompt enriched with active workspace, rules, and attachments
+            // Expand /skill-name trigger if used + expose available skills index (including REA skills)
+            val skillMgr = SkillManager.getInstance(appContext)
+            val skillRes = skillMgr.resolveSlashSkillInvocation(userPrompt, projectRoot)
+            val effectiveUserPrompt = skillRes?.cleanedUserPrompt ?: userPrompt
+            val skillsIndexBlock = if (skillRes == null) {
+                skillMgr.buildAvailableSkillsPromptBlock(projectRoot)
+            } else ""
+
+            // Build prompt enriched with active workspace, rules, skills, and attachments
             val rulesPrompt = runCatching {
                 RulesManager.getInstance(appContext).resolveActiveRules(projectRoot, emptyList()).promptBlock
             }.getOrDefault("")
             val composedPrompt = buildString {
                 if (rulesPrompt.isNotBlank()) {
-                    appendLine("[CURSED ACS ACTIVE RULES]")
-                    appendLine(rulesPrompt.take(1800))
+                    appendLine(rulesPrompt)
+                    appendLine()
+                }
+                if (!skillRes?.systemDirective.isNullOrBlank()) {
+                    appendLine(skillRes!!.systemDirective)
+                    appendLine()
+                } else if (skillsIndexBlock.isNotBlank()) {
+                    appendLine(skillsIndexBlock)
                     appendLine()
                 }
                 if (!attachmentContext.isNullOrBlank()) {
                     appendLine(attachmentContext.trim())
                     appendLine()
                 }
-                append(userPrompt.trim())
+                append(effectiveUserPrompt.trim())
             }
 
             // Open SSE event stream before sending prompt so we never miss fast tokens/tool calls
@@ -661,29 +686,84 @@ class OpenCodeClient(private val context: Context) {
                             var attemptSessionId = sessionId
                             var retriedSession = false
                             while (true) {
-                                val body = JSONObject().apply {
-                                    put("id", promptMsgId)
-                                    put("text", composedPrompt)
-                                }.toString()
-                                val pReq = Request.Builder()
-                                    .url("${srv.baseUrl}/api/session/$attemptSessionId/prompt")
-                                    .header("Authorization", auth)
-                                    .post(body.toRequestBody(jsonType))
-                                    .build()
-                                val outcome = client.newCall(pReq).execute().use { pResp ->
-                                    if (pResp.isSuccessful) {
-                                        "ok" to ""
+                                val hasImage = !imageBase64.isNullOrBlank()
+                                val imgMime = imageMimeType?.takeIf { it.isNotBlank() } ?: "image/jpeg"
+                                val imgExt = if (imgMime.contains("png", ignoreCase = true)) "png" else "jpg"
+                                val dataUrl = if (hasImage) "data:$imgMime;base64,$imageBase64" else null
+
+                                fun postPromptJson(urlPath: String, jsonBody: String): Pair<Int, String> {
+                                    val pReq = Request.Builder()
+                                        .url("${srv.baseUrl}$urlPath")
+                                        .header("Authorization", auth)
+                                        .post(jsonBody.toRequestBody(jsonType))
+                                        .build()
+                                    return client.newCall(pReq).execute().use { pResp ->
+                                        pResp.code to pResp.body?.string().orEmpty()
+                                    }
+                                }
+
+                                val (respCode, respBody) = if (hasImage && dataUrl != null) {
+                                    // Send native multimodal image payload via OpenCode parts/file API
+                                    val messagePartsBody = JSONObject().apply {
+                                        put("parts", JSONArray().apply {
+                                            put(JSONObject().apply {
+                                                put("type", "text")
+                                                put("text", composedPrompt)
+                                            })
+                                            put(JSONObject().apply {
+                                                put("type", "file")
+                                                put("mime", imgMime)
+                                                put("filename", "attached_image.$imgExt")
+                                                put("url", dataUrl)
+                                            })
+                                        })
+                                    }.toString()
+                                    val primaryRes = postPromptJson("/api/session/$attemptSessionId/message", messagePartsBody)
+                                    if (primaryRes.first in 200..299) {
+                                        primaryRes
                                     } else {
-                                        val errBody = pResp.body?.string().orEmpty()
-                                        val isInvalidSession = (pResp.code == 400 || pResp.code == 404) &&
-                                            (errBody.contains("Invalid session", ignoreCase = true) ||
-                                                errBody.contains("sessionID", ignoreCase = true) ||
-                                                errBody.contains("NotFound", ignoreCase = true))
-                                        if (isInvalidSession && !retriedSession) {
-                                            "retry" to ""
-                                        } else {
-                                            "err" to "OpenCode prompt rejected (HTTP ${pResp.code}): ${errBody.take(220)}"
+                                        // Fallback 1: /api/session/{id}/prompt with files array + text
+                                        val promptWithFiles = JSONObject().apply {
+                                            put("id", promptMsgId)
+                                            put("text", composedPrompt)
+                                            put("files", JSONArray().apply {
+                                                put(JSONObject().apply {
+                                                    put("type", "file")
+                                                    put("mime", imgMime)
+                                                    put("filename", "attached_image.$imgExt")
+                                                    put("url", dataUrl)
+                                                })
+                                            })
+                                        }.toString()
+                                        val filesRes = postPromptJson("/api/session/$attemptSessionId/prompt", promptWithFiles)
+                                        if (filesRes.first in 200..299) filesRes else {
+                                            // Fallback 2: plain /prompt while LocalAgentLlmProxy injects the route image
+                                            val plainBody = JSONObject().apply {
+                                                put("id", promptMsgId)
+                                                put("text", composedPrompt)
+                                            }.toString()
+                                            postPromptJson("/api/session/$attemptSessionId/prompt", plainBody)
                                         }
+                                    }
+                                } else {
+                                    val body = JSONObject().apply {
+                                        put("id", promptMsgId)
+                                        put("text", composedPrompt)
+                                    }.toString()
+                                    postPromptJson("/api/session/$attemptSessionId/prompt", body)
+                                }
+
+                                val outcome = if (respCode in 200..299) {
+                                    "ok" to ""
+                                } else {
+                                    val isInvalidSession = (respCode == 400 || respCode == 404) &&
+                                        (respBody.contains("Invalid session", ignoreCase = true) ||
+                                            respBody.contains("sessionID", ignoreCase = true) ||
+                                            respBody.contains("NotFound", ignoreCase = true))
+                                    if (isInvalidSession && !retriedSession) {
+                                        "retry" to ""
+                                    } else {
+                                        "err" to "OpenCode prompt rejected (HTTP $respCode): ${respBody.take(220)}"
                                     }
                                 }
                                 when (outcome.first) {
@@ -923,7 +1003,12 @@ class OpenCodeClient(private val context: Context) {
                                             evType == "permission.requested" ||
                                             evType == "permission.updated" ||
                                             (evType.contains("permission", ignoreCase = true) && evType.contains("ask", ignoreCase = true)) -> {
-                                            handlePermissionEvent(srv, auth, sessionId, props, projectRoot, callback)
+                                            // Dispatch permission handling asynchronously so the SSE reader never blocks and location never times out
+                                            val permPropsCopy = JSONObject(props.toString())
+                                            val currentSid = sessionId
+                                            CoroutineScope(Dispatchers.IO).launch {
+                                                handlePermissionEvent(srv, auth, currentSid, permPropsCopy, projectRoot, callback)
+                                            }
                                         }
                                         // Legacy fallback if an older OpenCode event schema is encountered
                                         evType == "message.part.updated" -> {
@@ -1232,7 +1317,9 @@ class OpenCodeClient(private val context: Context) {
         projectRoot: File?,
         callback: AIAgentManager.AIAgentCallback
     ) {
-        val reqId = props.optString("id", "").ifBlank { props.optString("requestID", "") }
+        val reqId = props.optString("id", "").ifBlank {
+            props.optString("requestID", "").ifBlank { props.optString("permissionID", "") }
+        }
         if (reqId.isBlank()) return
         val permType = props.optString("action", "").ifBlank {
             props.optString("permission", props.optString("type", "action"))
@@ -1252,64 +1339,78 @@ class OpenCodeClient(private val context: Context) {
         val detail = props.optString("title", "").ifBlank {
             props.optString("message", "").ifBlank { resourcesDetail.ifBlank { candidatePath ?: permType } }
         }
-        val mode = AgentExecutionMode.getSavedMode(appContext)
-        val isBuildCmd = permType.contains("build") || detail.contains("android_host_build", true) ||
-            detail.contains("gradle", true) || detail.contains("ndk-build", true)
-        val isExternalDirPerm = permType.contains("external_directory") ||
-            (candidatePath != null && ActionPolicyGate.isPathOutsideProject(candidatePath, projectRoot))
 
-        val approved = when {
-            isExternalDirPerm -> {
-                val targetPath = candidatePath ?: detail
-                val actionLabel = when {
-                    permType.contains("edit") || permType.contains("write") -> "Edit / Write File"
-                    permType.contains("list") || permType.contains("glob") -> "List Directory"
-                    permType.contains("bash") || permType.contains("shell") -> "Terminal Access"
-                    else -> "Read / Access Path"
+        var approved = false
+        try {
+            if (cancelled.get()) {
+                approved = false
+            } else if (candidatePath != null && ActionPolicyGate.isExemptUserAttachmentPath(File(candidatePath))) {
+                approved = true
+            } else {
+                val mode = AgentExecutionMode.getSavedMode(appContext)
+                val isBuildCmd = permType.contains("build") || detail.contains("android_host_build", true) ||
+                    detail.contains("gradle", true) || detail.contains("ndk-build", true)
+                val isExternalDirPerm = permType.contains("external_directory") ||
+                    (candidatePath != null && ActionPolicyGate.isPathOutsideProject(candidatePath, projectRoot))
+
+                approved = when {
+                    isExternalDirPerm -> {
+                        val targetPath = candidatePath ?: detail
+                        val actionLabel = when {
+                            permType.contains("edit") || permType.contains("write") -> "Edit / Write File"
+                            permType.contains("list") || permType.contains("glob") -> "List Directory"
+                            permType.contains("bash") || permType.contains("shell") -> "Terminal Access"
+                            else -> "Read / Access Path"
+                        }
+                        ActionPolicyGate.requestOutOfWorkspaceAccess(
+                            actionLabel = actionLabel,
+                            targetPath = targetPath,
+                            projectRoot = projectRoot,
+                            engineLabel = "OpenCode"
+                        )
+                    }
+                    isBuildCmd -> {
+                        ActionPolicyGate.requestPreBuildConfirmation(
+                            projectName = projectRoot?.name ?: "Project",
+                            buildModeLabel = detail.take(64),
+                            modifiedFilesCount = 0
+                        ) == BuildApprovalDecision.BUILD_AND_FIX_ERRORS
+                    }
+                    mode == AgentExecutionMode.PLAN_MODE -> false
+                    mode == AgentExecutionMode.AUTONOMOUS -> true
+                    else -> {
+                        val actionType = when {
+                            permType.contains("edit") || permType.contains("write") -> ActionType.MODIFY_FILE
+                            permType.contains("bash") || permType.contains("shell") || permType.contains("command") -> ActionType.EXECUTE_COMMAND
+                            else -> ActionType.EXECUTE_COMMAND
+                        }
+                        val res = ActionPolicyGate.checkAndRequestApproval(
+                            actionType = actionType,
+                            targetDetail = detail,
+                            projectRoot = projectRoot,
+                            engineLabel = "OpenCode"
+                        )
+                        res == UserApprovalResult.ALLOW_ONCE || res == UserApprovalResult.ALLOW_ALWAYS
+                    }
                 }
-                ActionPolicyGate.requestOutOfWorkspaceAccess(
-                    actionLabel = actionLabel,
-                    targetPath = targetPath,
-                    projectRoot = projectRoot,
-                    engineLabel = "OpenCode"
-                )
             }
-            isBuildCmd -> {
-                ActionPolicyGate.requestPreBuildConfirmation(
-                    projectName = projectRoot?.name ?: "Project",
-                    buildModeLabel = detail.take(64),
-                    modifiedFilesCount = 0
-                ) == BuildApprovalDecision.BUILD_AND_FIX_ERRORS
+        } catch (_: Throwable) {
+            approved = false
+        } finally {
+            val reply = if (approved && !cancelled.get()) "once" else "reject"
+            val replyBody = JSONObject().put("reply", reply).toString()
+            runCatching {
+                val r = Request.Builder()
+                    .url("${srv.baseUrl}/api/session/$sessionId/permission/$reqId/reply")
+                    .header("Authorization", auth)
+                    .post(replyBody.toRequestBody(jsonType))
+                    .build()
+                client.newCall(r).execute().close()
             }
-            mode == AgentExecutionMode.PLAN_MODE -> false
-            mode == AgentExecutionMode.AUTONOMOUS -> true
-            else -> {
-                val actionType = when {
-                    permType.contains("edit") || permType.contains("write") -> ActionType.MODIFY_FILE
-                    permType.contains("bash") || permType.contains("shell") || permType.contains("command") -> ActionType.EXECUTE_COMMAND
-                    else -> ActionType.EXECUTE_COMMAND
-                }
-                val res = ActionPolicyGate.checkAndRequestApproval(
-                    actionType = actionType,
-                    targetDetail = detail,
-                    projectRoot = projectRoot,
-                    engineLabel = "OpenCode"
-                )
-                res == UserApprovalResult.ALLOW_ONCE || res == UserApprovalResult.ALLOW_ALWAYS
+            runCatching {
+                callback.onToolStatus(if (approved) "Approved · $permType" else "Denied · $permType")
             }
         }
-
-        val reply = if (approved) "once" else "reject"
-        val replyBody = JSONObject().put("reply", reply).toString()
-        runCatching {
-            val r = Request.Builder()
-                .url("${srv.baseUrl}/api/session/$sessionId/permission/$reqId/reply")
-                .header("Authorization", auth)
-                .post(replyBody.toRequestBody(jsonType))
-                .build()
-            client.newCall(r).execute().close()
-        }
-        callback.onToolStatus(if (approved) "Approved · $permType" else "Denied · $permType")
     }
 
     private fun mapToolEventType(toolName: String): ActivityEventType {

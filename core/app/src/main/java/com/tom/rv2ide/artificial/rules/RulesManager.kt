@@ -96,32 +96,60 @@ class RulesManager private constructor(private val appContext: Context) {
         return File(File(homeDir, ".acs"), "global_rules.md")
     }
 
+    fun invalidateCache(file: File? = null) {
+        if (file == null) {
+            fileCache.clear()
+            scopedCache.clear()
+        } else {
+            fileCache.remove(file.absolutePath)
+            scopedCache.remove(file.absolutePath)
+            runCatching { file.canonicalPath }.getOrNull()?.let { canon ->
+                fileCache.remove(canon)
+                scopedCache.remove(canon)
+            }
+        }
+    }
+
+    fun resolveProjectAgentMdFile(projectDir: File): File {
+        val exactLower = File(projectDir, "agent.md")
+        if (exactLower.exists() && exactLower.isFile) return exactLower
+        val existingMatch = projectDir.listFiles()?.firstOrNull {
+            it.isFile && it.name.equals("agent.md", ignoreCase = true)
+        }
+        return existingMatch ?: exactLower
+    }
+
     fun resolveProjectCoreRulesFile(projectDir: File?): File? {
         if (projectDir == null || !projectDir.exists() || !projectDir.isDirectory) return null
-        val candidates = listOf(
-            File(projectDir, ".acsrules"),
-            File(projectDir, "AGENT.md"),
-            File(projectDir, ".acs/rules.md"),
-            File(projectDir, "AGENTS.md"),
-            File(projectDir, "PROJECT_RULES.md"),
-            File(projectDir, ".agentrules"),
-            File(projectDir, ".cursorrules")
-        )
-        return candidates.firstOrNull { it.exists() && it.isFile && it.length() > 0L }
-            ?: File(projectDir, ".acsrules")
+        val files = resolveProjectCoreRulesFiles(projectDir)
+        return files.firstOrNull() ?: File(projectDir, ".acsrules")
     }
 
     fun resolveProjectCoreRulesFiles(projectDir: File?): List<File> {
         if (projectDir == null || !projectDir.exists() || !projectDir.isDirectory) return emptyList()
-        val candidates = listOf(
-            File(projectDir, ".acsrules"),
-            File(projectDir, "AGENT.md"),
-            File(projectDir, ".acs/rules.md"),
-            File(projectDir, "AGENTS.md"),
-            File(projectDir, "PROJECT_RULES.md"),
-            File(projectDir, ".agentrules"),
-            File(projectDir, ".cursorrules")
+        val orderedNames = listOf(
+            ".acsrules",
+            "agent.md",
+            "AGENT.md",
+            "AGENTS.md",
+            "agents.md",
+            "PROJECT_RULES.md",
+            ".agentrules",
+            ".cursorrules"
         )
+        val rootFiles = projectDir.listFiles()?.filter { it.isFile && it.length() > 0L }.orEmpty()
+        val candidates = mutableListOf<File>()
+        for (name in orderedNames) {
+            val exact = File(projectDir, name)
+            if (exact.exists() && exact.isFile && exact.length() > 0L) {
+                candidates.add(exact)
+            }
+            rootFiles.filter { it.name.equals(name, ignoreCase = true) }.forEach { candidates.add(it) }
+        }
+        val acsRulesMd = File(projectDir, ".acs/rules.md")
+        if (acsRulesMd.exists() && acsRulesMd.isFile && acsRulesMd.length() > 0L) {
+            candidates.add(acsRulesMd)
+        }
         val seen = LinkedHashSet<String>()
         val found = mutableListOf<File>()
         for (file in candidates) {
@@ -376,11 +404,13 @@ class RulesManager private constructor(private val appContext: Context) {
         }
 
         val combined = buildString {
-            appendLine("=== MANDATORY USER & PROJECT RULES (HIGHEST PRIORITY) ===")
-            appendLine("PRIORITY RULE: If any user rule in Global Rules, AGENT.md, or .acsrules specifies response format, required suffixes/prefixes, tone, or behavior, it STRICTLY OVERRIDES default greeting/brevity operational directives. Never drop a user rule on greetings or short replies.")
-            appendLine("You MUST strictly obey every rule below. Never ignore, override, or deviate from these instructions unless the user explicitly revokes them in the current message.")
+            appendLine("=== MANDATORY USER & PROJECT RULES (HIGHEST PRIORITY — STRICT COMPLIANCE REQUIRED) ===")
+            appendLine("CRITICAL DIRECTIVE: Every rule below is BINDING and NON-NEGOTIABLE. These rules STRICTLY OVERRIDE all default assistant behaviors, greetings, brevity defaults, and style habits.")
+            appendLine("You MUST follow every single instruction in Global Rules, agent.md/AGENT.md/AGENTS.md, and .acsrules verbatim on EVERY turn, including short replies and tool loops. Never ignore, summarize away, or drift from any rule below.")
             appendLine()
             append(sections.joinToString("\n\n"))
+            appendLine()
+            append("=== END MANDATORY USER & PROJECT RULES ===")
         }.trim()
 
         val capped = if (combined.length <= MAX_TOTAL_RULES_CHARS) {

@@ -71,22 +71,23 @@ class SkillManager private constructor(context: Context) {
 
         // 1. Project local skills (highest priority - overrides global on collision)
         if (projectRoot != null && projectRoot.isDirectory) {
-            val projectAcsSkills = File(projectRoot, ".acs/skills")
-            if (projectAcsSkills.exists()) {
-                results.addAll(scanDirectoryForSkills(projectAcsSkills, defaultScope = SkillScope.WORKSPACE))
-            }
-            val projectAgentsSkills = File(projectRoot, ".agents/skills")
-            if (projectAgentsSkills.exists()) {
-                results.addAll(scanDirectoryForSkills(projectAgentsSkills, defaultScope = SkillScope.WORKSPACE))
-            }
-            val projectGeminiSkills = File(projectRoot, ".gemini/skills")
-            if (projectGeminiSkills.exists()) {
-                results.addAll(scanDirectoryForSkills(projectGeminiSkills, defaultScope = SkillScope.WORKSPACE))
+            listOf(".acs/skills", ".agents/skills", ".gemini/skills", ".claude/skills").forEach { rel ->
+                val dir = File(projectRoot, rel)
+                if (dir.exists()) {
+                    results.addAll(scanDirectoryForSkills(dir, defaultScope = SkillScope.WORKSPACE))
+                }
             }
         }
 
-        // 2. Global skills ($HOME/.acs/skills)
+        // 2. Global skills ($HOME/.acs/skills, $HOME/.agents/skills, $HOME/.claude/skills)
         results.addAll(scanDirectoryForSkills(globalSkillsDir, defaultScope = SkillScope.GLOBAL))
+        val homeDir = runCatching { com.tom.rv2ide.utils.Environment.HOME }.getOrNull() ?: File(appContext.filesDir, "home")
+        listOf(".agents/skills", ".claude/skills").forEach { rel ->
+            val extraDir = File(homeDir, rel)
+            if (extraDir.exists() && extraDir.isDirectory) {
+                results.addAll(scanDirectoryForSkills(extraDir, defaultScope = SkillScope.GLOBAL))
+            }
+        }
 
         // 3. Legacy global skills (filesDir/skills) fallback
         if (legacyGlobalSkillsDir.exists() && legacyGlobalSkillsDir.canonicalPath != globalSkillsDir.canonicalPath) {
@@ -525,32 +526,41 @@ $markdown"""
         val skillDir = File(skill.dirPath)
         val bodyText = fm.body.trim()
 
-        // Safely load companion files inside the skill's own folder if mentioned in SKILL.md
+        // Safely load companion files & references/scripts inside the skill's own folder (original REA compatibility)
         val companionSnippets = StringBuilder()
-        val companionFiles = skillDir.listFiles()
-            ?.filter { it.isFile && !it.name.equals("SKILL.md", ignoreCase = true) && it.length() in 1..24_000 }
-            .orEmpty()
+        val companionFiles = skillDir.walkTopDown()
+            .maxDepth(3)
+            .filter { it.isFile && !it.name.equals("SKILL.md", ignoreCase = true) && it.length() in 1..32_000 }
+            .toList()
         var companionChars = 0
         for (cf in companionFiles) {
-            if (companionChars >= 4000) break
-            if (bodyText.contains(cf.name, ignoreCase = true)) {
+            if (companionChars >= 6000) break
+            val relName = cf.relativeTo(skillDir).path.replace('\\', '/')
+            if (bodyText.contains(relName, ignoreCase = true) || bodyText.contains(cf.name, ignoreCase = true)) {
                 try {
-                    val snippet = cf.readText().take(2000)
-                    companionSnippets.append("\n[Companion File: ${cf.name}]\n").append(snippet).append('\n')
+                    val snippet = cf.readText().take(2400)
+                    companionSnippets.append("\n[Companion File: $relName]\n").append(snippet).append('\n')
                     companionChars += snippet.length
                 } catch (_: Exception) {}
             }
         }
 
+        val acsBinDir = File(runCatching { com.tom.rv2ide.utils.Environment.HOME }.getOrNull() ?: File(appContext.filesDir, "home"), ".acs/bin")
+        val installedAcsTools = acsBinDir.listFiles()?.filter { it.isFile }?.map { it.name }?.sorted().orEmpty()
+
         return buildString {
-            append("<active_skill id=\"${skill.id}\" name=\"${skill.name}\" scope=\"${skill.scope.name}\">\n")
+            append("<active_skill id=\"${skill.id}\" name=\"${skill.name}\" scope=\"${skill.scope.name}\" dir=\"${skillDir.absolutePath}\">\n")
             if (skill.allowedTools.isNotEmpty()) {
                 append("Preferred tools: ${skill.allowedTools.joinToString(", ")}\n")
             }
-            append("Follow these instructions step-by-step using available IDE and MCP tools:\n\n")
+            if (installedAcsTools.isNotEmpty()) {
+                append("Installed CLI tools on PATH (${acsBinDir.absolutePath}): ${installedAcsTools.joinToString(", ")}\n")
+            }
+            append("Follow these instructions step-by-step using available IDE, CLI, and MCP tools:\n\n")
             append(bodyText.take(8000))
             if (companionFiles.isNotEmpty()) {
-                append("\n\nSkill folder files: ${companionFiles.joinToString(", ") { it.name }}")
+                val relList = companionFiles.take(20).joinToString(", ") { it.relativeTo(skillDir).path.replace('\\', '/') }
+                append("\n\nSkill folder files: $relList")
             }
             if (companionSnippets.isNotEmpty()) {
                 append(companionSnippets)

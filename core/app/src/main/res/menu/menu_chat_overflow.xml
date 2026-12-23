@@ -21,6 +21,10 @@
         android:icon="@drawable/ic_edit"
         android:title="Project Instructions (AGENTS.md)" />
     <item
+        android:id="@+id/action_import_rules_file"
+        android:icon="@drawable/ic_file"
+        android:title="Import Rules from File" />
+    <item
         android:id="@+id/action_compact_context"
         android:icon="@drawable/ic_clear"
         android:title="Compact Context History" />

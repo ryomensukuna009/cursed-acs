@@ -613,8 +613,17 @@ class OpenCodeEngineManager private constructor(context: Context) {
     private fun buildEnvironment(password: String? = null, includeConfig: Boolean = true): Map<String, String> {
         val env = HashMap<String, String>()
         val acsBin = File(getHomeDir(), ".acs/bin").also { it.mkdirs() }.absolutePath
+        val prefixBin = runCatching { Environment.BIN_DIR?.takeIf { it.isDirectory }?.absolutePath }.getOrNull()
+        val javaHome = runCatching { Environment.JAVA_HOME?.takeIf { it.isDirectory }?.absolutePath }.getOrNull()
+        val javaBin = javaHome?.let { "$it/bin" }
+        val androidHome = runCatching { Environment.ANDROID_HOME?.takeIf { it.isDirectory }?.absolutePath }.getOrNull()
         val basePath = System.getenv("PATH")?.takeIf { it.isNotBlank() } ?: "/usr/local/bin:/usr/bin:/bin"
-        env["PATH"] = "$acsBin:$basePath"
+        env["PATH"] = listOfNotNull(acsBin, prefixBin, javaBin, basePath).flatMap { it.split(':') }.filter { it.isNotBlank() }.distinct().joinToString(":")
+        if (!javaHome.isNullOrBlank()) env["JAVA_HOME"] = javaHome
+        if (!androidHome.isNullOrBlank()) {
+            env["ANDROID_HOME"] = androidHome
+            env["ANDROID_SDK_ROOT"] = androidHome
+        }
         env["HOME"] = getHomeDir().absolutePath
         env["TMPDIR"] = getTmpDir().absolutePath
         env["OPENCODE_DISABLE_AUTOUPDATE"] = "1"
@@ -783,15 +792,41 @@ class OpenCodeEngineManager private constructor(context: Context) {
      * - `cursed_acs_mcp` remote Streamable HTTP server pointing at `http://127.0.0.1:<port>/mcp`
      *   so OpenCode natively gets `android_host_build`, `get_ide_diagnostics`, Android RE MCPs, etc.
      */
-    fun writeProxyConfig(modelId: String): String {
+    fun getActiveRulesFile(): File = File(getConfigDir(), "active_rules.md")
+
+    fun writeProxyConfig(modelId: String, workspaceDir: File? = null): String {
         val proxy = LocalAgentLlmProxy.getInstance(appContext)
         val baseUrl = proxy.getOpenAiBaseUrl()
         val mcpUrl = proxy.getUnifiedLocalMcpUrl()
         val token = proxy.localToken
         val safeModel = modelId.ifBlank { "default" }
 
+        val activeRulesBlock = runCatching {
+            com.tom.rv2ide.artificial.rules.RulesManager.getInstance(appContext)
+                .resolveActiveRules(workspaceDir, emptyList())
+                .promptBlock
+        }.getOrDefault("")
+        val activeRulesFile = getActiveRulesFile()
+        activeRulesFile.parentFile?.mkdirs()
+        if (activeRulesBlock.isNotBlank()) {
+            activeRulesFile.writeText(activeRulesBlock, Charsets.UTF_8)
+        } else if (activeRulesFile.exists()) {
+            activeRulesFile.delete()
+        }
+
+        val inputMods = JSONArray().put("text").apply {
+            val isVision = runCatching {
+                com.tom.rv2ide.artificial.models.ModelCatalogManager.getInstance(appContext)
+                    .isVisionSupported(safeModel)
+            }.getOrDefault(false)
+            if (isVision) put("image")
+        }
+
         val cfg = JSONObject().apply {
             put("\$schema", "https://opencode.ai/config.json")
+            if (activeRulesBlock.isNotBlank()) {
+                put("instructions", JSONArray().put(activeRulesFile.absolutePath))
+            }
             put("providers", JSONObject().apply {
                 put("cursed-proxy", JSONObject().apply {
                     put("name", "CURSED ACS Proxy")
@@ -807,7 +842,7 @@ class OpenCodeEngineManager private constructor(context: Context) {
                             put("name", safeModel)
                             put("capabilities", JSONObject().apply {
                                 put("tools", true)
-                                put("input", JSONArray().put("text"))
+                                put("input", inputMods)
                                 put("output", JSONArray().put("text"))
                             })
                         })
@@ -833,7 +868,7 @@ class OpenCodeEngineManager private constructor(context: Context) {
         val cfgFile = getConfigFile()
         cfgFile.parentFile?.mkdirs()
         cfgFile.writeText(serialized)
-        return serialized.hashCode().toString()
+        return (serialized + "|" + activeRulesBlock).hashCode().toString()
     }
 
     suspend fun ensureServerRunning(
@@ -841,7 +876,7 @@ class OpenCodeEngineManager private constructor(context: Context) {
         workspaceDir: File?
     ): RunningServer = withContext(Dispatchers.IO) {
         check(isReady()) { "OpenCode is not installed yet. Download it from Packages Configurations → Misc." }
-        val cfgHash = writeProxyConfig(modelId)
+        val cfgHash = writeProxyConfig(modelId, workspaceDir)
         val requestedWorkDir = workspaceDir?.takeIf { it.exists() && it.isDirectory }
         val requestedWorkCanon = requestedWorkDir?.let { runCatching { it.canonicalPath }.getOrDefault(it.absolutePath) }
         val expectedForwardUrl = runCatching { LocalAgentLlmProxy.getInstance(appContext).getForwardProxyUrl() }.getOrDefault("")

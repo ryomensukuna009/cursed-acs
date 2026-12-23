@@ -349,7 +349,8 @@ object ConversationCompactor {
 
                 if (middleMsgs.isNotEmpty()) {
                     val originalGoal = extractOriginalUserGoal(currentWorking)
-                    val summaryBlock = buildTurnSummary(middleMsgs, originalGoal)
+                    val preservedRules = extractMandatoryRulesBlock(systemPrompt)
+                    val summaryBlock = buildTurnSummary(middleMsgs, originalGoal, preservedRules)
 
                     // Trim oversized project dump from head block if needed while keeping original task
                     val compactedHead = headBlocks.flatten().map { h ->
@@ -644,7 +645,26 @@ object ConversationCompactor {
         return rawGoal.take(800).takeIf { it.isNotBlank() }
     }
 
-    private fun buildTurnSummary(messages: List<UnifiedChatMessage>, originalGoal: String? = null): String {
+    private fun extractMandatoryRulesBlock(systemPrompt: String?): String? {
+        if (systemPrompt.isNullOrBlank()) return null
+        val startMarker = "=== MANDATORY USER & PROJECT RULES"
+        val startIdx = systemPrompt.indexOf(startMarker)
+        if (startIdx < 0) return null
+        val endMarker = "=== END MANDATORY USER & PROJECT RULES ==="
+        val endIdx = systemPrompt.indexOf(endMarker, startIndex = startIdx)
+        val raw = if (endIdx > startIdx) {
+            systemPrompt.substring(startIdx, endIdx + endMarker.length)
+        } else {
+            systemPrompt.substring(startIdx)
+        }
+        return raw.trim().takeIf { it.isNotBlank() }
+    }
+
+    private fun buildTurnSummary(
+        messages: List<UnifiedChatMessage>,
+        originalGoal: String? = null,
+        preservedRules: String? = null
+    ): String {
         val actions = mutableListOf<String>()
         val filesModified = linkedMapOf<String, String>()
         val filesRead = linkedSetOf<String>()
@@ -723,6 +743,11 @@ object ConversationCompactor {
         } catch (_: Throwable) {}
 
         val sb = StringBuilder()
+        if (!preservedRules.isNullOrBlank()) {
+            sb.appendLine("### Active Mandatory Rules (Preserved Verbatim Across Compaction)")
+            sb.appendLine(preservedRules)
+            sb.appendLine()
+        }
         if (!originalGoal.isNullOrBlank()) {
             sb.appendLine("### Original Task & Constraints")
             sb.appendLine(originalGoal)

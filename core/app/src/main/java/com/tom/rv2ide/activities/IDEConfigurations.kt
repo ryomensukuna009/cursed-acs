@@ -1900,33 +1900,48 @@ class IDEConfigurations : EdgeToEdgeIDEActivity() {
     }
 
     binding.btnInstallAllSkillsPackages.setOnClickListener {
-      launchTerminalCommand(
-          "pkg update -y && pkg install -y proot-distro openjdk-21 nodejs-lts git python ripgrep jadx apktool android-tools",
-          "Install All Skill Packages",
+      runSkillPackagesInstaller(
+          title = "Install All Skill Packages",
+          packages = listOf(
+              com.tom.rv2ide.artificial.skills.SkillPackageId.RIPGREP,
+              com.tom.rv2ide.artificial.skills.SkillPackageId.PROOT_DISTRO,
+              com.tom.rv2ide.artificial.skills.SkillPackageId.OPENJDK_21,
+              com.tom.rv2ide.artificial.skills.SkillPackageId.JADX,
+              com.tom.rv2ide.artificial.skills.SkillPackageId.APKTOOL,
+              com.tom.rv2ide.artificial.skills.SkillPackageId.NODEJS,
+              com.tom.rv2ide.artificial.skills.SkillPackageId.PYTHON,
+              com.tom.rv2ide.artificial.skills.SkillPackageId.ANDROID_TOOLS,
+          ),
       )
     }
     binding.btnCheckSkillsPackages.setOnClickListener {
       refreshMiscTab()
       flashSuccess("Skill packages status refreshed.")
     }
-    binding.btnPkgJadx.setOnClickListener { launchTerminalCommand("pkg update -y && pkg install -y jadx", "Install jadx") }
-    binding.btnPkgApktool.setOnClickListener { launchTerminalCommand("pkg update -y && pkg install -y apktool", "Install apktool") }
-    binding.btnPkgPython.setOnClickListener { launchTerminalCommand("pkg update -y && pkg install -y python", "Install python") }
-    binding.btnPkgNodejs.setOnClickListener { launchTerminalCommand("pkg update -y && pkg install -y nodejs-lts", "Install nodejs-lts") }
-    binding.btnPkgRipgrep.setOnClickListener { launchTerminalCommand("pkg update -y && pkg install -y ripgrep", "Install ripgrep") }
-    binding.btnPkgJdk21.setOnClickListener { launchTerminalCommand("pkg update -y && pkg install -y openjdk-21", "Install openjdk-21") }
-    binding.btnPkgProot.setOnClickListener {
-      if (PackageDownloadManager.isDownloading(PackageDownloadManager.TASK_PROOT)) {
-        flashInfo("PRoot download already in progress")
-        return@setOnClickListener
-      }
-      if (!isOnline(this)) {
-        flashError(getString(R.string.no_internet))
-        return@setOnClickListener
-      }
-      PackageDownloadManager.startProotInstall(this)
+    binding.btnPkgJadx.setOnClickListener {
+      runSkillPackagesInstaller("Install JADX", listOf(com.tom.rv2ide.artificial.skills.SkillPackageId.JADX))
     }
-    binding.btnPkgAndroidTools.setOnClickListener { launchTerminalCommand("pkg update -y && pkg install -y android-tools", "Install android-tools") }
+    binding.btnPkgApktool.setOnClickListener {
+      runSkillPackagesInstaller("Install Apktool", listOf(com.tom.rv2ide.artificial.skills.SkillPackageId.APKTOOL))
+    }
+    binding.btnPkgPython.setOnClickListener {
+      runSkillPackagesInstaller("Install Python 3", listOf(com.tom.rv2ide.artificial.skills.SkillPackageId.PYTHON))
+    }
+    binding.btnPkgNodejs.setOnClickListener {
+      runSkillPackagesInstaller("Install Node.js LTS", listOf(com.tom.rv2ide.artificial.skills.SkillPackageId.NODEJS))
+    }
+    binding.btnPkgRipgrep.setOnClickListener {
+      runSkillPackagesInstaller("Install ripgrep (rg)", listOf(com.tom.rv2ide.artificial.skills.SkillPackageId.RIPGREP))
+    }
+    binding.btnPkgJdk21.setOnClickListener {
+      runSkillPackagesInstaller("Install OpenJDK 21", listOf(com.tom.rv2ide.artificial.skills.SkillPackageId.OPENJDK_21))
+    }
+    binding.btnPkgProot.setOnClickListener {
+      runSkillPackagesInstaller("Install proot & proot-distro", listOf(com.tom.rv2ide.artificial.skills.SkillPackageId.PROOT_DISTRO))
+    }
+    binding.btnPkgAndroidTools.setOnClickListener {
+      runSkillPackagesInstaller("Install android-tools (adb/aapt2)", listOf(com.tom.rv2ide.artificial.skills.SkillPackageId.ANDROID_TOOLS))
+    }
     binding.btnRepairPackageDbMisc.setOnClickListener { showRepairPackageDatabaseDialog() }
   }
 
@@ -2559,16 +2574,18 @@ class IDEConfigurations : EdgeToEdgeIDEActivity() {
                   (File(Environment.HOME, "acs/servers/java").listFiles()?.isNotEmpty() == true)
 
           val binDir = Environment.BIN_DIR
-          val isJadx = File(binDir, "jadx").exists()
-          val isApktool = File(binDir, "apktool").exists()
-          val isPython = File(binDir, "python").exists() || File(binDir, "python3").exists()
-          val isNode = File(binDir, "node").exists()
-          val isRg = File(binDir, "rg").exists()
-          val isJdk21 = File(Environment.PREFIX, "lib/jvm/java-21-openjdk").exists() || File(binDir, "javac").exists()
-          val isProot = File(Environment.HOME, ".acs/engines/hermes/bin/proot").exists() ||
+          val pkgMgr = com.tom.rv2ide.artificial.skills.SkillPackageManager.getInstance(this@IDEConfigurations)
+          val isJadx = pkgMgr.isPackageInstalled(com.tom.rv2ide.artificial.skills.SkillPackageId.JADX) || File(binDir, "jadx").exists()
+          val isApktool = pkgMgr.isPackageInstalled(com.tom.rv2ide.artificial.skills.SkillPackageId.APKTOOL) || File(binDir, "apktool").exists()
+          val isPython = pkgMgr.isPackageInstalled(com.tom.rv2ide.artificial.skills.SkillPackageId.PYTHON) || File(binDir, "python").exists() || File(binDir, "python3").exists()
+          val isNode = pkgMgr.isPackageInstalled(com.tom.rv2ide.artificial.skills.SkillPackageId.NODEJS) || File(binDir, "node").exists()
+          val isRg = pkgMgr.isPackageInstalled(com.tom.rv2ide.artificial.skills.SkillPackageId.RIPGREP) || File(binDir, "rg").exists()
+          val isJdk21 = pkgMgr.isPackageInstalled(com.tom.rv2ide.artificial.skills.SkillPackageId.OPENJDK_21) || File(Environment.PREFIX, "lib/jvm/java-21-openjdk").exists() || File(binDir, "javac").exists()
+          val isProot = pkgMgr.isPackageInstalled(com.tom.rv2ide.artificial.skills.SkillPackageId.PROOT_DISTRO) ||
+              File(Environment.HOME, ".acs/engines/hermes/bin/proot").exists() ||
               File(binDir, "proot-distro").exists() ||
               File(binDir, "proot").exists()
-          val isAdb = File(binDir, "adb").exists()
+          val isAdb = pkgMgr.isPackageInstalled(com.tom.rv2ide.artificial.skills.SkillPackageId.ANDROID_TOOLS) || File(binDir, "adb").exists()
 
           withContext(Dispatchers.Main) {
             if (isFinishing || isDestroyed || activeTabIndex != 3) return@withContext
@@ -2637,6 +2654,146 @@ class IDEConfigurations : EdgeToEdgeIDEActivity() {
             }
           }
         }
+  }
+
+  private fun runSkillPackagesInstaller(
+      title: String,
+      packages: List<com.tom.rv2ide.artificial.skills.SkillPackageId>,
+  ) {
+    if (!isOnline(this)) {
+      flashError(getString(R.string.no_internet))
+      return
+    }
+    val density = resources.displayMetrics.density
+    fun dp(v: Int) = (v * density).toInt()
+
+    val root = LinearLayout(this).apply {
+      orientation = LinearLayout.VERTICAL
+      setPadding(dp(20), dp(18), dp(20), dp(16))
+      background = obsidianDialogBg()
+    }
+    val titleTv = TextView(this).apply {
+      text = title
+      textSize = 15.5f
+      typeface = Typeface.DEFAULT_BOLD
+      setTextColor(Color.parseColor(COLOR_TEXT_PRIMARY))
+    }
+    root.addView(titleTv)
+
+    val statusTv = TextView(this).apply {
+      text = "Installing ${packages.size} package(s) into ~/.acs/bin..."
+      textSize = 12f
+      setTextColor(Color.parseColor(COLOR_AMBER))
+      setPadding(0, dp(4), 0, dp(8))
+    }
+    root.addView(statusTv)
+
+    val scroll = ScrollView(this).apply {
+      layoutParams = LinearLayout.LayoutParams(
+          LinearLayout.LayoutParams.MATCH_PARENT,
+          dp(260),
+      )
+      background = GradientDrawable().apply {
+        setColor(Color.parseColor(COLOR_BG))
+        cornerRadius = dp(6).toFloat()
+        setStroke(dp(1), Color.parseColor(COLOR_STROKE))
+      }
+    }
+    val logTv = TextView(this).apply {
+      textSize = 11f
+      typeface = Typeface.MONOSPACE
+      setTextColor(Color.parseColor(COLOR_TEXT_SECONDARY))
+      setPadding(dp(10), dp(10), dp(10), dp(10))
+    }
+    scroll.addView(logTv)
+    root.addView(scroll)
+
+    val cancelSignal = java.util.concurrent.atomic.AtomicBoolean(false)
+    val btnRow = LinearLayout(this).apply {
+      orientation = LinearLayout.HORIZONTAL
+      gravity = Gravity.END
+      layoutParams = LinearLayout.LayoutParams(
+          LinearLayout.LayoutParams.MATCH_PARENT,
+          LinearLayout.LayoutParams.WRAP_CONTENT,
+      ).apply { topMargin = dp(12) }
+    }
+    val actionBtn = MaterialButton(this).apply {
+      text = "Cancel"
+      textSize = 12f
+      cornerRadius = dp(6)
+      insetTop = 0
+      insetBottom = 0
+    }
+    btnRow.addView(actionBtn)
+    root.addView(btnRow)
+
+    val dlg = AlertDialog.Builder(this)
+        .setView(root)
+        .setCancelable(false)
+        .create()
+    dlg.window?.setBackgroundDrawable(android.graphics.drawable.ColorDrawable(Color.TRANSPARENT))
+    dlg.show()
+
+    var finished = false
+    actionBtn.setOnClickListener {
+      if (finished) {
+        dlg.dismiss()
+      } else {
+        cancelSignal.set(true)
+        actionBtn.isEnabled = false
+        actionBtn.text = "Cancelling..."
+        statusTv.text = "Cancelling installation..."
+      }
+    }
+
+    val logLines = StringBuilder()
+    fun appendLogLine(line: String) {
+      runOnUiThread {
+        if (isFinishing || isDestroyed) return@runOnUiThread
+        if (logLines.length > 14_000) logLines.delete(0, logLines.length - 10_000)
+        logLines.appendLine(line)
+        logTv.text = logLines.toString()
+        scroll.post { scroll.fullScroll(View.FOCUS_DOWN) }
+      }
+    }
+
+    lifecycleScope.launch {
+      val mgr = com.tom.rv2ide.artificial.skills.SkillPackageManager.getInstance(this@IDEConfigurations)
+      val summary = mgr.installAll(
+          packages = packages,
+          cancelSignal = cancelSignal,
+          onLog = { line -> appendLogLine(line) },
+          onPackageState = { pkg, state ->
+            runOnUiThread {
+              if (!isFinishing && !isDestroyed) {
+                statusTv.text = "${pkg.displayName}: $state"
+              }
+            }
+          },
+      )
+      finished = true
+      if (!isFinishing && !isDestroyed) {
+        actionBtn.isEnabled = true
+        actionBtn.text = "Close"
+        when {
+          summary.cancelled -> {
+            statusTv.text = "Cancelled (${summary.succeededCount} OK, ${summary.failedCount} failed)"
+            statusTv.setTextColor(Color.parseColor(COLOR_AMBER))
+          }
+          summary.allSucceeded -> {
+            statusTv.text = "All ${summary.succeededCount} package(s) installed & verified (Status: 0)"
+            statusTv.setTextColor(Color.parseColor(COLOR_EMERALD))
+            flashSuccess("Installed ${summary.succeededCount} skill package(s) into ~/.acs/bin")
+          }
+          else -> {
+            statusTv.text = "Completed with failures: ${summary.succeededCount} OK, ${summary.failedCount} FAILED (Status: ${summary.exitCode})"
+            statusTv.setTextColor(Color.parseColor(COLOR_CORAL))
+            flashError("${summary.failedCount} skill package(s) failed — check log")
+          }
+        }
+        refreshMiscTab()
+      }
+    }
   }
 
   private fun launchTerminalCommand(command: String, sessionName: String) {

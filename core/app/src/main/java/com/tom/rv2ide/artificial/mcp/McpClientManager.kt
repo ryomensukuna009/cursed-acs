@@ -1238,6 +1238,7 @@ class McpClientManager private constructor(context: Context) {
         val home = try { Environment.HOME } catch (_: Throwable) { null }
         val candidates = listOfNotNull(
             home?.let { File(it, ".acs/mcp/bin/$trimmed") },
+            home?.let { File(it, ".acs/bin/$trimmed") },
             binDir?.let { File(it, trimmed) },
             prefix?.let { File(it, "bin/$trimmed") }
         )
@@ -1275,6 +1276,7 @@ class McpClientManager private constructor(context: Context) {
                     Environment.putEnvironment(env, false)
                     env["PREFIX"] = prefixDir.absolutePath
                     val pathParts = mutableListOf<String>()
+                    pathParts.add("${homeDir.absolutePath}/.acs/bin")
                     pathParts.add("${homeDir.absolutePath}/.acs/mcp/bin")
                     Environment.BIN_DIR?.absolutePath?.let { pathParts.add(it) }
                     pathParts.add("${prefixDir.absolutePath}/bin")

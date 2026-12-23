@@ -1944,6 +1944,8 @@ object BuiltInMcpServerBridge {
                 env["ANDROID_NDK_HOME"] = activeNdk.absolutePath
                 env["NDK_ROOT"] = activeNdk.absolutePath
             }
+            runCatching { Environment.HOME?.let { File(it, ".acs/bin").also { d -> d.mkdirs() }.absolutePath } }
+                .getOrNull()?.let { pathEntries.add(it) }
             runCatching { Environment.BIN_DIR?.takeIf { it.isDirectory }?.absolutePath }
                 .getOrNull()?.let { pathEntries.add(it) }
             val existingPath = env["PATH"] ?: "/system/bin"

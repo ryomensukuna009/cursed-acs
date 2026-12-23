@@ -246,6 +246,8 @@ class KotlinServerProcessManager(context: Context) {
     }
   }
 
+  fun isRunning(): Boolean = process?.isAlive == true && writer != null
+
   fun sendRequest(method: String, params: JsonObject, callback: (JsonObject?) -> Unit) {
     val id = nextId.getAndIncrement()
     pendingRequests[id] = callback
@@ -259,7 +261,9 @@ class KotlinServerProcessManager(context: Context) {
         }
 
     KslLogs.debug("Sending request ID {}: {}", id, method)
-    sendMessage(payload)
+    if (!sendMessage(payload)) {
+      pendingRequests.remove(id)?.invoke(null)
+    }
   }
 
   fun sendNotification(method: String, params: JsonObject) {
@@ -274,23 +278,25 @@ class KotlinServerProcessManager(context: Context) {
     sendMessage(payload)
   }
 
-  private fun sendMessage(payload: JsonObject) {
+  private fun sendMessage(payload: JsonObject): Boolean {
     val data = gson.toJson(payload)
     val w =
         writer
             ?: run {
               KslLogs.error("Cannot send message: writer is null")
-              return
+              return false
             }
 
     synchronized(w) {
-      try {
+      return try {
         val contentBytes = data.toByteArray(StandardCharsets.UTF_8)
         w.write("Content-Length: ${contentBytes.size}\r\n\r\n")
         w.write(data)
         w.flush()
+        true
       } catch (e: Exception) {
         KslLogs.error("Failed to send message", e)
+        false
       }
     }
   }
@@ -336,6 +342,8 @@ class KotlinServerProcessManager(context: Context) {
                 }
               } catch (e: Exception) {
                 KslLogs.error("Error in reader thread", e)
+              } finally {
+                failAllPendingRequests()
               }
             },
             "kls-jsonrpc-reader",
@@ -344,6 +352,15 @@ class KotlinServerProcessManager(context: Context) {
           priority = Thread.MAX_PRIORITY // High priority for reading
         }
         .start()
+  }
+
+  private fun failAllPendingRequests() {
+    val keys = pendingRequests.keys.toList()
+    for (id in keys) {
+      pendingRequests.remove(id)?.let { cb ->
+        runCatching { cb.invoke(null) }
+      }
+    }
   }
 
   private fun startErrorReaderThread() {
@@ -474,6 +491,8 @@ class KotlinServerProcessManager(context: Context) {
     } catch (e: Exception) {}
 
     process = null
-    pendingRequests.clear()
+    writer = null
+    reader = null
+    failAllPendingRequests()
   }
 }
