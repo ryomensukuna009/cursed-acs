@@ -5,30 +5,36 @@
     xmlns:tools="http://schemas.android.com/tools"
     android:layout_width="match_parent"
     android:layout_height="wrap_content"
-    android:layout_margin="4dp"
+    android:layout_marginBottom="8dp"
     app:cardElevation="0dp"
-    app:cardCornerRadius="8dp"
-    app:strokeWidth="0dp"
-    app:cardBackgroundColor="?attr/colorSurfaceContainerLow">
+    app:cardCornerRadius="14dp"
+    app:strokeWidth="1dp"
+    app:strokeColor="?attr/dsBorder"
+    app:cardBackgroundColor="?attr/dsSurface">
 
     <com.google.android.material.button.MaterialButton
+        android:id="@+id/actionButton"
         style="@style/Widget.Material3.Button.TextButton.Icon"
         android:layout_width="match_parent"
         android:layout_height="56dp"
+        android:minHeight="56dp"
         android:elevation="0dp"
         android:ellipsize="end"
-        android:id="@+id/actionButton"
+        android:fontFamily="@font/figtree_medium"
+        android:paddingStart="16dp"
+        android:paddingEnd="16dp"
         android:singleLine="true"
         android:textAlignment="textStart"
-        android:textColor="?attr/colorOnBackground"
-        android:textStyle="bold"
-        app:cornerRadius="16dp"
-        app:iconPadding="8dp"
-        android:stateListAnimator="@null"
-        app:rippleColor="@android:color/transparent"
-        app:iconTint="?attr/colorOnBackground"
-        tools:icon="@drawable/ic_add"
+        android:textAllCaps="false"
+        android:textAppearance="@style/TextAppearance.Cursed.Label"
+        android:textSize="15sp"
+        android:textColor="?attr/dsTextPrimary"
+        app:cornerRadius="14dp"
+        app:iconPadding="12dp"
+        app:iconSize="20dp"
+        app:iconTint="?attr/dsAccent"
+        app:rippleColor="?attr/dsAccentTint"
+        tools:icon="@drawable/ic_lucide_plus"
         tools:text="@string/msg_create_new_project" />
-        
-</com.google.android.material.card.MaterialCardView>
 
+</com.google.android.material.card.MaterialCardView>

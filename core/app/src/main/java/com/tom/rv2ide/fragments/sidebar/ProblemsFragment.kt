@@ -238,18 +238,18 @@ class ProblemsFragment :
 
         val context = requireContext()
         if (totalErrors > 0) {
-            binding.problemsStatusIcon.setImageResource(R.drawable.ic_error)
-            binding.problemsStatusIcon.setColorFilter(ContextCompat.getColor(context, R.color.status_error))
+            binding.problemsStatusIcon.setImageResource(com.tom.rv2ide.resources.R.drawable.ic_lucide_alert_circle)
+            binding.problemsStatusIcon.setColorFilter(com.tom.rv2ide.ui.design.DesignTokens.error(context))
             binding.problemsOverviewTitle.text = "$totalErrors Error${if (totalErrors > 1) "s" else ""}${if (totalWarnings > 0) ", $totalWarnings Warning(s)" else ""}"
             binding.problemsOverviewSubtitle.text = "$affectedFiles file${if (affectedFiles > 1) "s" else ""} affected · Total $totalAll problems"
         } else if (totalWarnings > 0) {
-            binding.problemsStatusIcon.setImageResource(R.drawable.ic_warning)
-            binding.problemsStatusIcon.setColorFilter(ContextCompat.getColor(context, R.color.status_warning))
+            binding.problemsStatusIcon.setImageResource(com.tom.rv2ide.resources.R.drawable.ic_lucide_alert_triangle)
+            binding.problemsStatusIcon.setColorFilter(com.tom.rv2ide.ui.design.DesignTokens.warning(context))
             binding.problemsOverviewTitle.text = "$totalWarnings Warning${if (totalWarnings > 1) "s" else ""}"
             binding.problemsOverviewSubtitle.text = "$affectedFiles file${if (affectedFiles > 1) "s" else ""} affected · No blocking errors"
         } else {
-            binding.problemsStatusIcon.setImageResource(R.drawable.ic_check_circle)
-            binding.problemsStatusIcon.setColorFilter(ContextCompat.getColor(context, R.color.status_success))
+            binding.problemsStatusIcon.setImageResource(com.tom.rv2ide.resources.R.drawable.ic_lucide_check_circle_2)
+            binding.problemsStatusIcon.setColorFilter(com.tom.rv2ide.ui.design.DesignTokens.success(context))
             binding.problemsOverviewTitle.text = "0 Problems Detected"
             binding.problemsOverviewSubtitle.text = "Project workspace clean and up to date"
         }
@@ -336,25 +336,23 @@ class ProblemsFragment :
             .setView(dialogBinding.root)
             .create()
 
+        val ctx = requireContext()
         val isError = diagnostic.severity == DiagnosticSeverity.ERROR
         val isWarning = diagnostic.severity == DiagnosticSeverity.WARNING
 
         dialogBinding.dialogSeverityIcon.setImageResource(
             when {
-                isError -> R.drawable.ic_error
-                isWarning -> R.drawable.ic_warning
-                else -> R.drawable.ic_check_circle
+                isError -> com.tom.rv2ide.resources.R.drawable.ic_lucide_alert_circle
+                isWarning -> com.tom.rv2ide.resources.R.drawable.ic_lucide_alert_triangle
+                else -> com.tom.rv2ide.resources.R.drawable.ic_lucide_check_circle_2
             }
         )
         dialogBinding.dialogSeverityIcon.setColorFilter(
-            ContextCompat.getColor(
-                requireContext(),
-                when {
-                    isError -> R.color.status_error
-                    isWarning -> R.color.status_warning
-                    else -> R.color.status_success
-                }
-            )
+            when {
+                isError -> com.tom.rv2ide.ui.design.DesignTokens.error(ctx)
+                isWarning -> com.tom.rv2ide.ui.design.DesignTokens.warning(ctx)
+                else -> com.tom.rv2ide.ui.design.DesignTokens.success(ctx)
+            }
         )
 
         dialogBinding.dialogSeverityTitle.text = when {
@@ -419,7 +417,7 @@ class ProblemsFragment :
             if (targetFile.exists() && targetFile.isFile) {
                 (activity as? IEditorHandler)?.openFileAndSelect(targetFile, diagnostic.range)
             } else {
-                Toast.makeText(requireContext(), "File not available on disk.", Toast.LENGTH_SHORT).show()
+                com.tom.rv2ide.ui.design.CursedToast.warning(requireContext(), "File not available on disk.")
             }
         }
 
@@ -428,9 +426,10 @@ class ProblemsFragment :
             val prompt = ProjectProblemRegistry.getInstance().buildAiFixPrompt(diagnostic, resolvedFile)
             val cm = requireContext().getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
             cm.setPrimaryClip(ClipData.newPlainText("Diagnostic Context", prompt))
-            Toast.makeText(requireContext(), "Diagnostic context copied to clipboard.", Toast.LENGTH_SHORT).show()
+            com.tom.rv2ide.ui.design.CursedToast.success(requireContext(), "Diagnostic context copied")
         }
 
         dialog.show()
+        com.tom.rv2ide.ui.design.CursedDialogHelper.applyDialogWindowEffects(dialog, 0.92f)
     }
 }

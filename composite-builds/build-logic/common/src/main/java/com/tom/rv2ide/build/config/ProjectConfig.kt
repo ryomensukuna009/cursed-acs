@@ -63,8 +63,8 @@ val Project.projectVersionCode: Int
   get() {
 
     // I don't like this being hardcoded here, so change it if you want.
-    val baseVersionCode = System.getenv("PROJECT_CONFIG_KT_BASE_VERSION_CODE")?.toIntOrNull() ?: 20000
-    // Default value (20000) is used if not specified. The middle digit represents the revision version.
+    val baseVersionCode = System.getenv("PROJECT_CONFIG_KT_BASE_VERSION_CODE")?.toIntOrNull() ?: 41000
+    // Default value (41000) is used if not specified.
     
     val versionCode = baseVersionCode
     

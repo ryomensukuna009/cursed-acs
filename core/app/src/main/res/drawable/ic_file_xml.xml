@@ -1,11 +1,15 @@
 <?xml version="1.0" encoding="utf-8"?>
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
-    android:width="24dp"
-    android:height="24dp"
+    android:width="16dp"
+    android:height="16dp"
     android:viewportWidth="24"
     android:viewportHeight="24">
+    <!-- Crisp Antigravity XML <> rounded-square badge -->
     <path
-        android:fillColor="#ffffff"
-        android:pathData="M12.89,3L14.85,3.4L11.11,21L9.15,20.6L12.89,3M19.59,12L16,8.41V5.58L22.42,12L16,18.41V15.58L19.59,12M1.58,12L8,5.58V8.41L4.41,12L8,15.58V18.41L1.58,12Z" />
-
+        android:fillColor="#FFFFFF"
+        android:fillType="evenOdd"
+        android:pathData="M4.2,2.0H19.8A2.2,2.2 0,0 1,22.0 4.2V19.8A2.2,2.2 0,0 1,19.8 22.0H4.2A2.2,2.2 0,0 1,2.0 19.8V4.2A2.2,2.2 0,0 1,4.2 2.0ZM4.6,3.9A0.7,0.7 0,0 0,3.9 4.6V19.4A0.7,0.7 0,0 0,4.6 20.1H19.4A0.7,0.7 0,0 0,20.1 19.4V4.6A0.7,0.7 0,0 0,19.4 3.9H4.6Z" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M10.2,8.1L6.3,12.0L10.2,15.9L8.9,17.2L3.7,12.0L8.9,6.8L10.2,8.1ZM13.8,8.1L15.1,6.8L20.3,12.0L15.1,17.2L13.8,15.9L17.7,12.0L13.8,8.1Z" />
 </vector>

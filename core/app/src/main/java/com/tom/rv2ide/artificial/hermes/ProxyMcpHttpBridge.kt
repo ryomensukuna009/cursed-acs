@@ -98,17 +98,13 @@ internal class ProxyMcpHttpBridge(
                 val seenNames = HashSet<String>()
                 val toolNames = mutableListOf<String>()
                 val arr = JSONArray()
-                val coreHostTools = listOf(
-                    BuiltInMcpServerBridge.androidHostBuildToolDef(),
-                    BuiltInMcpServerBridge.getIdeDiagnosticsToolDef()
-                )
-                for (coreTool in coreHostTools) {
-                    if (seenNames.add(coreTool.name)) {
-                        toolNames.add(coreTool.name)
+                for (unifiedTool in BuiltInMcpServerBridge.listAllUnifiedTools(appContext, activeProjectRoot)) {
+                    if (seenNames.add(unifiedTool.name)) {
+                        toolNames.add(unifiedTool.name)
                         arr.put(JSONObject().apply {
-                            put("name", coreTool.name)
-                            put("description", coreTool.description)
-                            put("inputSchema", runCatching { JSONObject(coreTool.inputSchemaJson) }.getOrDefault(JSONObject()))
+                            put("name", unifiedTool.name)
+                            put("description", unifiedTool.description)
+                            put("inputSchema", runCatching { JSONObject(unifiedTool.inputSchemaJson) }.getOrDefault(JSONObject()))
                         })
                     }
                 }
@@ -132,22 +128,19 @@ internal class ProxyMcpHttpBridge(
             "tools/call" -> {
                 val toolName = params.optString("name", "")
                 val toolArgs = params.optJSONObject("arguments") ?: JSONObject()
-                val textOut = when (toolName) {
-                    BuiltInMcpServerBridge.TOOL_ANDROID_HOST_BUILD -> {
-                        BuiltInMcpServerBridge.executeAndroidHostBuild(appContext, toolArgs, activeProjectRoot)
+                val textOut = BuiltInMcpServerBridge.callUnifiedTool(
+                    context = appContext,
+                    toolName = toolName,
+                    arguments = toolArgs,
+                    projectRoot = activeProjectRoot
+                ) ?: run {
+                    val owner = enabledBuiltIns.firstOrNull { srv ->
+                        BuiltInMcpServerBridge.listTools(srv).any { it.name == toolName }
                     }
-                    BuiltInMcpServerBridge.TOOL_GET_IDE_DIAGNOSTICS -> {
-                        BuiltInMcpServerBridge.executeGetIdeDiagnostics(appContext, toolArgs, activeProjectRoot)
-                    }
-                    else -> {
-                        val owner = enabledBuiltIns.firstOrNull { srv ->
-                            BuiltInMcpServerBridge.listTools(srv).any { it.name == toolName }
-                        }
-                        if (owner != null) {
-                            BuiltInMcpServerBridge.callTool(appContext, owner, toolName, toolArgs, activeProjectRoot)
-                        } else {
-                            "[MCP Tool Error] Built-in MCP tool '$toolName' is not enabled or not found."
-                        }
+                    if (owner != null) {
+                        BuiltInMcpServerBridge.callTool(appContext, owner, toolName, toolArgs, activeProjectRoot)
+                    } else {
+                        "[MCP Tool Error] Built-in MCP tool '$toolName' is not enabled or not found."
                     }
                 }
                 buildToolCallResultJson(textOut)

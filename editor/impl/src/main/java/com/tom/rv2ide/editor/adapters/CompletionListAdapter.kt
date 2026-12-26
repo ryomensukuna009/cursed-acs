@@ -20,6 +20,10 @@ import android.content.res.Resources
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.text.SpannableStringBuilder
+import android.text.Spanned
+import android.text.style.ForegroundColorSpan
+import android.text.style.StyleSpan
 import android.util.TypedValue
 import android.view.LayoutInflater
 import android.view.View
@@ -31,12 +35,23 @@ import com.tom.rv2ide.lookup.Lookup
 import com.tom.rv2ide.lsp.java.utils.JavaType
 import com.tom.rv2ide.lsp.models.ClassCompletionData
 import com.tom.rv2ide.lsp.models.CompletionItem as LspCompletionItem
+import com.tom.rv2ide.lsp.models.CompletionItemKind.ANNOTATION_TYPE
 import com.tom.rv2ide.lsp.models.CompletionItemKind.CLASS
 import com.tom.rv2ide.lsp.models.CompletionItemKind.CONSTRUCTOR
 import com.tom.rv2ide.lsp.models.CompletionItemKind.ENUM
+import com.tom.rv2ide.lsp.models.CompletionItemKind.ENUM_MEMBER
 import com.tom.rv2ide.lsp.models.CompletionItemKind.FIELD
+import com.tom.rv2ide.lsp.models.CompletionItemKind.FUNCTION
 import com.tom.rv2ide.lsp.models.CompletionItemKind.INTERFACE
+import com.tom.rv2ide.lsp.models.CompletionItemKind.KEYWORD
 import com.tom.rv2ide.lsp.models.CompletionItemKind.METHOD
+import com.tom.rv2ide.lsp.models.CompletionItemKind.MODULE
+import com.tom.rv2ide.lsp.models.CompletionItemKind.NONE
+import com.tom.rv2ide.lsp.models.CompletionItemKind.PROPERTY
+import com.tom.rv2ide.lsp.models.CompletionItemKind.SNIPPET
+import com.tom.rv2ide.lsp.models.CompletionItemKind.TYPE_PARAMETER
+import com.tom.rv2ide.lsp.models.CompletionItemKind.VALUE
+import com.tom.rv2ide.lsp.models.CompletionItemKind.VARIABLE
 import com.tom.rv2ide.lsp.models.MemberCompletionData
 import com.tom.rv2ide.lsp.models.MethodCompletionData
 import com.tom.rv2ide.preferences.internal.EditorPreferences
@@ -49,12 +64,15 @@ import com.tom.rv2ide.syntax.colorschemes.SchemeAndroidIDE.COMPLETION_WND_TEXT_D
 import com.tom.rv2ide.syntax.colorschemes.SchemeAndroidIDE.COMPLETION_WND_TEXT_LABEL
 import com.tom.rv2ide.syntax.colorschemes.SchemeAndroidIDE.COMPLETION_WND_TEXT_TYPE
 import com.tom.rv2ide.tasks.executeAsync
-import com.tom.rv2ide.utils.customOrJBMono
+import com.tom.rv2ide.ui.design.DesignTokens
 import com.tom.rv2ide.xml.versions.ApiVersions
 import io.github.rosemoe.sora.widget.component.EditorCompletionAdapter
 import org.eclipse.jdt.core.Signature
 
 class CompletionListAdapter : EditorCompletionAdapter() {
+
+  @Volatile
+  var currentPrefix: String = ""
 
   override fun getItemHeight(): Int {
     return TypedValue.applyDimension(
@@ -77,75 +95,203 @@ class CompletionListAdapter : EditorCompletionAdapter() {
     val item = getItem(position) as LspCompletionItem
     val label = item.ideLabel
     val rawDesc = item.detail.orEmpty()
-    val tagMatch = Regex("""^\[(SNIP|IMGUI|JNI|HOOK|GL|NDK|FN|VAR|MAC)\]\s*(.*)$""").find(rawDesc)
+    val tagMatch = Regex("""^\[(AI|SNIP|IMGUI|JNI|HOOK|GL|NDK|FN|VAR|MAC|XML|KTS|JSON|JS|TS)\]\s*(.*)$""").find(rawDesc)
     val badgeTag = tagMatch?.groupValues?.get(1)
-    val desc = tagMatch?.groupValues?.get(2) ?: rawDesc
+    val desc = (tagMatch?.groupValues?.get(2) ?: rawDesc).trim()
+    val isAi = item.isAiPrediction || badgeTag == "AI"
 
-    var type: String? = item.completionKind.toString()
-    val header = badgeTag ?: if (type!!.isEmpty()) "O" else type[0].toString()
-    if (item.overrideTypeText != null) {
-      type = item.overrideTypeText
-    }
+    val kind = item.completionKind
+    val header = if (isAi) "AI" else badgeTag ?: kindBadgeLetter(kind)
+    val rightTypePreview = resolveRightTypePreview(item, desc)
+
     binding.completionIconText.text = header
-    binding.completionLabel.text = label
-    binding.completionType.text = type
+    binding.completionLabel.text = highlightMatchedLabel(label, currentPrefix, isAi)
+    binding.completionType.text = rightTypePreview
+    binding.completionType.visibility = if (rightTypePreview.isEmpty()) View.GONE else View.VISIBLE
     binding.completionDetail.text = desc
-    binding.completionIconText.setTypeface(
-        customOrJBMono(EditorPreferences.useCustomFont),
-        Typeface.BOLD,
-    )
+    binding.completionIconText.typeface = DesignTokens.jetbrainsMonoMedium(context)
+    binding.completionLabel.typeface = DesignTokens.jetbrainsMonoMedium(context)
+    binding.completionType.typeface = DesignTokens.jetbrainsMonoRegular(context)
+    binding.completionDetail.typeface = DesignTokens.figtreeRegular(context)
     binding.completionDetail.visibility = if (desc.isEmpty()) View.GONE else View.VISIBLE
 
     binding.completionApiInfo.visibility = View.GONE
 
-    applyColorScheme(binding, isCurrentCursorPosition, badgeTag)
+    applyColorScheme(binding, isCurrentCursorPosition, badgeTag, kind, isAi)
     showApiInfoIfNeeded(item, binding.completionApiInfo)
     return binding.root
+  }
+
+  private fun kindBadgeLetter(kind: com.tom.rv2ide.lsp.models.CompletionItemKind): String {
+    return when (kind) {
+      FUNCTION, METHOD, CONSTRUCTOR -> "F"
+      CLASS -> "C"
+      INTERFACE -> "I"
+      ENUM, ENUM_MEMBER -> "E"
+      ANNOTATION_TYPE -> "@"
+      TYPE_PARAMETER -> "T"
+      MODULE -> "M"
+      VARIABLE, VALUE -> "V"
+      PROPERTY, FIELD -> "P"
+      KEYWORD -> "K"
+      SNIPPET -> "S"
+      NONE -> "•"
+    }
+  }
+
+  private fun resolveRightTypePreview(item: LspCompletionItem, desc: String): String {
+    val override = item.overrideTypeText?.trim()
+    if (!override.isNullOrEmpty()) return override
+
+    if (desc.startsWith("From package '") && desc.endsWith("'")) {
+      return desc.removePrefix("From package '").removeSuffix("'")
+    }
+    if (desc.contains("->")) {
+      val ret = desc.substringAfterLast("->").trim()
+      if (ret.isNotEmpty() && ret.length <= 28) return ret
+    }
+    if (desc.startsWith("fun ") || desc.contains("): ")) {
+      val colonRet = desc.substringAfterLast("): ", "").trim()
+      if (colonRet.isNotEmpty() && colonRet.length <= 28) return colonRet
+    }
+
+    return when (item.completionKind) {
+      FUNCTION, METHOD -> "fn"
+      CONSTRUCTOR -> "init"
+      CLASS -> "class"
+      INTERFACE -> "iface"
+      ENUM, ENUM_MEMBER -> "enum"
+      ANNOTATION_TYPE -> "anno"
+      VARIABLE, VALUE -> "var"
+      PROPERTY, FIELD -> "prop"
+      KEYWORD -> "kw"
+      SNIPPET -> "snip"
+      MODULE -> "pkg"
+      TYPE_PARAMETER -> "type"
+      NONE -> ""
+    }
+  }
+
+  private fun highlightMatchedLabel(
+      label: String,
+      query: String,
+      isAiPrediction: Boolean = false,
+  ): CharSequence {
+    val cleanQuery = query.trim().substringAfterLast('.').substringAfterLast("::").substringAfterLast("->")
+      .removePrefix("<").removePrefix("@").removePrefix("\"")
+    if (cleanQuery.isEmpty() || label.isEmpty()) return label
+
+    val highlightColor =
+        if (isAiPrediction) DesignTokens.accent(context) else DesignTokens.info(context)
+    val ssb = SpannableStringBuilder(label)
+    val lowerLabel = label.lowercase()
+    val lowerQuery = cleanQuery.lowercase()
+
+    val subIdx = lowerLabel.indexOf(lowerQuery)
+    if (subIdx >= 0) {
+      val end = (subIdx + lowerQuery.length).coerceAtMost(label.length)
+      ssb.setSpan(ForegroundColorSpan(highlightColor), subIdx, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+      ssb.setSpan(StyleSpan(Typeface.BOLD), subIdx, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+      return ssb
+    }
+
+    // Ordered CamelCase / subsequence match highlighting
+    val matchedIndices = ArrayList<Int>(lowerQuery.length)
+    var li = 0
+    var qi = 0
+    while (li < lowerLabel.length && qi < lowerQuery.length) {
+      if (lowerLabel[li] == lowerQuery[qi]) {
+        matchedIndices.add(li)
+        qi++
+      }
+      li++
+    }
+    if (qi == lowerQuery.length) {
+      for (idx in matchedIndices) {
+        ssb.setSpan(ForegroundColorSpan(highlightColor), idx, idx + 1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+      }
+    }
+    return ssb
   }
 
   private fun applyColorScheme(
       binding: LayoutCompletionItemBinding,
       isCurrent: Boolean,
-      badgeTag: String? = null
+      badgeTag: String? = null,
+      kind: com.tom.rv2ide.lsp.models.CompletionItemKind = NONE,
+      isAiPrediction: Boolean = false,
   ) {
-    setItemBackground(binding, isCurrent)
-    binding.completionLabel.setTextColor(Color.parseColor("#F1F5F9"))
-    binding.completionDetail.setTextColor(Color.parseColor("#94A3B8"))
-    binding.completionApiInfo.setTextColor(Color.parseColor("#64748B"))
-    binding.completionType.setTextColor(Color.parseColor("#A5B4FC"))
-    binding.divider.setBackgroundColor(Color.parseColor("#222733"))
+    val ctx = binding.root.context
+    setItemBackground(binding, isCurrent, isAiPrediction)
+    if (isAiPrediction) {
+      val accent = DesignTokens.accent(ctx)
+      binding.completionLabel.setTextColor(DesignTokens.textPrimary(ctx))
+      binding.completionDetail.setTextColor(accent)
+      binding.completionApiInfo.setTextColor(DesignTokens.textSecondary(ctx))
+      binding.completionType.setTextColor(accent)
+      binding.divider.setBackgroundColor(DesignTokens.border(ctx))
+      binding.completionIconCard.setCardBackgroundColor(DesignTokens.accentTint(ctx))
+      binding.completionIconText.setTextColor(accent)
+      return
+    }
+
+    binding.completionLabel.setTextColor(DesignTokens.textPrimary(ctx))
+    binding.completionDetail.setTextColor(DesignTokens.textSecondary(ctx))
+    binding.completionApiInfo.setTextColor(DesignTokens.textSecondary(ctx))
+    binding.completionType.setTextColor(DesignTokens.textSecondary(ctx))
+    binding.divider.setBackgroundColor(DesignTokens.border(ctx))
 
     val accentColor = when (badgeTag) {
-      "SNIP" -> Color.parseColor("#10B981")
-      "IMGUI" -> Color.parseColor("#38BDF8")
-      "JNI" -> Color.parseColor("#F59E0B")
-      "HOOK" -> Color.parseColor("#F43F5E")
-      "GL" -> Color.parseColor("#A78BFA")
-      "NDK" -> Color.parseColor("#6E8BFF")
-      "MAC" -> Color.parseColor("#EC4899")
-      "FN" -> Color.parseColor("#22D3EE")
-      "VAR" -> Color.parseColor("#94A3B8")
-      else -> {
-        val fallback = getThemeColor(COMPLETION_WND_TEXT_LABEL)
-        if (fallback != 0) fallback else Color.parseColor("#6E8BFF")
+      "SNIP" -> DesignTokens.success(ctx)
+      "IMGUI" -> DesignTokens.info(ctx)
+      "JNI" -> DesignTokens.warning(ctx)
+      "HOOK" -> DesignTokens.error(ctx)
+      "GL" -> DesignTokens.accent(ctx)
+      "NDK" -> DesignTokens.info(ctx)
+      "MAC" -> DesignTokens.accentSecondary(ctx)
+      "FN" -> DesignTokens.info(ctx)
+      "VAR" -> DesignTokens.success(ctx)
+      "XML" -> DesignTokens.accentSecondary(ctx)
+      "KTS" -> DesignTokens.warning(ctx)
+      "JSON" -> DesignTokens.warning(ctx)
+      "JS", "TS" -> DesignTokens.info(ctx)
+      else -> when (kind) {
+        FUNCTION, METHOD, CONSTRUCTOR -> DesignTokens.info(ctx)
+        CLASS, INTERFACE, ENUM, ENUM_MEMBER, ANNOTATION_TYPE, TYPE_PARAMETER -> DesignTokens.accentSecondary(ctx)
+        VARIABLE, VALUE -> DesignTokens.success(ctx)
+        PROPERTY, FIELD -> DesignTokens.info(ctx)
+        KEYWORD -> DesignTokens.accent(ctx)
+        SNIPPET -> DesignTokens.success(ctx)
+        MODULE -> DesignTokens.warning(ctx)
+        NONE -> DesignTokens.textSecondary(ctx)
       }
     }
-    if (badgeTag != null) {
-      val fillBg = Color.argb(36, Color.red(accentColor), Color.green(accentColor), Color.blue(accentColor))
-      binding.completionIconCard.setCardBackgroundColor(fillBg)
-      binding.completionIconText.setTextColor(accentColor)
-    } else {
-      binding.completionIconCard.setCardBackgroundColor(Color.parseColor("#212633"))
-      binding.completionIconText.setTextColor(Color.parseColor("#CBD5E1"))
-    }
+    val fillBg = Color.argb(38, Color.red(accentColor), Color.green(accentColor), Color.blue(accentColor))
+    binding.completionIconCard.setCardBackgroundColor(fillBg)
+    binding.completionIconText.setTextColor(accentColor)
   }
 
-  private fun setItemBackground(binding: LayoutCompletionItemBinding, isCurrent: Boolean) {
-    val color = if (isCurrent) Color.parseColor("#1D212A") else Color.TRANSPARENT
-    binding.completionActiveAccent.visibility = if (isCurrent) View.VISIBLE else View.INVISIBLE
+  private fun setItemBackground(
+      binding: LayoutCompletionItemBinding,
+      isCurrent: Boolean,
+      isAiPrediction: Boolean = false,
+  ) {
+    val ctx = binding.root.context
+    val color =
+        when {
+          isCurrent && isAiPrediction -> DesignTokens.accentTint(ctx)
+          isCurrent -> DesignTokens.surface(ctx)
+          isAiPrediction -> DesignTokens.infoTint(ctx)
+          else -> Color.TRANSPARENT
+        }
+    binding.completionActiveAccent.setBackgroundColor(
+        if (isAiPrediction) DesignTokens.accent(ctx) else DesignTokens.info(ctx)
+    )
+    binding.completionActiveAccent.visibility =
+        if (isCurrent || isAiPrediction) View.VISIBLE else View.INVISIBLE
 
     val cornerRadius =
-        binding.root.context.resources
+        ctx.resources
             .getDimensionPixelSize(R.dimen.completion_window_corner_radius)
             .toFloat()
 

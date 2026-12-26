@@ -3,10 +3,9 @@
     xmlns:app="http://schemas.android.com/apk/res-auto"
     android:layout_width="match_parent"
     android:layout_height="wrap_content"
-    android:background="@drawable/bg_obsidian_row_6dp"
-    android:backgroundTint="#0D0F12"
+    android:background="@drawable/bg_cursed_dialog"
     android:orientation="vertical"
-    android:padding="16dp">
+    android:padding="20dp">
 
     <!-- Clean Single-Icon Header -->
     <LinearLayout
@@ -17,19 +16,19 @@
 
         <FrameLayout
             android:id="@+id/layoutApprovalIconBox"
-            android:layout_width="34dp"
-            android:layout_height="34dp"
-            android:layout_marginEnd="10dp"
-            android:background="@drawable/bg_obsidian_row_6dp"
-            android:backgroundTint="#1A2238">
+            android:layout_width="38dp"
+            android:layout_height="38dp"
+            android:layout_marginEnd="12dp"
+            android:background="@drawable/bg_cursed_input"
+            android:backgroundTint="?attr/dsAccentTint">
 
             <ImageView
                 android:id="@+id/ivApprovalIcon"
-                android:layout_width="18dp"
-                android:layout_height="18dp"
+                android:layout_width="20dp"
+                android:layout_height="20dp"
                 android:layout_gravity="center"
-                android:src="@drawable/ic_check_circle"
-                app:tint="#6E8BFF" />
+                android:src="@drawable/ic_lucide_check_circle_2"
+                app:tint="?attr/dsAccent" />
         </FrameLayout>
 
         <LinearLayout
@@ -43,16 +42,16 @@
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:ellipsize="end"
+                android:fontFamily="@font/sora_medium"
                 android:maxLines="1"
                 android:text="Review File Edit"
-                android:textColor="#F1F3F5"
-                android:textSize="15.5sp"
-                android:textStyle="bold" />
+                android:textColor="?attr/dsTextPrimary"
+                android:textSize="17sp" />
 
             <LinearLayout
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:layout_marginTop="2dp"
+                android:layout_marginTop="4dp"
                 android:gravity="center_vertical"
                 android:orientation="horizontal">
 
@@ -61,32 +60,31 @@
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
                     android:layout_marginEnd="6dp"
-                    android:background="@drawable/bg_obsidian_row_6dp"
-                    android:backgroundTint="#1D212A"
-                    android:paddingHorizontal="6dp"
-                    android:paddingVertical="1dp"
+                    android:background="@drawable/bg_cursed_input"
+                    android:backgroundTint="?attr/dsSurface"
+                    android:fontFamily="@font/jetbrains_mono_regular"
+                    android:paddingHorizontal="7dp"
+                    android:paddingVertical="2dp"
                     android:text="CURSED · edit"
-                    android:textColor="#9AA3B2"
-                    android:textSize="10.5sp"
-                    android:typeface="monospace" />
+                    android:textColor="?attr/dsTextSecondary"
+                    android:textSize="10.5sp" />
 
                 <TextView
                     android:id="@+id/tvApprovalRisk"
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
-                    android:background="@drawable/bg_obsidian_row_6dp"
-                    android:backgroundTint="#163022"
-                    android:paddingHorizontal="6dp"
-                    android:paddingVertical="1dp"
+                    android:background="@drawable/bg_cursed_input"
+                    android:backgroundTint="?attr/dsSuccessTint"
+                    android:fontFamily="@font/figtree_semibold"
+                    android:paddingHorizontal="7dp"
+                    android:paddingVertical="2dp"
                     android:text="SAFE EDIT"
-                    android:textColor="#3FB950"
-                    android:textSize="10sp"
-                    android:textStyle="bold" />
+                    android:textColor="?attr/dsSuccess"
+                    android:textSize="10sp" />
             </LinearLayout>
         </LinearLayout>
     </LinearLayout>
 
-    <!-- Hidden legacy header ID kept for compatibility -->
     <TextView
         android:id="@+id/tvApprovalHeader"
         android:layout_width="wrap_content"
@@ -98,7 +96,7 @@
         android:id="@+id/scrollApprovalContent"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:layout_marginTop="12dp"
+        android:layout_marginTop="14dp"
         android:fillViewport="true"
         android:overScrollMode="never">
 
@@ -107,23 +105,21 @@
             android:layout_height="wrap_content"
             android:orientation="vertical">
 
-            <!-- Flat Obsidian Target Card (0dp elevation, 1dp hairline border) -->
             <com.google.android.material.card.MaterialCardView
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                app:cardBackgroundColor="#16191F"
-                app:cardCornerRadius="8dp"
+                app:cardBackgroundColor="?attr/dsSurface"
+                app:cardCornerRadius="14dp"
                 app:cardElevation="0dp"
-                app:strokeColor="#282E3A"
+                app:strokeColor="?attr/dsBorder"
                 app:strokeWidth="1dp">
 
                 <LinearLayout
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:orientation="vertical"
-                    android:padding="12dp">
+                    android:padding="14dp">
 
-                    <!-- Multi-file switcher container -->
                     <HorizontalScrollView
                         android:id="@+id/scrollApprovalFiles"
                         android:layout_width="match_parent"
@@ -139,7 +135,6 @@
                             android:orientation="horizontal" />
                     </HorizontalScrollView>
 
-                    <!-- Primary Filename / Action + Line Stats Row -->
                     <LinearLayout
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
@@ -153,59 +148,56 @@
                             android:layout_marginEnd="8dp"
                             android:layout_weight="1"
                             android:ellipsize="middle"
+                            android:fontFamily="@font/figtree_semibold"
                             android:maxLines="2"
                             android:text="Menu.h"
-                            android:textColor="#F1F3F5"
-                            android:textSize="14sp"
-                            android:textStyle="bold" />
+                            android:textColor="?attr/dsTextPrimary"
+                            android:textSize="14sp" />
 
                         <TextView
                             android:id="@+id/tvApprovalLineStats"
                             android:layout_width="wrap_content"
                             android:layout_height="wrap_content"
-                            android:background="@drawable/bg_obsidian_row_6dp"
-                            android:backgroundTint="#1D212A"
-                            android:paddingHorizontal="7dp"
+                            android:background="@drawable/bg_cursed_input"
+                            android:backgroundTint="?attr/dsSurfaceRaised"
+                            android:fontFamily="@font/jetbrains_mono_medium"
+                            android:paddingHorizontal="8dp"
                             android:paddingVertical="2dp"
-                            android:textColor="#CBD5E1"
+                            android:textColor="?attr/dsTextPrimary"
                             android:textSize="11sp"
-                            android:textStyle="bold"
-                            android:typeface="monospace"
                             android:visibility="gone" />
                     </LinearLayout>
 
-                    <!-- Relative Path / Exact Command -->
                     <TextView
                         android:id="@+id/tvApprovalTarget"
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
                         android:layout_marginTop="4dp"
+                        android:fontFamily="@font/jetbrains_mono_regular"
                         android:lineSpacingMultiplier="1.2"
                         android:text="app/src/main/jni/Menu.h"
-                        android:textColor="#9AA3B2"
-                        android:textSize="11.5sp"
-                        android:typeface="monospace" />
+                        android:textColor="?attr/dsTextSecondary"
+                        android:textSize="12sp" />
 
-                    <!-- Scope / Working Dir / Toolchain Mode -->
                     <TextView
                         android:id="@+id/tvApprovalScope"
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
                         android:layout_marginTop="4dp"
+                        android:fontFamily="@font/figtree_regular"
                         android:text="Project · Active Workspace"
-                        android:textColor="#6B7280"
-                        android:textSize="11sp" />
+                        android:textColor="?attr/dsTextSecondary"
+                        android:textSize="11.5sp" />
 
-                    <!-- Color-coded Diff Preview (vertically + horizontally scrollable, bounded ~220dp) -->
                     <com.tom.rv2ide.ui.MaxHeightNestedScrollView
                         android:id="@+id/scrollViewDiff"
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
                         android:layout_marginTop="10dp"
-                        android:background="@drawable/bg_obsidian_row_6dp"
-                        android:backgroundTint="#0A0C10"
+                        android:background="@drawable/bg_cursed_input"
+                        android:backgroundTint="?attr/dsBg"
                         android:overScrollMode="never"
-                        android:padding="8dp"
+                        android:padding="10dp"
                         android:visibility="gone">
 
                         <HorizontalScrollView
@@ -219,12 +211,12 @@
                                 android:id="@+id/tvApprovalDiff"
                                 android:layout_width="wrap_content"
                                 android:layout_height="wrap_content"
+                                android:fontFamily="@font/jetbrains_mono_regular"
                                 android:lineSpacingMultiplier="1.25"
                                 android:paddingEnd="8dp"
-                                android:textColor="#CBD5E1"
+                                android:textColor="?attr/dsTextPrimary"
                                 android:textIsSelectable="true"
-                                android:textSize="11sp"
-                                android:typeface="monospace" />
+                                android:textSize="11.5sp" />
                         </HorizontalScrollView>
                     </com.tom.rv2ide.ui.MaxHeightNestedScrollView>
 
@@ -234,15 +226,14 @@
         </LinearLayout>
     </androidx.core.widget.NestedScrollView>
 
-    <!-- Action Buttons (Zero Ambiguous "Hold") -->
+    <!-- Action Pill Buttons -->
     <LinearLayout
         android:id="@+id/layoutApprovalButtonsGrid"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:layout_marginTop="12dp"
+        android:layout_marginTop="14dp"
         android:orientation="vertical">
 
-        <!-- Row 1: Allow Once (Primary Indigo) + Allow Session (Outlined) -->
         <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
@@ -251,43 +242,27 @@
 
             <com.google.android.material.button.MaterialButton
                 android:id="@+id/btnApprovalApproveOnce"
-                style="@style/Widget.Material3.Button"
+                style="@style/Widget.Cursed.Button.Primary"
                 android:layout_width="0dp"
                 android:layout_height="40dp"
+                android:minHeight="40dp"
                 android:layout_marginEnd="6dp"
                 android:layout_weight="1"
-                android:insetTop="0dp"
-                android:insetBottom="0dp"
-                android:paddingHorizontal="8dp"
-                android:stateListAnimator="@null"
+                android:paddingHorizontal="10dp"
                 android:text="Allow Once"
-                android:textAllCaps="false"
-                android:textColor="#0D0F12"
-                android:textSize="12.5sp"
-                android:textStyle="bold"
-                app:backgroundTint="#6E8BFF"
-                app:cornerRadius="6dp"
-                app:elevation="0dp" />
+                android:textSize="13sp" />
 
             <com.google.android.material.button.MaterialButton
                 android:id="@+id/btnApprovalApproveAlways"
-                style="@style/Widget.Material3.Button.OutlinedButton"
+                style="@style/Widget.Cursed.Button.Secondary"
                 android:layout_width="0dp"
                 android:layout_height="40dp"
+                android:minHeight="40dp"
                 android:layout_marginStart="6dp"
                 android:layout_weight="1"
-                android:insetTop="0dp"
-                android:insetBottom="0dp"
-                android:paddingHorizontal="8dp"
-                android:stateListAnimator="@null"
+                android:paddingHorizontal="10dp"
                 android:text="Allow Session"
-                android:textAllCaps="false"
-                android:textColor="#E2E8F0"
-                android:textSize="12.5sp"
-                app:backgroundTint="#16191F"
-                app:cornerRadius="6dp"
-                app:strokeColor="#3A4D8F"
-                app:strokeWidth="1dp" />
+                android:textSize="13sp" />
         </LinearLayout>
 
         <TextView
@@ -295,12 +270,12 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="4dp"
+            android:fontFamily="@font/figtree_regular"
             android:gravity="center"
             android:text="Allow Session auto-approves similar safe actions for this chat"
-            android:textColor="#6B7280"
-            android:textSize="10sp" />
+            android:textColor="?attr/dsTextSecondary"
+            android:textSize="11sp" />
 
-        <!-- Row 2: Deny (Subtle Red Outline) + Deny & Stop -->
         <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
@@ -310,43 +285,27 @@
 
             <com.google.android.material.button.MaterialButton
                 android:id="@+id/btnApprovalRefuse"
-                style="@style/Widget.Material3.Button.OutlinedButton"
+                style="@style/Widget.Cursed.Button.Danger"
                 android:layout_width="0dp"
-                android:layout_height="38dp"
+                android:layout_height="40dp"
+                android:minHeight="40dp"
                 android:layout_marginEnd="6dp"
                 android:layout_weight="1"
-                android:insetTop="0dp"
-                android:insetBottom="0dp"
-                android:paddingHorizontal="8dp"
-                android:stateListAnimator="@null"
+                android:paddingHorizontal="10dp"
                 android:text="Deny"
-                android:textAllCaps="false"
-                android:textColor="#F85149"
-                android:textSize="12sp"
-                app:backgroundTint="#211316"
-                app:cornerRadius="6dp"
-                app:strokeColor="#522328"
-                app:strokeWidth="1dp" />
+                android:textSize="13sp" />
 
             <com.google.android.material.button.MaterialButton
                 android:id="@+id/btnApprovalHold"
-                style="@style/Widget.Material3.Button.OutlinedButton"
+                style="@style/Widget.Cursed.Button.Outline"
                 android:layout_width="0dp"
-                android:layout_height="38dp"
+                android:layout_height="40dp"
+                android:minHeight="40dp"
                 android:layout_marginStart="6dp"
                 android:layout_weight="1"
-                android:insetTop="0dp"
-                android:insetBottom="0dp"
-                android:paddingHorizontal="8dp"
-                android:stateListAnimator="@null"
+                android:paddingHorizontal="10dp"
                 android:text="Deny &amp; Stop"
-                android:textAllCaps="false"
-                android:textColor="#9AA3B2"
-                android:textSize="12sp"
-                app:backgroundTint="#16191F"
-                app:cornerRadius="6dp"
-                app:strokeColor="#282E3A"
-                app:strokeWidth="1dp" />
+                android:textSize="13sp" />
         </LinearLayout>
     </LinearLayout>
 

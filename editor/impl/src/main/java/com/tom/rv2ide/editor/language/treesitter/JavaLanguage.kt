@@ -23,6 +23,7 @@ import com.tom.rv2ide.editor.language.newline.TSBracketsHandler
 import com.tom.rv2ide.editor.language.newline.TSCStyleBracketsHandler
 import com.tom.rv2ide.editor.language.treesitter.TreeSitterLanguage.Factory
 import com.tom.rv2ide.editor.language.utils.CommonSymbolPairs
+import com.tom.rv2ide.editor.language.utils.LanguageIntelliSenseBooster
 import com.tom.rv2ide.editor.ui.IDECompletionPublisher
 import com.tom.rv2ide.lsp.api.ILanguageServer
 import com.tom.rv2ide.lsp.api.ILanguageServerRegistry
@@ -62,6 +63,10 @@ class JavaLanguage(context: Context) :
       extraArguments: Bundle,
   ) {
     super.requireAutoComplete(content, position, publisher, extraArguments)
+    val boosted = LanguageIntelliSenseBooster.completeJava(content, position)
+    if (boosted.isNotEmpty()) {
+      (publisher as? IDECompletionPublisher)?.addLSPItems(boosted) ?: publisher.addItems(boosted)
+    }
     val bridgeItems = NativeModderCompletionProvider.completeJvmOverlayBridge(false, content, position)
     if (bridgeItems.isNotEmpty()) {
       (publisher as? IDECompletionPublisher)?.addLSPItems(bridgeItems) ?: publisher.addItems(bridgeItems)

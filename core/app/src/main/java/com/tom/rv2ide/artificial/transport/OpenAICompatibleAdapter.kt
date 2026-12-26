@@ -43,7 +43,8 @@ class OpenAICompatibleAdapter : ProtocolAdapter {
             (cleanKey.startsWith("ey") || cleanKey.length > 150 ||
                 request.modelId.contains("terra", ignoreCase = true) ||
                 request.modelId.contains("codex", ignoreCase = true) ||
-                request.modelId.startsWith("gpt-5", ignoreCase = true))
+                request.modelId.startsWith("gpt-5", ignoreCase = true) ||
+                request.modelId.startsWith("gpt-6", ignoreCase = true))
 
         val isStrictGrokHost = hostMatches("grok.com", "api.x.ai", "cli-chat-proxy.grok.com")
         val isGrokProfile = isStrictGrokHost || (!isCustomProfile && (
@@ -253,7 +254,10 @@ class OpenAICompatibleAdapter : ProtocolAdapter {
             }
         }
 
-        val body = if (isChatGptOAuth) {
+        val isResponsesApi = isChatGptOAuth ||
+            url.substringBefore("?").endsWith("/responses", ignoreCase = true)
+
+        val body = if (isResponsesApi) {
             val inputArr = JSONArray()
             var instructions = request.systemPrompt.orEmpty()
 
@@ -273,10 +277,8 @@ class OpenAICompatibleAdapter : ProtocolAdapter {
                             if (!msg.imageBase64.isNullOrBlank()) {
                                 val mime = msg.imageMimeType ?: "image/jpeg"
                                 put(JSONObject().apply {
-                                    put("type", "image_url")
-                                    put("image_url", JSONObject().apply {
-                                        put("url", "data:$mime;base64,${msg.imageBase64}")
-                                    })
+                                    put("type", "input_image")
+                                    put("image_url", "data:$mime;base64,${msg.imageBase64}")
                                 })
                             }
                         }
@@ -347,7 +349,7 @@ class OpenAICompatibleAdapter : ProtocolAdapter {
                 }
                 val mLower = request.modelId.lowercase()
                 if (mLower.contains("o1") || mLower.contains("o3") || mLower.contains("o4") ||
-                    mLower.contains("gpt-5") || mLower.contains("codex") || mLower.contains("terra") || mLower.contains("reason")) {
+                    mLower.contains("gpt-5") || mLower.contains("gpt-6") || mLower.contains("codex") || mLower.contains("terra") || mLower.contains("reason")) {
                     put("include", JSONArray().apply { put("reasoning.encrypted_content") })
                 }
 

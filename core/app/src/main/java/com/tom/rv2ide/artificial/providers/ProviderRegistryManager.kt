@@ -73,6 +73,11 @@ class ProviderRegistryManager(
     private val context: Context? = null
 ) {
 
+    @Volatile
+    private var profilesMemoryCache: List<ProviderProfile>? = null
+    private val modelsMemoryCache = java.util.concurrent.ConcurrentHashMap<String, List<DiscoveredModel>>()
+    private val effectiveCapsMemoryCache = java.util.concurrent.ConcurrentHashMap<String, ModelCapabilities>()
+
     constructor(
         context: Context?,
         discoveryService: ModelDiscoveryService = ModelDiscoveryService()
@@ -136,6 +141,7 @@ class ProviderRegistryManager(
         get() = Companion.onProviderOrModelChanged
 
     fun notifyProviderOrModelChanged() {
+        effectiveCapsMemoryCache.clear()
         Companion.notifyProviderOrModelChanged()
     }
 
@@ -244,8 +250,11 @@ class ProviderRegistryManager(
 
     @Synchronized
     fun getAllProfiles(): List<ProviderProfile> {
+        profilesMemoryCache?.let { return it }
         val raw = store.getString(KEY_PROFILES_JSON, null)
-        if (raw.isNullOrBlank()) return ProviderTemplates.allDefaultProfiles()
+        if (raw.isNullOrBlank()) {
+            return ProviderTemplates.allDefaultProfiles().also { profilesMemoryCache = it }
+        }
         return try {
             val arr = JSONArray(raw)
             val list = mutableListOf<ProviderProfile>()
@@ -268,9 +277,11 @@ class ProviderRegistryManager(
             if (needsResave) {
                 saveProfilesInternal(list)
             }
-            if (list.isEmpty()) ProviderTemplates.allDefaultProfiles() else list
+            val resolved = if (list.isEmpty()) ProviderTemplates.allDefaultProfiles() else list
+            profilesMemoryCache = resolved
+            resolved
         } catch (_: Exception) {
-            ProviderTemplates.allDefaultProfiles()
+            ProviderTemplates.allDefaultProfiles().also { profilesMemoryCache = it }
         }
     }
 
@@ -361,6 +372,13 @@ class ProviderRegistryManager(
             else -> providerId
         }
         store.putString(LEGACY_PROVIDER_KEY, canonical)
+        context?.let { ctx ->
+            val reg = com.tom.rv2ide.artificial.auth.OAuthAccountRegistry.getInstance(ctx)
+            val canonOauth = com.tom.rv2ide.artificial.auth.OAuthAccountRegistry.canonicalProvider(canonical)
+            if (reg.getGlobalActiveProvider() != canonOauth) {
+                reg.setGlobalActiveTarget(canonOauth, "")
+            }
+        }
         val profile = getProfile(canonical)
         if (profile != null) {
             val model = profile.getEffectiveModelId()
@@ -385,6 +403,13 @@ class ProviderRegistryManager(
     fun setActiveProviderAndModel(providerId: String, modelId: String) {
         val canonical = if (providerId == "anthropic") "claude" else providerId
         store.putString(LEGACY_PROVIDER_KEY, canonical)
+        context?.let { ctx ->
+            val reg = com.tom.rv2ide.artificial.auth.OAuthAccountRegistry.getInstance(ctx)
+            val canonOauth = com.tom.rv2ide.artificial.auth.OAuthAccountRegistry.canonicalProvider(canonical)
+            if (reg.getGlobalActiveProvider() != canonOauth) {
+                reg.setGlobalActiveTarget(canonOauth, "")
+            }
+        }
         val trimmedModel = modelId.trim()
         if (trimmedModel.isNotEmpty()) {
             store.putString(LEGACY_MODEL_KEY, trimmedModel)
@@ -426,30 +451,90 @@ class ProviderRegistryManager(
         return "$KEY_MODEL_CACHE_PREFIX${canonical}_$hexHash"
     }
 
+    private fun normalizeModelLookupId(providerId: String?, rawModelId: String): String {
+        var norm = rawModelId.trim().lowercase(java.util.Locale.ROOT).removePrefix("models/")
+        val canonical = when (providerId?.trim()?.lowercase(java.util.Locale.ROOT).orEmpty()) {
+            "anthropic" -> "claude"
+            "agy" -> "antigravity"
+            "opencode_zen", "opencode-zen" -> "opencode"
+            else -> providerId?.trim()?.lowercase(java.util.Locale.ROOT).orEmpty()
+        }
+        if (canonical.isNotBlank() && norm.startsWith("$canonical/")) {
+            norm = norm.removePrefix("$canonical/")
+        }
+        if (norm.startsWith("opencode/") && (canonical.isBlank() || canonical == "opencode")) {
+            norm = norm.removePrefix("opencode/")
+        }
+        return norm
+    }
+
     /**
      * Returns cached models for [providerId]. Does NOT make any network call.
      */
     fun getCachedModels(providerId: String): List<DiscoveredModel> {
-        val canonical = if (providerId == "anthropic") "claude" else providerId
+        val canonical = when (providerId.lowercase(java.util.Locale.ROOT)) {
+            "anthropic" -> "claude"
+            "opencode_zen", "opencode-zen" -> "opencode"
+            else -> providerId.lowercase(java.util.Locale.ROOT)
+        }
         val profile = getProfile(canonical)
-        val raw = store.getString(buildModelCacheKey(canonical, profile), null)
-        val cached = if (!raw.isNullOrBlank()) {
-            try {
-                val arr = JSONArray(raw)
-                (0 until arr.length()).mapNotNull { idx ->
-                    arr.optJSONObject(idx)?.let { DiscoveredModel.fromJson(it) }
+        val cacheKey = buildModelCacheKey(canonical, profile)
+        val sanitizedCached = modelsMemoryCache[cacheKey] ?: run {
+            val raw = store.getString(cacheKey, null)
+            val cached = if (!raw.isNullOrBlank()) {
+                try {
+                    val arr = JSONArray(raw)
+                    (0 until arr.length()).mapNotNull { idx ->
+                        arr.optJSONObject(idx)?.let { DiscoveredModel.fromJson(it) }
+                    }
+                } catch (_: Exception) {
+                    emptyList()
                 }
-            } catch (_: Exception) {
+            } else {
                 emptyList()
             }
-        } else {
-            emptyList()
+            val migratedKey = "roxum_ai_models_caps_fix46f_$canonical"
+            val migrated = if (cached.isNotEmpty() && !store.getBoolean(migratedKey, false)) {
+                val catalogMgr = runCatching {
+                    context?.let { com.tom.rv2ide.artificial.models.ModelCatalogManager.getInstance(it) }
+                        ?: com.tom.rv2ide.artificial.models.ModelCatalogManager.getInstance()
+                }.getOrNull()
+                val cleaned = cached.map { m ->
+                    val normId = normalizeModelLookupId(canonical, m.id)
+                    val caps = m.capabilities
+                    val isExplicitTextOnly = catalogMgr?.isExplicitlyTextOnlyModel(normId) == true
+                    val updatedCaps = when {
+                        // Clear stale false-positive vision (e.g. deepseek-v4.1-flash-free cached via old attachment==true / deepseek-v4 regex)
+                        caps.supportsVision == TriStateCapability.SUPPORTED &&
+                            (isExplicitTextOnly || (canonical == "opencode" && catalogMgr?.isVisionSupported(normId, canonical) == false)) -> {
+                            caps.copy(inputModalities = listOf("text"))
+                        }
+                        // Restore falsely stripped vision models
+                        caps.supportsVision == TriStateCapability.UNSUPPORTED &&
+                            !isExplicitTextOnly &&
+                            catalogMgr?.isVisionSupported(normId, canonical) == true -> {
+                            caps.copy(inputModalities = listOf("text", "image"))
+                        }
+                        else -> caps
+                    }
+                    if (updatedCaps !== caps) m.copy(capabilities = updatedCaps) else m
+                }
+                if (cleaned != cached) {
+                    saveCachedModelsForProfile(canonical, profile, cleaned)
+                }
+                store.putBoolean(migratedKey, true)
+                cleaned
+            } else {
+                cached
+            }
+            modelsMemoryCache[cacheKey] = migrated
+            migrated
         }
 
         val manual = profile?.manualModelIdOverride?.trim().orEmpty()
         val selected = profile?.selectedModelId?.trim().orEmpty()
 
-        val result = cached.toMutableList()
+        val result = sanitizedCached.toMutableList()
         if (manual.isNotEmpty() && result.none { it.id == manual }) {
             result.add(
                 0,
@@ -493,6 +578,15 @@ class ProviderRegistryManager(
      * applying any explicit user overrides configured on the profile.
      */
     fun getEffectiveModelCapabilities(providerId: String, modelId: String): ModelCapabilities {
+        val canonical = when (providerId.trim().lowercase(java.util.Locale.ROOT)) {
+            "anthropic" -> "claude"
+            "opencode_zen", "opencode-zen" -> "opencode"
+            else -> providerId.trim().lowercase(java.util.Locale.ROOT)
+        }
+        val normLookup = normalizeModelLookupId(providerId, modelId)
+        val capsCacheKey = "$canonical::$normLookup"
+        effectiveCapsMemoryCache[capsCacheKey]?.let { return it }
+
         val profile = getProfile(providerId)
         val catalogMgr = runCatching {
             com.tom.rv2ide.artificial.models.ModelCatalogManager.getInstance(context)
@@ -500,16 +594,18 @@ class ProviderRegistryManager(
         val catalogCaps = catalogMgr?.let {
             runCatching { it.getCapabilities(modelId, providerId) }.getOrNull()
         } ?: ModelCapabilities()
-        val cached = getCachedModels(providerId).firstOrNull { it.id == modelId }?.capabilities
+        val bareLookup = normLookup.substringAfterLast('/')
+        val cachedModels = getCachedModels(providerId)
+        val cached = (cachedModels.firstOrNull { it.id.equals(modelId, ignoreCase = true) }
+            ?: cachedModels.firstOrNull { normalizeModelLookupId(providerId, it.id) == normLookup }
+            ?: cachedModels.firstOrNull { normalizeModelLookupId(providerId, it.id).substringAfterLast('/') == bareLookup })
+            ?.capabilities
         val baseCaps = cached ?: catalogCaps
 
-        val isTextOnly = catalogMgr?.isExplicitlyTextOnlyModel(modelId) == true
+        // Strict priority: 1) Live Provider / OpenCode API metadata, 2) Catalog (models_dev.json), 3) Heuristics
+        val apiVision = cached?.supportsVision ?: TriStateCapability.UNKNOWN
         val effectiveVision = when {
-            isTextOnly -> TriStateCapability.UNSUPPORTED
-            catalogCaps.supportsVision == TriStateCapability.SUPPORTED -> TriStateCapability.SUPPORTED
-            baseCaps.supportsVision == TriStateCapability.SUPPORTED && catalogCaps.supportsVision != TriStateCapability.UNSUPPORTED ->
-                TriStateCapability.SUPPORTED
-            baseCaps.supportsVision != TriStateCapability.UNKNOWN -> baseCaps.supportsVision
+            apiVision != TriStateCapability.UNKNOWN -> apiVision
             catalogCaps.supportsVision != TriStateCapability.UNKNOWN -> catalogCaps.supportsVision
             else -> TriStateCapability.UNSUPPORTED
         }
@@ -556,7 +652,9 @@ class ProviderRegistryManager(
             supportsThinking = effectiveThinking,
             supportsSearchGrounding = groundingSupport,
             inputModalities = effectiveInMods
-        )
+        ).also {
+            effectiveCapsMemoryCache[capsCacheKey] = it
+        }
     }
 
     @Synchronized
@@ -570,10 +668,18 @@ class ProviderRegistryManager(
     }
 
     private fun saveCachedModelsForProfile(providerId: String, profile: ProviderProfile?, models: List<DiscoveredModel>) {
-        val canonical = if (providerId == "anthropic") "claude" else providerId
+        val canonical = when (providerId.lowercase(java.util.Locale.ROOT)) {
+            "anthropic" -> "claude"
+            "opencode_zen", "opencode-zen" -> "opencode"
+            else -> providerId.lowercase(java.util.Locale.ROOT)
+        }
         val arr = JSONArray()
         models.forEach { arr.put(it.toJson()) }
-        store.putString(buildModelCacheKey(canonical, profile), arr.toString())
+        val cacheKey = buildModelCacheKey(canonical, profile)
+        store.putString(cacheKey, arr.toString())
+        store.putBoolean("roxum_ai_models_caps_fix46e_$canonical", true)
+        modelsMemoryCache[cacheKey] = models.toList()
+        effectiveCapsMemoryCache.clear()
     }
 
     @Synchronized
@@ -583,8 +689,11 @@ class ProviderRegistryManager(
 
     private fun clearCachedModels(providerId: String, profile: ProviderProfile?) {
         val canonical = if (providerId == "anthropic") "claude" else providerId
-        store.putString(buildModelCacheKey(canonical, profile), null)
+        val cacheKey = buildModelCacheKey(canonical, profile)
+        store.putString(cacheKey, null)
         store.putString("$KEY_MODEL_CACHE_PREFIX$canonical", null)
+        modelsMemoryCache.remove(cacheKey)
+        effectiveCapsMemoryCache.clear()
     }
 
     /**
@@ -1429,5 +1538,8 @@ class ProviderRegistryManager(
         val arr = JSONArray()
         profiles.forEach { arr.put(it.toJson()) }
         store.putString(KEY_PROFILES_JSON, arr.toString())
+        profilesMemoryCache = profiles.toList()
+        modelsMemoryCache.clear()
+        effectiveCapsMemoryCache.clear()
     }
 }

@@ -57,11 +57,13 @@ class NdkNativeBuilder {
     val activeNdkDir = com.tom.rv2ide.ndk.NdkResolver.resolveOfflineNdk(contract.projectDir)?.dir
     if (activeNdkDir == null) {
       val offlineNdkBase = com.tom.rv2ide.ndk.NdkResolver.getOfflineNdkBaseDir()
+      val errMsg = "Native code compilation requested, but no valid Offline NDK (ndk-build, compiler, linker) is installed in ${offlineNdkBase.absolutePath}."
+      listener?.onStageLog(OfflineBuildStage.NATIVE, "ERROR: $errMsg")
       return NativeBuildOutput(
           stageResult = OfflineStageResult(
               stage = OfflineBuildStage.NATIVE,
               success = false,
-              message = "Native code compilation requested, but no valid Offline NDK (ndk-build, compiler, linker) is installed in ${offlineNdkBase.absolutePath}.",
+              message = errMsg,
               durationMs = System.currentTimeMillis() - startTime,
               details = "Please install Offline NDK in IDE Configurations > Offline NDK before building in OFFLINE_NDK mode."
           )
@@ -74,11 +76,13 @@ class NdkNativeBuilder {
     val ndkBuildScript = File(activeNdkDir, "ndk-build").takeIf { it.exists() }
         ?: File(activeNdkDir, "build/ndk-build")
     if (!ndkBuildScript.exists()) {
+      val errMsg = "ndk-build executable not found in ${activeNdkDir.absolutePath}"
+      listener?.onStageLog(OfflineBuildStage.NATIVE, "ERROR: $errMsg")
       return NativeBuildOutput(
           stageResult = OfflineStageResult(
               stage = OfflineBuildStage.NATIVE,
               success = false,
-              message = "ndk-build executable not found in ${activeNdkDir.absolutePath}",
+              message = errMsg,
               durationMs = System.currentTimeMillis() - startTime
           )
       )
@@ -88,23 +92,12 @@ class NdkNativeBuilder {
       ndkBuildScript.setExecutable(true)
     }
 
-    // 3. Prepare command respecting Application.mk, target ABIs, and special-character paths
+    // 3. Prepare command respecting Application.mk, abiFilters, target ABIs, and special-character paths
     val ndkProjectDir = contract.jniDir?.parentFile ?: contract.projectDir
     val shBinary = NdkSmokeTester().resolveShellBinary(activeNdkDir)
 
     val appMkFile = contract.androidMkFile.parentFile?.let { File(it, "Application.mk") }
-    val requestedAbi = if (appMkFile != null && appMkFile.exists()) {
-      try {
-        val abiLine = appMkFile.useLines { lines ->
-          lines.find { it.trim().startsWith("APP_ABI") }
-        }
-        abiLine?.substringAfter(":=")?.substringAfter("=")?.trim() ?: "arm64-v8a"
-      } catch (_: Exception) {
-        "arm64-v8a"
-      }
-    } else {
-      "arm64-v8a"
-    }
+    val requestedAbi = resolveRequestedAbi(appMkFile, contract.moduleDir, contract.projectDir)
 
     // Special-Character Path Protection (Task 7):
     // When project paths contain spaces, parentheses, '@', brackets, or shell metacharacters,
@@ -277,11 +270,16 @@ class NdkNativeBuilder {
     }
 
     if (process.exitValue() != 0) {
+      val failMsg = "ndk-build compilation failed with exit code ${process.exitValue()}"
+      listener?.onStageLog(OfflineBuildStage.NATIVE, "ERROR: $failMsg")
+      stderr.lineSequence().map { it.trim() }.filter { it.isNotEmpty() }.toList().takeLast(12).forEach { ln ->
+        listener?.onStageLog(OfflineBuildStage.NATIVE, ln)
+      }
       return NativeBuildOutput(
           stageResult = OfflineStageResult(
               stage = OfflineBuildStage.NATIVE,
               success = false,
-              message = "ndk-build compilation failed with exit code ${process.exitValue()}",
+              message = failMsg,
               durationMs = System.currentTimeMillis() - startTime,
               details = "Command: ${cmd.joinToString(" ")}\n\nStderr:\n$stderr\n\nStdout:\n$stdout"
           )
@@ -298,33 +296,37 @@ class NdkNativeBuilder {
     }
 
     if (soFiles.isEmpty()) {
+      val emptyMsg = "ndk-build succeeded with exit 0, but no .so shared libraries were generated in ${workspace.libsOutDir.absolutePath}."
+      listener?.onStageLog(OfflineBuildStage.NATIVE, "ERROR: $emptyMsg")
       return NativeBuildOutput(
           stageResult = OfflineStageResult(
               stage = OfflineBuildStage.NATIVE,
               success = false,
-              message = "ndk-build succeeded with exit 0, but no .so shared libraries were generated in ${workspace.libsOutDir.absolutePath}.",
+              message = emptyMsg,
               durationMs = System.currentTimeMillis() - startTime,
               details = "Stdout:\n$stdout"
           )
       )
     }
 
-    // 6. Verify ELF headers for each compiled library
+    // 6. Verify ELF headers for each compiled library strictly against its own ABI directory
     for (soFile in soFiles) {
-      val elfResult = NdkSmokeTester.verifyElfSharedLibrary(soFile)
+      val abiName = soFile.parentFile?.name ?: "native"
+      val elfResult = NdkSmokeTester.verifyElfSharedLibrary(soFile, expectedAbi = abiName)
       if (!elfResult.isValid) {
+        val elfErr = "ELF verification failed for generated library '${soFile.name}' [$abiName]: ${elfResult.errorMessage}"
+        listener?.onStageLog(OfflineBuildStage.NATIVE, "ERROR: $elfErr")
         return NativeBuildOutput(
             stageResult = OfflineStageResult(
                 stage = OfflineBuildStage.NATIVE,
                 success = false,
-                message = "ELF verification failed for generated library '${soFile.name}': ${elfResult.errorMessage}",
+                message = elfErr,
                 durationMs = System.currentTimeMillis() - startTime,
                 details = "File: ${soFile.absolutePath} (${soFile.length()} bytes)"
             )
         )
       }
 
-      val abiName = soFile.parentFile?.name ?: "native"
       val bitness = if (elfResult.is64Bit) 64 else 32
       listener?.onStageLog(
           OfflineBuildStage.NATIVE,
@@ -341,6 +343,39 @@ class NdkNativeBuilder {
         ),
         compiledLibraries = soFiles
     )
+  }
+
+  private fun resolveRequestedAbi(appMkFile: File?, moduleDir: File, projectDir: File): String {
+    if (appMkFile != null && appMkFile.exists()) {
+      runCatching {
+        val abiLine = appMkFile.useLines { lines ->
+          lines.map { it.substringBefore('#').trim() }
+              .firstOrNull { Regex("""^APP_ABI\s*[:?+]?=""").containsMatchIn(it) }
+        }
+        val parsed = abiLine?.substringAfter('=')?.trim()?.replace(Regex("""\s+"""), " ")
+        if (!parsed.isNullOrBlank()) return parsed
+      }
+    }
+    val gradleFiles = listOf(
+        File(moduleDir, "build.gradle"),
+        File(moduleDir, "build.gradle.kts"),
+        File(projectDir, "build.gradle"),
+        File(projectDir, "build.gradle.kts")
+    )
+    for (gf in gradleFiles) {
+      if (!gf.exists() || !gf.isFile) continue
+      val text = runCatching { gf.readText() }.getOrNull() ?: continue
+      val match = Regex("""abiFilters(?:\.addAll)?\s*\(?([^)\r\n]+)\)?""").find(text)
+      if (match != null) {
+        val abis = Regex("""["']([a-zA-Z0-9_-]+)["']""")
+            .findAll(match.groupValues[1])
+            .map { it.groupValues[1] }
+            .filter { it in setOf("arm64-v8a", "armeabi-v7a", "x86", "x86_64", "armeabi") }
+            .toList()
+        if (abis.isNotEmpty()) return abis.distinct().joinToString(" ")
+      }
+    }
+    return "arm64-v8a"
   }
 
   private fun resolveThermalAwareJobCount(listener: OfflineBuildProgressListener?): Int {

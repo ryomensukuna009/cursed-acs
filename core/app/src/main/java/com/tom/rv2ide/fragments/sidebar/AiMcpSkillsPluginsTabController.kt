@@ -81,19 +81,19 @@ internal class AiMcpSkillsPluginsTabController(
         mcpServersListContainer?.addView(cfgPathTv)
 
         val sec1Header = TextView(ctx).apply {
-            text = "⚡ Configured MCP Servers (${servers.size})"
-            textSize = 13.5f
-            typeface = android.graphics.Typeface.DEFAULT_BOLD
-            setTextColor(com.tom.rv2ide.artificial.dialogs.ObsidianDialogHelper.TEXT_PRIMARY)
+            text = "Configured MCP Servers (${servers.size})"
+            textSize = 14f
+            typeface = com.tom.rv2ide.ui.design.DesignTokens.figtreeSemibold(ctx)
+            setTextColor(com.tom.rv2ide.ui.design.DesignTokens.textPrimary(ctx))
             setPadding(0, (2 * density).toInt(), 0, (8 * density).toInt())
         }
         mcpServersListContainer?.addView(sec1Header)
 
         if (servers.isEmpty()) {
             val emptyTv = TextView(ctx).apply {
-                text = "No MCP servers configured yet. Tap '+ Add Server', edit mcp_config.json, or install from presets below."
-                textSize = 12f
-                setTextColor(com.tom.rv2ide.artificial.dialogs.ObsidianDialogHelper.TEXT_SECONDARY)
+                text = "No MCP servers configured yet. Tap 'Add Server', edit JSON, or install from presets below."
+                textSize = 12.5f
+                setTextColor(com.tom.rv2ide.ui.design.DesignTokens.textSecondary(ctx))
                 setPadding(0, 0, 0, (12 * density).toInt())
             }
             mcpServersListContainer?.addView(emptyTv)
@@ -103,10 +103,10 @@ internal class AiMcpSkillsPluginsTabController(
                 val tools = mcpManager.getToolsForServer(srv.id)
 
                 val card = MaterialCardView(ctx).apply {
-                    radius = 8 * density
-                    strokeWidth = (1 * density).toInt()
-                    strokeColor = android.graphics.Color.parseColor("#282E3A")
-                    setCardBackgroundColor(android.graphics.Color.parseColor("#16191F"))
+                    radius = com.tom.rv2ide.ui.design.DesignTokens.RADIUS_CARD_DP * density
+                    strokeWidth = com.tom.rv2ide.ui.design.DesignTokens.dp(ctx, 1)
+                    strokeColor = com.tom.rv2ide.ui.design.DesignTokens.border(ctx)
+                    setCardBackgroundColor(com.tom.rv2ide.ui.design.DesignTokens.surface(ctx))
                     cardElevation = 0f
                     layoutParams = LinearLayout.LayoutParams(
                         LinearLayout.LayoutParams.MATCH_PARENT,
@@ -393,10 +393,10 @@ internal class AiMcpSkillsPluginsTabController(
             val hasError = installedState?.status == com.tom.rv2ide.artificial.mcp.McpServerStatus.ERROR
 
             val card = MaterialCardView(ctx).apply {
-                radius = 8 * density
-                strokeWidth = (1 * density).toInt()
-                strokeColor = android.graphics.Color.parseColor("#282E3A")
-                setCardBackgroundColor(android.graphics.Color.parseColor("#16191F"))
+                radius = com.tom.rv2ide.ui.design.DesignTokens.RADIUS_CARD_DP * density
+                strokeWidth = com.tom.rv2ide.ui.design.DesignTokens.dp(ctx, 1)
+                strokeColor = com.tom.rv2ide.ui.design.DesignTokens.border(ctx)
+                setCardBackgroundColor(com.tom.rv2ide.ui.design.DesignTokens.surface(ctx))
                 cardElevation = 0f
                 layoutParams = LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT,
@@ -409,15 +409,16 @@ internal class AiMcpSkillsPluginsTabController(
             val cardContent = LinearLayout(ctx).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
-                setPadding((12 * density).toInt(), (10 * density).toInt(), (12 * density).toInt(), (10 * density).toInt())
+                setPadding((14 * density).toInt(), (12 * density).toInt(), (14 * density).toInt(), (12 * density).toInt())
             }
 
-            val iconTv = TextView(ctx).apply {
-                text = rec.icon
-                textSize = 20f
-                setPadding(0, 0, (10 * density).toInt(), 0)
-            }
-            cardContent.addView(iconTv)
+            cardContent.addView(android.widget.ImageView(ctx).apply {
+                setImageResource(com.tom.rv2ide.resources.R.drawable.ic_lucide_layers)
+                imageTintList = android.content.res.ColorStateList.valueOf(com.tom.rv2ide.ui.design.DesignTokens.accent(ctx))
+                layoutParams = LinearLayout.LayoutParams(com.tom.rv2ide.ui.design.DesignTokens.dp(ctx, 20), com.tom.rv2ide.ui.design.DesignTokens.dp(ctx, 20)).apply {
+                    marginEnd = com.tom.rv2ide.ui.design.DesignTokens.dp(ctx, 12)
+                }
+            })
 
             val infoCol = LinearLayout(ctx).apply {
                 orientation = LinearLayout.VERTICAL
@@ -426,15 +427,15 @@ internal class AiMcpSkillsPluginsTabController(
 
             val titleTv = TextView(ctx).apply {
                 text = rec.name
-                textSize = 13.5f
-                typeface = android.graphics.Typeface.DEFAULT_BOLD
-                setTextColor(resolveThemeColor(ctx, com.google.android.material.R.attr.colorOnSurface, android.graphics.Color.WHITE))
+                textSize = 14f
+                typeface = com.tom.rv2ide.ui.design.DesignTokens.figtreeSemibold(ctx)
+                setTextColor(com.tom.rv2ide.ui.design.DesignTokens.textPrimary(ctx))
             }
 
             val descTv = TextView(ctx).apply {
                 text = rec.description
-                textSize = 11f
-                setTextColor(resolveThemeColor(ctx, com.google.android.material.R.attr.colorOnSurfaceVariant, android.graphics.Color.LTGRAY))
+                textSize = 12f
+                setTextColor(com.tom.rv2ide.ui.design.DesignTokens.textSecondary(ctx))
             }
 
             infoCol.addView(titleTv)
@@ -444,16 +445,16 @@ internal class AiMcpSkillsPluginsTabController(
             if (installedCfg != null && !hasError) {
                 val installedBadge = TextView(ctx).apply {
                     val tc = mcpManager.getServerState(installedCfg.id).toolCount
-                    text = if (tc > 0) "✓ Working ($tc)" else "✓ Ready"
+                    text = if (tc > 0) "Ready ($tc)" else "Ready"
                     textSize = 11.5f
-                    typeface = android.graphics.Typeface.DEFAULT_BOLD
-                    setTextColor(android.graphics.Color.parseColor("#10B981"))
+                    typeface = com.tom.rv2ide.ui.design.DesignTokens.figtreeMedium(ctx)
+                    setTextColor(com.tom.rv2ide.ui.design.DesignTokens.success(ctx))
                     setPadding((8 * density).toInt(), (4 * density).toInt(), (8 * density).toInt(), (4 * density).toInt())
                 }
                 cardContent.addView(installedBadge)
             } else {
                 val installBtn = MaterialButton(ctx, null, com.google.android.material.R.attr.materialButtonTonalStyle).apply {
-                    text = if (hasError) "🔧 Repair" else "📥 Install"
+                    text = if (hasError) "Repair" else "Install"
                     textSize = 11.5f
                     insetTop = 0
                     insetBottom = 0
@@ -1322,18 +1323,20 @@ internal class AiMcpSkillsPluginsTabController(
                     TextView(ctx).apply {
                         text = "$label ($count)"
                         textSize = 11.5f
-                        typeface = if (isSelected) android.graphics.Typeface.DEFAULT_BOLD else android.graphics.Typeface.DEFAULT
-                        setTextColor(if (isSelected) android.graphics.Color.WHITE else android.graphics.Color.parseColor("#94A3B8"))
-                        background = android.graphics.drawable.GradientDrawable().apply {
-                            cornerRadius = 6 * density
-                            if (isSelected) {
-                                setColor(android.graphics.Color.parseColor("#1A2238"))
-                                setStroke((1 * density).toInt(), android.graphics.Color.parseColor("#3A4D8F"))
-                            } else {
-                                setColor(android.graphics.Color.parseColor("#1D212A"))
-                                setStroke((1 * density).toInt(), android.graphics.Color.parseColor("#282E3A"))
-                            }
-                        }
+                        typeface = if (isSelected) com.tom.rv2ide.ui.design.DesignTokens.figtreeSemibold(ctx)
+                        else com.tom.rv2ide.ui.design.DesignTokens.figtreeRegular(ctx)
+                        setTextColor(
+                            if (isSelected) com.tom.rv2ide.ui.design.DesignTokens.accent(ctx)
+                            else com.tom.rv2ide.ui.design.DesignTokens.textSecondary(ctx)
+                        )
+                        background = com.tom.rv2ide.ui.design.DesignTokens.pillDrawable(
+                            ctx,
+                            if (isSelected) com.tom.rv2ide.ui.design.DesignTokens.accentTint(ctx)
+                            else com.tom.rv2ide.ui.design.DesignTokens.surfaceRaised(ctx),
+                            if (isSelected) com.tom.rv2ide.ui.design.DesignTokens.accent(ctx)
+                            else com.tom.rv2ide.ui.design.DesignTokens.border(ctx),
+                            1
+                        )
                         setPadding((10 * density).toInt(), (5 * density).toInt(), (10 * density).toInt(), (5 * density).toInt())
                         layoutParams = LinearLayout.LayoutParams(
                             LinearLayout.LayoutParams.WRAP_CONTENT,
@@ -1364,10 +1367,10 @@ internal class AiMcpSkillsPluginsTabController(
         } else {
             for (sk in filteredSkills) {
                 val card = MaterialCardView(ctx).apply {
-                    radius = 8 * density
-                    strokeWidth = (1 * density).toInt()
-                    strokeColor = android.graphics.Color.parseColor("#282E3A")
-                    setCardBackgroundColor(android.graphics.Color.parseColor("#16191F"))
+                    radius = com.tom.rv2ide.ui.design.DesignTokens.RADIUS_CARD_DP * density
+                    strokeWidth = com.tom.rv2ide.ui.design.DesignTokens.dp(ctx, 1)
+                    strokeColor = com.tom.rv2ide.ui.design.DesignTokens.border(ctx)
+                    setCardBackgroundColor(com.tom.rv2ide.ui.design.DesignTokens.surface(ctx))
                     cardElevation = 0f
                     layoutParams = LinearLayout.LayoutParams(
                         LinearLayout.LayoutParams.MATCH_PARENT,
@@ -1378,13 +1381,15 @@ internal class AiMcpSkillsPluginsTabController(
                 val cardContent = LinearLayout(ctx).apply {
                     orientation = LinearLayout.HORIZONTAL
                     gravity = Gravity.CENTER_VERTICAL
-                    setPadding((12 * density).toInt(), (8 * density).toInt(), (10 * density).toInt(), (8 * density).toInt())
+                    setPadding((14 * density).toInt(), (10 * density).toInt(), (12 * density).toInt(), (10 * density).toInt())
                 }
 
-                cardContent.addView(TextView(ctx).apply {
-                    text = sk.icon
-                    textSize = 17f
-                    setPadding(0, 0, (8 * density).toInt(), 0)
+                cardContent.addView(android.widget.ImageView(ctx).apply {
+                    setImageResource(com.tom.rv2ide.resources.R.drawable.ic_lucide_sparkles)
+                    imageTintList = android.content.res.ColorStateList.valueOf(com.tom.rv2ide.ui.design.DesignTokens.accent(ctx))
+                    layoutParams = LinearLayout.LayoutParams(com.tom.rv2ide.ui.design.DesignTokens.dp(ctx, 18), com.tom.rv2ide.ui.design.DesignTokens.dp(ctx, 18)).apply {
+                        marginEnd = com.tom.rv2ide.ui.design.DesignTokens.dp(ctx, 10)
+                    }
                 })
 
                 val infoCol = LinearLayout(ctx).apply {
@@ -1539,10 +1544,10 @@ internal class AiMcpSkillsPluginsTabController(
         // Collapsible Pre-Coded Skill Templates (5 focused coding skills)
         val preCodedTemplates = skillManager.getPreCodedSkillTemplates()
         val tplHeaderCard = MaterialCardView(ctx).apply {
-            radius = 8 * density
-            strokeWidth = (1 * density).toInt()
-            strokeColor = android.graphics.Color.parseColor("#282E3A")
-            setCardBackgroundColor(android.graphics.Color.parseColor("#13161C"))
+            radius = com.tom.rv2ide.ui.design.DesignTokens.RADIUS_CARD_DP * density
+            strokeWidth = com.tom.rv2ide.ui.design.DesignTokens.dp(ctx, 1)
+            strokeColor = com.tom.rv2ide.ui.design.DesignTokens.border(ctx)
+            setCardBackgroundColor(com.tom.rv2ide.ui.design.DesignTokens.surface(ctx))
             cardElevation = 0f
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
@@ -1556,19 +1561,20 @@ internal class AiMcpSkillsPluginsTabController(
         val tplHeaderRow = LinearLayout(ctx).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding((12 * density).toInt(), (10 * density).toInt(), (12 * density).toInt(), (10 * density).toInt())
+            setPadding((14 * density).toInt(), (12 * density).toInt(), (14 * density).toInt(), (12 * density).toInt())
         }
         tplHeaderRow.addView(TextView(ctx).apply {
-            text = "${if (templatesExpanded) "▼" else "▶"} Templates (${preCodedTemplates.size})"
-            textSize = 13f
-            typeface = android.graphics.Typeface.DEFAULT_BOLD
-            setTextColor(android.graphics.Color.WHITE)
+            text = "Templates (${preCodedTemplates.size})"
+            textSize = 14f
+            typeface = com.tom.rv2ide.ui.design.DesignTokens.figtreeSemibold(ctx)
+            setTextColor(com.tom.rv2ide.ui.design.DesignTokens.textPrimary(ctx))
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         })
         tplHeaderRow.addView(TextView(ctx).apply {
-            text = if (templatesExpanded) "Hide" else "Browse 5"
-            textSize = 11.5f
-            setTextColor(android.graphics.Color.parseColor("#94A3B8"))
+            text = if (templatesExpanded) "Hide" else "Browse"
+            textSize = 12f
+            typeface = com.tom.rv2ide.ui.design.DesignTokens.figtreeMedium(ctx)
+            setTextColor(com.tom.rv2ide.ui.design.DesignTokens.accent(ctx))
         })
         tplHeaderCard.addView(tplHeaderRow)
         skillsListContainer?.addView(tplHeaderCard)
@@ -1577,10 +1583,10 @@ internal class AiMcpSkillsPluginsTabController(
             for (tpl in preCodedTemplates) {
                 val isTplInstalled = allSkills.any { it.id == tpl.id }
                 val tplCard = MaterialCardView(ctx).apply {
-                    radius = 8 * density
-                    strokeWidth = (1 * density).toInt()
-                    strokeColor = android.graphics.Color.parseColor(if (isTplInstalled) "#1F4A2E" else "#282E3A")
-                    setCardBackgroundColor(android.graphics.Color.parseColor(if (isTplInstalled) "#112419" else "#16191F"))
+                    radius = com.tom.rv2ide.ui.design.DesignTokens.RADIUS_CARD_DP * density
+                    strokeWidth = com.tom.rv2ide.ui.design.DesignTokens.dp(ctx, 1)
+                    strokeColor = if (isTplInstalled) com.tom.rv2ide.ui.design.DesignTokens.success(ctx) else com.tom.rv2ide.ui.design.DesignTokens.border(ctx)
+                    setCardBackgroundColor(if (isTplInstalled) com.tom.rv2ide.ui.design.DesignTokens.successTint(ctx) else com.tom.rv2ide.ui.design.DesignTokens.surface(ctx))
                     cardElevation = 0f
                     layoutParams = LinearLayout.LayoutParams(
                         LinearLayout.LayoutParams.MATCH_PARENT,
@@ -1590,12 +1596,14 @@ internal class AiMcpSkillsPluginsTabController(
                 val row = LinearLayout(ctx).apply {
                     orientation = LinearLayout.HORIZONTAL
                     gravity = Gravity.CENTER_VERTICAL
-                    setPadding((12 * density).toInt(), (9 * density).toInt(), (10 * density).toInt(), (9 * density).toInt())
+                    setPadding((14 * density).toInt(), (10 * density).toInt(), (12 * density).toInt(), (10 * density).toInt())
                 }
-                row.addView(TextView(ctx).apply {
-                    text = tpl.icon
-                    textSize = 17f
-                    setPadding(0, 0, (8 * density).toInt(), 0)
+                row.addView(android.widget.ImageView(ctx).apply {
+                    setImageResource(com.tom.rv2ide.resources.R.drawable.ic_lucide_sparkles)
+                    imageTintList = android.content.res.ColorStateList.valueOf(com.tom.rv2ide.ui.design.DesignTokens.accent(ctx))
+                    layoutParams = LinearLayout.LayoutParams(com.tom.rv2ide.ui.design.DesignTokens.dp(ctx, 18), com.tom.rv2ide.ui.design.DesignTokens.dp(ctx, 18)).apply {
+                        marginEnd = com.tom.rv2ide.ui.design.DesignTokens.dp(ctx, 10)
+                    }
                 })
                 val col = LinearLayout(ctx).apply {
                     orientation = LinearLayout.VERTICAL
@@ -1603,34 +1611,34 @@ internal class AiMcpSkillsPluginsTabController(
                 }
                 col.addView(TextView(ctx).apply {
                     text = "/${tpl.id} · ${tpl.name}"
-                    textSize = 12.5f
-                    typeface = android.graphics.Typeface.DEFAULT_BOLD
-                    setTextColor(android.graphics.Color.WHITE)
+                    textSize = 13.5f
+                    typeface = com.tom.rv2ide.ui.design.DesignTokens.figtreeSemibold(ctx)
+                    setTextColor(com.tom.rv2ide.ui.design.DesignTokens.textPrimary(ctx))
                 })
                 col.addView(TextView(ctx).apply {
                     text = tpl.description
-                    textSize = 11f
+                    textSize = 12f
                     maxLines = 2
                     ellipsize = android.text.TextUtils.TruncateAt.END
-                    setTextColor(android.graphics.Color.parseColor("#94A3B8"))
+                    setTextColor(com.tom.rv2ide.ui.design.DesignTokens.textSecondary(ctx))
                 })
                 row.addView(col)
                 row.addView(
                     com.tom.rv2ide.artificial.dialogs.ObsidianDialogHelper.createButton(
                         ctx,
-                        if (isTplInstalled) "✓ Added" else "Install",
-                        indigo = !isTplInstalled,
-                        heightDp = 30
+                        if (isTplInstalled) "Added" else "Install",
+                        primary = !isTplInstalled,
+                        heightDp = 32
                     ) {
                         skillManager.installPreCodedTemplate(tpl.id, projectRoot)
                         renderSkills()
-                        showSnackbar("✅ Installed skill /${tpl.id}")
+                        showSnackbar("Installed skill /${tpl.id}")
                     }.apply {
                         isEnabled = !isTplInstalled
-                        alpha = if (isTplInstalled) 0.7f else 1f
+                        alpha = if (isTplInstalled) 0.65f else 1f
                         layoutParams = LinearLayout.LayoutParams(
                             LinearLayout.LayoutParams.WRAP_CONTENT,
-                            (30 * density).toInt()
+                            com.tom.rv2ide.ui.design.DesignTokens.dp(ctx, 32)
                         ).apply { leftMargin = (6 * density).toInt() }
                     }
                 )

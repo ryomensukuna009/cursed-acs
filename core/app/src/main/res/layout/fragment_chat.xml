@@ -8,31 +8,39 @@
     android:background="@color/ai_canvas_bg"
     android:orientation="vertical">
 
-    <!-- 1. Single Clean 48dp Top Bar -->
+    <!-- 1. Clean Dual-Theme Top Bar -->
     <LinearLayout
         android:id="@+id/chatTopBar"
         android:layout_width="match_parent"
-        android:layout_height="48dp"
+        android:layout_height="52dp"
+        android:background="?attr/dsSurface"
         android:gravity="center_vertical"
         android:orientation="horizontal"
         android:paddingHorizontal="10dp">
 
         <FrameLayout
             android:id="@+id/btnChatHistory"
-            android:layout_width="32dp"
-            android:layout_height="32dp"
+            android:layout_width="36dp"
+            android:layout_height="36dp"
             android:background="@drawable/bg_ai_chip_6dp"
             android:clickable="true"
             android:contentDescription="Chat History"
             android:focusable="true">
 
             <ImageView
-                android:layout_width="16dp"
-                android:layout_height="16dp"
+                android:layout_width="18dp"
+                android:layout_height="18dp"
                 android:layout_gravity="center"
-                android:src="@drawable/ic_history"
-                app:tint="@color/ai_text_secondary" />
+                android:src="@drawable/ic_lucide_history"
+                app:tint="?attr/dsTextSecondary" />
         </FrameLayout>
+
+        <View
+            android:id="@+id/agentHeaderStatusDot"
+            android:layout_width="8dp"
+            android:layout_height="8dp"
+            android:layout_marginStart="8dp"
+            android:background="@drawable/bg_ai_dot_6dp" />
 
         <com.google.android.material.textview.MaterialTextView
             android:id="@+id/conversationTitleText"
@@ -42,28 +50,28 @@
             android:layout_marginEnd="6dp"
             android:layout_weight="1"
             android:ellipsize="end"
+            android:fontFamily="@font/sora_medium"
             android:singleLine="true"
             android:text="New Conversation"
-            android:textColor="@color/ai_text_primary"
-            android:textSize="13.5sp"
-            android:textStyle="bold" />
+            android:textColor="?attr/dsTextPrimary"
+            android:textSize="14sp" />
 
         <FrameLayout
             android:id="@+id/newChatBtn"
-            android:layout_width="32dp"
-            android:layout_height="32dp"
-            android:layout_marginEnd="6dp"
+            android:layout_width="36dp"
+            android:layout_height="36dp"
+            android:layout_marginEnd="4dp"
             android:background="@drawable/bg_ai_chip_6dp"
             android:clickable="true"
             android:contentDescription="New Chat"
             android:focusable="true">
 
             <ImageView
-                android:layout_width="17dp"
-                android:layout_height="17dp"
+                android:layout_width="18dp"
+                android:layout_height="18dp"
                 android:layout_gravity="center"
-                android:src="@drawable/ic_add"
-                app:tint="@color/ai_text_primary" />
+                android:src="@drawable/ic_lucide_plus"
+                app:tint="?attr/dsTextPrimary" />
         </FrameLayout>
 
         <com.google.android.material.progressindicator.CircularProgressIndicator
@@ -74,7 +82,7 @@
             android:layout_marginEnd="4dp"
             android:indeterminate="true"
             android:visibility="gone"
-            app:indicatorColor="@color/ai_accent_indigo"
+            app:indicatorColor="?attr/dsAccent"
             app:indicatorSize="14dp"
             app:trackThickness="2dp" />
 
@@ -82,21 +90,21 @@
             android:id="@+id/liveTokenBadge"
             android:layout_width="wrap_content"
             android:layout_height="28dp"
-            android:layout_marginEnd="2dp"
+            android:layout_marginEnd="4dp"
             android:background="@drawable/bg_ai_icon_flat_6dp"
             android:clickable="true"
             android:focusable="true"
-            android:fontFamily="monospace"
+            android:fontFamily="@font/jetbrains_mono_regular"
             android:gravity="center"
             android:paddingHorizontal="6dp"
             android:text="0 / 272k"
-            android:textColor="@color/ai_text_muted"
+            android:textColor="?attr/dsTextSecondary"
             android:textSize="11sp" />
 
         <FrameLayout
             android:id="@+id/btnChatSettings"
-            android:layout_width="32dp"
-            android:layout_height="32dp"
+            android:layout_width="36dp"
+            android:layout_height="36dp"
             android:layout_marginEnd="2dp"
             android:background="@drawable/bg_ai_icon_flat_6dp"
             android:clickable="true"
@@ -104,28 +112,28 @@
             android:focusable="true">
 
             <ImageView
-                android:layout_width="17dp"
-                android:layout_height="17dp"
+                android:layout_width="18dp"
+                android:layout_height="18dp"
                 android:layout_gravity="center"
-                android:src="@drawable/ic_settings"
-                app:tint="@color/ai_text_secondary" />
+                android:src="@drawable/ic_lucide_settings"
+                app:tint="?attr/dsTextSecondary" />
         </FrameLayout>
 
         <FrameLayout
             android:id="@+id/chatOverflowMenuBtn"
-            android:layout_width="32dp"
-            android:layout_height="32dp"
+            android:layout_width="36dp"
+            android:layout_height="36dp"
             android:background="@drawable/bg_ai_icon_flat_6dp"
             android:clickable="true"
             android:contentDescription="Chat options"
             android:focusable="true">
 
             <ImageView
-                android:layout_width="17dp"
-                android:layout_height="17dp"
+                android:layout_width="18dp"
+                android:layout_height="18dp"
                 android:layout_gravity="center"
-                android:src="@drawable/ic_more_vert"
-                app:tint="@color/ai_text_secondary" />
+                android:src="@drawable/ic_lucide_more_vertical"
+                app:tint="?attr/dsTextSecondary" />
         </FrameLayout>
 
     </LinearLayout>
@@ -133,7 +141,7 @@
     <View
         android:layout_width="match_parent"
         android:layout_height="1dp"
-        android:background="@color/ai_divider_topbar" />
+        android:background="?attr/dsBorder" />
 
     <!-- 2. Chronological Message List & Empty State -->
     <FrameLayout
@@ -164,21 +172,22 @@
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:layout_marginBottom="6dp"
+                android:fontFamily="@font/sora_semibold"
                 android:text="CURSED AI"
-                android:textColor="@color/ai_text_primary"
-                android:textSize="17sp"
-                android:textStyle="bold" />
+                android:textColor="?attr/dsTextPrimary"
+                android:textSize="22sp" />
 
             <com.google.android.material.textview.MaterialTextView
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:layout_marginBottom="20dp"
+                android:fontFamily="@font/figtree_regular"
                 android:gravity="center"
                 android:lineSpacingMultiplier="1.3"
                 android:maxWidth="280dp"
                 android:text="Workspace-aware code edits, build diagnostics, and multi-turn memory."
-                android:textColor="@color/ai_text_muted"
-                android:textSize="13sp" />
+                android:textColor="?attr/dsTextSecondary"
+                android:textSize="14sp" />
 
             <TextView
                 android:id="@+id/starterInspectBtn"
@@ -188,11 +197,12 @@
                 android:background="@drawable/bg_ai_surface_8dp"
                 android:clickable="true"
                 android:focusable="true"
-                android:paddingHorizontal="14dp"
+                android:fontFamily="@font/figtree_medium"
+                android:paddingHorizontal="16dp"
                 android:paddingVertical="10dp"
                 android:text="Inspect project structure &amp; build mode"
-                android:textColor="@color/ai_text_chip"
-                android:textSize="12.5sp" />
+                android:textColor="?attr/dsTextPrimary"
+                android:textSize="13sp" />
 
             <TextView
                 android:id="@+id/starterFixErrorsBtn"
@@ -202,11 +212,12 @@
                 android:background="@drawable/bg_ai_surface_8dp"
                 android:clickable="true"
                 android:focusable="true"
-                android:paddingHorizontal="14dp"
+                android:fontFamily="@font/figtree_medium"
+                android:paddingHorizontal="16dp"
                 android:paddingVertical="10dp"
                 android:text="Diagnose &amp; fix current project errors"
-                android:textColor="@color/ai_text_chip"
-                android:textSize="12.5sp" />
+                android:textColor="?attr/dsTextPrimary"
+                android:textSize="13sp" />
 
             <TextView
                 android:id="@+id/starterExplainBtn"
@@ -215,11 +226,12 @@
                 android:background="@drawable/bg_ai_surface_8dp"
                 android:clickable="true"
                 android:focusable="true"
-                android:paddingHorizontal="14dp"
+                android:fontFamily="@font/figtree_medium"
+                android:paddingHorizontal="16dp"
                 android:paddingVertical="10dp"
                 android:text="Summarize recent changes &amp; architecture"
-                android:textColor="@color/ai_text_chip"
-                android:textSize="12.5sp" />
+                android:textColor="?attr/dsTextPrimary"
+                android:textSize="13sp" />
 
         </LinearLayout>
 
@@ -237,34 +249,34 @@
             <TextView
                 android:id="@+id/jumpToPromptBtn"
                 android:layout_width="wrap_content"
-                android:layout_height="32dp"
+                android:layout_height="34dp"
                 android:background="@drawable/bg_ai_chip_6dp"
                 android:clickable="true"
                 android:elevation="0dp"
                 android:focusable="true"
+                android:fontFamily="@font/figtree_medium"
                 android:gravity="center"
-                android:paddingHorizontal="10dp"
-                android:text="↑ Prompts"
-                android:textColor="@color/ai_text_chip"
-                android:textSize="11.5sp"
-                android:textStyle="bold"
+                android:paddingHorizontal="12dp"
+                android:text="Prompts"
+                android:textColor="?attr/dsTextPrimary"
+                android:textSize="12sp"
                 android:visibility="gone" />
 
             <TextView
                 android:id="@+id/jumpToLatestBtn"
                 android:layout_width="wrap_content"
-                android:layout_height="32dp"
+                android:layout_height="34dp"
                 android:layout_marginStart="6dp"
                 android:background="@drawable/bg_ai_chip_6dp"
                 android:clickable="true"
                 android:elevation="0dp"
                 android:focusable="true"
+                android:fontFamily="@font/figtree_medium"
                 android:gravity="center"
-                android:paddingHorizontal="12dp"
-                android:text="↓ Jump to latest"
-                android:textColor="@color/ai_text_primary"
-                android:textSize="11.5sp"
-                android:textStyle="bold"
+                android:paddingHorizontal="14dp"
+                android:text="Latest"
+                android:textColor="?attr/dsTextPrimary"
+                android:textSize="12sp"
                 android:visibility="gone" />
 
         </LinearLayout>
@@ -427,8 +439,8 @@
                     android:layout_width="13dp"
                     android:layout_height="13dp"
                     android:layout_gravity="center"
-                    android:src="@drawable/ic_clear"
-                    app:tint="@color/ai_text_secondary" />
+                    android:src="@drawable/ic_lucide_x"
+                    app:tint="?attr/dsTextSecondary" />
             </FrameLayout>
         </LinearLayout>
 
@@ -514,11 +526,11 @@
             android:visibility="gone">
 
             <ImageView
-                android:layout_width="13dp"
-                android:layout_height="13dp"
+                android:layout_width="14dp"
+                android:layout_height="14dp"
                 android:layout_marginEnd="6dp"
-                android:src="@drawable/ic_edit"
-                app:tint="@color/ai_accent_indigo" />
+                android:src="@drawable/ic_lucide_pencil"
+                app:tint="?attr/dsAccent" />
 
             <TextView
                 android:id="@+id/tvEditingMessagePreview"
@@ -526,29 +538,29 @@
                 android:layout_height="wrap_content"
                 android:layout_weight="1"
                 android:ellipsize="end"
+                android:fontFamily="@font/figtree_medium"
                 android:singleLine="true"
                 android:text="Editing message"
-                android:textColor="@color/ai_accent_indigo"
-                android:textSize="11.5sp"
-                android:textStyle="bold" />
+                android:textColor="?attr/dsAccent"
+                android:textSize="12sp" />
 
             <TextView
                 android:id="@+id/btnCancelEditMessage"
                 android:layout_width="wrap_content"
-                android:layout_height="26dp"
+                android:layout_height="28dp"
                 android:layout_marginStart="8dp"
                 android:background="@drawable/bg_ai_chip_6dp"
                 android:clickable="true"
                 android:focusable="true"
+                android:fontFamily="@font/figtree_medium"
                 android:gravity="center"
-                android:paddingHorizontal="8dp"
-                android:text="✕ Cancel"
-                android:textColor="@color/ai_text_primary"
-                android:textSize="11sp"
-                android:textStyle="bold" />
+                android:paddingHorizontal="10dp"
+                android:text="Cancel"
+                android:textColor="?attr/dsTextPrimary"
+                android:textSize="11.5sp" />
         </LinearLayout>
 
-        <!-- Single Unified 8dp Rounded-Square Composer Container (Balanced Full-Width Input + Slim Action Dock + Bottom Bar) -->
+        <!-- Single Unified Dual-Theme Composer Container (14dp surface, 1dp border) -->
         <LinearLayout
             android:id="@+id/composerCard"
             android:layout_width="match_parent"
@@ -557,12 +569,12 @@
             android:elevation="0dp"
             android:orientation="vertical">
 
-            <!-- Persistent Follow-Up Message Queue Strip (Docked cleanly at very top edge of composer card) -->
+            <!-- Persistent Follow-Up Message Queue Strip -->
             <LinearLayout
                 android:id="@+id/persistentQueueStrip"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:background="#12161E"
+                android:background="?attr/dsSurfaceRaised"
                 android:elevation="0dp"
                 android:orientation="vertical"
                 android:visibility="gone">
@@ -637,8 +649,8 @@
                             android:layout_width="12dp"
                             android:layout_height="12dp"
                             android:layout_gravity="center"
-                            android:src="@drawable/ic_clear"
-                            app:tint="@color/ai_text_secondary" />
+                            android:src="@drawable/ic_lucide_x"
+                            app:tint="?attr/dsTextSecondary" />
                     </FrameLayout>
                 </LinearLayout>
 
@@ -654,10 +666,10 @@
                 <View
                     android:layout_width="match_parent"
                     android:layout_height="1dp"
-                    android:background="#1F242E" />
+                    android:background="?attr/dsBorder" />
             </LinearLayout>
 
-            <!-- Subtle Removable 6dp Indigo Active-Skill Chip -->
+            <!-- Removable Active-Skill Chip -->
             <LinearLayout
                 android:id="@+id/activeSkillChipRow"
                 android:layout_width="match_parent"
@@ -671,23 +683,29 @@
                 <LinearLayout
                     android:id="@+id/activeSkillChip"
                     android:layout_width="wrap_content"
-                    android:layout_height="26dp"
+                    android:layout_height="28dp"
                     android:background="@drawable/bg_ai_chip_indigo_6dp"
                     android:gravity="center_vertical"
                     android:orientation="horizontal"
-                    android:paddingStart="8dp"
-                    android:paddingEnd="4dp">
+                    android:paddingStart="10dp"
+                    android:paddingEnd="6dp">
+
+                    <ImageView
+                        android:layout_width="12dp"
+                        android:layout_height="12dp"
+                        android:layout_marginEnd="5dp"
+                        android:src="@drawable/ic_lucide_zap"
+                        app:tint="?attr/dsAccent" />
 
                     <TextView
                         android:id="@+id/tvArmedSkillName"
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
-                        android:fontFamily="monospace"
+                        android:fontFamily="@font/jetbrains_mono_medium"
                         android:maxLines="1"
-                        android:text="⚡ /skill"
-                        android:textColor="@color/ai_accent_indigo"
-                        android:textSize="11.5sp"
-                        android:textStyle="bold" />
+                        android:text="/skill"
+                        android:textColor="?attr/dsAccent"
+                        android:textSize="11.5sp" />
 
                     <FrameLayout
                         android:id="@+id/btnClearArmedSkill"
@@ -702,8 +720,8 @@
                             android:layout_width="11dp"
                             android:layout_height="11dp"
                             android:layout_gravity="center"
-                            android:src="@drawable/ic_clear"
-                            app:tint="@color/ai_accent_indigo" />
+                            android:src="@drawable/ic_lucide_x"
+                            app:tint="?attr/dsAccent" />
                     </FrameLayout>
                 </LinearLayout>
             </LinearLayout>
@@ -804,8 +822,8 @@
                             android:layout_width="11dp"
                             android:layout_height="11dp"
                             android:layout_gravity="center"
-                            android:src="@drawable/ic_clear"
-                            app:tint="@color/ai_text_primary" />
+                            android:src="@drawable/ic_lucide_x"
+                            app:tint="?attr/dsTextPrimary" />
                     </FrameLayout>
                 </FrameLayout>
 
@@ -816,7 +834,7 @@
                     android:background="@drawable/bg_ai_chip_6dp"
                     android:gravity="center_vertical"
                     android:orientation="horizontal"
-                    android:paddingHorizontal="8dp"
+                    android:paddingHorizontal="10dp"
                     android:paddingVertical="5dp"
                     android:visibility="gone">
 
@@ -824,8 +842,8 @@
                         android:id="@+id/attachedFileIcon"
                         android:layout_width="14dp"
                         android:layout_height="14dp"
-                        android:src="@drawable/ic_folder"
-                        app:tint="@color/ai_accent_indigo" />
+                        android:src="@drawable/ic_lucide_folder"
+                        app:tint="?attr/dsAccent" />
 
                     <TextView
                         android:id="@+id/attachedFileName"
@@ -833,10 +851,10 @@
                         android:layout_height="wrap_content"
                         android:layout_marginStart="6dp"
                         android:ellipsize="middle"
-                        android:fontFamily="monospace"
+                        android:fontFamily="@font/jetbrains_mono_regular"
                         android:maxWidth="180dp"
                         android:singleLine="true"
-                        android:textColor="@color/ai_text_primary"
+                        android:textColor="?attr/dsTextPrimary"
                         android:textSize="11.5sp" />
 
                     <FrameLayout
@@ -852,133 +870,119 @@
                             android:layout_width="12dp"
                             android:layout_height="12dp"
                             android:layout_gravity="center"
-                            android:src="@drawable/ic_clear"
-                            app:tint="@color/ai_text_secondary" />
+                            android:src="@drawable/ic_lucide_x"
+                            app:tint="?attr/dsTextSecondary" />
                     </FrameLayout>
                 </LinearLayout>
 
             </LinearLayout>
 
-            <!-- Tier 1: 100% Full-Width Multi-Line Prompt Input -->
+            <!-- Tier 1: Full-Width Multi-Line Prompt Input + Compact Icon-Only Steer & Queue Dock -->
             <LinearLayout
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:orientation="vertical"
+                android:gravity="bottom"
+                android:orientation="horizontal"
                 android:paddingStart="14dp"
                 android:paddingTop="10dp"
-                android:paddingEnd="14dp"
+                android:paddingEnd="8dp"
                 android:paddingBottom="6dp">
 
                 <com.tom.rv2ide.ui.ChatComposerEditText
                     android:id="@+id/anyText"
-                    android:layout_width="match_parent"
+                    android:layout_width="0dp"
                     android:layout_height="wrap_content"
+                    android:layout_weight="1"
                     android:background="@android:color/transparent"
+                    android:fontFamily="@font/figtree_regular"
                     android:gravity="top|start"
                     android:hint="Ask anything, edit files, or run builds..."
                     android:includeFontPadding="false"
                     android:inputType="textMultiLine|textCapSentences"
                     android:lineSpacingMultiplier="1.22"
                     android:maxLines="6"
-                    android:minHeight="38dp"
+                    android:minHeight="40dp"
                     android:minLines="1"
                     android:nestedScrollingEnabled="true"
                     android:overScrollMode="always"
-                    android:paddingTop="4dp"
-                    android:paddingBottom="4dp"
+                    android:paddingTop="6dp"
+                    android:paddingEnd="6dp"
+                    android:paddingBottom="6dp"
                     android:scrollbars="vertical"
-                    android:textColor="@color/ai_text_primary"
-                    android:textColorHint="@color/ai_text_muted"
-                    android:textSize="14.5sp" />
+                    android:textColor="?attr/dsTextPrimary"
+                    android:textColorHint="?attr/dsTextSecondary"
+                    android:textSize="15sp" />
 
-            </LinearLayout>
-
-            <!-- Dedicated Slim Segmented Action Pill Row (Revealed only when Streaming + User Typed Text) -->
-            <LinearLayout
-                android:id="@+id/composerActionDockRow"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:gravity="end|center_vertical"
-                android:orientation="horizontal"
-                android:paddingStart="10dp"
-                android:paddingEnd="10dp"
-                android:paddingBottom="8dp"
-                android:visibility="gone">
-
-                <TextView
-                    android:id="@+id/btnSteerInterrupt"
+                <!-- Compact Icon-Only Steer & Queue Stack (Lucide icons) -->
+                <LinearLayout
+                    android:id="@+id/composerActionDockRow"
                     android:layout_width="wrap_content"
-                    android:layout_height="32dp"
-                    android:layout_marginEnd="8dp"
-                    android:background="@drawable/bg_ai_chip_indigo_6dp"
-                    android:clickable="true"
-                    android:elevation="0dp"
-                    android:focusable="true"
-                    android:fontFamily="sans-serif-medium"
-                    android:gravity="center"
-                    android:includeFontPadding="false"
-                    android:maxLines="1"
-                    android:minHeight="32dp"
-                    android:paddingHorizontal="12dp"
-                    android:singleLine="true"
-                    android:text="⚡ Steer"
-                    android:textColor="@color/ai_accent_indigo"
-                    android:textSize="12sp"
-                    android:visibility="gone" />
-
-                <TextView
-                    android:id="@+id/btnSteerQueue"
-                    android:layout_width="wrap_content"
-                    android:layout_height="32dp"
-                    android:layout_marginEnd="8dp"
-                    android:background="@drawable/bg_ai_chip_6dp"
-                    android:clickable="true"
-                    android:elevation="0dp"
-                    android:focusable="true"
-                    android:fontFamily="sans-serif-medium"
-                    android:gravity="center"
-                    android:includeFontPadding="false"
-                    android:maxLines="1"
-                    android:minHeight="32dp"
-                    android:paddingHorizontal="12dp"
-                    android:singleLine="true"
-                    android:text="+ Queue"
-                    android:textColor="@color/ai_text_primary"
-                    android:textSize="12sp"
-                    android:visibility="gone" />
-
-                <FrameLayout
-                    android:id="@+id/btnDockStop"
-                    android:layout_width="32dp"
-                    android:layout_height="32dp"
-                    android:background="@drawable/bg_ai_stop_btn_8dp"
-                    android:clickable="true"
-                    android:contentDescription="Stop generation"
-                    android:elevation="0dp"
-                    android:focusable="true"
+                    android:layout_height="wrap_content"
+                    android:layout_marginStart="4dp"
+                    android:gravity="center_horizontal|bottom"
+                    android:orientation="vertical"
                     android:visibility="gone">
 
-                    <ImageView
-                        android:layout_width="14dp"
-                        android:layout_height="14dp"
-                        android:layout_gravity="center"
-                        android:src="@drawable/ic_stop"
-                        app:tint="@color/white" />
-                </FrameLayout>
+                    <FrameLayout
+                        android:id="@+id/btnSteerInterrupt"
+                        android:layout_width="34dp"
+                        android:layout_height="32dp"
+                        android:layout_marginBottom="4dp"
+                        android:background="@drawable/bg_ai_chip_indigo_6dp"
+                        android:clickable="true"
+                        android:contentDescription="Steer: interrupt and send now"
+                        android:elevation="0dp"
+                        android:focusable="true"
+                        android:visibility="gone">
+
+                        <ImageView
+                            android:layout_width="16dp"
+                            android:layout_height="16dp"
+                            android:layout_gravity="center"
+                            android:src="@drawable/ic_lucide_zap"
+                            app:tint="?attr/dsAccent" />
+                    </FrameLayout>
+
+                    <FrameLayout
+                        android:id="@+id/btnSteerQueue"
+                        android:layout_width="34dp"
+                        android:layout_height="32dp"
+                        android:background="@drawable/bg_ai_chip_6dp"
+                        android:clickable="true"
+                        android:contentDescription="Queue follow-up message"
+                        android:elevation="0dp"
+                        android:focusable="true"
+                        android:visibility="gone">
+
+                        <ImageView
+                            android:layout_width="16dp"
+                            android:layout_height="16dp"
+                            android:layout_gravity="center"
+                            android:src="@drawable/ic_lucide_list_plus"
+                            app:tint="?attr/dsTextPrimary" />
+                    </FrameLayout>
+
+                    <FrameLayout
+                        android:id="@+id/btnDockStop"
+                        android:layout_width="32dp"
+                        android:layout_height="32dp"
+                        android:visibility="gone" />
+
+                </LinearLayout>
 
             </LinearLayout>
 
-            <!-- Subtle Hairline Divider separating Input/Action Tier from Bottom Control Bar -->
+            <!-- Subtle Hairline Divider -->
             <View
                 android:layout_width="match_parent"
                 android:layout_height="1dp"
-                android:layout_marginHorizontal="8dp"
-                android:background="#1F242E" />
+                android:layout_marginHorizontal="10dp"
+                android:background="?attr/dsBorder" />
 
-            <!-- Tier 2: Clean Bottom Control Bar ([+] [Model] [Engine] ... [↑ Send / ■ Stop]) -->
+            <!-- Tier 2: Bottom Control Bar ([+] [Model] [Mode] [Effort] [Globe] ... [Send / Stop]) -->
             <LinearLayout
                 android:layout_width="match_parent"
-                android:layout_height="44dp"
+                android:layout_height="46dp"
                 android:gravity="center_vertical"
                 android:orientation="horizontal"
                 android:paddingEnd="8dp">
@@ -1000,11 +1004,11 @@
                     android:orientation="horizontal"
                     android:paddingHorizontal="8dp">
 
-                    <!-- 1. '+' Attach Button -->
+                    <!-- 1. Attach Button -->
                     <FrameLayout
                         android:id="@+id/btnComposerAttach"
-                        android:layout_width="30dp"
-                        android:layout_height="30dp"
+                        android:layout_width="34dp"
+                        android:layout_height="34dp"
                         android:layout_marginEnd="6dp"
                         android:background="@drawable/bg_ai_chip_6dp"
                         android:clickable="true"
@@ -1012,25 +1016,25 @@
                         android:focusable="true">
 
                         <ImageView
-                            android:layout_width="16dp"
-                            android:layout_height="16dp"
+                            android:layout_width="17dp"
+                            android:layout_height="17dp"
                             android:layout_gravity="center"
-                            android:src="@drawable/ic_add"
-                            app:tint="@color/ai_text_secondary" />
+                            android:src="@drawable/ic_lucide_paperclip"
+                            app:tint="?attr/dsTextSecondary" />
                     </FrameLayout>
 
-                    <!-- 2. Compact Ellipsized Model Pill (6dp rounded square) -->
+                    <!-- 2. Pill Model Picker -->
                     <LinearLayout
                         android:id="@+id/activeModelChipBtn"
                         android:layout_width="wrap_content"
-                        android:layout_height="30dp"
+                        android:layout_height="32dp"
                         android:layout_marginEnd="6dp"
                         android:background="@drawable/bg_ai_chip_6dp"
                         android:clickable="true"
                         android:focusable="true"
                         android:gravity="center_vertical"
                         android:orientation="horizontal"
-                        android:paddingHorizontal="8dp">
+                        android:paddingHorizontal="10dp">
 
                         <ImageView
                             android:id="@+id/ivActiveModelLogo"
@@ -1046,32 +1050,33 @@
                             android:layout_width="wrap_content"
                             android:layout_height="wrap_content"
                             android:ellipsize="end"
+                            android:fontFamily="@font/figtree_medium"
                             android:maxWidth="148dp"
                             android:singleLine="true"
                             android:text="Gemini Flash"
-                            android:textColor="@color/ai_text_chip"
-                            android:textSize="11.5sp" />
+                            android:textColor="?attr/dsTextPrimary"
+                            android:textSize="12sp" />
 
                         <ImageView
-                            android:layout_width="12dp"
-                            android:layout_height="12dp"
+                            android:layout_width="13dp"
+                            android:layout_height="13dp"
                             android:layout_marginStart="4dp"
-                            android:src="@drawable/ic_chevron_down"
-                            app:tint="@color/ai_text_secondary" />
+                            android:src="@drawable/ic_lucide_chevron_down"
+                            app:tint="?attr/dsTextSecondary" />
                     </LinearLayout>
 
-                    <!-- 3. Mode Chip (full unclipped dot + Turbo / Approve / Plan) -->
+                    <!-- 3. Mode Chip -->
                     <LinearLayout
                         android:id="@+id/modeSwitcherChipBtn"
                         android:layout_width="wrap_content"
-                        android:layout_height="30dp"
+                        android:layout_height="32dp"
                         android:layout_marginEnd="6dp"
                         android:background="@drawable/bg_ai_chip_6dp"
                         android:clickable="true"
                         android:focusable="true"
                         android:gravity="center_vertical"
                         android:orientation="horizontal"
-                        android:paddingHorizontal="9dp">
+                        android:paddingHorizontal="10dp">
 
                         <View
                             android:id="@+id/modeStatusDot"
@@ -1085,40 +1090,42 @@
                             android:layout_width="wrap_content"
                             android:layout_height="wrap_content"
                             android:ellipsize="none"
+                            android:fontFamily="@font/figtree_medium"
                             android:singleLine="true"
                             android:text="Turbo"
-                            android:textColor="@color/ai_text_chip"
-                            android:textSize="11.5sp" />
+                            android:textColor="?attr/dsTextPrimary"
+                            android:textSize="12sp" />
                     </LinearLayout>
 
-                    <!-- 4. Reasoning Chip (Auto / Low / Med / High / Max) -->
+                    <!-- 4. Reasoning Chip -->
                     <LinearLayout
                         android:id="@+id/btnReasoningEffort"
                         android:layout_width="wrap_content"
-                        android:layout_height="30dp"
+                        android:layout_height="32dp"
                         android:layout_marginEnd="6dp"
                         android:background="@drawable/bg_ai_chip_6dp"
                         android:clickable="true"
                         android:focusable="true"
                         android:gravity="center_vertical"
                         android:orientation="horizontal"
-                        android:paddingHorizontal="9dp">
+                        android:paddingHorizontal="10dp">
 
                         <TextView
                             android:id="@+id/tvReasoningName"
                             android:layout_width="wrap_content"
                             android:layout_height="wrap_content"
+                            android:fontFamily="@font/figtree_medium"
                             android:singleLine="true"
                             android:text="Auto"
-                            android:textColor="@color/ai_text_secondary"
-                            android:textSize="11.5sp" />
+                            android:textColor="?attr/dsTextSecondary"
+                            android:textSize="12sp" />
                     </LinearLayout>
 
-                    <!-- 5. Web Search Globe Icon Toggle (30x30dp, 6dp radius) -->
+                    <!-- 5. Web Search Globe Toggle -->
                     <FrameLayout
                         android:id="@+id/webSearchToggleBtn"
-                        android:layout_width="30dp"
-                        android:layout_height="30dp"
+                        android:layout_width="34dp"
+                        android:layout_height="34dp"
                         android:background="@drawable/bg_ai_chip_6dp"
                         android:clickable="true"
                         android:contentDescription="Toggle Web Search"
@@ -1129,18 +1136,18 @@
                             android:layout_width="16dp"
                             android:layout_height="16dp"
                             android:layout_gravity="center"
-                            android:src="@drawable/ic_website"
-                            app:tint="@color/ai_text_muted" />
+                            android:src="@drawable/ic_lucide_globe"
+                            app:tint="?attr/dsTextSecondary" />
                     </FrameLayout>
 
                 </LinearLayout>
             </HorizontalScrollView>
 
-                <!-- Pinned Right-Aligned Send / Compact Stop Button -->
+                <!-- Pill Accent Send / Stop Button -->
                 <FrameLayout
                     android:id="@+id/btnComposerSend"
-                    android:layout_width="32dp"
-                    android:layout_height="32dp"
+                    android:layout_width="36dp"
+                    android:layout_height="36dp"
                     android:layout_marginStart="6dp"
                     android:background="@drawable/bg_ai_send_btn_disabled_8dp"
                     android:clickable="true"
@@ -1150,11 +1157,11 @@
 
                     <ImageView
                         android:id="@+id/ivComposerSendIcon"
-                        android:layout_width="16dp"
-                        android:layout_height="16dp"
+                        android:layout_width="17dp"
+                        android:layout_height="17dp"
                         android:layout_gravity="center"
-                        android:src="@drawable/ic_arrow_upward"
-                        app:tint="@color/ai_send_btn_disabled_icon" />
+                        android:src="@drawable/ic_lucide_arrow_up"
+                        app:tint="?attr/dsTextSecondary" />
                 </FrameLayout>
 
             </LinearLayout>

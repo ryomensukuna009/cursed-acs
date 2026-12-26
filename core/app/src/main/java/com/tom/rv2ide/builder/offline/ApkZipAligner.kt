@@ -151,9 +151,11 @@ class ApkZipAligner {
             listener?.onStageLog(OfflineBuildStage.PACKAGE, "Added $name (${dexData.size} bytes)")
           }
 
-          // 3. Add native libraries under lib/arm64-v8a/
+          // 3. Add native libraries under lib/<abi>/ respecting each library's ABI directory
+          val knownAbis = setOf("arm64-v8a", "armeabi-v7a", "x86", "x86_64", "armeabi")
           for (lib in nativeLibraries) {
-            val name = "lib/arm64-v8a/" + lib.name
+            val parentAbi = lib.parentFile?.name?.trim()?.takeIf { it in knownAbis } ?: "arm64-v8a"
+            val name = "lib/$parentAbi/" + lib.name
             val libData = lib.readBytes()
 
             // Shared libraries MUST be STORED and 16KB aligned for Android 15+ direct memory mapping

@@ -69,7 +69,7 @@ class CppEditHandler(
             var tokenStart = column
             while (tokenStart > 0) {
                 val c = lineToCursor[tokenStart - 1]
-                if (c.isLetterOrDigit() || c == '_' || c == '#' || c == '$') {
+                if (c.isLetterOrDigit() || c == '_' || c == '#' || c == '$' || c == '@' || c == '<') {
                     tokenStart--
                 } else {
                     break
@@ -119,6 +119,11 @@ class CppEditHandler(
             if (parsedSnippet != null) {
                 try {
                     editor.snippetController.startSnippet(insertIndex, parsedSnippet, "")
+                    if (!item.additionalTextEdits.isNullOrEmpty()) {
+                        try {
+                            RewriteHelper.performEdits(item.additionalTextEdits!!, editor)
+                        } catch (_: Throwable) {}
+                    }
                     executeCommand(editor, item.command)
                     return
                 } catch (_: Throwable) {}

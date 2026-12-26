@@ -129,7 +129,24 @@ object DialogUtils {
   @JvmStatic
   @Contract("_ -> new")
   fun newMaterialDialogBuilder(context: Context): MaterialAlertDialogBuilder {
-    return MaterialAlertDialogBuilder(context, style.AppTheme_MaterialAlertDialog)
+    return object : MaterialAlertDialogBuilder(context, style.AppTheme_MaterialAlertDialog) {
+      override fun create(): androidx.appcompat.app.AlertDialog {
+        val dialog = super.create()
+        dialog.window?.apply {
+          addFlags(android.view.WindowManager.LayoutParams.FLAG_DIM_BEHIND)
+          setDimAmount(if (com.tom.rv2ide.ui.design.DesignTokens.isDarkTheme(context)) 0.62f else 0.42f)
+          if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S) {
+            try {
+              addFlags(android.view.WindowManager.LayoutParams.FLAG_BLUR_BEHIND)
+              attributes = attributes.apply {
+                blurBehindRadius = com.tom.rv2ide.ui.design.DesignTokens.dp(context, 18)
+              }
+            } catch (_: Throwable) {}
+          }
+        }
+        return dialog
+      }
+    }
   }
 
   /**

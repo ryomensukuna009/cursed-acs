@@ -28,12 +28,19 @@
           android:id="@+id/editor_toolbar"
           android:layout_width="match_parent"
           android:layout_height="wrap_content"
-          android:elevation="10dp" />
+          android:background="?attr/dsSurface"
+          android:elevation="0dp"
+          app:navigationIconTint="?attr/dsTextPrimary"
+          app:subtitleTextColor="?attr/dsTextSecondary"
+          app:titleTextAppearance="@style/TextAppearance.Cursed.CardTitle"
+          app:titleTextColor="?attr/dsTextPrimary" />
 
         <com.google.android.material.progressindicator.LinearProgressIndicator
           android:id="@+id/progress_indicator"
           android:layout_width="match_parent"
           android:layout_height="wrap_content"
+          app:indicatorColor="?attr/dsAccent"
+          app:trackColor="?attr/dsBorder"
           app:showDelay="0"
           app:minHideDelay="0"
           app:wavelength="20dp"
@@ -45,8 +52,20 @@
           android:id="@+id/tabs"
           style="@style/AppTheme.TabLayout"
           android:layout_width="match_parent"
-          android:layout_height="wrap_content"
+          android:layout_height="38dp"
+          android:background="?attr/dsSurface"
+          app:tabIndicatorColor="?attr/dsAccent"
+          app:tabIndicatorHeight="2.5dp"
+          app:tabIndicatorFullWidth="true"
+          app:tabPaddingStart="0dp"
+          app:tabPaddingEnd="0dp"
+          app:tabMinWidth="0dp"
           app:tabGravity="start" />
+
+        <View
+          android:layout_width="match_parent"
+          android:layout_height="1dp"
+          android:background="?attr/dsBorder" />
 
         <include
           android:id="@+id/layoutBreadcrumbs"
@@ -81,7 +100,7 @@
               android:id="@+id/split_divider"
               android:layout_width="1dp"
               android:layout_height="match_parent"
-              android:background="?attr/colorOutline"
+              android:background="?attr/dsBorder"
               android:visibility="gone" />
 
             <FrameLayout
@@ -108,15 +127,15 @@
 
           <com.google.android.material.imageview.ShapeableImageView
             android:id="@+id/no_editor_logo"
-            android:layout_width="84dp"
-            android:layout_height="84dp"
+            android:layout_width="80dp"
+            android:layout_height="80dp"
             android:layout_marginBottom="16dp"
             android:src="@drawable/logo_dual_aura"
             android:scaleType="centerCrop"
-            android:elevation="4dp"
-            app:shapeAppearanceOverlay="@style/ShapeAppearance.Material3.Corner.Medium"
-            app:strokeWidth="2dp"
-            app:strokeColor="?attr/colorPrimary"
+            android:elevation="0dp"
+            app:shapeAppearanceOverlay="@style/ShapeAppearance.Cursed.Card"
+            app:strokeWidth="1dp"
+            app:strokeColor="?attr/dsBorder"
             app:layout_constraintBottom_toTopOf="@id/no_editor_title"
             app:layout_constraintEnd_toEndOf="parent"
             app:layout_constraintStart_toStartOf="parent" />
@@ -125,11 +144,9 @@
             android:id="@+id/no_editor_title"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
-            android:text="UNLEASH THE CURSED CODE"
-            android:textAppearance="@style/TextAppearance.Material3.TitleLarge"
-            android:textColor="?attr/colorPrimary"
-            android:textStyle="bold"
-            android:letterSpacing="0.04"
+            android:text="CURSED ACS"
+            android:textAppearance="@style/TextAppearance.Cursed.SectionTitle"
+            android:textColor="?attr/dsTextPrimary"
             app:layout_constraintBottom_toBottomOf="parent"
             app:layout_constraintEnd_toEndOf="parent"
             app:layout_constraintStart_toStartOf="parent"
@@ -143,13 +160,13 @@
             android:layout_marginTop="12dp"
             android:gravity="center"
             android:lineSpacingExtra="4dp"
-            android:textAppearance="@style/TextAppearance.Material3.BodyMedium"
-            android:textColor="?attr/colorSecondaryVariant"
-            android:textSize="13sp"
+            android:textAppearance="@style/TextAppearance.Cursed.Body"
+            android:textColor="?attr/dsTextSecondary"
+            android:textSize="14sp"
             app:layout_constraintEnd_toEndOf="@id/no_editor_title"
             app:layout_constraintStart_toStartOf="@id/no_editor_title"
             app:layout_constraintTop_toBottomOf="@+id/no_editor_title"
-            tools:text="Open right drawer for files\nSwipe from bottom for build output" />
+            tools:text="Open Files for project explorer\nSwipe from bottom for build output" />
 
         </androidx.constraintlayout.widget.ConstraintLayout>
 

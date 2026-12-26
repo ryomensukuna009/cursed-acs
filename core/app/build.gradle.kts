@@ -263,6 +263,7 @@ dependencies {
   implementation(libs.androidx.nav.ui)
   implementation(libs.androidx.preference)
   implementation(libs.androidx.recyclerview)
+  implementation("androidx.swiperefreshlayout:swiperefreshlayout:1.0.0")
   implementation(libs.androidx.transition)
   implementation(libs.androidx.vectors)
   implementation(libs.androidx.animated.vectors)

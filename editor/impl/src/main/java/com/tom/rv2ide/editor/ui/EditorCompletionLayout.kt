@@ -23,31 +23,28 @@ import android.view.ViewGroup
 import android.view.ViewGroup.MarginLayoutParams
 import androidx.core.view.updateLayoutParams
 import com.tom.rv2ide.editor.R
+import com.tom.rv2ide.ui.design.DesignTokens
 import io.github.rosemoe.sora.widget.component.DefaultCompletionLayout
 import io.github.rosemoe.sora.widget.schemes.EditorColorScheme
 
 /**
- * An implementation of [DefaultCompletionLayout] which customizes some attributes of the default
- * completion window layout.
- *
- * @author Akash Yadav
+ * Dual-theme completion popup container styled with DesignTokens.
  */
 class EditorCompletionLayout : DefaultCompletionLayout() {
 
   override fun onApplyColorScheme(colorScheme: EditorColorScheme) {
-
-    val resources = completionList.context.resources
-    val cornerRadius =
-        resources.getDimensionPixelSize(R.dimen.completion_window_corner_radius).toFloat()
-
+    val ctx = completionList.context
+    val resources = ctx.resources
     val strokeWidth = resources.getDimensionPixelSize(R.dimen.completion_window_stroke_width)
 
     (completionList.parent as? ViewGroup?)?.background =
-        GradientDrawable().apply {
-          setCornerRadius(cornerRadius)
-          setStroke(strokeWidth, Color.parseColor("#282E3A"))
-          setColor(Color.parseColor("#16191F"))
-        }
+        DesignTokens.roundedSurface(
+            ctx,
+            fillColor = DesignTokens.surfaceRaised(ctx),
+            strokeColor = DesignTokens.border(ctx),
+            cornerDp = DesignTokens.RADIUS_CARD_DP,
+            strokeDp = 1,
+        )
 
     if (completionList.layoutParams is MarginLayoutParams) {
       completionList.updateLayoutParams<MarginLayoutParams> {

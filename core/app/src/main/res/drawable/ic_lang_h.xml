@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="16dp"
+    android:height="16dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <!-- Crisp Antigravity indigo rounded-square H header badge -->
+    <path
+        android:fillColor="#1A224A"
+        android:strokeColor="#818CF8"
+        android:strokeWidth="1.75"
+        android:pathData="M4.2,2.2H19.8A2,2 0,0 1,21.8 4.2V19.8A2,2 0,0 1,19.8 21.8H4.2A2,2 0,0 1,2.2 19.8V4.2A2,2 0,0 1,4.2 2.2Z" />
+    <path
+        android:fillColor="#A5B4FC"
+        android:pathData="M7.2,6.4H9.6V10.8H14.4V6.4H16.8V17.6H14.4V13.0H9.6V17.6H7.2V6.4Z" />
+</vector>

@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="16dp"
+    android:height="16dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <!-- Crisp Antigravity JS/TS rounded-square badge -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:fillType="evenOdd"
+        android:pathData="M4.2,2.0H19.8A2.2,2.2 0,0 1,22.0 4.2V19.8A2.2,2.2 0,0 1,19.8 22.0H4.2A2.2,2.2 0,0 1,2.0 19.8V4.2A2.2,2.2 0,0 1,4.2 2.0ZM4.6,3.9A0.7,0.7 0,0 0,3.9 4.6V19.4A0.7,0.7 0,0 0,4.6 20.1H19.4A0.7,0.7 0,0 0,20.1 19.4V4.6A0.7,0.7 0,0 0,19.4 3.9H4.6Z" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M9.1,8.0H11.0V13.6C11.0,15.4 9.9,16.4 8.0,16.4C6.8,16.4 5.9,15.8 5.5,14.6L7.0,14.0C7.2,14.5 7.5,14.7 8.0,14.7C8.7,14.7 9.1,14.3 9.1,13.4V8.0ZM15.4,16.4C13.6,16.4 12.4,15.6 12.0,14.2L13.8,13.6C14.0,14.3 14.6,14.7 15.4,14.7C16.2,14.7 16.7,14.4 16.7,13.9C16.7,13.4 16.3,13.1 15.1,12.8C13.5,12.4 12.4,11.7 12.4,10.2C12.4,8.8 13.7,7.9 15.3,7.9C16.9,7.9 18.0,8.6 18.4,9.9L16.7,10.5C16.5,9.8 16.0,9.5 15.3,9.5C14.6,9.5 14.2,9.8 14.2,10.2C14.2,10.7 14.6,10.9 15.7,11.2C17.4,11.6 18.6,12.3 18.6,13.8C18.6,15.5 17.3,16.4 15.4,16.4Z" />
+</vector>

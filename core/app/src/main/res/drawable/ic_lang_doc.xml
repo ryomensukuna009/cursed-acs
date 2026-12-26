@@ -1,11 +1,16 @@
 <?xml version="1.0" encoding="utf-8"?>
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
-    android:width="14dp"
-    android:height="14dp"
+    android:width="16dp"
+    android:height="16dp"
     android:viewportWidth="24"
     android:viewportHeight="24">
-    <!-- Muted slate document icon -->
+    <!-- Crisp Antigravity slate rounded-square document badge -->
     <path
-        android:fillColor="#8B949E"
-        android:pathData="M14,2H6C4.9,2 4,2.9 4,4V20C4,21.1 4.9,22 6,22H18C19.1,22 20,21.1 20,20V8L14,2ZM18,20H6V4H13V9H18V20ZM8,12H16V13.8H8V12ZM8,15.5H14V17.3H8V15.5Z" />
+        android:fillColor="#1B2230"
+        android:strokeColor="#94A3B8"
+        android:strokeWidth="1.65"
+        android:pathData="M4.2,2.2H19.8A2,2 0,0 1,21.8 4.2V19.8A2,2 0,0 1,19.8 21.8H4.2A2,2 0,0 1,2.2 19.8V4.2A2,2 0,0 1,4.2 2.2Z" />
+    <path
+        android:fillColor="#CBD5E1"
+        android:pathData="M7.0,7.8H17.0V9.5H7.0V7.8ZM7.0,11.2H17.0V12.9H7.0V11.2ZM7.0,14.6H13.8V16.3H7.0V14.6Z" />
 </vector>

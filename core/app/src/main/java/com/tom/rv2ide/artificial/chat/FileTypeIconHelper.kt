@@ -186,16 +186,18 @@ object FileTypeIconHelper {
             clean.endsWith(".gradle.kts") || clean.endsWith(".gradle") -> R.drawable.ic_lang_gradle
             clean.endsWith(".kt") || clean.endsWith(".kts") -> R.drawable.ic_lang_kotlin
             clean.endsWith(".java") -> R.drawable.ic_lang_java
-            clean.endsWith(".cpp") || clean.endsWith(".cc") || clean.endsWith(".cxx") ||
-                clean.endsWith(".hpp") || clean.endsWith(".hh") || clean.endsWith(".hxx") -> R.drawable.ic_lang_cpp
-            clean.endsWith(".c") || clean.endsWith(".h") -> R.drawable.ic_lang_c
+            clean.endsWith(".cpp") || clean.endsWith(".cc") || clean.endsWith(".cxx") -> R.drawable.ic_lang_cpp
+            clean.endsWith(".hpp") || clean.endsWith(".hh") || clean.endsWith(".hxx") || clean.endsWith(".h") -> R.drawable.ic_lang_h
+            clean.endsWith(".c") -> R.drawable.ic_lang_c
             clean.endsWith(".xml") || clean.endsWith(".html") || clean.endsWith(".htm") || clean.endsWith(".svg") -> R.drawable.ic_lang_xml
+            clean.endsWith(".js") || clean.endsWith(".jsx") || clean.endsWith(".mjs") || clean.endsWith(".cjs") -> R.drawable.ic_lang_js
+            clean.endsWith(".ts") || clean.endsWith(".tsx") -> R.drawable.ic_lang_ts
             clean.endsWith(".json") || clean.endsWith(".yaml") || clean.endsWith(".yml") || clean.endsWith(".toml") -> R.drawable.ic_lang_json
             else -> R.drawable.ic_lang_doc
         }
     }
 
-    fun getCachedSpanDrawable(context: Context, filePathOrName: String, sizeDp: Int = 14): Drawable? {
+    fun getCachedSpanDrawable(context: Context, filePathOrName: String, sizeDp: Int = 16): Drawable? {
         val sizePx = TypedValue.applyDimension(
             TypedValue.COMPLEX_UNIT_DIP,
             sizeDp.toFloat(),
@@ -205,6 +207,7 @@ object FileTypeIconHelper {
     }
 
     fun bindIconView(imageView: ImageView, filePathOrName: String) {
+        imageView.imageTintList = null
         imageView.setImageResource(getIconRes(filePathOrName))
     }
 }

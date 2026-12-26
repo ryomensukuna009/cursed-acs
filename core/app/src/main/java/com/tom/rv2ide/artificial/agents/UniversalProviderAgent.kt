@@ -370,9 +370,10 @@ class UniversalProviderAgent(
                     )
                 }
             }
-            val modelSupportsVision = com.tom.rv2ide.artificial.vision.VisionBridgeManager.getInstance(appContext)
+            val visionBridgeEnabled = com.tom.rv2ide.artificial.preferences.AIAgentPreferences.isVisionBridgeEnabled(appContext)
+            val modelSupportsVision = !visionBridgeEnabled || com.tom.rv2ide.artificial.vision.VisionBridgeManager.getInstance(appContext)
                 .isVisionCapable(providerId, modelId)
-            val bridgeInjected = context?.contains("[Attached Image Analysis") == true
+            val bridgeInjected = visionBridgeEnabled && context?.contains("[Attached Image Analysis") == true
             val requestMessages = if (!modelSupportsVision || bridgeInjected) {
                 rawRequestMessages.map { m ->
                     if (!m.imageBase64.isNullOrBlank()) m.copy(imageBase64 = null, imageMimeType = null) else m
@@ -410,7 +411,7 @@ class UniversalProviderAgent(
                 1
             } else {
                 when (currentMode) {
-                    com.tom.rv2ide.artificial.policy.AgentExecutionMode.AUTONOMOUS -> ToolOrchestrator.MAX_TURBO_STEPS
+                    com.tom.rv2ide.artificial.policy.AgentExecutionMode.AUTONOMOUS -> ToolOrchestrator.MAX_TURBO_STEPS.coerceAtLeast(40)
                     com.tom.rv2ide.artificial.policy.AgentExecutionMode.SIDE_AGENT -> ToolOrchestrator.MAX_APPROVE_STEPS
                     com.tom.rv2ide.artificial.policy.AgentExecutionMode.PLAN_MODE -> ToolOrchestrator.MAX_PLAN_STEPS
                 }
@@ -455,6 +456,11 @@ class UniversalProviderAgent(
                         "[TURBO MODE]: Act end-to-end with automatic rollback snapshots. Always keep verified edits on disk unless user asks to undo; builds still use the Build Confirmation Gate."
                 }
                 val isFirstTurn = sessionMessages.size <= 1 && conversationHistory.isEmpty()
+                val executionPolicyBlock = "[ANDROID EXECUTION & PERSISTENCE POLICY]\n${com.tom.rv2ide.artificial.mcp.BuiltInMcpServerBridge.ANDROID_EXECUTION_PERSISTENCE_POLICY}"
+                val bracketPathRule = if (currentProjectDir != null && currentProjectDir.absolutePath.any { it == ' ' || it == '[' || it == ']' }) {
+                    val sq = "'" + currentProjectDir.absolutePath.replace("'", "'\"'\"'") + "'"
+                    "PATH QUOTING RULE: Active project path contains spaces/brackets — always single-quote paths in shell commands ($sq) or use `run_host_shell` with default workdir."
+                } else ""
                 val speedRulesBlock = "SPEED RULES: Use `search_project` first to find all occurrences; batch independent `read_project_file` and `apply_file_changes` calls in parallel in a single turn; when renaming Android app/display names check `res/values/strings.xml`, `AndroidManifest.xml`, and relevant C++/Java labels together."
                 val turn1MiniMapBlock = if (isFirstTurn && currentProjectDir != null && currentProjectDir.exists()) {
                     buildMiniRepoMap(currentProjectDir)
@@ -465,6 +471,8 @@ class UniversalProviderAgent(
                     // Highest-priority system/developer layer: mandatory .acsrules & agent.md rules first
                     if (projectRulesBlock.isNotBlank()) append(projectRulesBlock).append("\n\n")
                     append(writingRules.useThis()).append("\n\n")
+                    append(executionPolicyBlock).append("\n\n")
+                    if (bracketPathRule.isNotBlank()) append(bracketPathRule).append("\n\n")
                     append(speedRulesBlock).append("\n\n")
                     append(modeInstructionPrompt).append("\n\n")
                     if (turn1MiniMapBlock.isNotBlank()) append(turn1MiniMapBlock).append("\n\n")

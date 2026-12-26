@@ -1,25 +1,22 @@
 <?xml version="1.0" encoding="utf-8"?>
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
-    android:width="14dp"
-    android:height="14dp"
+    android:width="16dp"
+    android:height="16dp"
     android:viewportWidth="24"
     android:viewportHeight="24">
-    <!-- Sky-blue C++ badge emblem -->
+    <!-- Crisp Antigravity blue rounded-square C++ badge -->
     <path
-        android:fillColor="#1A324D"
+        android:fillColor="#142B47"
         android:strokeColor="#58A6FF"
-        android:strokeWidth="1.4"
-        android:pathData="M4.5,2.5H19.5A2,2 0,0 1,21.5 4.5V19.5A2,2 0,0 1,19.5 21.5H4.5A2,2 0,0 1,2.5 19.5V4.5A2,2 0,0 1,4.5 2.5Z" />
-    <!-- Crisp C letter -->
+        android:strokeWidth="1.75"
+        android:pathData="M4.2,2.2H19.8A2,2 0,0 1,21.8 4.2V19.8A2,2 0,0 1,19.8 21.8H4.2A2,2 0,0 1,2.2 19.8V4.2A2,2 0,0 1,4.2 2.2Z" />
     <path
-        android:fillColor="#58A6FF"
-        android:pathData="M9.6,14.5C8.1,14.5 7.1,13.4 7.1,12C7.1,10.6 8.1,9.5 9.6,9.5C10.5,9.5 11.1,9.9 11.4,10.5L10.1,11.2C9.9,10.9 9.8,10.7 9.5,10.7C8.9,10.7 8.5,11.2 8.5,12C8.5,12.8 8.9,13.3 9.5,13.3C9.9,13.3 10.1,13.1 10.2,12.8L11.5,13.4C11.1,14.1 10.5,14.5 9.6,14.5Z" />
-    <!-- First + -->
+        android:fillColor="#79C0FF"
+        android:pathData="M9.2,15.3C7.4,15.3 6.2,13.9 6.2,12.0C6.2,10.1 7.4,8.7 9.2,8.7C10.3,8.7 11.1,9.2 11.5,10.0L9.9,10.8C9.7,10.4 9.5,10.2 9.1,10.2C8.4,10.2 7.9,10.9 7.9,12.0C7.9,13.1 8.4,13.8 9.1,13.8C9.5,13.8 9.8,13.6 10.0,13.1L11.6,13.9C11.1,14.8 10.3,15.3 9.2,15.3Z" />
     <path
-        android:fillColor="#58A6FF"
-        android:pathData="M13.5,10.3H14.6V11.4H15.7V12.5H14.6V13.6H13.5V12.5H12.4V11.4H13.5V10.3Z" />
-    <!-- Second + -->
+        android:fillColor="#79C0FF"
+        android:pathData="M13.3,10.1H14.5V11.4H15.8V12.6H14.5V13.9H13.3V12.6H12.0V11.4H13.3V10.1Z" />
     <path
-        android:fillColor="#58A6FF"
-        android:pathData="M17.3,10.3H18.4V11.4H19.5V12.5H18.4V13.6H17.3V12.5H16.2V11.4H17.3V10.3Z" />
+        android:fillColor="#79C0FF"
+        android:pathData="M17.3,10.1H18.5V11.4H19.8V12.6H18.5V13.9H17.3V12.6H16.0V11.4H17.3V10.1Z" />
 </vector>

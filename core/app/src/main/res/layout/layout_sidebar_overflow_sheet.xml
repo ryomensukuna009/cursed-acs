@@ -5,10 +5,12 @@
     android:layout_width="match_parent"
     android:layout_height="wrap_content"
     android:orientation="vertical"
-    android:padding="16dp"
-    android:background="?attr/colorSurface">
+    android:paddingHorizontal="16dp"
+    android:paddingTop="8dp"
+    android:paddingBottom="20dp"
+    android:background="@drawable/bg_cursed_sheet">
 
-    <!-- Drag Handle (Rounded Squircle Bar) -->
+    <!-- Drag Handle -->
     <View
         android:layout_width="36dp"
         android:layout_height="4dp"
@@ -20,18 +22,19 @@
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:text="IDE Tools &amp; Actions"
-        android:textAppearance="?attr/textAppearanceTitleMedium"
-        android:textStyle="bold"
+        android:textAppearance="@style/TextAppearance.Cursed.SectionTitle"
+        android:textSize="20sp"
+        android:textColor="?attr/dsTextPrimary"
         android:layout_marginBottom="12dp" />
 
-    <!-- Section 1: Project & Build -->
     <com.google.android.material.textview.MaterialTextView
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:text="BUILD &amp; VERSION CONTROL"
-        android:textAppearance="?attr/textAppearanceLabelSmall"
-        android:textColor="?attr/colorPrimary"
-        android:textStyle="bold"
+        android:textAppearance="@style/TextAppearance.Cursed.Caption"
+        android:fontFamily="@font/figtree_semibold"
+        android:textColor="?attr/dsAccent"
+        android:letterSpacing="0.06"
         android:layout_marginBottom="8dp" />
 
     <LinearLayout
@@ -39,33 +42,30 @@
         android:layout_height="wrap_content"
         android:orientation="vertical">
 
-        <!-- Build Engine Switch Row (Offline NDK vs Standard Gradle) -->
         <com.google.android.material.card.MaterialCardView
             android:id="@+id/cardBuildModeToggle"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginBottom="10dp"
-            app:cardCornerRadius="12dp"
+            app:cardCornerRadius="14dp"
             app:cardElevation="0dp"
             app:strokeWidth="1dp"
-            app:strokeColor="?attr/colorOutlineVariant"
-            app:cardBackgroundColor="?attr/colorSurfaceVariant">
+            app:strokeColor="?attr/dsBorder"
+            app:cardBackgroundColor="?attr/dsSurfaceRaised">
 
             <LinearLayout
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:orientation="horizontal"
                 android:gravity="center_vertical"
-                android:paddingStart="12dp"
-                android:paddingEnd="12dp"
-                android:paddingTop="10dp"
-                android:paddingBottom="10dp">
+                android:minHeight="64dp"
+                android:padding="14dp">
 
                 <ImageView
-                    android:layout_width="24dp"
-                    android:layout_height="24dp"
-                    android:src="@drawable/ic_android"
-                    app:tint="?attr/colorPrimary" />
+                    android:layout_width="22dp"
+                    android:layout_height="22dp"
+                    android:src="@drawable/ic_lucide_hammer"
+                    app:tint="?attr/dsAccent" />
 
                 <LinearLayout
                     android:layout_width="0dp"
@@ -80,18 +80,17 @@
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
                         android:text="Offline NDK Builder"
-                        android:textAppearance="?attr/textAppearanceBodyMedium"
-                        android:textStyle="bold"
-                        android:textColor="?attr/colorOnSurface" />
+                        android:textAppearance="@style/TextAppearance.Cursed.Label"
+                        android:textColor="?attr/dsTextPrimary" />
 
                     <com.google.android.material.textview.MaterialTextView
                         android:id="@+id/tvBuildModeSubtitle"
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
+                        android:layout_marginTop="2dp"
                         android:text="Fast offline native compilation without Gradle daemon"
-                        android:textAppearance="?attr/textAppearanceBodySmall"
-                        android:textColor="?attr/colorOnSurfaceVariant"
-                        android:textSize="11.5sp" />
+                        android:textAppearance="@style/TextAppearance.Cursed.Caption"
+                        android:textColor="?attr/dsTextSecondary" />
                 </LinearLayout>
 
                 <com.google.android.material.materialswitch.MaterialSwitch
@@ -102,144 +101,144 @@
             </LinearLayout>
         </com.google.android.material.card.MaterialCardView>
 
-        <!-- Git Client Row -->
         <LinearLayout
             android:id="@+id/toolGitClient"
-            style="@style/Widget.AndroidIDE.ToolSheetRow">
+            style="@style/Widget.AndroidIDE.ToolSheetRow"
+            android:minHeight="56dp">
             <com.google.android.material.card.MaterialCardView
                 android:layout_width="40dp"
                 android:layout_height="40dp"
                 app:cardCornerRadius="10dp"
                 app:cardElevation="0dp"
                 app:strokeWidth="1dp"
-                app:strokeColor="?attr/colorOutlineVariant"
-                app:cardBackgroundColor="?attr/colorSurfaceVariant">
+                app:strokeColor="?attr/dsBorder"
+                app:cardBackgroundColor="?attr/dsSurfaceRaised">
                 <ImageView
-                    android:layout_width="22dp"
-                    android:layout_height="22dp"
+                    android:layout_width="20dp"
+                    android:layout_height="20dp"
                     android:layout_gravity="center"
-                    android:src="@drawable/ic_git"
-                    app:tint="?attr/colorPrimary" />
+                    android:src="@drawable/ic_lucide_git_branch"
+                    app:tint="?attr/dsAccent" />
             </com.google.android.material.card.MaterialCardView>
             <com.google.android.material.textview.MaterialTextView
                 style="@style/Widget.AndroidIDE.ToolSheetText"
                 android:text="Git Version Control" />
         </LinearLayout>
 
-        <!-- Build Variants Row -->
         <LinearLayout
             android:id="@+id/toolBuildVariants"
-            style="@style/Widget.AndroidIDE.ToolSheetRow">
+            style="@style/Widget.AndroidIDE.ToolSheetRow"
+            android:minHeight="56dp">
             <com.google.android.material.card.MaterialCardView
                 android:layout_width="40dp"
                 android:layout_height="40dp"
                 app:cardCornerRadius="10dp"
                 app:cardElevation="0dp"
                 app:strokeWidth="1dp"
-                app:strokeColor="?attr/colorOutlineVariant"
-                app:cardBackgroundColor="?attr/colorSurfaceVariant">
+                app:strokeColor="?attr/dsBorder"
+                app:cardBackgroundColor="?attr/dsSurfaceRaised">
                 <ImageView
-                    android:layout_width="22dp"
-                    android:layout_height="22dp"
+                    android:layout_width="20dp"
+                    android:layout_height="20dp"
                     android:layout_gravity="center"
-                    android:src="@drawable/ic_android"
-                    app:tint="?attr/colorPrimary" />
+                    android:src="@drawable/ic_lucide_layers"
+                    app:tint="?attr/dsAccent" />
             </com.google.android.material.card.MaterialCardView>
             <com.google.android.material.textview.MaterialTextView
                 style="@style/Widget.AndroidIDE.ToolSheetText"
                 android:text="Build Variants &amp; Flavors" />
         </LinearLayout>
 
-        <!-- Asset Studio Row -->
         <LinearLayout
             android:id="@+id/toolAssetStudio"
-            style="@style/Widget.AndroidIDE.ToolSheetRow">
+            style="@style/Widget.AndroidIDE.ToolSheetRow"
+            android:minHeight="56dp">
             <com.google.android.material.card.MaterialCardView
                 android:layout_width="40dp"
                 android:layout_height="40dp"
                 app:cardCornerRadius="10dp"
                 app:cardElevation="0dp"
                 app:strokeWidth="1dp"
-                app:strokeColor="?attr/colorOutlineVariant"
-                app:cardBackgroundColor="?attr/colorSurfaceVariant">
+                app:strokeColor="?attr/dsBorder"
+                app:cardBackgroundColor="?attr/dsSurfaceRaised">
                 <ImageView
-                    android:layout_width="22dp"
-                    android:layout_height="22dp"
+                    android:layout_width="20dp"
+                    android:layout_height="20dp"
                     android:layout_gravity="center"
-                    android:src="@drawable/ic_asset_studio"
-                    app:tint="?attr/colorPrimary" />
+                    android:src="@drawable/ic_lucide_palette"
+                    app:tint="?attr/dsAccent" />
             </com.google.android.material.card.MaterialCardView>
             <com.google.android.material.textview.MaterialTextView
                 style="@style/Widget.AndroidIDE.ToolSheetText"
                 android:text="Asset Studio (Icons &amp; Vectors)" />
         </LinearLayout>
 
-        <!-- Sub-Module Maker Row -->
         <LinearLayout
             android:id="@+id/toolSubModules"
-            style="@style/Widget.AndroidIDE.ToolSheetRow">
+            style="@style/Widget.AndroidIDE.ToolSheetRow"
+            android:minHeight="56dp">
             <com.google.android.material.card.MaterialCardView
                 android:layout_width="40dp"
                 android:layout_height="40dp"
                 app:cardCornerRadius="10dp"
                 app:cardElevation="0dp"
                 app:strokeWidth="1dp"
-                app:strokeColor="?attr/colorOutlineVariant"
-                app:cardBackgroundColor="?attr/colorSurfaceVariant">
+                app:strokeColor="?attr/dsBorder"
+                app:cardBackgroundColor="?attr/dsSurfaceRaised">
                 <ImageView
-                    android:layout_width="22dp"
-                    android:layout_height="22dp"
+                    android:layout_width="20dp"
+                    android:layout_height="20dp"
                     android:layout_gravity="center"
-                    android:src="@drawable/ic_add_module"
-                    app:tint="?attr/colorPrimary" />
+                    android:src="@drawable/ic_lucide_folder_plus"
+                    app:tint="?attr/dsAccent" />
             </com.google.android.material.card.MaterialCardView>
             <com.google.android.material.textview.MaterialTextView
                 style="@style/Widget.AndroidIDE.ToolSheetText"
                 android:text="Sub-Module Maker" />
         </LinearLayout>
 
-        <!-- Optional Add-ons Manager Row -->
         <LinearLayout
             android:id="@+id/toolOptionalAddons"
-            style="@style/Widget.AndroidIDE.ToolSheetRow">
+            style="@style/Widget.AndroidIDE.ToolSheetRow"
+            android:minHeight="56dp">
             <com.google.android.material.card.MaterialCardView
                 android:layout_width="40dp"
                 android:layout_height="40dp"
                 app:cardCornerRadius="10dp"
                 app:cardElevation="0dp"
                 app:strokeWidth="1dp"
-                app:strokeColor="?attr/colorOutlineVariant"
-                app:cardBackgroundColor="?attr/colorSurfaceVariant">
+                app:strokeColor="?attr/dsBorder"
+                app:cardBackgroundColor="?attr/dsSurfaceRaised">
                 <ImageView
-                    android:layout_width="22dp"
-                    android:layout_height="22dp"
+                    android:layout_width="20dp"
+                    android:layout_height="20dp"
                     android:layout_gravity="center"
-                    android:src="@drawable/ic_tune"
-                    app:tint="?attr/colorPrimary" />
+                    android:src="@drawable/ic_lucide_sliders_horizontal"
+                    app:tint="?attr/dsAccent" />
             </com.google.android.material.card.MaterialCardView>
             <com.google.android.material.textview.MaterialTextView
                 style="@style/Widget.AndroidIDE.ToolSheetText"
                 android:text="Optional Add-ons (Asset Studio / Sub-Module)" />
         </LinearLayout>
 
-        <!-- Clear Build Cache Row -->
         <LinearLayout
             android:id="@+id/toolClearBuildCache"
-            style="@style/Widget.AndroidIDE.ToolSheetRow">
+            style="@style/Widget.AndroidIDE.ToolSheetRow"
+            android:minHeight="56dp">
             <com.google.android.material.card.MaterialCardView
                 android:layout_width="40dp"
                 android:layout_height="40dp"
                 app:cardCornerRadius="10dp"
                 app:cardElevation="0dp"
                 app:strokeWidth="1dp"
-                app:strokeColor="?attr/colorOutlineVariant"
-                app:cardBackgroundColor="?attr/colorSurfaceVariant">
+                app:strokeColor="?attr/dsBorder"
+                app:cardBackgroundColor="?attr/dsSurfaceRaised">
                 <ImageView
-                    android:layout_width="22dp"
-                    android:layout_height="22dp"
+                    android:layout_width="20dp"
+                    android:layout_height="20dp"
                     android:layout_gravity="center"
-                    android:src="@drawable/ic_delete"
-                    app:tint="?attr/colorPrimary" />
+                    android:src="@drawable/ic_lucide_trash_2"
+                    app:tint="?attr/dsAccent" />
             </com.google.android.material.card.MaterialCardView>
             <com.google.android.material.textview.MaterialTextView
                 style="@style/Widget.AndroidIDE.ToolSheetText"
@@ -248,19 +247,20 @@
 
     </LinearLayout>
 
-    <com.google.android.material.divider.MaterialDivider
+    <View
         android:layout_width="match_parent"
         android:layout_height="1dp"
-        android:layout_marginVertical="12dp" />
+        android:layout_marginVertical="12dp"
+        android:background="?attr/dsBorder" />
 
-    <!-- Section 2: System & Settings -->
     <com.google.android.material.textview.MaterialTextView
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:text="SYSTEM &amp; SETTINGS"
-        android:textAppearance="?attr/textAppearanceLabelSmall"
-        android:textColor="?attr/colorPrimary"
-        android:textStyle="bold"
+        android:textAppearance="@style/TextAppearance.Cursed.Caption"
+        android:fontFamily="@font/figtree_semibold"
+        android:textColor="?attr/dsAccent"
+        android:letterSpacing="0.06"
         android:layout_marginBottom="8dp" />
 
     <LinearLayout
@@ -268,124 +268,124 @@
         android:layout_height="wrap_content"
         android:orientation="vertical">
 
-        <!-- NDK Management Row -->
         <LinearLayout
             android:id="@+id/toolNdkManagement"
-            style="@style/Widget.AndroidIDE.ToolSheetRow">
+            style="@style/Widget.AndroidIDE.ToolSheetRow"
+            android:minHeight="56dp">
             <com.google.android.material.card.MaterialCardView
                 android:layout_width="40dp"
                 android:layout_height="40dp"
                 app:cardCornerRadius="10dp"
                 app:cardElevation="0dp"
                 app:strokeWidth="1dp"
-                app:strokeColor="?attr/colorOutlineVariant"
-                app:cardBackgroundColor="?attr/colorSurfaceVariant">
+                app:strokeColor="?attr/dsBorder"
+                app:cardBackgroundColor="?attr/dsSurfaceRaised">
                 <ImageView
-                    android:layout_width="22dp"
-                    android:layout_height="22dp"
+                    android:layout_width="20dp"
+                    android:layout_height="20dp"
                     android:layout_gravity="center"
-                    android:src="@drawable/ic_code"
-                    app:tint="?attr/colorPrimary" />
+                    android:src="@drawable/ic_lucide_cpu"
+                    app:tint="?attr/dsAccent" />
             </com.google.android.material.card.MaterialCardView>
             <com.google.android.material.textview.MaterialTextView
                 style="@style/Widget.AndroidIDE.ToolSheetText"
                 android:text="NDK Toolchain Management" />
         </LinearLayout>
 
-        <!-- Terminal Row -->
         <LinearLayout
             android:id="@+id/toolTerminal"
-            style="@style/Widget.AndroidIDE.ToolSheetRow">
+            style="@style/Widget.AndroidIDE.ToolSheetRow"
+            android:minHeight="56dp">
             <com.google.android.material.card.MaterialCardView
                 android:layout_width="40dp"
                 android:layout_height="40dp"
                 app:cardCornerRadius="10dp"
                 app:cardElevation="0dp"
                 app:strokeWidth="1dp"
-                app:strokeColor="?attr/colorOutlineVariant"
-                app:cardBackgroundColor="?attr/colorSurfaceVariant">
+                app:strokeColor="?attr/dsBorder"
+                app:cardBackgroundColor="?attr/dsSurfaceRaised">
                 <ImageView
-                    android:layout_width="22dp"
-                    android:layout_height="22dp"
+                    android:layout_width="20dp"
+                    android:layout_height="20dp"
                     android:layout_gravity="center"
-                    android:src="@drawable/ic_terminal"
-                    app:tint="?attr/colorPrimary" />
+                    android:src="@drawable/ic_lucide_terminal"
+                    app:tint="?attr/dsAccent" />
             </com.google.android.material.card.MaterialCardView>
             <com.google.android.material.textview.MaterialTextView
                 style="@style/Widget.AndroidIDE.ToolSheetText"
                 android:text="Integrated Shell Terminal" />
         </LinearLayout>
 
-        <!-- Side Panel Width Row -->
         <LinearLayout
             android:id="@+id/toolSidePanelWidth"
-            style="@style/Widget.AndroidIDE.ToolSheetRow">
+            style="@style/Widget.AndroidIDE.ToolSheetRow"
+            android:minHeight="56dp">
             <com.google.android.material.card.MaterialCardView
                 android:layout_width="40dp"
                 android:layout_height="40dp"
                 app:cardCornerRadius="10dp"
                 app:cardElevation="0dp"
                 app:strokeWidth="1dp"
-                app:strokeColor="?attr/colorOutlineVariant"
-                app:cardBackgroundColor="?attr/colorSurfaceVariant">
+                app:strokeColor="?attr/dsBorder"
+                app:cardBackgroundColor="?attr/dsSurfaceRaised">
                 <ImageView
-                    android:layout_width="22dp"
-                    android:layout_height="22dp"
+                    android:layout_width="20dp"
+                    android:layout_height="20dp"
                     android:layout_gravity="center"
-                    android:src="@drawable/ic_side_panel_width"
-                    app:tint="?attr/colorPrimary" />
+                    android:src="@drawable/ic_lucide_panel_left"
+                    app:tint="?attr/dsAccent" />
             </com.google.android.material.card.MaterialCardView>
             <com.google.android.material.textview.MaterialTextView
                 style="@style/Widget.AndroidIDE.ToolSheetText"
                 android:text="Side Panel Width &amp; Size" />
         </LinearLayout>
 
-        <!-- Preferences Row -->
         <LinearLayout
             android:id="@+id/toolPreferences"
-            style="@style/Widget.AndroidIDE.ToolSheetRow">
+            style="@style/Widget.AndroidIDE.ToolSheetRow"
+            android:minHeight="56dp">
             <com.google.android.material.card.MaterialCardView
                 android:layout_width="40dp"
                 android:layout_height="40dp"
                 app:cardCornerRadius="10dp"
                 app:cardElevation="0dp"
                 app:strokeWidth="1dp"
-                app:strokeColor="?attr/colorOutlineVariant"
-                app:cardBackgroundColor="?attr/colorSurfaceVariant">
+                app:strokeColor="?attr/dsBorder"
+                app:cardBackgroundColor="?attr/dsSurfaceRaised">
                 <ImageView
-                    android:layout_width="22dp"
-                    android:layout_height="22dp"
+                    android:layout_width="20dp"
+                    android:layout_height="20dp"
                     android:layout_gravity="center"
-                    android:src="@drawable/ic_settings"
-                    app:tint="?attr/colorPrimary" />
+                    android:src="@drawable/ic_lucide_settings"
+                    app:tint="?attr/dsAccent" />
             </com.google.android.material.card.MaterialCardView>
             <com.google.android.material.textview.MaterialTextView
                 style="@style/Widget.AndroidIDE.ToolSheetText"
                 android:text="IDE Preferences &amp; Themes" />
         </LinearLayout>
 
-        <!-- Close Project Row -->
         <LinearLayout
             android:id="@+id/toolCloseProject"
-            style="@style/Widget.AndroidIDE.ToolSheetRow">
+            style="@style/Widget.AndroidIDE.ToolSheetRow"
+            android:minHeight="56dp">
             <com.google.android.material.card.MaterialCardView
                 android:layout_width="40dp"
                 android:layout_height="40dp"
                 app:cardCornerRadius="10dp"
                 app:cardElevation="0dp"
                 app:strokeWidth="1dp"
-                app:strokeColor="?attr/colorError"
-                app:cardBackgroundColor="?attr/colorSurfaceVariant">
+                app:strokeColor="?attr/dsError"
+                app:cardBackgroundColor="?attr/dsErrorTint">
                 <ImageView
-                    android:layout_width="22dp"
-                    android:layout_height="22dp"
+                    android:layout_width="20dp"
+                    android:layout_height="20dp"
                     android:layout_gravity="center"
-                    android:src="@drawable/ic_close"
-                    app:tint="?attr/colorError" />
+                    android:src="@drawable/ic_lucide_x"
+                    app:tint="?attr/dsError" />
             </com.google.android.material.card.MaterialCardView>
             <com.google.android.material.textview.MaterialTextView
                 style="@style/Widget.AndroidIDE.ToolSheetText"
-                android:textColor="?attr/colorError"
+                android:textColor="?attr/dsError"
                 android:text="Close Active Project" />
         </LinearLayout>
 

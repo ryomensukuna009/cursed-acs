@@ -36,6 +36,8 @@ import com.tom.rv2ide.preferences.internal.GeneralPreferences
 import com.tom.rv2ide.projects.IProjectManager
 import com.tom.rv2ide.resources.R.string
 import com.tom.rv2ide.templates.ITemplateProvider
+import com.tom.rv2ide.ui.design.MotionHelper
+import com.tom.rv2ide.ui.design.ThemePreferenceManager
 import com.tom.rv2ide.utils.DialogUtils
 import com.tom.rv2ide.utils.flashInfo
 import com.tom.rv2ide.R
@@ -84,6 +86,7 @@ class MainActivity : EdgeToEdgeIDEActivity() {
     tomIDEUpdater = TomIDEUpdater(this)
     tomIDEUpdater.checkForUpdates(manual = false)
 
+    setupTopBarControls()
     openLastProject()
 
     viewModel.currentScreen.observe(this) { screen ->
@@ -102,6 +105,38 @@ class MainActivity : EdgeToEdgeIDEActivity() {
     }
     
     onBackPressedDispatcher.addCallback(this, onBackPressedCallback)
+  }
+
+  private fun setupTopBarControls() {
+    for (i in 0 until binding.appToolBar.childCount) {
+      val child = binding.appToolBar.getChildAt(i) as? android.widget.TextView ?: continue
+      if (child.text?.toString() == "CURSED ANDROID CODE STUDIO") {
+        child.typeface = com.tom.rv2ide.ui.design.DesignTokens.soraSemibold(this)
+        child.maxLines = 1
+        child.ellipsize = TextUtils.TruncateAt.END
+        androidx.core.widget.TextViewCompat.setAutoSizeTextTypeUniformWithConfiguration(
+            child,
+            13,
+            18,
+            1,
+            android.util.TypedValue.COMPLEX_UNIT_SP,
+        )
+        break
+      }
+    }
+    val isDark = ThemePreferenceManager.isDarkActive(this)
+    binding.btnMainThemeToggle.apply {
+      setImageResource(
+          if (isDark) com.tom.rv2ide.resources.R.drawable.ic_lucide_sun
+          else com.tom.rv2ide.resources.R.drawable.ic_lucide_moon
+      )
+      MotionHelper.attachPressSpring(this)
+      setOnClickListener { ThemePreferenceManager.toggleDarkLight(this@MainActivity) }
+    }
+    binding.btnMainSettings.apply {
+      MotionHelper.attachPressSpring(this)
+      setOnClickListener { startActivity(Intent(this@MainActivity, PreferencesActivity::class.java)) }
+    }
   }
 
   override fun onApplySystemBarInsets(insets: Insets) {

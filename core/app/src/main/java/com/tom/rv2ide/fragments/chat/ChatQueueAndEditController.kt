@@ -14,6 +14,7 @@ import android.view.inputmethod.InputMethodManager
 import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.appcompat.app.AlertDialog
+import androidx.appcompat.widget.TooltipCompat
 import androidx.core.content.ContextCompat
 import androidx.transition.AutoTransition
 import androidx.transition.TransitionManager
@@ -22,7 +23,8 @@ import com.tom.rv2ide.artificial.chat.AgentEngineType
 import com.tom.rv2ide.artificial.chat.ChatMessageItem
 import com.tom.rv2ide.artificial.chat.ConversationSessionManager
 import com.tom.rv2ide.artificial.chat.MessageQueueManager
-import com.tom.rv2ide.artificial.dialogs.ObsidianDialogHelper
+import com.tom.rv2ide.ui.design.CursedDialogHelper
+import com.tom.rv2ide.ui.design.DesignTokens
 import com.tom.rv2ide.artificial.hermes.AcpAgentClient
 import com.tom.rv2ide.artificial.policy.ActionPolicyGate
 import com.tom.rv2ide.handlers.AIRequestHandler
@@ -60,8 +62,8 @@ internal class ChatQueueAndEditController(
     private var promptInput: ChatComposerEditText? = null
     private var composerCard: ViewGroup? = null
     private var composerActionDockRow: LinearLayout? = null
-    private var btnSteerQueue: TextView? = null
-    private var btnSteerInterrupt: TextView? = null
+    private var btnSteerQueue: View? = null
+    private var btnSteerInterrupt: View? = null
     private var btnDockStop: View? = null
     private var btnComposerSend: View? = null
     private var steeringQueueBanner: LinearLayout? = null
@@ -157,10 +159,10 @@ internal class ChatQueueAndEditController(
 
     private fun applySleekPillStyling(ctx: Context) {
         val d = ctx.resources.displayMetrics.density
-        val radius = 16f * d
+        val radius = 8f * d
         val strokePx = (1f * d).toInt().coerceAtLeast(1)
 
-        fun makePillDrawable(fillColor: Int, strokeColor: Int, rippleColor: Int): RippleDrawable {
+        fun makeBadgeDrawable(fillColor: Int, strokeColor: Int, rippleColor: Int): RippleDrawable {
             val shape = GradientDrawable().apply {
                 shape = GradientDrawable.RECTANGLE
                 cornerRadius = radius
@@ -170,18 +172,24 @@ internal class ChatQueueAndEditController(
             return RippleDrawable(ColorStateList.valueOf(rippleColor), shape, null)
         }
 
-        // Subtle accent ghost pill for ⚡ Steer
-        btnSteerInterrupt?.background = makePillDrawable(
-            fillColor = Color.parseColor("#1A6366F1"),
-            strokeColor = Color.parseColor("#66818CF8"),
-            rippleColor = Color.parseColor("#33818CF8")
-        )
-        // Subtle dark elevated pill + hairline border for + Queue
-        btnSteerQueue?.background = makePillDrawable(
-            fillColor = Color.parseColor("#181D27"),
-            strokeColor = Color.parseColor("#2A3242"),
-            rippleColor = Color.parseColor("#26FFFFFF")
-        )
+        // Compact icon-only pill button for Steer
+        btnSteerInterrupt?.apply {
+            background = makeBadgeDrawable(
+                fillColor = DesignTokens.accentTint(ctx),
+                strokeColor = DesignTokens.accent(ctx),
+                rippleColor = DesignTokens.accentTint(ctx)
+            )
+            TooltipCompat.setTooltipText(this, "Steer (interrupt & send now)")
+        }
+        // Compact icon-only pill button for Queue
+        btnSteerQueue?.apply {
+            background = makeBadgeDrawable(
+                fillColor = DesignTokens.surfaceRaised(ctx),
+                strokeColor = DesignTokens.border(ctx),
+                rippleColor = DesignTokens.accentTint(ctx)
+            )
+            TooltipCompat.setTooltipText(this, "Queue follow-up")
+        }
     }
 
     fun updateComposerQueueButtons(isRunning: Boolean, hasTextInput: Boolean) {
@@ -201,11 +209,12 @@ internal class ChatQueueAndEditController(
         btnSteerInterrupt?.visibility = if (showDock) View.VISIBLE else View.GONE
         btnSteerQueue?.apply {
             visibility = if (showDock) View.VISIBLE else View.GONE
-            text = if (queuedCount > 0) "+ Queue ($queuedCount)" else "+ Queue"
+            val label = if (queuedCount > 0) "Queue follow-up ($queuedCount queued)" else "Queue follow-up"
+            contentDescription = label
+            TooltipCompat.setTooltipText(this, label)
         }
-        btnDockStop?.visibility = if (showDock) View.VISIBLE else View.GONE
-        // Bottom-right Send/Stop slot stays visible when Idle OR Streaming+Empty, and hides when Dock Stop is active
-        btnComposerSend?.visibility = if (showDock) View.GONE else View.VISIBLE
+        btnDockStop?.visibility = View.GONE
+        btnComposerSend?.visibility = View.VISIBLE
     }
 
     fun enqueuePromptFromComposer() {
@@ -263,7 +272,7 @@ internal class ChatQueueAndEditController(
         tvPersistentQueueCount?.text = "Queued (${items.size})"
         tvPersistentQueuePreview?.text = items.first()
         tvPersistentQueueExpandHint?.visibility = View.VISIBLE
-        tvPersistentQueueExpandHint?.text = if (isPersistentQueueExpanded) "▴" else "▾"
+        tvPersistentQueueExpandHint?.text = if (isPersistentQueueExpanded) "Hide" else "Show"
 
         val container = persistentQueueItemsContainer ?: return
         if (!isPersistentQueueExpanded) {
@@ -298,7 +307,7 @@ internal class ChatQueueAndEditController(
             val editBtn = makeQueueActionChip(ctx, "Edit", R.color.ai_text_secondary, d) {
                 showEditQueuedMessageDialog(ctx, sid, idx, itemText)
             }
-            val sendNowBtn = makeQueueActionChip(ctx, "⚡", R.color.ai_accent_indigo, d) {
+            val sendNowBtn = makeQueueActionChip(ctx, "Send", R.color.ai_accent_indigo, d) {
                 val removed = aiRequestHandler.removeQueuedPromptAt(idx, sid) ?: return@makeQueueActionChip
                 onResetUserScrolledUp()
                 onMaybeRequestNotifPermission()
@@ -310,7 +319,7 @@ internal class ChatQueueAndEditController(
                 onScrollToLatest()
                 onShowSnackbar("Interrupted & sent queued message")
             }
-            val delBtn = makeQueueActionChip(ctx, "✕", R.color.ai_text_muted, d) {
+            val delBtn = makeQueueActionChip(ctx, "Remove", R.color.ai_text_muted, d) {
                 aiRequestHandler.removeQueuedPromptAt(idx, sid)
             }
             row.addView(label)
@@ -329,14 +338,15 @@ internal class ChatQueueAndEditController(
         onClick: () -> Unit
     ): TextView = TextView(ctx).apply {
         text = label
-        textSize = 10.5f
+        textSize = 11f
+        typeface = DesignTokens.figtreeMedium(ctx)
         setTextColor(ContextCompat.getColor(ctx, colorRes))
-        setPadding((6 * density).toInt(), (2 * density).toInt(), (6 * density).toInt(), (2 * density).toInt())
+        setPadding((10 * density).toInt(), (4 * density).toInt(), (10 * density).toInt(), (4 * density).toInt())
         layoutParams = LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.WRAP_CONTENT,
             ViewGroup.LayoutParams.WRAP_CONTENT
-        ).apply { marginStart = (4 * density).toInt() }
-        background = ContextCompat.getDrawable(ctx, R.drawable.bg_ai_icon_flat_6dp)
+        ).apply { marginStart = (6 * density).toInt() }
+        background = ContextCompat.getDrawable(ctx, R.drawable.bg_ai_chip_6dp)
         isClickable = true
         isFocusable = true
         setOnClickListener { onClick() }
@@ -345,16 +355,16 @@ internal class ChatQueueAndEditController(
     private fun showEditQueuedMessageDialog(ctx: Context, sessionId: String, index: Int, currentText: String) {
         activeQueueEditDialog?.dismiss()
         var dlg: AlertDialog? = null
-        val shell = ObsidianDialogHelper.createDialogShell(ctx, 14)
+        val shell = CursedDialogHelper.createDialogShell(ctx, 20)
         shell.addView(
-            ObsidianDialogHelper.createHeader(
+            CursedDialogHelper.createHeader(
                 ctx = ctx,
                 title = "Edit Queued Message #${index + 1}",
                 subtitle = "Updates in place without losing queue order",
                 onClose = { dlg?.dismiss() }
             )
         )
-        val input = ObsidianDialogHelper.createInput(
+        val input = CursedDialogHelper.createInput(
             ctx = ctx,
             hintText = "Edit queued prompt...",
             initialText = currentText,
@@ -364,7 +374,7 @@ internal class ChatQueueAndEditController(
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = ObsidianDialogHelper.dp(ctx, 10) }
+            ).apply { topMargin = DesignTokens.dp(ctx, 12) }
         }
         shell.addView(input)
 
@@ -374,42 +384,54 @@ internal class ChatQueueAndEditController(
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = ObsidianDialogHelper.dp(ctx, 12) }
+            ).apply { topMargin = DesignTokens.dp(ctx, 16) }
         }
-        btnRow.addView(ObsidianDialogHelper.createButton(ctx, "Send Now ⚡", primary = false, heightDp = 34) {
-            val edited = input.text?.toString()?.trim().orEmpty()
-            if (edited.isEmpty()) {
-                onShowSnackbar("Message cannot be empty")
-                return@createButton
+        btnRow.addView(
+            CursedDialogHelper.createPillButton(
+                ctx,
+                "Send Now",
+                CursedDialogHelper.ButtonRole.SECONDARY,
+                iconRes = com.tom.rv2ide.resources.R.drawable.ic_lucide_send,
+                heightDp = 38
+            ) {
+                val edited = input.text?.toString()?.trim().orEmpty()
+                if (edited.isEmpty()) {
+                    onShowSnackbar("Message cannot be empty")
+                    return@createPillButton
+                }
+                dlg?.dismiss()
+                aiRequestHandler.removeQueuedPromptAt(index, sessionId)
+                onResetUserScrolledUp()
+                onMaybeRequestNotifPermission()
+                aiRequestHandler.interruptAndSendNow(
+                    text = edited,
+                    sessionId = sessionId,
+                    explicitWebSearch = explicitWebSearchProvider()
+                )
+                onScrollToLatest()
+            }.apply {
+                (layoutParams as LinearLayout.LayoutParams).marginEnd = DesignTokens.dp(ctx, 8)
             }
-            dlg?.dismiss()
-            aiRequestHandler.removeQueuedPromptAt(index, sessionId)
-            onResetUserScrolledUp()
-            onMaybeRequestNotifPermission()
-            aiRequestHandler.interruptAndSendNow(
-                text = edited,
-                sessionId = sessionId,
-                explicitWebSearch = explicitWebSearchProvider()
-            )
-            onScrollToLatest()
-        }.apply {
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                ObsidianDialogHelper.dp(ctx, 34)
-            ).apply { marginEnd = ObsidianDialogHelper.dp(ctx, 8) }
-        })
-        btnRow.addView(ObsidianDialogHelper.createButton(ctx, "Save", primary = true, heightDp = 34) {
-            val edited = input.text?.toString()?.trim().orEmpty()
-            if (edited.isEmpty()) {
-                onShowSnackbar("Message cannot be empty")
-                return@createButton
+        )
+        btnRow.addView(
+            CursedDialogHelper.createPillButton(
+                ctx,
+                "Save",
+                CursedDialogHelper.ButtonRole.PRIMARY,
+                heightDp = 38
+            ) {
+                val edited = input.text?.toString()?.trim().orEmpty()
+                if (edited.isEmpty()) {
+                    onShowSnackbar("Message cannot be empty")
+                    return@createPillButton
+                }
+                val ok = aiRequestHandler.updateQueuedPromptAt(index, edited, sessionId)
+                dlg?.dismiss()
+                if (ok) onShowSnackbar("Queued message updated")
             }
-            val ok = aiRequestHandler.updateQueuedPromptAt(index, edited, sessionId)
-            dlg?.dismiss()
-            if (ok) onShowSnackbar("Queued message updated")
-        })
+        )
         shell.addView(btnRow)
-        dlg = ObsidianDialogHelper.showCustomDialog(ctx, shell, 0.92f)
+        dlg = CursedDialogHelper.showCustomDialog(ctx, shell, 0.92f)
         activeQueueEditDialog = dlg
     }
 

@@ -98,6 +98,13 @@ object ProviderQuotaEngine {
 
         if (context == null || credentialKey.isNullOrBlank()) return
 
+        if (canonical == "opencode") {
+            runCatching {
+                com.tom.rv2ide.artificial.opencode.OpenCodeAuthClient.getInstance(context)
+                    .onRateLimitHeadersCaptured(credentialKey, telemetry)
+            }
+        }
+
         val keyPool = ProviderKeyPoolManager.getInstance(context)
         val matchingEntry = keyPool.findEntryByPlaintext(canonical, credentialKey)
             ?: keyPool.findEntryByPlaintext(providerId, credentialKey)
@@ -180,6 +187,31 @@ object ProviderQuotaEngine {
                         )
                     }
                 }
+            }
+            canonical == "opencode" -> {
+                val ocAuth = com.tom.rv2ide.artificial.opencode.OpenCodeAuthClient.getInstance(context)
+                val credId = ocAuth.resolveActiveCredentialId()
+                val cred = ocAuth.getCachedCredentials().firstOrNull { it.id == credId }
+                val ocInfo = if (cred != null) {
+                    ocAuth.fetchLiveQuotaForCredential(cred)
+                } else {
+                    ocAuth.fetchBuiltinFreeQuota()
+                }
+                ProviderQuotaSnapshot(
+                    providerId = providerId,
+                    headline = ocInfo.statusText,
+                    detailText = if (ocInfo.requestsToday > 0 || ocInfo.tokensToday > 0L) {
+                        "OpenCode ${ocInfo.plan.ifBlank { "Free" }} · ${ocInfo.requestsToday} req / ${ProviderKeyPoolManager.formatCompactTokens(ocInfo.tokensToday)} tok today"
+                    } else {
+                        "OpenCode ${ocInfo.plan.ifBlank { "Free" }} · Live tracking"
+                    },
+                    remainingPercent = ocInfo.remainingPercent,
+                    isSupported = true,
+                    isExhausted = ocInfo.isExhausted,
+                    isUnauthorized = ocInfo.isAuthError,
+                    usedPercent = ocInfo.usedPercent,
+                    resetAtMs = ocInfo.resetAtMs.takeIf { it > 0L } ?: ocInfo.cooldownUntilMs.takeIf { it > 0L }
+                )
             }
             canonical == "openrouter" || effectiveBaseUrl.contains("openrouter.ai", ignoreCase = true) -> {
                 fetchOpenRouterQuota(providerId, effectiveBaseUrl, apiKeyOrToken, modelId, keyEntry)
@@ -288,6 +320,26 @@ object ProviderQuotaEngine {
                 isSupported = true,
                 isUnauthorized = true,
                 usedPercent = 1f
+            )
+        }
+
+        if (canonical == "opencode") {
+            val ocAuth = com.tom.rv2ide.artificial.opencode.OpenCodeAuthClient.getInstance(context)
+            val ocInfo = ocAuth.getCredentialQuotaInfo(ocAuth.resolveActiveCredentialId())
+            return ProviderQuotaSnapshot(
+                providerId = providerId,
+                headline = ocInfo.statusText,
+                detailText = if (ocInfo.requestsToday > 0 || ocInfo.tokensToday > 0L) {
+                    "OpenCode ${ocInfo.plan.ifBlank { "Free" }} · ${ocInfo.requestsToday} req / ${ProviderKeyPoolManager.formatCompactTokens(ocInfo.tokensToday)} tok today"
+                } else {
+                    "OpenCode ${ocInfo.plan.ifBlank { "Free" }} · Live tracking"
+                },
+                remainingPercent = ocInfo.remainingPercent,
+                isSupported = true,
+                isExhausted = ocInfo.isExhausted,
+                isUnauthorized = ocInfo.isAuthError,
+                usedPercent = ocInfo.usedPercent,
+                resetAtMs = ocInfo.resetAtMs.takeIf { it > 0L } ?: ocInfo.cooldownUntilMs.takeIf { it > 0L }
             )
         }
 

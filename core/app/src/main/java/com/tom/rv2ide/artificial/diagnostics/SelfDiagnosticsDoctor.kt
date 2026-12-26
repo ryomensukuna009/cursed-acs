@@ -442,7 +442,7 @@ object SelfDiagnosticsDoctor {
         shell.addView(
             ObsidianDialogHelper.createHeader(
                 context,
-                "🩺 Self-Diagnostics Doctor",
+                "Self-Diagnostics Doctor",
                 "7 parallel health checks (< 5s, zero remote spam)"
             ) { dialog?.dismiss() }
         )
@@ -459,7 +459,7 @@ object SelfDiagnosticsDoctor {
         val statusHeaderTv = TextView(context).apply {
             text = "Running live system checks..."
             textSize = 12.5f
-            setTextColor(ObsidianDialogHelper.TEXT_SECONDARY)
+            setTextColor(com.tom.rv2ide.ui.design.DesignTokens.textSecondary(context))
         }
         progressRow.addView(spinner)
         progressRow.addView(statusHeaderTv)
@@ -539,42 +539,45 @@ object SelfDiagnosticsDoctor {
                             orientation = LinearLayout.HORIZONTAL
                             gravity = Gravity.CENTER_VERTICAL
                         }
-                        val (iconChar, iconColor) = when (item.status) {
-                            DiagnosticStatus.OK -> "✓" to Color.parseColor("#3FB950")
-                            DiagnosticStatus.WARN -> "⚠" to Color.parseColor("#D29922")
-                            DiagnosticStatus.ERROR -> "✕" to Color.parseColor("#F85149")
+                        val (iconRes, iconColor) = when (item.status) {
+                            DiagnosticStatus.OK ->
+                                com.tom.rv2ide.resources.R.drawable.ic_lucide_check_circle_2 to com.tom.rv2ide.ui.design.DesignTokens.success(context)
+                            DiagnosticStatus.WARN ->
+                                com.tom.rv2ide.resources.R.drawable.ic_lucide_alert_triangle to com.tom.rv2ide.ui.design.DesignTokens.warning(context)
+                            DiagnosticStatus.ERROR ->
+                                com.tom.rv2ide.resources.R.drawable.ic_lucide_alert_circle to com.tom.rv2ide.ui.design.DesignTokens.error(context)
                         }
-                        val badgeTv = TextView(context).apply {
-                            text = iconChar
-                            textSize = 14f
-                            setTypeface(typeface, Typeface.BOLD)
-                            setTextColor(iconColor)
-                            setPadding(0, 0, px(8), 0)
+                        val badgeIv = android.widget.ImageView(context).apply {
+                            layoutParams = LinearLayout.LayoutParams(px(16), px(16)).apply {
+                                marginEnd = px(8)
+                            }
+                            setImageResource(iconRes)
+                            imageTintList = android.content.res.ColorStateList.valueOf(iconColor)
                         }
                         val titleTv = TextView(context).apply {
                             text = item.title
-                            textSize = 13f
-                            setTypeface(typeface, Typeface.BOLD)
-                            setTextColor(ObsidianDialogHelper.TEXT_PRIMARY)
+                            textSize = 13.5f
+                            typeface = com.tom.rv2ide.ui.design.DesignTokens.figtreeMedium(context)
+                            setTextColor(com.tom.rv2ide.ui.design.DesignTokens.textPrimary(context))
                             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
                         }
-                        top.addView(badgeTv)
+                        top.addView(badgeIv)
                         top.addView(titleTv)
                         rowCard.addView(top)
 
                         rowCard.addView(TextView(context).apply {
                             text = item.summary
-                            textSize = 11.5f
-                            setTextColor(ObsidianDialogHelper.TEXT_SECONDARY)
-                            setPadding(px(20), px(3), 0, 0)
+                            textSize = 12f
+                            setTextColor(com.tom.rv2ide.ui.design.DesignTokens.textSecondary(context))
+                            setPadding(px(24), px(3), 0, 0)
                         })
 
                         if (item.remediation.isNotBlank()) {
                             rowCard.addView(TextView(context).apply {
                                 text = item.remediation
-                                textSize = 11f
+                                textSize = 11.5f
                                 setTextColor(iconColor)
-                                setPadding(px(20), px(3), 0, 0)
+                                setPadding(px(24), px(3), 0, 0)
                             })
                         }
 

@@ -75,7 +75,10 @@ class ToolExecutionTracker(
     }
 
     private val consecutiveInvalidArgCounts = mutableMapOf<String, Int>()
+    private val consecutiveFailCountsBySig = mutableMapOf<String, Int>()
     private val fileInspectionCountsByGen = mutableMapOf<String, Int>()
+    private var lastFailedSignature: String? = null
+    private var consecutiveSameSigFailures: Int = 0
 
     data class ExecutionHistoryEntry(
         val generation: Long,
@@ -88,14 +91,17 @@ class ToolExecutionTracker(
     fun incrementMutationGeneration() {
         mutationGeneration++
         consecutiveInvalidArgCounts.clear()
+        consecutiveFailCountsBySig.clear()
         fileInspectionCountsByGen.clear()
+        lastFailedSignature = null
+        consecutiveSameSigFailures = 0
     }
 
     @Synchronized
     fun recordInvalidArgFailureAndShouldBlock(key: String): Boolean {
         val next = (consecutiveInvalidArgCounts[key] ?: 0) + 1
         consecutiveInvalidArgCounts[key] = next
-        return next >= 2
+        return next >= 3
     }
 
     @Synchronized
@@ -299,17 +305,21 @@ class ToolExecutionTracker(
 
         if (prior.generation == mutationGeneration) {
             if (prior.isError) {
-                val errSnippet = prior.content?.take(200)?.let { " Prior error: $it" } ?: ""
-                return ToolResultMessage(
-                    toolCallId = toolCallId,
-                    toolName = rawToolName,
-                    content = "[Policy Guard: Tool call previously failed in current project state. Repetition without mutating state is blocked.$errSnippet]",
-                    isError = true,
-                    status = ToolExecutionStatus.SKIPPED_POLICY_LIMIT,
-                    executionStarted = false,
-                    mutationOccurred = false,
-                    isRecoverable = false
-                )
+                val consecutiveFailCount = if (lastFailedSignature == signature) consecutiveSameSigFailures else 0
+                if (consecutiveFailCount >= 3) {
+                    val errSnippet = prior.content?.take(200)?.let { " Prior error: $it" } ?: ""
+                    return ToolResultMessage(
+                        toolCallId = toolCallId,
+                        toolName = rawToolName,
+                        content = "[Policy Guard: Exact same ($canonicalToolName, arguments) failed 3 times in a row. Try a different tool, arguments, or fallback.$errSnippet]",
+                        isError = true,
+                        status = ToolExecutionStatus.SKIPPED_POLICY_LIMIT,
+                        executionStarted = false,
+                        mutationOccurred = false,
+                        isRecoverable = false
+                    )
+                }
+                return null
             }
 
             val isPureReadTool = when (canonicalToolName) {
@@ -379,12 +389,30 @@ class ToolExecutionTracker(
             isError = isError,
             content = content
         )
-        if (!isError && canonicalToolName != null && argsObj != null) {
-            recordInspectionCount(canonicalToolName, argsObj)
+        if (isError) {
+            if (lastFailedSignature == signature) {
+                consecutiveSameSigFailures++
+            } else {
+                lastFailedSignature = signature
+                consecutiveSameSigFailures = 1
+            }
+            consecutiveFailCountsBySig[signature] = consecutiveSameSigFailures
+        } else {
+            lastFailedSignature = null
+            consecutiveSameSigFailures = 0
+            consecutiveFailCountsBySig.remove(signature)
+            if (canonicalToolName != null && argsObj != null) {
+                recordInspectionCount(canonicalToolName, argsObj)
+            }
         }
         if (status == ToolExecutionStatus.AUTHORIZATION_DENIED) {
             blockedSignatures[signature] = System.currentTimeMillis()
         }
+    }
+
+    @Synchronized
+    fun getConsecutiveFailCount(signature: String): Int {
+        return if (lastFailedSignature == signature) consecutiveSameSigFailures else 0
     }
 
     @Synchronized
@@ -714,9 +742,7 @@ class ToolOrchestrator(
                 val mcpMgr = com.tom.rv2ide.artificial.mcp.McpClientManager.getInstance(appCtx)
                 mcpMgr.setActiveProjectRoot(rootProjectDir)
                 val enabledServers = mcpMgr.getServers(rootProjectDir).filter { it.enabled }
-                if (enabledServers.isEmpty()) {
-                    AgentToolRegistry.syncMcpTools(emptyList())
-                } else {
+                val externalTools = if (enabledServers.isNotEmpty()) {
                     val needsRefresh = enabledServers.any { srv ->
                         mcpMgr.getServerState(srv.id).status != com.tom.rv2ide.artificial.mcp.McpServerStatus.CONNECTED
                     }
@@ -724,9 +750,23 @@ class ToolOrchestrator(
                         onEvent(StreamEvent.StatusUpdate("Connecting MCP tool servers..."))
                         mcpMgr.refreshAllTools(rootProjectDir)
                     } else {
-                        AgentToolRegistry.syncMcpTools(mcpMgr.getDiscoveredTools())
+                        mcpMgr.getDiscoveredTools()
                     }
+                } else {
+                    emptyList()
                 }
+                val nativeDeviceTools = setOf(
+                    AgentToolRegistry.TOOL_LAUNCH_ANDROID_APP,
+                    AgentToolRegistry.TOOL_READ_DEVICE_LOGCAT,
+                    AgentToolRegistry.TOOL_RUN_HOST_SHELL
+                )
+                val unifiedBuiltInTools = com.tom.rv2ide.artificial.mcp.BuiltInMcpServerBridge
+                    .listAllUnifiedTools(appCtx, rootProjectDir)
+                    .filter { it.name !in nativeDeviceTools }
+                val mergedTools = LinkedHashMap<String, com.tom.rv2ide.artificial.mcp.McpDiscoveredTool>()
+                unifiedBuiltInTools.forEach { mergedTools[it.name] = it }
+                externalTools.forEach { mergedTools[it.name] = it }
+                AgentToolRegistry.syncMcpTools(mergedTools.values.toList())
             } catch (_: Throwable) {}
             hasEnabledSkills = try {
                 com.tom.rv2ide.artificial.skills.SkillManager.getInstance(appCtx).hasEnabledSkills(rootProjectDir)
@@ -1431,6 +1471,20 @@ class ToolOrchestrator(
                         }.trim()
                         Triple(ActivityEventType.TERMINAL_COMMAND, "Run ${cmd.take(44)}".trim(), cmd)
                     }
+                    AgentToolRegistry.TOOL_RUN_HOST_SHELL -> {
+                        val cmd = argsObj.optString("command", argsObj.optString("cmd", "")).trim()
+                        Triple(ActivityEventType.TERMINAL_COMMAND, "Host ${cmd.take(42)}".trim(), cmd)
+                    }
+                    AgentToolRegistry.TOOL_LAUNCH_ANDROID_APP -> {
+                        val pkg = argsObj.optString("package_name", argsObj.optString("packageName", "")).trim()
+                        Triple(ActivityEventType.TOOL_CALL, "Launch ${pkg.ifBlank { "app" }}", pkg)
+                    }
+                    AgentToolRegistry.TOOL_READ_DEVICE_LOGCAT -> {
+                        val pkg = argsObj.optString("package_name", argsObj.optString("packageName", "")).trim()
+                        val flt = argsObj.optString("filter", "").trim()
+                        val sub = listOfNotNull(pkg.takeIf { it.isNotBlank() }, flt.takeIf { it.isNotBlank() }).joinToString(" · ").ifBlank { "device logcat" }
+                        Triple(ActivityEventType.SEARCH, "Logcat $sub".take(48), sub)
+                    }
                     AgentToolRegistry.TOOL_LIST_DIRECTORY,
                     AgentToolRegistry.TOOL_LIST_PROJECT_FILES -> {
                         val sub = argsObj.optString("subDirectory", argsObj.optString("path", "")).trim()
@@ -1718,8 +1772,9 @@ class ToolOrchestrator(
                         }.trim()
                         val exit = toolResult.exitCode ?: (if (toolResult.isError) 1 else 0)
                         completedMeta["exitCode"] = exit.toString()
+                        val prefix = if (canonicalName == AgentToolRegistry.TOOL_RUN_HOST_SHELL) "Host" else "Run"
                         toolRunningEvent.copy(
-                            title = "Run ${cmd.take(44)}".trim(),
+                            title = "$prefix ${cmd.take(44)}".trim(),
                             subtitle = cmd,
                             status = if (toolResult.isError) ActivityEventStatus.FAILED else ActivityEventStatus.COMPLETED,
                             content = toolResult.content,
@@ -1877,7 +1932,9 @@ class ToolOrchestrator(
                     if (consecutiveIdenticalFailCount >= 3) {
                         roundRepeatedIdenticalFail = true
                     }
-                    if (canonicalName == AgentToolRegistry.TOOL_RUN_TERMINAL_COMMAND) {
+                    if (canonicalName == AgentToolRegistry.TOOL_RUN_TERMINAL_COMMAND ||
+                        canonicalName == AgentToolRegistry.TOOL_RUN_HOST_SHELL
+                    ) {
                         roundHadFailedTerminal = true
                     }
                 } else {
@@ -1892,13 +1949,18 @@ class ToolOrchestrator(
                             AgentToolRegistry.TOOL_LIST_PROJECT_FILES,
                             AgentToolRegistry.TOOL_GET_FILE_OUTLINE,
                             AgentToolRegistry.TOOL_INSPECT_FILE_INFO,
-                            AgentToolRegistry.TOOL_INSPECT_PROJECT
-                        )
+                            AgentToolRegistry.TOOL_INSPECT_PROJECT,
+                            AgentToolRegistry.TOOL_LAUNCH_ANDROID_APP,
+                            AgentToolRegistry.TOOL_READ_DEVICE_LOGCAT,
+                            AgentToolRegistry.TOOL_RUN_HOST_SHELL
+                        ) || AgentToolRegistry.isMcpTool(canonicalName)
                     ) {
                         roundHadSuccessfulRead = true
                     }
                 }
-                if (canonicalName == AgentToolRegistry.TOOL_RUN_TERMINAL_COMMAND) {
+                if (canonicalName == AgentToolRegistry.TOOL_RUN_TERMINAL_COMMAND ||
+                    canonicalName == AgentToolRegistry.TOOL_RUN_HOST_SHELL
+                ) {
                     roundHadAnyTerminal = true
                 }
                 if (toolResult.mutationOccurred) {
@@ -2156,30 +2218,30 @@ class ToolOrchestrator(
                 consecutiveZeroEditReadErrorSteps++
             }
 
-            if (consecutiveZeroEditReadErrorSteps >= 6) {
-                loopGuardStopMessage = "Stopped after $consecutiveZeroEditReadErrorSteps consecutive steps with zero successful edits or reads (shell/tool thrash guard)."
+            if (consecutiveZeroEditReadErrorSteps >= 10) {
+                loopGuardStopMessage = "Stopped after $consecutiveZeroEditReadErrorSteps consecutive steps with zero successful tool actions."
                 onEvent(StreamEvent.StatusUpdate(loopGuardStopMessage!!))
                 break
             }
 
-            if ((consecutiveFailedTerminalCmds >= 2 || roundRepeatedIdenticalFail) && terminalThrashNudgeCount < 2) {
+            if ((consecutiveFailedTerminalCmds >= 3 || roundRepeatedIdenticalFail) && terminalThrashNudgeCount < 2) {
                 terminalThrashNudgeCount++
                 workingMessages.add(
                     UnifiedChatMessage(
                         role = ChatRole.USER,
-                        content = "STOP retrying failing shell commands. Use search_project, read_project_file, and patch_project_file directly to apply the requested edits, then summarize your result."
+                        content = "STOP repeating the exact same failing command/call. Use `launch_android_app`, `read_device_logcat`, `run_host_shell`, or direct project tools with alternative arguments/fallbacks."
                     )
                 )
-                onEvent(StreamEvent.StatusUpdate("Thrash guard: redirecting away from failing shell commands to direct edit tools..."))
+                onEvent(StreamEvent.StatusUpdate("Thrash guard: redirecting to alternative tools/fallbacks..."))
             }
 
             // Reset failure rounds when all tools succeed, a mutation succeeds, OR a build-repair iteration makes progress (errors dropped/changed).
-            if (roundAllSucceeded || roundHadSuccessfulMutation || roundBuildProgressed) {
+            if (roundAllSucceeded || roundHadSuccessfulMutation || roundBuildProgressed || roundHadSuccessfulRead) {
                 consecutiveFailureRounds = 0
             } else {
                 consecutiveFailureRounds++
-                if (consecutiveFailureRounds >= 4) {
-                    onEvent(StreamEvent.StatusUpdate("Halting loop: 4 consecutive failure rounds encountered without progress."))
+                if (consecutiveFailureRounds >= 6) {
+                    onEvent(StreamEvent.StatusUpdate("Halting loop: 6 consecutive failure rounds encountered without progress."))
                     break
                 }
             }
@@ -2604,8 +2666,11 @@ class ToolOrchestrator(
                 else -> status.verificationLevel
             }
 
-            val mainChanges = if (turnModifiedFiles.isNotEmpty()) {
-                "Modified ${turnModifiedFiles.size} file(s): ${turnModifiedFiles.joinToString(", ")}"
+            val visibleModifiedFiles = turnModifiedFiles.filterNot {
+                com.tom.rv2ide.artificial.rollback.ShadowGitCheckpointManager.isIgnoredBuildArtifact(it)
+            }
+            val mainChanges = if (visibleModifiedFiles.isNotEmpty()) {
+                "Modified ${visibleModifiedFiles.size} file(s): ${visibleModifiedFiles.joinToString(", ")}"
             } else if (filesInspectedTracker.isNotEmpty()) {
                 "Inspected ${filesInspectedTracker.size} file(s) without modifications"
             } else {
@@ -2614,7 +2679,7 @@ class ToolOrchestrator(
 
             return AgentCompletionReport(
                 goalOrRootCause = userGoal.take(140),
-                filesModified = turnModifiedFiles.toList(),
+                filesModified = visibleModifiedFiles,
                 mainChangesSummary = mainChanges,
                 validationChecksRun = allChecks,
                 validationPassed = finalPassed,
@@ -2622,7 +2687,7 @@ class ToolOrchestrator(
                 repairAttemptsUsed = iterationsUsed,
                 remainingErrors = allErrors,
                 nextActionableStep = status.nextActionableStep ?: if (!finalPassed) "Address remaining error(s) and retry." else null,
-                rollbackSessionId = if (turnModifiedFiles.isNotEmpty()) runSessionId else null,
+                rollbackSessionId = if (visibleModifiedFiles.isNotEmpty()) runSessionId else null,
                 isRolledBack = rolledBack
             )
         }
@@ -2630,6 +2695,9 @@ class ToolOrchestrator(
         val buildCurrent = buildExecuted && buildPassed && (lastBuildGeneration == currentGeneration)
         val testsCurrent = testsExecuted && testsPassed && (lastTestGeneration == currentGeneration)
         val hasFailedTests = testsExecuted && !testsPassed
+        val visibleModifiedFiles = turnModifiedFiles.filterNot {
+            com.tom.rv2ide.artificial.rollback.ShadowGitCheckpointManager.isIgnoredBuildArtifact(it)
+        }
 
         val verificationLevel = when {
             rolledBack -> VerificationLevel.ROLLED_BACK
@@ -2639,7 +2707,7 @@ class ToolOrchestrator(
             buildCurrent && testsCurrent -> VerificationLevel.BUILT_AND_VERIFIED
             buildCurrent -> VerificationLevel.BUILT_AND_VERIFIED
             testsCurrent -> VerificationLevel.TESTS_PASSED
-            turnModifiedFiles.isNotEmpty() -> VerificationLevel.IMPLEMENTED_UNVERIFIED
+            visibleModifiedFiles.isNotEmpty() -> VerificationLevel.IMPLEMENTED_UNVERIFIED
             else -> VerificationLevel.NOT_VERIFIED
         }
 
@@ -2650,8 +2718,8 @@ class ToolOrchestrator(
             VerificationLevel.NOT_VERIFIED
         ) && unrecoveredErrors.isEmpty() && !rolledBack && !hasFailedTests && (!buildExecuted || buildPassed)
 
-        val mainChanges = if (turnModifiedFiles.isNotEmpty()) {
-            "Modified ${turnModifiedFiles.size} file(s): ${turnModifiedFiles.joinToString(", ")}"
+        val mainChanges = if (visibleModifiedFiles.isNotEmpty()) {
+            "Modified ${visibleModifiedFiles.size} file(s): ${visibleModifiedFiles.joinToString(", ")}"
         } else if (filesInspectedTracker.isNotEmpty()) {
             "Inspected ${filesInspectedTracker.size} file(s) without modifications"
         } else {
@@ -2660,7 +2728,7 @@ class ToolOrchestrator(
 
         return AgentCompletionReport(
             goalOrRootCause = userGoal.take(140),
-            filesModified = turnModifiedFiles.toList(),
+            filesModified = visibleModifiedFiles,
             mainChangesSummary = mainChanges,
             validationChecksRun = validationChecks,
             validationPassed = validationPassed,
@@ -2670,10 +2738,10 @@ class ToolOrchestrator(
             nextActionableStep = if (!validationPassed) {
                 if (hasFailedTests) "Fix failing test assertions and re-run tests."
                 else if (buildExecuted && !buildPassed) "Resolve compilation/build errors."
-                else if (turnModifiedFiles.isNotEmpty() && !buildCurrent) "Build or run tests to verify recent modifications."
+                else if (visibleModifiedFiles.isNotEmpty() && !buildCurrent) "Build or run tests to verify recent modifications."
                 else "Address remaining error(s) and retry."
             } else null,
-            rollbackSessionId = if (turnModifiedFiles.isNotEmpty()) runSessionId else null,
+            rollbackSessionId = if (visibleModifiedFiles.isNotEmpty()) runSessionId else null,
             isRolledBack = rolledBack
         )
     }
@@ -2711,6 +2779,17 @@ class ToolOrchestrator(
                 argsObj.optString("command").ifBlank {
                     argsObj.optString("cmd").ifBlank { argsObj.optString("input") }
                 }.trim()
+            }
+            AgentToolRegistry.TOOL_RUN_HOST_SHELL -> {
+                argsObj.optString("command", argsObj.optString("cmd", "")).trim()
+            }
+            AgentToolRegistry.TOOL_LAUNCH_ANDROID_APP -> {
+                argsObj.optString("package_name", argsObj.optString("packageName", "")).trim()
+            }
+            AgentToolRegistry.TOOL_READ_DEVICE_LOGCAT -> {
+                val pkg = argsObj.optString("package_name", argsObj.optString("packageName", "")).trim()
+                val flt = argsObj.optString("filter", "").trim()
+                listOfNotNull(pkg.takeIf { it.isNotBlank() }, flt.takeIf { it.isNotBlank() }).joinToString(" | ").ifBlank { "logcat" }
             }
             AgentToolRegistry.TOOL_BUILD_CURRENT_PROJECT -> {
                 argsObj.optString("buildMode", "").ifBlank { SharedBuildOrchestrator.getCurrentBuildMode().name }
@@ -3058,6 +3137,8 @@ class ToolOrchestrator(
             AgentToolRegistry.TOOL_READ_FILE_RANGE,
             AgentToolRegistry.TOOL_RUN_TERMINAL_COMMAND,
             AgentToolRegistry.TOOL_SEARCH_PROJECT -> capToolOutput(rawResult.content, maxBytes = 4600, maxLines = 110)
+            AgentToolRegistry.TOOL_READ_DEVICE_LOGCAT,
+            AgentToolRegistry.TOOL_RUN_HOST_SHELL -> capToolOutput(rawResult.content, maxBytes = 6400, maxLines = 160)
             else -> capToolOutput(rawResult.content)
         }
         val finalResult = if (cappedContent == rawResult.content) {
@@ -3068,17 +3149,12 @@ class ToolOrchestrator(
 
         if (executionTracker != null && callSig != null) {
             executionTracker.recordExecution(callSig, finalResult.status, finalResult.isError, finalResult.content, canonicalName, args)
-            if (finalResult.isError) {
-                val errKey = "$canonicalName|${finalResult.content.lines().firstOrNull().orEmpty().take(80)}"
-                if (executionTracker.recordInvalidArgFailureAndShouldBlock(errKey)) {
-                    executionTracker.blockSignature(callSig)
-                    return finalResult.copy(
-                        content = "${finalResult.content}\n[Tool Loop Guard: '$canonicalName' failed twice consecutively with the same error. Stop repeating this call and adjust strategy.]",
-                        isRecoverable = false
-                    )
-                }
-            } else {
-                executionTracker.clearInvalidArgFailuresForTool(canonicalName)
+            if (finalResult.isError && executionTracker.getConsecutiveFailCount(callSig) >= 3) {
+                executionTracker.blockSignature(callSig)
+                return finalResult.copy(
+                    content = "${finalResult.content}\n[Tool Loop Guard: Exact same '$canonicalName' call failed 3 times in a row. Switch tools, arguments, or fallback strategy.]",
+                    isRecoverable = false
+                )
             }
         }
 
@@ -4827,6 +4903,186 @@ class ToolOrchestrator(
                 }
             }
 
+            AgentToolRegistry.TOOL_LAUNCH_ANDROID_APP -> {
+                val ctx = webSearchManager.appContext
+                    ?: try { com.tom.rv2ide.app.BaseApplication.getBaseInstance() } catch (_: Throwable) { null }
+                    ?: return ToolResultMessage(
+                        toolCallId = toolCall.id,
+                        toolName = toolCall.name,
+                        content = "Error: Application context unavailable for launch_android_app.",
+                        isError = true,
+                        status = ToolExecutionStatus.EXECUTION_FAILURE,
+                        executionStarted = false,
+                        mutationOccurred = false
+                    )
+                val pkg = args.optString("package_name", args.optString("packageName", args.optString("pkg", ""))).trim()
+                val root = projectRootProvider()
+                val gateResult = ActionPolicyGate.checkAndRequestApproval(
+                    actionType = ActionType.EXECUTE_COMMAND,
+                    targetDetail = "Launch Android app: $pkg",
+                    projectRoot = root,
+                    proposedDiff = args.toString(2)
+                )
+                if (gateResult == UserApprovalResult.REFUSE || gateResult == UserApprovalResult.DENIED_BY_POLICY) {
+                    return ToolResultMessage(
+                        toolCallId = toolCall.id,
+                        toolName = toolCall.name,
+                        content = "Action refused by user: launching '$pkg' was denied.",
+                        isError = true,
+                        status = ToolExecutionStatus.AUTHORIZATION_DENIED,
+                        executionStarted = false,
+                        mutationOccurred = false,
+                        isRecoverable = false
+                    )
+                }
+                onEvent(StreamEvent.StatusUpdate("Launching $pkg..."))
+                val jsonOut = com.tom.rv2ide.artificial.mcp.BuiltInMcpServerBridge.executeLaunchAndroidApp(ctx, args, root)
+                val launched = runCatching { JSONObject(jsonOut).optBoolean("launched", false) }.getOrDefault(false)
+                ToolResultMessage(
+                    toolCallId = toolCall.id,
+                    toolName = toolCall.name,
+                    content = jsonOut,
+                    isError = !launched,
+                    status = if (launched) ToolExecutionStatus.SUCCESS else ToolExecutionStatus.EXECUTION_FAILURE,
+                    executionStarted = true,
+                    mutationOccurred = false
+                )
+            }
+
+            AgentToolRegistry.TOOL_READ_DEVICE_LOGCAT -> {
+                val ctx = webSearchManager.appContext
+                    ?: try { com.tom.rv2ide.app.BaseApplication.getBaseInstance() } catch (_: Throwable) { null }
+                    ?: return ToolResultMessage(
+                        toolCallId = toolCall.id,
+                        toolName = toolCall.name,
+                        content = "Error: Application context unavailable for read_device_logcat.",
+                        isError = true,
+                        status = ToolExecutionStatus.EXECUTION_FAILURE,
+                        executionStarted = false,
+                        mutationOccurred = false
+                    )
+                val root = projectRootProvider()
+                onEvent(StreamEvent.StatusUpdate("Capturing device logcat..."))
+                val logOut = com.tom.rv2ide.artificial.mcp.BuiltInMcpServerBridge.executeReadDeviceLogcat(
+                    ctx, args, root, cancellationToken
+                )
+                val isErr = logOut.startsWith("[MCP Tool Error]")
+                ToolResultMessage(
+                    toolCallId = toolCall.id,
+                    toolName = toolCall.name,
+                    content = logOut,
+                    isError = isErr,
+                    status = if (isErr) ToolExecutionStatus.EXECUTION_FAILURE else ToolExecutionStatus.SUCCESS,
+                    executionStarted = true,
+                    mutationOccurred = false
+                )
+            }
+
+            AgentToolRegistry.TOOL_RUN_HOST_SHELL -> {
+                val ctx = webSearchManager.appContext
+                    ?: try { com.tom.rv2ide.app.BaseApplication.getBaseInstance() } catch (_: Throwable) { null }
+                    ?: return ToolResultMessage(
+                        toolCallId = toolCall.id,
+                        toolName = toolCall.name,
+                        content = "Error: Application context unavailable for run_host_shell.",
+                        isError = true,
+                        status = ToolExecutionStatus.EXECUTION_FAILURE,
+                        executionStarted = false,
+                        mutationOccurred = false
+                    )
+                val cmd = args.optString("command", args.optString("cmd", args.optString("input", ""))).trim()
+                if (cmd.isEmpty()) {
+                    return ToolResultMessage(
+                        toolCallId = toolCall.id,
+                        toolName = toolCall.name,
+                        content = "Error: 'command' parameter is required for run_host_shell.",
+                        isError = true,
+                        status = ToolExecutionStatus.INVALID_ARGUMENTS,
+                        executionStarted = false,
+                        mutationOccurred = false
+                    )
+                }
+                val root = projectRootProvider()
+                val rawWorkdir = args.optString("workdir", args.optString("workingDir", args.optString("cwd", ""))).trim()
+                val targetDir = if (rawWorkdir.isNotEmpty() && root != null) {
+                    val f = File(rawWorkdir)
+                    if (f.isAbsolute) f else File(root, rawWorkdir)
+                } else {
+                    root
+                }
+                if (ActionPolicyGate.isCatastrophicShellCommand(cmd, root)) {
+                    return ToolResultMessage(
+                        toolCallId = toolCall.id,
+                        toolName = toolCall.name,
+                        content = "Blocked: Catastrophic host shell command ('$cmd') is prohibited.",
+                        isError = true,
+                        status = ToolExecutionStatus.AUTHORIZATION_DENIED,
+                        executionStarted = false,
+                        mutationOccurred = false,
+                        isRecoverable = false
+                    )
+                }
+                val externalCmdPaths = ActionPolicyGate.extractOutOfWorkspacePathsFromCommand(cmd, targetDir, root)
+                for (extPath in externalCmdPaths) {
+                    val approved = ActionPolicyGate.requestOutOfWorkspaceAccess(
+                        actionLabel = "Run Host Shell",
+                        targetPath = extPath.path,
+                        projectRoot = root,
+                        engineLabel = "CURSED"
+                    )
+                    if (!approved) {
+                        return ToolResultMessage(
+                            toolCallId = toolCall.id,
+                            toolName = toolCall.name,
+                            content = "Action refused by user: host shell command accessing '${extPath.path}' was denied.",
+                            isError = true,
+                            status = ToolExecutionStatus.AUTHORIZATION_DENIED,
+                            executionStarted = false,
+                            mutationOccurred = false,
+                            isRecoverable = false
+                        )
+                    }
+                }
+                val gateResult = ActionPolicyGate.checkAndRequestApproval(
+                    actionType = ActionType.EXECUTE_COMMAND,
+                    targetDetail = cmd,
+                    projectRoot = root,
+                    proposedDiff = "Host Shell: $cmd\nWorking Directory: ${targetDir?.absolutePath ?: "(active project)"}"
+                )
+                if (gateResult == UserApprovalResult.REFUSE || gateResult == UserApprovalResult.DENIED_BY_POLICY) {
+                    return ToolResultMessage(
+                        toolCallId = toolCall.id,
+                        toolName = toolCall.name,
+                        content = "Action refused by user: execution of host shell command '$cmd' was denied.",
+                        isError = true,
+                        status = ToolExecutionStatus.AUTHORIZATION_DENIED,
+                        executionStarted = false,
+                        mutationOccurred = false,
+                        isRecoverable = false
+                    )
+                }
+                onEvent(StreamEvent.StatusUpdate("Running host shell: $cmd..."))
+                val out = com.tom.rv2ide.artificial.mcp.BuiltInMcpServerBridge.executeRunHostShell(
+                    ctx, args, root, cancellationToken
+                )
+                val parsedExit = Regex("""Exit Code:\s*(-?\d+)""").find(out)?.groupValues?.get(1)?.toIntOrNull()
+                val isErr = out.startsWith("[MCP Tool Error]") || (parsedExit != null && parsedExit != 0)
+                val isMutating = TerminalCommandClassifier.isMutatingOrBuildCommand(cmd)
+                if (isMutating) {
+                    executionTracker?.incrementMutationGeneration()
+                }
+                ToolResultMessage(
+                    toolCallId = toolCall.id,
+                    toolName = toolCall.name,
+                    content = out,
+                    isError = isErr,
+                    status = if (isErr) ToolExecutionStatus.EXECUTION_FAILURE else ToolExecutionStatus.SUCCESS,
+                    executionStarted = true,
+                    mutationOccurred = isMutating,
+                    exitCode = parsedExit
+                )
+            }
+
             else -> {
                 val mcpBinding = AgentToolRegistry.findMcpBinding(canonicalName)
                     ?: AgentToolRegistry.findMcpBinding(toolCall.name)
@@ -4847,7 +5103,9 @@ class ToolOrchestrator(
                     val root = projectRootProvider()
                     val mcpMgr = com.tom.rv2ide.artificial.mcp.McpClientManager.getInstance(ctx)
                     val serverConfig = mcpMgr.getServer(mcpBinding.serverId, root)
-                    if (serverConfig == null || !serverConfig.enabled) {
+                    val isUnifiedBuiltIn = com.tom.rv2ide.artificial.mcp.BuiltInMcpServerBridge
+                        .findUnifiedToolDef(ctx, mcpBinding.originalToolName, root) != null
+                    if ((serverConfig == null || !serverConfig.enabled) && !isUnifiedBuiltIn) {
                         return ToolResultMessage(
                             toolCallId = toolCall.id,
                             toolName = toolCall.name,
@@ -4889,7 +5147,17 @@ class ToolOrchestrator(
 
                     onEvent(StreamEvent.StatusUpdate("MCP · ${mcpBinding.serverName}/${mcpBinding.originalToolName}..."))
                     try {
-                        val resultText = mcpMgr.callTool(serverConfig, mcpBinding.originalToolName, args)
+                        val resultText = if (serverConfig != null) {
+                            mcpMgr.callTool(serverConfig, mcpBinding.originalToolName, args)
+                        } else {
+                            com.tom.rv2ide.artificial.mcp.BuiltInMcpServerBridge.callUnifiedTool(
+                                context = ctx,
+                                toolName = mcpBinding.originalToolName,
+                                arguments = args,
+                                projectRoot = root,
+                                cancellationToken = cancellationToken
+                            ) ?: "[MCP Tool Error] Built-in tool '${mcpBinding.originalToolName}' is unavailable."
+                        }
                         val isToolErr = resultText.startsWith("[MCP Tool Error]") || resultText.startsWith("Error (")
                         ToolResultMessage(
                             toolCallId = toolCall.id,
@@ -4972,7 +5240,8 @@ class ToolOrchestrator(
                 AgentToolRegistry.TOOL_LIST_DIRECTORY,
                 AgentToolRegistry.TOOL_LIST_PROJECT_FILES,
                 AgentToolRegistry.TOOL_READ_PROJECT_FILE,
-                AgentToolRegistry.TOOL_GET_BUILD_DIAGNOSTICS
+                AgentToolRegistry.TOOL_GET_BUILD_DIAGNOSTICS,
+                AgentToolRegistry.TOOL_READ_DEVICE_LOGCAT
             )
         } else {
             buildSet {
@@ -4981,6 +5250,9 @@ class ToolOrchestrator(
                 add(AgentToolRegistry.TOOL_READ_PROJECT_FILE)
                 add(AgentToolRegistry.TOOL_APPLY_FILE_CHANGES)
                 add(AgentToolRegistry.TOOL_RUN_TERMINAL_COMMAND)
+                add(AgentToolRegistry.TOOL_LAUNCH_ANDROID_APP)
+                add(AgentToolRegistry.TOOL_READ_DEVICE_LOGCAT)
+                add(AgentToolRegistry.TOOL_RUN_HOST_SHELL)
                 add(AgentToolRegistry.TOOL_BUILD_CURRENT_PROJECT)
                 add(AgentToolRegistry.TOOL_GET_BUILD_DIAGNOSTICS)
                 if (userPromptLower.contains("directory") || userPromptLower.contains("folder") ||
@@ -5031,7 +5303,8 @@ class ToolOrchestrator(
             AgentToolRegistry.TOOL_GET_TYPE_HIERARCHY,
             AgentToolRegistry.TOOL_GET_HISTORICAL_TOOL_OUTPUT,
             AgentToolRegistry.TOOL_WEB_SEARCH,
-            AgentToolRegistry.TOOL_OPEN_URL -> true
+            AgentToolRegistry.TOOL_OPEN_URL,
+            AgentToolRegistry.TOOL_READ_DEVICE_LOGCAT -> true
             else -> false
         }
     }
@@ -5414,6 +5687,7 @@ class ToolOrchestrator(
             AgentToolRegistry.TOOL_GET_BUILD_DIAGNOSTICS,
             AgentToolRegistry.TOOL_READ_BUILD_LOG,
             AgentToolRegistry.TOOL_GET_HISTORICAL_TOOL_OUTPUT,
+            AgentToolRegistry.TOOL_READ_DEVICE_LOGCAT,
             AgentToolRegistry.TOOL_LOAD_SKILL,
             AgentToolRegistry.TOOL_UPDATE_PLAN -> true
             AgentToolRegistry.TOOL_RESOLVE_IMPORT -> !args.optBoolean("insert", true)

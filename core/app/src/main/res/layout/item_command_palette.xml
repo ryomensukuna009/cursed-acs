@@ -4,25 +4,29 @@
     android:layout_height="wrap_content"
     android:orientation="horizontal"
     android:gravity="center_vertical"
+    android:minHeight="52dp"
     android:paddingVertical="10dp"
-    android:paddingHorizontal="8dp"
+    android:paddingHorizontal="10dp"
     android:background="?attr/selectableItemBackground"
     android:clickable="true"
     android:focusable="true">
 
     <TextView
         android:id="@+id/paletteItemIcon"
-        android:layout_width="32dp"
-        android:layout_height="32dp"
+        android:layout_width="36dp"
+        android:layout_height="28dp"
+        android:background="@drawable/bg_ai_chip_6dp"
+        android:fontFamily="@font/jetbrains_mono_medium"
         android:gravity="center"
-        android:text="⚡"
-        android:textSize="18sp" />
+        android:text="CMD"
+        android:textColor="?attr/dsAccent"
+        android:textSize="10.5sp" />
 
     <LinearLayout
         android:layout_width="0dp"
         android:layout_height="wrap_content"
         android:layout_weight="1"
-        android:layout_marginStart="8dp"
+        android:layout_marginStart="10dp"
         android:orientation="vertical">
 
         <TextView
@@ -30,18 +34,18 @@
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
             android:text="Command Title"
-            android:textAppearance="?attr/textAppearanceBodyMedium"
-            android:textStyle="bold"
-            android:textColor="?attr/colorOnSurface" />
+            android:fontFamily="@font/figtree_medium"
+            android:textSize="14.5sp"
+            android:textColor="?attr/dsTextPrimary" />
 
         <TextView
             android:id="@+id/paletteItemSubtitle"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
-            android:text="Category • Description"
-            android:textAppearance="?attr/textAppearanceBodySmall"
-            android:textColor="?attr/colorOnSurfaceVariant"
-            android:textSize="11sp" />
+            android:text="Category · Description"
+            android:fontFamily="@font/figtree_regular"
+            android:textColor="?attr/dsTextSecondary"
+            android:textSize="12sp" />
 
     </LinearLayout>
 
@@ -50,12 +54,12 @@
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
         android:layout_marginStart="8dp"
-        android:background="@drawable/bg_code_tag"
-        android:paddingHorizontal="6dp"
-        android:paddingVertical="2dp"
+        android:background="@drawable/bg_ai_chip_6dp"
+        android:fontFamily="@font/jetbrains_mono_regular"
+        android:paddingHorizontal="8dp"
+        android:paddingVertical="3dp"
         android:text="Ctrl+P"
-        android:textAppearance="?attr/textAppearanceLabelSmall"
-        android:textColor="?attr/colorPrimary"
+        android:textColor="?attr/dsAccent"
         android:textSize="11sp" />
 
 </LinearLayout>

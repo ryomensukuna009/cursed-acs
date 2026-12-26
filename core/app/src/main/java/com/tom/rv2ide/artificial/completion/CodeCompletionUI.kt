@@ -44,19 +44,19 @@ class CodeCompletionUI(
     
     private fun setupEditorListeners() {
         contentChangeReceipt = editor.subscribeEvent(ContentChangeEvent::class.java) { event, _ ->
-            if (isListening) {
+            if (isListening && !AICodePredictionStore.isReady(editor.context)) {
                 onContentChanged(event)
             }
         }
         
         selectionChangeReceipt = editor.subscribeEvent(SelectionChangeEvent::class.java) { event, _ ->
-            if (isListening) {
+            if (isListening && !AICodePredictionStore.isReady(editor.context)) {
                 onSelectionChanged(event)
             }
         }
         
         editor.setOnKeyListener { _, keyCode, event ->
-            if (!isListening) return@setOnKeyListener false
+            if (!isListening || AICodePredictionStore.isReady(editor.context)) return@setOnKeyListener false
             
             if (event.action == KeyEvent.ACTION_DOWN) {
                 when (keyCode) {

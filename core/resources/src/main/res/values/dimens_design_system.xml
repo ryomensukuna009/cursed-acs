@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+  <!-- Strict Spacing Scale: 4, 8, 12, 16, 24, 32, 48dp -->
+  <dimen name="ds_space_4">4dp</dimen>
+  <dimen name="ds_space_8">8dp</dimen>
+  <dimen name="ds_space_12">12dp</dimen>
+  <dimen name="ds_space_16">16dp</dimen>
+  <dimen name="ds_space_24">24dp</dimen>
+  <dimen name="ds_space_32">32dp</dimen>
+  <dimen name="ds_space_48">48dp</dimen>
+
+  <!-- Corner Radius Scale (iPhone / iOS-style tight corners) -->
+  <dimen name="ds_radius_pill">12dp</dimen>
+  <dimen name="ds_radius_tag">8dp</dimen>
+  <dimen name="ds_radius_input">10dp</dimen>
+  <dimen name="ds_radius_row">10dp</dimen>
+  <dimen name="ds_radius_code">10dp</dimen>
+  <dimen name="ds_radius_card">14dp</dimen>
+  <dimen name="ds_radius_dialog">16dp</dimen>
+  <dimen name="ds_radius_sheet">20dp</dimen>
+
+  <!-- Tap Targets & List Rows -->
+  <dimen name="ds_min_tap_target">48dp</dimen>
+  <dimen name="ds_row_single_line">56dp</dimen>
+  <dimen name="ds_row_two_line">72dp</dimen>
+  <dimen name="ds_screen_margin">16dp</dimen>
+  <dimen name="ds_fab_size">56dp</dimen>
+
+  <!-- Button Heights -->
+  <dimen name="ds_btn_height_sm">32dp</dimen>
+  <dimen name="ds_btn_height_md">40dp</dimen>
+  <dimen name="ds_btn_height_lg">48dp</dimen>
+</resources>

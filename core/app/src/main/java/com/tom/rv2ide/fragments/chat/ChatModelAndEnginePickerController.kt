@@ -2,6 +2,7 @@ package com.tom.rv2ide.fragments.chat
 
 import android.content.Context
 import android.content.Intent
+import android.content.res.ColorStateList
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
@@ -37,7 +38,10 @@ import com.tom.rv2ide.artificial.chat.ProviderIconHelper
 import com.tom.rv2ide.artificial.dialogs.ObsidianDialogHelper
 import com.tom.rv2ide.artificial.dialogs.ProviderProfileDialogs
 import com.tom.rv2ide.artificial.hermes.HermesEngineManager
+import com.tom.rv2ide.artificial.opencode.OpenCodeAuthClient
 import com.tom.rv2ide.artificial.opencode.OpenCodeEngineManager
+import com.tom.rv2ide.ui.design.CursedDialogHelper
+import com.tom.rv2ide.ui.design.DesignTokens
 import com.tom.rv2ide.artificial.providers.AuthStyle
 import com.tom.rv2ide.artificial.providers.KeyEntryStatus
 import com.tom.rv2ide.artificial.providers.ProviderConnectionStatus
@@ -366,8 +370,25 @@ internal class ChatModelAndEnginePickerController(
         val providerId = agentsHelper.getProvider()
         val modelId = agentsHelper.getAgent()
         val profile = registryManager.getProfile(providerId)
-        val providerName = profile?.displayName ?: providerId
-        val hasKey = registryManager.hasProviderApiKey(providerId) || profile?.authStyle?.name == "NONE"
+        val lowerProv = providerId.trim().lowercase(Locale.ROOT)
+        val oauthRegInit = OAuthAccountRegistry.getInstance(ctx)
+        val keyPoolInit = ProviderKeyPoolManager.getInstance(ctx)
+        val ocAuthClient = OpenCodeAuthClient.getInstance(ctx)
+        val isAntigravityProv = lowerProv == "antigravity" || lowerProv == "agy" ||
+            lowerProv == "google-antigravity" || lowerProv == "google_antigravity" ||
+            profile?.id?.contains("antigravity", ignoreCase = true) == true
+        val isOpenCodeProv = lowerProv == "opencode" || lowerProv == "opencode_zen" || lowerProv == "opencode-zen"
+        val ocCredsInit = if (isOpenCodeProv) runCatching { ocAuthClient.getCachedCredentials() }.getOrDefault(emptyList()) else emptyList()
+        val ocOAuthCount = oauthRegInit.getAccounts("opencode").size
+        val openCodeSignedIn = isOpenCodeProv && (ocCredsInit.isNotEmpty() || ocOAuthCount > 0)
+        val isOpenAiOAuthProv = (lowerProv == "openai" || lowerProv == "chatgpt") &&
+            oauthRegInit.getAccounts("openai").isNotEmpty() && keyPoolInit.getKeys(providerId).isEmpty()
+        val isAccountLoginProv = isAntigravityProv ||
+            (isOpenCodeProv && (openCodeSignedIn || (keyPoolInit.getKeys(providerId).isEmpty() && SecureKeyStore.getProviderApiKey(ctx, providerId).isNullOrBlank()))) ||
+            isOpenAiOAuthProv ||
+            (oauthRegInit.getAccounts(providerId).isNotEmpty() && keyPoolInit.getKeys(providerId).isEmpty())
+        val providerName = if (isOpenCodeProv) "OpenCode / Zen" else (profile?.displayName ?: providerId)
+        val hasKey = registryManager.hasProviderApiKey(providerId) || profile?.authStyle?.name == "NONE" || openCodeSignedIn
         val caps = registryManager.getEffectiveModelCapabilities(providerId, modelId)
 
         val dialogView = layoutInflater.inflate(R.layout.dialog_model_info, null)
@@ -435,6 +456,12 @@ internal class ChatModelAndEnginePickerController(
 
         titleView.text = modelId
         val connStatus = when {
+            isOpenCodeProv && openCodeSignedIn -> "● Account Signed In"
+            isOpenCodeProv && runCatching { OpenCodeEngineManager.getInstance(ctx).isReady() }.getOrDefault(false) && keyPoolInit.getKeys(providerId).isEmpty() ->
+                "● Built-in Free Ready"
+            isAntigravityProv && oauthRegInit.getAccounts("antigravity").isNotEmpty() -> "● Account Signed In"
+            isAccountLoginProv && (oauthRegInit.getAccounts(providerId).isNotEmpty() || oauthRegInit.getAccounts("openai").isNotEmpty()) ->
+                "● Account Signed In"
             profile == null -> if (hasKey) "● Ready" else "○ Key Required"
             registryManager.getConnectionState(profile) == ProviderConnectionStatus.VERIFIED -> "● Ready (Verified)"
             registryManager.getConnectionState(profile) == ProviderConnectionStatus.TEST_FAILED -> "✕ Test Failed"
@@ -493,13 +520,61 @@ internal class ChatModelAndEnginePickerController(
 
             val oauthReg = OAuthAccountRegistry.getInstance(ctx)
             val keyPoolMgr = ProviderKeyPoolManager.getInstance(ctx)
-            val oauthAccounts = oauthReg.getAccounts(providerId)
-            val activeOAuthAcc = oauthReg.getActiveAccount(providerId)
+            val oauthAccounts = when {
+                isAntigravityProv -> oauthReg.getAccounts("antigravity")
+                lowerProv == "openai" || lowerProv == "chatgpt" -> oauthReg.getAccounts("openai")
+                else -> oauthReg.getAccounts(providerId)
+            }
+            val activeOAuthAcc = when {
+                isAntigravityProv -> oauthReg.getActiveAccount("antigravity")
+                lowerProv == "openai" || lowerProv == "chatgpt" -> oauthReg.getActiveAccount("openai")
+                else -> oauthReg.getActiveAccount(providerId)
+            }
+            val ocCreds = if (isOpenCodeProv) runCatching { ocAuthClient.getCachedCredentials() }.getOrDefault(emptyList()) else emptyList()
             val poolKeys = keyPoolMgr.getKeys(providerId)
             val activePoolKey = keyPoolMgr.getActiveEntry(providerId)
 
             var activeKeyReqsToday = 0
-            if (oauthAccounts.isNotEmpty() && activeOAuthAcc != null) {
+            if (isOpenCodeProv && ocCreds.isNotEmpty() && poolKeys.isEmpty()) {
+                val activeOc = ocCreds.firstOrNull { it.active } ?: ocCreds.first()
+                val ocQuota = ocAuthClient.getCredentialQuotaInfo(activeOc.id)
+                activeKeyReqsToday = ocQuota.requestsToday
+                val rawIdentity = activeOc.email.ifBlank { activeOc.label.ifBlank { activeOc.integrationId } }
+                val masked = EmailMasker.formatEmailForDisplay(ctx, rawIdentity)
+                val tierLabel = activeOc.plan.ifBlank { ocQuota.plan }.ifBlank { activeOc.integrationId }.replaceFirstChar { it.uppercase() }
+                activeKeyLabel?.text = "OpenCode OAuth · $masked"
+                val healthyOcCount = ocCreds.count { !ocAuthClient.getCredentialQuotaInfo(it.id).isExhausted }
+                activeKeyPoolSummary?.text = "$tierLabel · $healthyOcCount of ${ocCreds.size} account${if (ocCreds.size == 1) "" else "s"} ready"
+                activeKeyRing?.bindFromUsage(
+                    usedPercent = ocQuota.usedPercent,
+                    isExhausted = ocQuota.isExhausted,
+                    isRateLimited = ocQuota.isRateLimited,
+                    isHealthyUnknown = ocQuota.usedPercent == null
+                )
+                btnSwitchCredential?.visibility = View.VISIBLE
+                btnSwitchCredential?.text = if (ocCreds.size > 1) "Switch Account" else "Accounts"
+                btnSwitchCredential?.setOnClickListener {
+                    val labels = ocCreds.map { cred ->
+                        val mark = if (cred.id == activeOc.id) "✓ " else ""
+                        val m = EmailMasker.formatEmailForDisplay(ctx, cred.email.ifBlank { cred.label })
+                        val q = ocAuthClient.getCredentialQuotaInfo(cred.id)
+                        "${mark}$m (${cred.plan.ifBlank { cred.integrationId }}) · ${q.statusText}"
+                    }.toTypedArray()
+                    MaterialAlertDialogBuilder(ctx)
+                        .setTitle("Switch OpenCode Account")
+                        .setItems(labels) { _, which ->
+                            val picked = ocCreds[which]
+                            scope.launch {
+                                ocAuthClient.activateCredential(picked.id)
+                                aiAgent.reinitializeWithSelectedModel()
+                                updateTelemetryUi()
+                                onShowSnackbar("Switched OpenCode account")
+                            }
+                        }
+                        .setNegativeButton("Cancel", null)
+                        .show()
+                }
+            } else if (oauthAccounts.isNotEmpty() && activeOAuthAcc != null) {
                 val accIndex = oauthAccounts.indexOfFirst { it.id == activeOAuthAcc.id }.let { if (it >= 0) it + 1 else 1 }
                 val masked = EmailMasker.formatEmailForDisplay(ctx, activeOAuthAcc.email.ifBlank { activeOAuthAcc.plan.ifBlank { "Signed In" } })
                 activeKeyLabel?.text = "Active: Account $accIndex ($masked)"
@@ -565,6 +640,20 @@ internal class ChatModelAndEnginePickerController(
                         .setNegativeButton("Cancel", null)
                         .show()
                 }
+            } else if (isOpenCodeProv && poolKeys.isEmpty() && SecureKeyStore.getProviderApiKey(ctx, providerId).isNullOrBlank() &&
+                runCatching { OpenCodeEngineManager.getInstance(ctx).isReady() }.getOrDefault(false)
+            ) {
+                val freeQuota = ocAuthClient.getCredentialQuotaInfo("builtin_free")
+                activeKeyReqsToday = freeQuota.requestsToday
+                activeKeyLabel?.text = "OpenCode Zen · Built-in Free"
+                activeKeyPoolSummary?.text = freeQuota.statusText.ifBlank { "Built-in Free Tier Ready" }
+                activeKeyRing?.bindFromUsage(
+                    usedPercent = freeQuota.usedPercent,
+                    isExhausted = freeQuota.isExhausted,
+                    isRateLimited = freeQuota.isRateLimited,
+                    isHealthyUnknown = freeQuota.usedPercent == null
+                )
+                btnSwitchCredential?.visibility = View.GONE
             } else if (profile?.authStyle == AuthStyle.NONE) {
                 activeKeyLabel?.text = "Auth: None (Local / LAN)"
                 activeKeyPoolSummary?.text = profile.baseUrl
@@ -610,7 +699,10 @@ internal class ChatModelAndEnginePickerController(
                     oauthReg.getActiveAccount("antigravity")
                         ?: oauthReg.getAllAccounts().firstOrNull { it.provider.contains("antigravity", ignoreCase = true) }
                 } else {
-                    oauthReg.getActiveAccount(providerId)
+                    when (lowerProv) {
+                        "openai", "chatgpt" -> oauthReg.getActiveAccount("openai")
+                        else -> oauthReg.getActiveAccount(providerId)
+                    }
                 }
 
                 if (isAntigravity) {
@@ -660,6 +752,49 @@ internal class ChatModelAndEnginePickerController(
                             oauthReg.unmarkQuotaExhausted(activeAccount.id)
                         }
                         if (manual) onShowSnackbar(if (ok) "Antigravity quota refreshed (${snapshot.lastUpdatedSummary})" else "Antigravity quota failed: ${primaryUi.freshnessText}")
+                    }
+                } else if (isOpenCodeProv && (ocAuthClient.getCachedCredentials().isNotEmpty() ||
+                        (keyPoolMgr.getKeys(providerId).isEmpty() && SecureKeyStore.getProviderApiKey(ctx, providerId).isNullOrBlank()))
+                ) {
+                    standardQuotaContainer?.visibility = View.VISIBLE
+                    antigravityQuotaContainer?.visibility = View.GONE
+                    val cachedCreds = ocAuthClient.getCachedCredentials()
+                    val activeOc = cachedCreds.firstOrNull { it.active } ?: cachedCreds.firstOrNull()
+                    fun bindOpenCodeQuotaUi(q: OpenCodeAuthClient.OpenCodeQuotaInfo) {
+                        val remPct = q.remainingPercent ?: q.usedPercent?.let { ((1f - it) * 100f).toInt().coerceIn(0, 100) }
+                        val col = when {
+                            q.isExhausted || (remPct != null && remPct <= 10) -> "#F85149"
+                            q.isRateLimited || (remPct != null && remPct <= 30) -> "#D29922"
+                            else -> "#3FB950"
+                        }
+                        val headline = when {
+                            q.isExhausted -> "Quota Exhausted"
+                            q.isRateLimited -> "Rate Limited"
+                            remPct != null -> "$remPct% Remaining${if (q.plan.isNotBlank()) " · ${q.plan}" else ""}"
+                            else -> q.statusText.ifBlank { "${q.requestsToday} req today · Ready" }
+                        }
+                        remainingMeterText?.text = headline
+                        remainingMeterText?.setTextColor(Color.parseColor(col))
+                        remainingProgressBar?.progress = remPct ?: if (q.isExhausted) 0 else 100
+                        remainingProgressBar?.setIndicatorColor(Color.parseColor(col))
+                        if (q.usedPercent != null || q.isExhausted || q.isRateLimited) {
+                            standardQuotaRing?.bindFromUsage(q.usedPercent, q.isExhausted, q.isRateLimited, q.usedPercent == null)
+                        } else {
+                            standardQuotaRing?.setQuotaState(QuotaRingView.RingState.HEALTHY_UNLIMITED, 0f)
+                        }
+                        val tierPrefix = activeOc?.plan?.takeIf { it.isNotBlank() }?.let { "$it · " } ?: ""
+                        accountQuotaView?.text = "Account Quota: $tierPrefix${q.statusText} (${q.requestsToday} req · ${q.tokensToday} tok today)"
+                    }
+                    val initialQ = if (activeOc != null) ocAuthClient.getCredentialQuotaInfo(activeOc.id) else ocAuthClient.getCredentialQuotaInfo("builtin_free")
+                    bindOpenCodeQuotaUi(initialQ)
+                    scope.launch {
+                        val liveQ = if (activeOc != null) {
+                            ocAuthClient.fetchLiveQuotaForCredential(activeOc)
+                        } else {
+                            ocAuthClient.fetchBuiltinFreeQuota()
+                        }
+                        bindOpenCodeQuotaUi(liveQ)
+                        if (manual) onShowSnackbar("OpenCode / Zen: ${liveQ.statusText}")
                     }
                 } else {
                     standardQuotaContainer?.visibility = View.VISIBLE
@@ -728,6 +863,27 @@ internal class ChatModelAndEnginePickerController(
                             remainingProgressBar?.setIndicatorColor(Color.parseColor("#F85149"))
                             standardQuotaRing?.setQuotaState(QuotaRingView.RingState.EXHAUSTED, 1f)
                             accountQuotaView?.text = snap.detailText
+                        } else if ((lowerProv == "openai" || lowerProv == "chatgpt") && activeAccount?.accessToken?.isNotBlank() == true) {
+                            val gpt = ProviderOAuthManager.fetchChatGptQuota(activeAccount.accessToken)
+                            val remPct = gpt.remainingFraction?.let { (it * 100.0).toInt().coerceIn(0, 100) }
+                            val usedPct = gpt.remainingFraction?.let { (1.0 - it).toFloat().coerceIn(0f, 1f) } ?: activeAccount.usedPercent
+                            val col = when {
+                                gpt.isExhausted || (remPct != null && remPct <= 10) -> "#F85149"
+                                remPct != null && remPct <= 30 -> "#D29922"
+                                else -> "#3FB950"
+                            }
+                            remainingMeterText?.text = gpt.label
+                            remainingMeterText?.setTextColor(Color.parseColor(col))
+                            remainingProgressBar?.progress = remPct ?: if (gpt.isExhausted) 0 else 100
+                            remainingProgressBar?.setIndicatorColor(Color.parseColor(col))
+                            standardQuotaRing?.bindFromUsage(usedPct, gpt.isExhausted, false, usedPct == null)
+                            accountQuotaView?.text = "Account Quota: ${gpt.label}"
+                            oauthReg.updateAccountQuota(
+                                accountId = activeAccount.id,
+                                usedPercent = usedPct,
+                                usageSummary = gpt.label,
+                                isExhausted = gpt.isExhausted
+                            )
                         } else {
                             remainingMeterText?.text = snap.headline
                             remainingMeterText?.setTextColor(Color.parseColor("#9E9E9E"))
@@ -775,7 +931,17 @@ internal class ChatModelAndEnginePickerController(
             dialog.dismiss()
             showDualTabSwitchProviderDialog(ctx, scope)
         }
-        dialogView.findViewById<MaterialButton>(R.id.dialogBtnConfigureKey).setOnClickListener {
+        val configureKeyBtn = dialogView.findViewById<MaterialButton>(R.id.dialogBtnConfigureKey)
+        val disableConfigureBtn = isAccountLoginProv && !CursedDialogHelper.isAllowConfigureForAccountLogin(ctx)
+        if (disableConfigureBtn) {
+            configureKeyBtn.isEnabled = false
+            configureKeyBtn.isClickable = false
+            configureKeyBtn.alpha = 0.38f
+            configureKeyBtn.backgroundTintList = ColorStateList.valueOf(DesignTokens.border(ctx))
+            configureKeyBtn.setTextColor(DesignTokens.textSecondary(ctx))
+        }
+        configureKeyBtn.setOnClickListener {
+            if (!configureKeyBtn.isEnabled) return@setOnClickListener
             dialog.dismiss()
             if (profile != null) {
                 ProviderProfileDialogs.showEditProfileDialog(

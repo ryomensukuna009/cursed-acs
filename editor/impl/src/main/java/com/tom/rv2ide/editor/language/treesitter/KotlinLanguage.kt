@@ -19,7 +19,9 @@ package com.tom.rv2ide.editor.language.treesitter
 
 import android.content.Context
 import android.os.Bundle
+import com.tom.rv2ide.editor.api.IEditor
 import com.tom.rv2ide.editor.language.treesitter.TreeSitterLanguage.Factory
+import com.tom.rv2ide.editor.language.utils.LanguageIntelliSenseBooster
 import com.tom.rv2ide.editor.ui.IDECompletionPublisher
 import com.tom.rv2ide.lsp.api.ILanguageServer
 import com.tom.rv2ide.lsp.api.ILanguageServerRegistry
@@ -59,6 +61,11 @@ open class KotlinLanguage(context: Context) :
       extraArguments: Bundle,
   ) {
     super.requireAutoComplete(content, position, publisher, extraArguments)
+    val filePath = extraArguments.getString(IEditor.KEY_FILE, null)
+    val boosted = LanguageIntelliSenseBooster.completeKotlin(content, position, filePath)
+    if (boosted.isNotEmpty()) {
+      (publisher as? IDECompletionPublisher)?.addLSPItems(boosted) ?: publisher.addItems(boosted)
+    }
     val bridgeItems = NativeModderCompletionProvider.completeJvmOverlayBridge(true, content, position)
     if (bridgeItems.isNotEmpty()) {
       (publisher as? IDECompletionPublisher)?.addLSPItems(bridgeItems) ?: publisher.addItems(bridgeItems)

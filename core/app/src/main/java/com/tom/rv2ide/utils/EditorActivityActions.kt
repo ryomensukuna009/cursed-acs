@@ -92,6 +92,8 @@ class EditorActivityActions {
       registry.registerAction(DisconnectLogSendersAction(context, order++))
       registry.registerAction(LaunchAppAction(context, order++))
       registry.registerAction(IdeConfigurationsAction(context, order++))
+      registry.registerAction(com.tom.rv2ide.actions.etc.ThemeToggleToolbarAction(context, order++))
+      registry.registerAction(com.tom.rv2ide.actions.etc.EditorOverflowMenuAction(context, order++))
 
       // editor text actions
       registry.registerAction(ExtractAction(context, order++))
@@ -117,11 +119,14 @@ class EditorActivityActions {
       registry.registerAction(NewFileAction(context, order++))
       registry.registerAction(NewFolderAction(context, order++))
       registry.registerAction(RenameAction(context, order++))
+      registry.registerAction(com.tom.rv2ide.actions.filetree.DuplicateFileAction(context, order++))
       registry.registerAction(CopyFileAction(context, order++))
       registry.registerAction(CutFileAction(context, order++))
       registry.registerAction(PasteFileAction(context, order++))
       registry.registerAction(DeleteAction(context, order++))
       registry.registerAction(CopyPathAction(context, order++))
+      registry.registerAction(com.tom.rv2ide.actions.filetree.CopyRelativePathAction(context, order++))
+      registry.registerAction(com.tom.rv2ide.actions.filetree.FilePropertiesAction(context, order++))
       registry.registerAction(OpenWithAction(context, order++))
       registry.registerAction(com.tom.rv2ide.actions.filetree.AttachToAgentAction(context, order++))
     }

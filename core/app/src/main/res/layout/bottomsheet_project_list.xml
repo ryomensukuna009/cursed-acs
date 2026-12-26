@@ -3,64 +3,79 @@
   xmlns:app="http://schemas.android.com/apk/res-auto"
   android:layout_width="match_parent"
   android:layout_height="wrap_content"
+  android:background="@drawable/bg_cursed_sheet"
   android:orientation="vertical"
-  android:padding="16dp">
+  android:paddingHorizontal="16dp"
+  android:paddingTop="8dp"
+  android:paddingBottom="20dp">
 
-  <!-- Title row with browse icon button -->
+  <View
+    android:layout_width="36dp"
+    android:layout_height="4dp"
+    android:layout_gravity="center_horizontal"
+    android:layout_marginBottom="12dp"
+    android:background="@drawable/bg_bottom_sheet_drag_handle" />
+
   <LinearLayout
     android:layout_width="match_parent"
     android:layout_height="wrap_content"
     android:orientation="horizontal"
     android:gravity="center_vertical"
-    android:paddingBottom="8dp">
+    android:paddingBottom="12dp">
 
     <TextView
       android:layout_width="0dp"
       android:layout_height="wrap_content"
       android:layout_weight="1"
       android:text="@string/open_project"
-      android:textSize="20sp"
-      android:textStyle="bold" />
+      android:textAppearance="@style/TextAppearance.Cursed.SectionTitle"
+      android:textColor="?attr/dsTextPrimary" />
 
     <com.google.android.material.button.MaterialButton
       android:id="@+id/btnBrowse"
-      style="@style/Widget.Material3.Button.TonalButton"
+      style="@style/Widget.Cursed.Button.Secondary"
       android:layout_width="wrap_content"
       android:layout_height="wrap_content"
       android:contentDescription="@string/browse_other_location"
-      app:icon="@drawable/ic_folder"
-      android:text="import project"
-      app:iconGravity="textStart"
-      />
-
+      app:icon="@drawable/ic_lucide_folder_open"
+      android:text="Import folder"
+      app:iconGravity="textStart" />
   </LinearLayout>
 
   <com.google.android.material.textfield.TextInputLayout
     android:id="@+id/searchLayout"
     android:layout_width="match_parent"
     android:layout_height="wrap_content"
-    android:layout_marginBottom="8dp"
+    android:layout_marginBottom="12dp"
     android:hint="@string/search_projects_hint"
-    app:startIconDrawable="@drawable/ic_search"
+    app:startIconDrawable="@drawable/ic_lucide_search"
+    app:startIconTint="?attr/dsTextSecondary"
     app:endIconMode="clear_text"
-    app:boxBackgroundMode="filled"
-    style="@style/Widget.Material3.TextInputLayout.FilledBox">
+    app:boxBackgroundMode="outline"
+    app:boxBackgroundColor="?attr/dsSurfaceRaised"
+    app:boxStrokeColor="?attr/dsBorder"
+    app:boxCornerRadiusTopStart="12dp"
+    app:boxCornerRadiusTopEnd="12dp"
+    app:boxCornerRadiusBottomStart="12dp"
+    app:boxCornerRadiusBottomEnd="12dp"
+    style="@style/Widget.Material3.TextInputLayout.OutlinedBox">
 
     <com.google.android.material.textfield.TextInputEditText
       android:id="@+id/searchEditText"
       android:layout_width="match_parent"
       android:layout_height="wrap_content"
+      android:fontFamily="@font/figtree_regular"
+      android:textColor="?attr/dsTextPrimary"
       android:inputType="text"
       android:imeOptions="actionSearch"
       android:maxLines="1" />
-
   </com.google.android.material.textfield.TextInputLayout>
 
   <androidx.recyclerview.widget.RecyclerView
     android:id="@+id/projectsRecyclerView"
     android:layout_width="match_parent"
     android:layout_height="wrap_content"
-    android:maxHeight="400dp"
+    android:maxHeight="420dp"
     android:scrollbars="vertical" />
 
   <TextView
@@ -68,6 +83,8 @@
     android:layout_width="match_parent"
     android:layout_height="wrap_content"
     android:text="@string/no_projects_found"
+    android:textAppearance="@style/TextAppearance.Cursed.Body"
+    android:textColor="?attr/dsTextSecondary"
     android:textAlignment="center"
     android:padding="32dp"
     android:visibility="gone" />

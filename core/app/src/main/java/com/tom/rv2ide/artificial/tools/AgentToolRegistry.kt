@@ -61,6 +61,9 @@ object AgentToolRegistry {
     const val TOOL_MEMORY_DELETE = "memory_delete"
     const val TOOL_LOAD_SKILL = "load_skill"
     const val TOOL_UPDATE_PLAN = "update_plan"
+    const val TOOL_LAUNCH_ANDROID_APP = "launch_android_app"
+    const val TOOL_READ_DEVICE_LOGCAT = "read_device_logcat"
+    const val TOOL_RUN_HOST_SHELL = "run_host_shell"
 
     data class McpRegisteredToolBinding(
         val exposedName: String,
@@ -667,6 +670,93 @@ object AgentToolRegistry {
         """.trimIndent()
     )
 
+    val launchAndroidAppToolDefinition = ToolDefinition(
+        name = TOOL_LAUNCH_ANDROID_APP,
+        description = "Launch an installed Android app on-device via PackageManager startActivity (with rish, su, and host am fallbacks). Returns structured JSON {launched, method, packageName, component, error}.",
+        parameters = listOf(
+            ToolParameterProperty(
+                name = "package_name",
+                type = "string",
+                description = "Target Android application package name (e.g. com.example.app).",
+                required = true
+            ),
+            ToolParameterProperty(
+                name = "activity",
+                type = "string",
+                description = "Optional explicit activity component name (e.g. .MainActivity or com.example.app.MainActivity).",
+                required = false
+            ),
+            ToolParameterProperty(
+                name = "force_stop_first",
+                type = "boolean",
+                description = "Force-stop the app via rish/su before launching (default false).",
+                required = false
+            )
+        )
+    )
+
+    val readDeviceLogcatToolDefinition = ToolDefinition(
+        name = TOOL_READ_DEVICE_LOGCAT,
+        description = "Capture device logcat across Shizuku (rish UID 2000), su root, loopback ADB, and host logcat + project/Download native log file fallbacks.",
+        parameters = listOf(
+            ToolParameterProperty(
+                name = "filter",
+                type = "string",
+                description = "Optional regex or case-insensitive substring filter.",
+                required = false
+            ),
+            ToolParameterProperty(
+                name = "package_name",
+                type = "string",
+                description = "Optional Android package name to filter by resolved PID / package name.",
+                required = false
+            ),
+            ToolParameterProperty(
+                name = "lines",
+                type = "integer",
+                description = "Number of trailing logcat lines to return (default 80).",
+                required = false
+            ),
+            ToolParameterProperty(
+                name = "crash_only",
+                type = "boolean",
+                description = "Capture crash/error logs only (*:E, AndroidRuntime, DEBUG, libc, Fatal signal).",
+                required = false
+            )
+        )
+    )
+
+    val runHostShellToolDefinition = ToolDefinition(
+        name = TOOL_RUN_HOST_SHELL,
+        description = "Execute a shell command directly in the Android host environment (NOT inside PRoot), safely handling project folders with spaces/brackets (e.g. [Imgui] c++), full Termux/system PATH, ANDROID_HOME, ANDROID_NDK_HOME, and RISH_APPLICATION_ID.",
+        parameters = listOf(
+            ToolParameterProperty(
+                name = "command",
+                type = "string",
+                description = "Shell command to execute in the Android host environment.",
+                required = true
+            ),
+            ToolParameterProperty(
+                name = "workdir",
+                type = "string",
+                description = "Optional working directory (defaults to active project root).",
+                required = false
+            ),
+            ToolParameterProperty(
+                name = "timeout_ms",
+                type = "integer",
+                description = "Timeout in milliseconds (default 120000).",
+                required = false
+            ),
+            ToolParameterProperty(
+                name = "prefer_privileged",
+                type = "boolean",
+                description = "If true and rish/su is active, run via rish -c / su -c with cwd preserved.",
+                required = false
+            )
+        )
+    )
+
     /**
      * Curated non-overlapping core toolset exposed to the LLM schema (11 core + 2 conditional web tools).
      * All legacy canonical tool names and aliases remain registered in [ALL_REGISTERED_TOOLS]
@@ -686,6 +776,9 @@ object AgentToolRegistry {
         getBuildDiagnosticsToolDefinition,
         buildCurrentProjectToolDefinition,
         runTerminalCommandToolDefinition,
+        launchAndroidAppToolDefinition,
+        readDeviceLogcatToolDefinition,
+        runHostShellToolDefinition,
         updatePlanToolDefinition
     )
 
@@ -719,6 +812,9 @@ object AgentToolRegistry {
         getHistoricalToolOutputToolDefinition,
         runTerminalCommandToolDefinition,
         manageTerminalProcessToolDefinition,
+        launchAndroidAppToolDefinition,
+        readDeviceLogcatToolDefinition,
+        runHostShellToolDefinition,
         memoryUpdateToolDefinition,
         memoryDeleteToolDefinition,
         loadSkillToolDefinition,
@@ -739,7 +835,9 @@ object AgentToolRegistry {
         TOOL_RUN_TERMINAL_COMMAND,
         TOOL_EXECUTE_COMMAND,
         TOOL_MANAGE_TERMINAL_PROCESS,
-        TOOL_TERMINAL_PROCESS
+        TOOL_TERMINAL_PROCESS,
+        TOOL_LAUNCH_ANDROID_APP,
+        TOOL_RUN_HOST_SHELL
     )
 
     fun isMutatingTool(toolName: String): Boolean {
@@ -760,6 +858,7 @@ object AgentToolRegistry {
         readProjectFileToolDefinition,
         getFileOutlineToolDefinition,
         getBuildDiagnosticsToolDefinition,
+        readDeviceLogcatToolDefinition,
         updatePlanToolDefinition
     )
 
@@ -834,6 +933,7 @@ object AgentToolRegistry {
         val trimmed = toolName.trim()
         return mcpToolBindings[trimmed]
             ?: mcpToolBindings.entries.firstOrNull { it.key.equals(trimmed, ignoreCase = true) }?.value
+            ?: mcpToolBindings.values.firstOrNull { it.originalToolName.equals(trimmed, ignoreCase = true) }
     }
 
     fun getMcpToolDefinitions(readOnlyOnly: Boolean = false): List<ToolDefinition> {
@@ -918,6 +1018,9 @@ object AgentToolRegistry {
             TOOL_PROJECT_INFO -> TOOL_INSPECT_PROJECT
             TOOL_INSPECT_HISTORICAL_OUTPUT -> TOOL_GET_HISTORICAL_TOOL_OUTPUT
             TOOL_EXECUTE_COMMAND, TOOL_MANAGE_TERMINAL_PROCESS, TOOL_TERMINAL_PROCESS, "run_command", "execute_command", "bash", "sh", "terminal", "exec", "shell" -> TOOL_RUN_TERMINAL_COMMAND
+            "launch_app", "start_android_app", "open_android_app" -> TOOL_LAUNCH_ANDROID_APP
+            "read_logcat", "logcat", "device_logcat" -> TOOL_READ_DEVICE_LOGCAT
+            "host_shell", "run_android_shell" -> TOOL_RUN_HOST_SHELL
             else -> trimmed
         }
     }

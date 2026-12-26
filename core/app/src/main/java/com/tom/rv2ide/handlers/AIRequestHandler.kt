@@ -610,6 +610,7 @@ class AIRequestHandler(
     fun interruptAllActiveRunsAndFlushSync() {
         val runs = activeRunsBySession.values.toList()
         activeRunsBySession.clear()
+        ActionPolicyGate.cancelHold()
         for (run in runs) {
             sessionManager?.markSessionRunning(run.sessionId, false)
             run.pendingSteerTexts.clear()
@@ -624,6 +625,10 @@ class AIRequestHandler(
             }
             (run.isolatedAgent as? StreamingToolCapableAgent)?.clearSteeringQueue()
             (run.isolatedAgent as? StreamingToolCapableAgent)?.cancelActiveRequest()
+            if (run.isolatedAgent == null && !run.isHermes && !run.isOpenCode) {
+                aiAgent.clearSteeringQueue()
+                aiAgent.cancelActiveRequest()
+            }
             run.job?.cancel()
             resetStreamBuffers(run)
             restorePrimaryModelIfBackupOverride(run)
@@ -858,6 +863,7 @@ class AIRequestHandler(
             (prev.isolatedAgent as? StreamingToolCapableAgent)?.cancelActiveRequest()
             prev.job?.cancel()
             resetStreamBuffers(prev)
+            restorePrimaryModelIfBackupOverride(prev)
             prev.assistantMessageId?.let { prevMsgId ->
                 sessionManager?.cancelAssistantMessage(prevMsgId)
             }
@@ -870,6 +876,27 @@ class AIRequestHandler(
         val modelId = overrideModelId?.takeIf { it.isNotBlank() } ?: (getActiveModelId?.invoke() ?: "")
         val isolated = aiAgent.createIsolatedAgent(providerId)
 
+        val userCreatedAtMs = System.currentTimeMillis()
+        val userMsg = if (appendUserTurn) {
+            sessionManager?.appendUserMessage(
+                content = normalizedRequest,
+                providerId = providerId,
+                providerName = providerName,
+                modelId = modelId,
+                imageBase64 = imageBase64,
+                imageMimeType = imageMimeType,
+                attachedMentions = attachedMentions,
+                conversationId = resolvedSessionId
+            )
+        } else {
+            null
+        }
+        val resolvedUserMsgId = userMsg?.id ?: sessionManager?.getConversation(resolvedSessionId)
+            ?.messages
+            ?.lastOrNull { it.role == com.tom.rv2ide.artificial.transport.ChatRole.USER }
+            ?.id
+
+        val turnStartMs = maxOf(System.currentTimeMillis(), (userMsg?.timestamp ?: userCreatedAtMs) + 1L)
         val run = ActiveSessionRun(
             sessionId = resolvedSessionId,
             reqId = reqId,
@@ -882,32 +909,14 @@ class AIRequestHandler(
             submittedAttachmentContext = llmContextPrefix,
             submittedImageBase64 = imageBase64,
             submittedImageMimeType = imageMimeType,
-            turnRequestStartMs = System.currentTimeMillis(),
+            turnRequestStartMs = turnStartMs,
             isBackupOverride = keepBackupOverride,
             savedPrimaryProviderId = backupSavedPrimary?.first,
             savedPrimaryModelId = backupSavedPrimary?.second
         )
+        run.userMessageId = resolvedUserMsgId
         activeRunsBySession[resolvedSessionId] = run
         sessionManager?.markSessionRunning(resolvedSessionId, true)
-
-        if (appendUserTurn) {
-            val userMsg = sessionManager?.appendUserMessage(
-                content = normalizedRequest,
-                providerId = providerId,
-                providerName = providerName,
-                modelId = modelId,
-                imageBase64 = imageBase64,
-                imageMimeType = imageMimeType,
-                attachedMentions = attachedMentions,
-                conversationId = resolvedSessionId
-            )
-            run.userMessageId = userMsg?.id
-        } else {
-            run.userMessageId = sessionManager?.getConversation(resolvedSessionId)
-                ?.messages
-                ?.lastOrNull { it.role == com.tom.rv2ide.artificial.transport.ChatRole.USER }
-                ?.id
-        }
 
         val placeholder = sessionManager?.beginAssistantMessage(
             providerId = providerId,
@@ -1090,6 +1099,13 @@ class AIRequestHandler(
             ?: aiAgent.getLastCitations()
     }
 
+    private fun resolveLiveProjectRoot(): File? {
+        return runCatching { com.tom.rv2ide.builder.SharedBuildOrchestrator.getActiveProjectDir()?.takeIf { it.isDirectory } }.getOrNull()
+            ?: runCatching { com.tom.rv2ide.projects.IProjectManager.getInstance().projectDir?.takeIf { it.isDirectory } }.getOrNull()
+            ?: runCatching { com.tom.rv2ide.problems.ProjectProblemRegistry.getInstance().getProjectRoot()?.takeIf { it.isDirectory } }.getOrNull()
+            ?: runCatching { com.tom.rv2ide.utils.ProjectHelper.getProjectRoot()?.takeIf { it.isDirectory } }.getOrNull()
+    }
+
     private suspend fun executeAIRequest(
         run: ActiveSessionRun,
         terminalCallbackDispatched: AtomicBoolean
@@ -1102,11 +1118,7 @@ class AIRequestHandler(
         val engine = sessionManager?.getConversationEngine(run.sessionId)
             ?: com.tom.rv2ide.artificial.chat.AgentEngineType.CURSED
 
-        val projectRoot = try {
-            com.tom.rv2ide.builder.SharedBuildOrchestrator.getActiveProjectDir()
-        } catch (_: Throwable) {
-            null
-        }
+        val projectRoot = resolveLiveProjectRoot()
         if (projectRoot != null && projectRoot.exists() && projectRoot.isDirectory) {
             val turnId = run.userMessageId?.takeIf { it.isNotBlank() } ?: "${run.sessionId}_${run.reqId}"
             val captured = runCatching {
@@ -1278,6 +1290,7 @@ class AIRequestHandler(
                 }
 
                 override fun onFileModifying(filePath: String, fileName: String) {
+                    if (com.tom.rv2ide.artificial.rollback.ShadowGitCheckpointManager.isIgnoredBuildArtifact(filePath)) return
                     AgentExecutionService.updateProgress(appContext, "Writing $fileName...")
                     lifecycleScope.launch(Dispatchers.Main) {
                         if (!isRunStillActive(run)) return@launch
@@ -1315,6 +1328,7 @@ class AIRequestHandler(
                 }
 
                 override fun onFileModified(filePath: String, fileName: String, success: Boolean) {
+                    if (com.tom.rv2ide.artificial.rollback.ShadowGitCheckpointManager.isIgnoredBuildArtifact(filePath)) return
                     lifecycleScope.launch(Dispatchers.Main) {
                         if (!isRunStillActive(run)) return@launch
                         if (isDisplayed(run.sessionId)) {
@@ -1428,16 +1442,29 @@ class AIRequestHandler(
         modifications: List<AIAgentManager.ModificationResult>,
         summary: AIAgentManager.ModificationSummary
     ) {
+        val visibleModifications = modifications.filterNot {
+            com.tom.rv2ide.artificial.rollback.ShadowGitCheckpointManager.isIgnoredBuildArtifact(it.filePath)
+        }
         val showOnScreen = isDisplayed(run.sessionId)
         if (showOnScreen) {
             statusText?.text = "Operation completed"
             summaryText?.text = buildSummaryText(summary)
-            summaryCard?.visibility = View.VISIBLE
+            summaryCard?.visibility = if (visibleModifications.isNotEmpty()) View.VISIBLE else View.GONE
         }
 
-        val report = getRunCompletionReport(run)
+        val rawReport = getRunCompletionReport(run)
+        val report = rawReport?.let { r ->
+            val filteredFiles = r.filesModified.filterNot {
+                com.tom.rv2ide.artificial.rollback.ShadowGitCheckpointManager.isIgnoredBuildArtifact(it)
+            }
+            if (filteredFiles.size == r.filesModified.size) r
+            else r.copy(
+                filesModified = filteredFiles,
+                rollbackSessionId = if (filteredFiles.isNotEmpty()) r.rollbackSessionId else null
+            )
+        }
         val chatMods = enrichFileModificationsWithDiffs(
-            modifications = modifications,
+            modifications = visibleModifications,
             rollbackSessionId = report?.rollbackSessionId
         )
 
@@ -1447,9 +1474,9 @@ class AIRequestHandler(
         restorePrimaryModelIfBackupOverride(run)
 
         val safeResponse = response.ifBlank {
-            if (modifications.isNotEmpty()) {
-                val names = modifications.take(6).joinToString(", ") { File(it.filePath).name }
-                "Done — updated ${modifications.size} file${if (modifications.size == 1) "" else "s"}: $names."
+            if (visibleModifications.isNotEmpty()) {
+                val names = visibleModifications.take(6).joinToString(", ") { File(it.filePath).name }
+                "Done — updated ${visibleModifications.size} file${if (visibleModifications.size == 1) "" else "s"}: $names."
             } else {
                 "No changes applied — model returned an empty response without executing any tool calls."
             }
@@ -1471,8 +1498,8 @@ class AIRequestHandler(
             triggerAiAutoRenamingIfEligible(run)
         }
 
-        if (showOnScreen && modifications.isNotEmpty()) {
-            val firstMod = modifications.first()
+        if (showOnScreen && visibleModifications.isNotEmpty()) {
+            val firstMod = visibleModifications.first()
             val file = File(firstMod.filePath)
             if (file.exists()) {
                 onFileOpen(file.name)
@@ -1483,7 +1510,7 @@ class AIRequestHandler(
             setIdleUiState()
         }
         stopForegroundServiceIfIdle()
-        val count = modifications.size
+        val count = visibleModifications.size
         val alertBody = if (count > 0) {
             "Done ($count file${if (count == 1) "" else "s"} changed)"
         } else {
@@ -1709,9 +1736,11 @@ class AIRequestHandler(
                 }
             }
         }
-        val files = (report?.filesModified?.takeIf { it.isNotEmpty() } ?: mods.map { it.filePath }).distinct()
-        if (files.isNotEmpty()) {
-            sessionManager?.bindUserCheckpoint(uId, sid, files)
+        val visibleFiles = (report?.filesModified?.takeIf { it.isNotEmpty() } ?: mods.map { it.filePath })
+            .filterNot { com.tom.rv2ide.artificial.rollback.ShadowGitCheckpointManager.isIgnoredBuildArtifact(it) }
+            .distinct()
+        if (visibleFiles.isNotEmpty()) {
+            sessionManager?.bindUserCheckpoint(uId, sid, visibleFiles)
         }
     }
 
@@ -1764,11 +1793,7 @@ class AIRequestHandler(
         terminalCallbackDispatched: AtomicBoolean
     ) {
         run.isHermes = true
-        val projectRoot = try {
-            com.tom.rv2ide.builder.SharedBuildOrchestrator.getActiveProjectDir()
-        } catch (_: Throwable) {
-            null
-        }
+        val projectRoot = resolveLiveProjectRoot()
         val client = com.tom.rv2ide.artificial.hermes.AcpAgentClient(appContext)
         run.acpClient = client
         val callback = object : AIAgentManager.AIAgentCallback {
@@ -1842,6 +1867,7 @@ class AIRequestHandler(
             override fun onFileModifying(filePath: String, fileName: String) {}
             override fun onFileModified(filePath: String, fileName: String, success: Boolean) {
                 if (!isRunStillActive(run)) return
+                if (com.tom.rv2ide.artificial.rollback.ShadowGitCheckpointManager.isIgnoredBuildArtifact(filePath)) return
                 val fMod = ChatFileModification(
                     filePath = filePath,
                     fileName = fileName.ifBlank { File(filePath).name },
@@ -1880,15 +1906,18 @@ class AIRequestHandler(
             llmProxy.clearActiveTurnRouteIfSession(run.sessionId)
         }
 
-        if (!result.rollbackSessionId.isNullOrBlank() && result.modifiedFiles.isNotEmpty()) {
+        val visibleHermesMods = result.modifiedFiles.filterNot {
+            com.tom.rv2ide.artificial.rollback.ShadowGitCheckpointManager.isIgnoredBuildArtifact(it.filePath)
+        }
+        if (!result.rollbackSessionId.isNullOrBlank() && visibleHermesMods.isNotEmpty()) {
             val checks = mutableListOf("Hermes ACP Execution")
             if (result.hookWarnings.isNotEmpty()) {
                 checks.addAll(result.hookWarnings.take(3))
             }
             run.hermesCompletionReport = AgentCompletionReport(
                 goalOrRootCause = run.submittedUserRequest.take(200),
-                filesModified = result.modifiedFiles.map { it.filePath },
-                mainChangesSummary = "Completed by Hermes ACP (${result.modifiedFiles.size} file(s) changed).",
+                filesModified = visibleHermesMods.map { it.filePath },
+                mainChangesSummary = "Completed by Hermes ACP (${visibleHermesMods.size} file(s) changed).",
                 validationChecksRun = checks,
                 validationPassed = true,
                 verificationLevel = com.tom.rv2ide.artificial.chat.VerificationLevel.EDITED_UNVERIFIED,
@@ -1901,14 +1930,14 @@ class AIRequestHandler(
         withContext(Dispatchers.Main) {
             if (activeRunsBySession.remove(run.sessionId, run)) {
                 sessionManager?.markSessionRunning(run.sessionId, false)
-                if (result.modifiedFiles.isNotEmpty()) {
+                if (visibleHermesMods.isNotEmpty()) {
                     val activeFile = getCurrentFile()
-                    if (activeFile != null && result.modifiedFiles.any { File(it.filePath).name == activeFile.name }) {
+                    if (activeFile != null && visibleHermesMods.any { File(it.filePath).name == activeFile.name }) {
                         runCatching { refreshEditor() }
                     }
-                    val created = result.modifiedFiles.count { it.isNewFile }
-                    val modified = result.modifiedFiles.size - created
-                    val details = result.modifiedFiles.map {
+                    val created = visibleHermesMods.count { it.isNewFile }
+                    val modified = visibleHermesMods.size - created
+                    val details = visibleHermesMods.map {
                         AIAgentManager.FileDetail(
                             fileName = File(it.filePath).name,
                             filePath = it.filePath,
@@ -1917,14 +1946,14 @@ class AIRequestHandler(
                         )
                     }
                     val summary = AIAgentManager.ModificationSummary(
-                        totalFiles = result.modifiedFiles.size,
-                        successfulFiles = result.modifiedFiles.count { it.success },
-                        failedFiles = result.modifiedFiles.count { !it.success },
+                        totalFiles = visibleHermesMods.size,
+                        successfulFiles = visibleHermesMods.count { it.success },
+                        failedFiles = visibleHermesMods.count { !it.success },
                         newFiles = created,
                         modifiedFiles = modified,
                         fileDetails = details
                     )
-                    handleSuccess(run, result.responseText, result.modifiedFiles, summary)
+                    handleSuccess(run, result.responseText, visibleHermesMods, summary)
                 } else {
                     handleTextResponse(run, result.responseText)
                 }
@@ -1937,27 +1966,108 @@ class AIRequestHandler(
             .isVisionCapable(providerId, modelId)
     }
 
+    private fun extractReadableLocalImagePath(vararg texts: String?): Pair<File, String>? {
+        val quotedRegex = Regex("""["']((?:/|~/)[^"'\r\n]+?\.(?:png|jpe?g|webp))["']""", RegexOption.IGNORE_CASE)
+        val bareRegex = Regex("""(?:^|[\s(\[{=:,])((?:/|~/)[^\s"'`<>\r\n|;,\])\}]+?\.(?:png|jpe?g|webp))(?=$|[\s"'`<>\r\n|;,.\)\]}])""", RegexOption.IGNORE_CASE)
+        val homeDir = runCatching { com.tom.rv2ide.utils.Environment.HOME?.absolutePath }.getOrNull().orEmpty()
+        fun resolveCandidate(rawPath: String): File? {
+            val cleaned = rawPath.trim()
+            val expanded = if (cleaned.startsWith("~/") && homeDir.isNotBlank()) {
+                homeDir.trimEnd('/') + cleaned.removePrefix("~")
+            } else cleaned
+            val f = File(expanded)
+            return if (f.exists() && f.isFile && f.canRead() && f.length() in 1L..(35L * 1024L * 1024L)) f else null
+        }
+        for (txt in texts) {
+            if (txt.isNullOrBlank()) continue
+            for (match in quotedRegex.findAll(txt)) {
+                val raw = match.groupValues[1]
+                resolveCandidate(raw)?.let { return it to raw }
+            }
+            for (match in bareRegex.findAll(txt)) {
+                val raw = match.groupValues[1]
+                resolveCandidate(raw)?.let { return it to raw }
+            }
+        }
+        return null
+    }
+
+    private fun replaceRawImagePath(text: String, rawPath: String, replacement: String): String {
+        val quotedDouble = "\"$rawPath\""
+        val quotedSingle = "'$rawPath'"
+        return text
+            .replace(quotedDouble, replacement)
+            .replace(quotedSingle, replacement)
+            .replace(rawPath, replacement)
+            .trim()
+    }
+
     private suspend fun prepareImageOrVisionBridge(
         run: ActiveSessionRun,
         callback: AIAgentManager.AIAgentCallback,
         forceVisionBridge: Boolean,
         isOpenCodeEngine: Boolean = run.isOpenCode
     ): Triple<String?, String?, String?> {
-        val imgB64 = run.submittedImageBase64?.takeIf { it.isNotBlank() }
-            ?: return Triple(run.submittedAttachmentContext, null, null)
+        var imgB64 = run.submittedImageBase64?.takeIf { it.isNotBlank() }
+        var imgMime = run.submittedImageMimeType
+        var autoDetectedLocalImage: Pair<File, String>? = null
 
-        val modelVisionCapable = isModelVisionCapable(run.providerId, run.modelId)
-        val forceOpenCodeBridge = isOpenCodeEngine &&
-            com.tom.rv2ide.artificial.preferences.AIAgentPreferences.isAlwaysVisionBridgeInOpenCode(appContext)
-
-        if (!forceVisionBridge && !forceOpenCodeBridge && modelVisionCapable) {
-            return Triple(run.submittedAttachmentContext, imgB64, run.submittedImageMimeType)
+        if (imgB64 == null) {
+            val detected = withContext(Dispatchers.IO) {
+                extractReadableLocalImagePath(run.submittedUserRequest, run.submittedAttachmentContext)
+            }
+            if (detected != null) {
+                val (imgFile, rawPath) = detected
+                val shrunk = com.tom.rv2ide.artificial.chat.ImageShrinker.shrinkUri(
+                    appContext,
+                    android.net.Uri.fromFile(imgFile)
+                )
+                if (shrunk != null && shrunk.base64.isNotBlank()) {
+                    ActionPolicyGate.registerUserAttachmentPath(imgFile)
+                    imgB64 = shrunk.base64
+                    imgMime = shrunk.mimeType
+                    run.submittedImageBase64 = imgB64
+                    run.submittedImageMimeType = imgMime
+                    autoDetectedLocalImage = detected
+                }
+            }
         }
 
-        val statusBanner = if (forceVisionBridge) {
-            "👁 Native vision failed — analyzing image via Vision Bridge..."
-        } else {
-            "👁 Analyzing image via Vision Bridge..."
+        if (imgB64 == null) {
+            return Triple(run.submittedAttachmentContext, null, null)
+        }
+
+        val masterBridgeEnabled = com.tom.rv2ide.artificial.preferences.AIAgentPreferences.isVisionBridgeEnabled(appContext)
+        val modelVisionCapable = isModelVisionCapable(run.providerId, run.modelId)
+        val autoBridgeEnabled = com.tom.rv2ide.artificial.preferences.AIAgentPreferences.isAutoVisionBridgeEnabled(appContext)
+        val forceBridgeOnVision = com.tom.rv2ide.artificial.preferences.AIAgentPreferences.isForceVisionBridgeOnVisionModels(appContext)
+
+        // Case A: Master Vision Bridge disabled OR active model supports vision and Force Vision Bridge is OFF -> bypass Vision Bridge (native first)
+        if (!masterBridgeEnabled || (modelVisionCapable && !forceVisionBridge && !forceBridgeOnVision)) {
+            if (autoDetectedLocalImage != null) {
+                val (imgFile, rawPath) = autoDetectedLocalImage
+                val placeholder = "[Attached Image: ${imgFile.name}]"
+                run.submittedUserRequest = replaceRawImagePath(run.submittedUserRequest, rawPath, placeholder)
+                    .ifBlank { "Inspect the attached image (${imgFile.name})." }
+                run.submittedAttachmentContext = run.submittedAttachmentContext?.let {
+                    replaceRawImagePath(it, rawPath, placeholder).takeIf { s -> s.isNotBlank() }
+                }
+            }
+            return Triple(run.submittedAttachmentContext, imgB64, imgMime)
+        }
+
+        // Case B2: Active model is text-only and user manually turned Auto Vision Bridge OFF -> respect choice cleanly
+        if (!modelVisionCapable && !forceVisionBridge && !autoBridgeEnabled) {
+            throw IllegalStateException(
+                "Model '${run.modelId}' does not support images and Auto Vision Bridge is turned OFF in AI Settings. Enable Auto Vision Bridge or switch to a vision-capable model."
+            )
+        }
+
+        val statusBanner = when {
+            forceVisionBridge -> "👁 Native vision failed — analyzing image via Vision Bridge..."
+            modelVisionCapable && forceBridgeOnVision -> "👁 Force Vision Bridge enabled — analyzing image..."
+            autoDetectedLocalImage != null -> "👁 Detected local image (${autoDetectedLocalImage.first.name}) — analyzing via Vision Bridge..."
+            else -> "👁 Analyzing image via Vision Bridge..."
         }
         callback.onProcessing(statusBanner)
         callback.onToolStatus(statusBanner)
@@ -1967,7 +2077,7 @@ class AIRequestHandler(
         val bridgeMgr = com.tom.rv2ide.artificial.vision.VisionBridgeManager.getInstance(appContext)
         val bridgeRes = bridgeMgr.analyzeImage(
             imageBase64 = imgB64,
-            imageMimeType = run.submittedImageMimeType,
+            imageMimeType = imgMime,
             userQuestion = run.submittedUserRequest
         )
         if (!bridgeRes.success || bridgeRes.analysisText.isBlank()) {
@@ -1991,6 +2101,16 @@ class AIRequestHandler(
             )
         )
 
+        if (autoDetectedLocalImage != null) {
+            val (imgFile, rawPath) = autoDetectedLocalImage
+            val placeholder = "[Attached Image Analysis (via Vision Bridge): ${imgFile.name}]"
+            run.submittedUserRequest = replaceRawImagePath(run.submittedUserRequest, rawPath, placeholder)
+                .ifBlank { "Use the attached Vision Bridge image analysis for ${imgFile.name}." }
+            run.submittedAttachmentContext = run.submittedAttachmentContext?.let {
+                replaceRawImagePath(it, rawPath, placeholder).takeIf { s -> s.isNotBlank() }
+            }
+        }
+
         val bridgeBlock = buildString {
             appendLine("[Attached Image Analysis (via Vision Bridge)]:")
             appendLine("(Model: ${bridgeRes.providerName} · ${bridgeRes.modelId})")
@@ -2006,11 +2126,7 @@ class AIRequestHandler(
         terminalCallbackDispatched: AtomicBoolean
     ) {
         run.isOpenCode = true
-        val projectRoot = try {
-            com.tom.rv2ide.builder.SharedBuildOrchestrator.getActiveProjectDir()
-        } catch (_: Throwable) {
-            null
-        }
+        val projectRoot = resolveLiveProjectRoot()
         val client = com.tom.rv2ide.artificial.opencode.OpenCodeClient(appContext)
         run.openCodeClient = client
         val callback = object : AIAgentManager.AIAgentCallback {
@@ -2079,6 +2195,7 @@ class AIRequestHandler(
             override fun onFileModifying(filePath: String, fileName: String) {}
             override fun onFileModified(filePath: String, fileName: String, success: Boolean) {
                 if (!isRunStillActive(run)) return
+                if (com.tom.rv2ide.artificial.rollback.ShadowGitCheckpointManager.isIgnoredBuildArtifact(filePath)) return
                 run.inFlightFileMods[filePath] = ChatFileModification(
                     filePath = filePath,
                     fileName = fileName.ifBlank { File(filePath).name },
@@ -2106,27 +2223,27 @@ class AIRequestHandler(
             imageMimeType = effectiveImgMime
         )
         if (!result.success && result.nativeImageFailed && !effectiveImgB64.isNullOrBlank() && isRunStillActive(run)) {
-            val (bridgeCtx, _, _) = prepareImageOrVisionBridge(run, callback, forceVisionBridge = true, isOpenCodeEngine = true)
-            result = client.executePrompt(
-                userPrompt = run.submittedUserRequest,
-                attachmentContext = bridgeCtx,
-                projectRoot = projectRoot,
-                chatSessionId = run.sessionId,
-                providerId = run.providerId,
-                modelId = run.modelId,
-                callback = callback,
-                imageBase64 = null,
-                imageMimeType = null
-            )
+            val baseErr = result.errorMessage?.takeIf { it.isNotBlank() }
+                ?: "Native vision failed on ${run.modelId}."
+            val tip =
+                if (com.tom.rv2ide.artificial.preferences.AIAgentPreferences.isVisionBridgeEnabled(appContext)) {
+                    "\n\nTip: Enable 'Force Vision Bridge on Vision Models' in AI Settings if this model fails to read images directly."
+                } else {
+                    "\n\nTip: Switch to a vision-capable model or enable Vision Bridge in AI Settings."
+                }
+            result = result.copy(errorMessage = "$baseErr$tip")
         }
 
-        if (!result.rollbackSessionId.isNullOrBlank() && result.modifiedFiles.isNotEmpty()) {
+        val visibleOcMods = result.modifiedFiles.filterNot {
+            com.tom.rv2ide.artificial.rollback.ShadowGitCheckpointManager.isIgnoredBuildArtifact(it.filePath)
+        }
+        if (!result.rollbackSessionId.isNullOrBlank() && visibleOcMods.isNotEmpty()) {
             val checks = mutableListOf("OpenCode Native Execution")
             if (result.hookWarnings.isNotEmpty()) checks.addAll(result.hookWarnings.take(3))
             run.hermesCompletionReport = AgentCompletionReport(
                 goalOrRootCause = run.submittedUserRequest.take(200),
-                filesModified = result.modifiedFiles.map { it.filePath },
-                mainChangesSummary = "Completed by OpenCode Native (${result.modifiedFiles.size} file(s) changed).",
+                filesModified = visibleOcMods.map { it.filePath },
+                mainChangesSummary = "Completed by OpenCode Native (${visibleOcMods.size} file(s) changed).",
                 validationChecksRun = checks,
                 validationPassed = true,
                 verificationLevel = com.tom.rv2ide.artificial.chat.VerificationLevel.EDITED_UNVERIFIED,
@@ -2141,12 +2258,12 @@ class AIRequestHandler(
                 sessionManager?.markSessionRunning(run.sessionId, false)
                 if (!result.success && !result.errorMessage.isNullOrBlank()) {
                     handleError(run, result.errorMessage)
-                } else if (result.modifiedFiles.isNotEmpty()) {
+                } else if (visibleOcMods.isNotEmpty()) {
                     val activeFile = getCurrentFile()
-                    if (activeFile != null && result.modifiedFiles.any { File(it.filePath).name == activeFile.name }) {
+                    if (activeFile != null && visibleOcMods.any { File(it.filePath).name == activeFile.name }) {
                         runCatching { refreshEditor() }
                     }
-                    val details = result.modifiedFiles.map {
+                    val details = visibleOcMods.map {
                         AIAgentManager.FileDetail(
                             fileName = File(it.filePath).name,
                             filePath = it.filePath,
@@ -2155,14 +2272,14 @@ class AIRequestHandler(
                         )
                     }
                     val summary = AIAgentManager.ModificationSummary(
-                        totalFiles = result.modifiedFiles.size,
-                        successfulFiles = result.modifiedFiles.count { it.success },
-                        failedFiles = result.modifiedFiles.count { !it.success },
+                        totalFiles = visibleOcMods.size,
+                        successfulFiles = visibleOcMods.count { it.success },
+                        failedFiles = visibleOcMods.count { !it.success },
                         newFiles = 0,
-                        modifiedFiles = result.modifiedFiles.size,
+                        modifiedFiles = visibleOcMods.size,
                         fileDetails = details
                     )
-                    handleSuccess(run, result.finalText, result.modifiedFiles, summary)
+                    handleSuccess(run, result.finalText, visibleOcMods, summary)
                 } else {
                     handleTextResponse(run, result.finalText)
                 }
@@ -2172,6 +2289,7 @@ class AIRequestHandler(
 
     private fun cancelSingleRun(run: ActiveSessionRun, updateUi: Boolean) {
         sessionManager?.markSessionRunning(run.sessionId, false)
+        ActionPolicyGate.cancelHold()
         run.pendingSteerTexts.clear()
         flushRunBuffersSync(run)
         val acpToCancel = run.acpClient
@@ -2190,6 +2308,10 @@ class AIRequestHandler(
         }
         (run.isolatedAgent as? StreamingToolCapableAgent)?.clearSteeringQueue()
         (run.isolatedAgent as? StreamingToolCapableAgent)?.cancelActiveRequest()
+        if (run.isolatedAgent == null && !run.isHermes && !run.isOpenCode) {
+            aiAgent.clearSteeringQueue()
+            aiAgent.cancelActiveRequest()
+        }
         run.job?.cancel()
         resetStreamBuffers(run)
         restorePrimaryModelIfBackupOverride(run)

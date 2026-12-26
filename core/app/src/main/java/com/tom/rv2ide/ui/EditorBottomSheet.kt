@@ -50,6 +50,7 @@ import com.tom.rv2ide.adapters.DiagnosticsAdapter
 import com.tom.rv2ide.adapters.EditorBottomSheetTabAdapter
 import com.tom.rv2ide.adapters.SearchListAdapter
 import com.tom.rv2ide.databinding.LayoutEditorBottomSheetBinding
+import com.tom.rv2ide.fragments.DiagnosticsListFragment
 import com.tom.rv2ide.fragments.output.BuildOutputFragment
 import com.tom.rv2ide.fragments.output.ShareableOutputFragment
 import com.tom.rv2ide.models.LogLine
@@ -327,6 +328,15 @@ constructor(
   fun showTerminal() {
     runOnUiThread {
       val index = pagerAdapter.findIndexOfFragmentByClass(com.termux.app.TerminalFragment::class.java)
+      if (index >= 0 && index < binding.tabs.tabCount) {
+        binding.tabs.getTabAt(index)?.select()
+      }
+    }
+  }
+
+  fun showDiagnostics() {
+    runOnUiThread {
+      val index = pagerAdapter.findIndexOfFragmentByClass(DiagnosticsListFragment::class.java)
       if (index >= 0 && index < binding.tabs.tabCount) {
         binding.tabs.getTabAt(index)?.select()
       }

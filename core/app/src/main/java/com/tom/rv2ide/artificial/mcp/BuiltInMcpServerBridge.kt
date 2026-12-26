@@ -1,10 +1,15 @@
 package com.tom.rv2ide.artificial.mcp
 
+import android.content.ComponentName
 import android.content.Context
+import android.content.Intent
 import android.database.sqlite.SQLiteDatabase
+import android.os.Handler
+import android.os.Looper
 import com.tom.rv2ide.artificial.policy.ActionPolicyGate
 import com.tom.rv2ide.artificial.policy.BuildApprovalDecision
 import com.tom.rv2ide.artificial.tools.ProcessTreeKiller
+import com.tom.rv2ide.artificial.transport.TransportCancellationToken
 import com.tom.rv2ide.builder.BuildMode
 import com.tom.rv2ide.builder.SharedBuildOrchestrator
 import com.tom.rv2ide.ndk.NdkResolver
@@ -21,6 +26,7 @@ import java.io.RandomAccessFile
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.Locale
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.zip.ZipFile
 
@@ -127,6 +133,10 @@ object BuiltInMcpServerBridge {
             )
 
             BuiltInKind.ANDROID_TOOLS -> listOf(
+                launchAndroidAppToolDef(server),
+                readDeviceLogcatToolDef(server),
+                runHostShellToolDef(server),
+                ideBuildApkToolDef(server),
                 androidHostBuildToolDef(server),
                 getIdeDiagnosticsToolDef(server),
                 tool(
@@ -328,7 +338,7 @@ object BuiltInMcpServerBridge {
 
         return when (kind) {
             BuiltInKind.FILESYSTEM -> handleFilesystemTool(toolName, arguments, rootDir)
-            BuiltInKind.ANDROID_TOOLS -> handleAndroidTool(toolName, arguments, rootDir)
+            BuiltInKind.ANDROID_TOOLS -> handleAndroidTool(context, toolName, arguments, rootDir)
             BuiltInKind.WEB_FETCH -> handleWebFetchTool(toolName, arguments)
             BuiltInKind.SQLITE -> handleSqliteTool(toolName, arguments, rootDir)
             BuiltInKind.MEMORY -> handleMemoryTool(context, toolName, arguments)
@@ -454,16 +464,29 @@ object BuiltInMcpServerBridge {
         }
     }
 
-    private fun handleAndroidTool(toolName: String, args: JSONObject, rootDir: File): String {
+    private fun handleAndroidTool(context: Context, toolName: String, args: JSONObject, rootDir: File): String {
+        val appCtx = context.applicationContext ?: context
         return when (toolName) {
+            TOOL_LAUNCH_ANDROID_APP -> executeLaunchAndroidApp(appCtx, args, rootDir)
+
+            TOOL_READ_DEVICE_LOGCAT -> executeReadDeviceLogcat(appCtx, args, rootDir)
+
+            TOOL_RUN_HOST_SHELL -> executeRunHostShell(appCtx, args, rootDir)
+
+            TOOL_IDE_BUILD_APK -> executeIdeBuildApk(
+                context = appCtx,
+                arguments = args,
+                projectRoot = rootDir
+            )
+
             TOOL_ANDROID_HOST_BUILD -> executeAndroidHostBuild(
-                context = com.tom.rv2ide.app.IDEApplication.instance.applicationContext,
+                context = appCtx,
                 arguments = args,
                 projectRoot = rootDir
             )
 
             TOOL_GET_IDE_DIAGNOSTICS -> executeGetIdeDiagnostics(
-                context = com.tom.rv2ide.app.IDEApplication.instance.applicationContext,
+                context = appCtx,
                 arguments = args,
                 projectRoot = rootDir
             )
@@ -1412,6 +1435,8 @@ object BuiltInMcpServerBridge {
 
     private fun resolveRootDir(context: Context, projectRoot: File?): File {
         if (projectRoot != null && projectRoot.isDirectory) return projectRoot
+        val activeProj = runCatching { SharedBuildOrchestrator.getActiveProjectDir() }.getOrNull()
+        if (activeProj != null && activeProj.isDirectory) return activeProj
         val home = try { Environment.HOME } catch (_: Throwable) { null }
         return if (home != null && home.isDirectory) home else context.filesDir
     }
@@ -1473,13 +1498,962 @@ object BuiltInMcpServerBridge {
     }
 
     const val TOOL_ANDROID_HOST_BUILD = "android_host_build"
+    const val TOOL_IDE_BUILD_APK = "ide_build_apk"
     const val TOOL_GET_IDE_DIAGNOSTICS = "get_ide_diagnostics"
+    const val TOOL_LAUNCH_ANDROID_APP = "launch_android_app"
+    const val TOOL_READ_DEVICE_LOGCAT = "read_device_logcat"
+    const val TOOL_RUN_HOST_SHELL = "run_host_shell"
+
+    const val ANDROID_EXECUTION_PERSISTENCE_POLICY =
+        "You are running on-device inside CURSED ANDROID CODE STUDIO (com.tom.rv2ide). Never stop after a single shell or `adb` port 5037 error. To launch an installed app, call `launch_android_app` directly. To read logs, call `read_device_logcat` or inspect local project log files. To run Android commands, use `run_host_shell` or `/data/user/0/com.tom.rv2ide/files/usr/bin/{am,pm,logcat,rish}`. Exhaust all local tools and fallbacks before asking the user."
+
+    private const val IDE_BUILD_APK_SCHEMA =
+        """{"type":"object","properties":{"mode":{"type":"string","enum":["auto","current","debug","offline_ndk","gradle"],"description":"Build mode: auto/current/debug (uses the active IDE Build button mode), offline_ndk (Offline NDK .so + APK), or gradle (Gradle assembleDebug)."},"clean":{"type":"boolean","description":"Clean build outputs before compiling."},"project_path":{"type":"string","description":"Optional project root directory path."}},"required":[]}"""
 
     private const val ANDROID_HOST_BUILD_SCHEMA =
         """{"type":"object","properties":{"mode":{"type":"string","enum":["auto","offline_apk","offline_ndk","gradle","ndk_only"],"description":"Build mode: auto (default; runs the active IDE Build button pipeline for full APK + NDK), offline_apk/offline_ndk (full Offline NDK .so + APK packaging), gradle (full Gradle APK build), or ndk_only (.so compile only, no APK)."},"project_path":{"type":"string","description":"Optional project root directory path."},"ndk_project_path":{"type":"string","description":"Optional NDK_PROJECT_PATH (only used for mode=ndk_only)."},"abi":{"type":"string","description":"Optional APP_ABI filter (only used for mode=ndk_only)."},"clean":{"type":"boolean","description":"Run clean before building."},"dry_run":{"type":"boolean","description":"Dry-run without compiling."},"tasks":{"type":"array","items":{"type":"string"},"description":"Optional Gradle tasks (default assembleDebug)."}},"required":[]}"""
 
     private const val GET_IDE_DIAGNOSTICS_SCHEMA =
         """{"type":"object","properties":{"max_items":{"type":"integer","description":"Max diagnostics to return (default 40)."},"severity_filter":{"type":"string","enum":["all","error","warning"],"description":"Filter by severity: all, error, or warning."},"file_filter":{"type":"string","description":"Optional filename or path substring filter."}},"required":[]}"""
+
+    private const val LAUNCH_ANDROID_APP_SCHEMA =
+        """{"type":"object","properties":{"package_name":{"type":"string","description":"Target Android application package name (e.g. com.example.app)."},"activity":{"type":"string","description":"Optional explicit activity component name (e.g. .MainActivity or com.example.app.MainActivity)."},"force_stop_first":{"type":"boolean","description":"Force-stop the target package via rish/su before launching (default false)."}},"required":["package_name"]}"""
+
+    private const val READ_DEVICE_LOGCAT_SCHEMA =
+        """{"type":"object","properties":{"filter":{"type":"string","description":"Optional regex or substring filter applied to captured log lines."},"package_name":{"type":"string","description":"Optional Android package name to filter by resolved PID / package name."},"lines":{"type":"integer","description":"Number of trailing logcat lines to return (default 80, range 10..500)."},"crash_only":{"type":"boolean","description":"Capture crash/error logs only (*:E, AndroidRuntime, DEBUG, libc, Fatal signal)."}},"required":[]}"""
+
+    private const val RUN_HOST_SHELL_SCHEMA =
+        """{"type":"object","properties":{"command":{"type":"string","description":"Shell command to execute directly in the Android host environment (outside PRoot)."},"workdir":{"type":"string","description":"Optional working directory (defaults to active project root; handles spaces and brackets like [Imgui] c++ safely)."},"timeout_ms":{"type":"integer","description":"Timeout in milliseconds (default 120000)."},"prefer_privileged":{"type":"boolean","description":"If true and Shizuku rish or su is active, execute inside rish/su with cwd preserved."}},"required":["command"]}"""
+
+    fun launchAndroidAppToolDef(server: McpServerConfig? = null): McpDiscoveredTool {
+        return McpDiscoveredTool(
+            name = TOOL_LAUNCH_ANDROID_APP,
+            description = "Launch an installed Android app on-device via PackageManager startActivity (with rish, su, and host am fallbacks). Returns structured JSON {launched, method, packageName, component, error}.",
+            inputSchemaJson = LAUNCH_ANDROID_APP_SCHEMA,
+            serverId = server?.id ?: "cursed-acs-android-tools",
+            serverName = server?.name ?: "CURSED ACS Device Tools",
+            readOnlyHint = false
+        )
+    }
+
+    fun readDeviceLogcatToolDef(server: McpServerConfig? = null): McpDiscoveredTool {
+        return McpDiscoveredTool(
+            name = TOOL_READ_DEVICE_LOGCAT,
+            description = "Capture Android device logcat across Shizuku (rish UID 2000), su root, loopback ADB, and host logcat + project/Download native log file fallbacks.",
+            inputSchemaJson = READ_DEVICE_LOGCAT_SCHEMA,
+            serverId = server?.id ?: "cursed-acs-android-tools",
+            serverName = server?.name ?: "CURSED ACS Device Tools",
+            readOnlyHint = true
+        )
+    }
+
+    fun runHostShellToolDef(server: McpServerConfig? = null): McpDiscoveredTool {
+        return McpDiscoveredTool(
+            name = TOOL_RUN_HOST_SHELL,
+            description = "Execute a command directly on the Android host environment (not inside PRoot), safely preserving project cwd with spaces/brackets (e.g. [Imgui] c++), full Termux/system PATH, ANDROID_HOME, ANDROID_NDK_HOME, and RISH_APPLICATION_ID.",
+            inputSchemaJson = RUN_HOST_SHELL_SCHEMA,
+            serverId = server?.id ?: "cursed-acs-android-tools",
+            serverName = server?.name ?: "CURSED ACS Device Tools",
+            readOnlyHint = false
+        )
+    }
+
+    /**
+     * Lists every built-in tool across [BuiltInMcpServerBridge] for unified exposure via
+     * `cursed_acs_mcp` (Hermes / OpenCode) and CURSED (`ToolOrchestrator`).
+     * Respects explicit per-server or per-tool disable overrides saved in [McpClientManager].
+     */
+    fun listAllUnifiedTools(context: Context, projectRoot: File? = null): List<McpDiscoveredTool> {
+        val mcpMgr = runCatching { McpClientManager.getInstance(context) }.getOrNull()
+        val configuredServers = runCatching { mcpMgr?.getServers(projectRoot).orEmpty() }.getOrDefault(emptyList())
+        val seenNames = HashSet<String>()
+        val result = mutableListOf<McpDiscoveredTool>()
+
+        val coreHostTools = listOf(
+            launchAndroidAppToolDef(),
+            readDeviceLogcatToolDef(),
+            runHostShellToolDef(),
+            ideBuildApkToolDef(),
+            androidHostBuildToolDef(),
+            getIdeDiagnosticsToolDef()
+        )
+        for (core in coreHostTools) {
+            if (seenNames.add(core.name)) {
+                result.add(core)
+            }
+        }
+
+        for (kind in BuiltInKind.entries) {
+            val matchingConfigured = configuredServers.firstOrNull { resolveBuiltInKind(it) == kind }
+            if (matchingConfigured != null && !matchingConfigured.enabled) {
+                continue
+            }
+            val serverCfg = matchingConfigured ?: McpServerConfig(
+                id = "builtin-${kind.name.lowercase(Locale.ROOT)}",
+                name = kind.serverName,
+                transportType = McpTransportType.STDIO,
+                command = kind.idPrefix,
+                enabled = true
+            )
+            val disabledTools = if (matchingConfigured != null) {
+                mcpMgr?.getDisabledTools(matchingConfigured.id).orEmpty()
+            } else {
+                emptySet()
+            }
+            for (t in listTools(serverCfg)) {
+                if (t.name in disabledTools) continue
+                if (seenNames.add(t.name)) {
+                    result.add(t)
+                }
+            }
+        }
+        return result
+    }
+
+    fun findUnifiedToolDef(context: Context, toolName: String, projectRoot: File? = null): McpDiscoveredTool? {
+        val cleanName = toolName.trim()
+        return listAllUnifiedTools(context, projectRoot).firstOrNull { it.name == cleanName }
+    }
+
+    fun callUnifiedTool(
+        context: Context,
+        toolName: String,
+        arguments: JSONObject,
+        projectRoot: File?,
+        cancellationToken: TransportCancellationToken? = null
+    ): String? {
+        val appCtx = context.applicationContext ?: context
+        val cleanName = toolName.trim()
+        return when (cleanName) {
+            TOOL_LAUNCH_ANDROID_APP -> executeLaunchAndroidApp(appCtx, arguments, projectRoot)
+            TOOL_READ_DEVICE_LOGCAT -> executeReadDeviceLogcat(appCtx, arguments, projectRoot, cancellationToken)
+            TOOL_RUN_HOST_SHELL -> executeRunHostShell(appCtx, arguments, projectRoot, cancellationToken)
+            TOOL_IDE_BUILD_APK -> executeIdeBuildApk(appCtx, arguments, projectRoot)
+            TOOL_ANDROID_HOST_BUILD -> executeAndroidHostBuild(appCtx, arguments, projectRoot)
+            TOOL_GET_IDE_DIAGNOSTICS -> executeGetIdeDiagnostics(appCtx, arguments, projectRoot)
+            else -> {
+                val matchingKind = BuiltInKind.entries.firstOrNull { kind ->
+                    val probeCfg = McpServerConfig(
+                        id = "builtin-${kind.name.lowercase(Locale.ROOT)}",
+                        name = kind.serverName,
+                        command = kind.idPrefix
+                    )
+                    listTools(probeCfg).any { it.name == cleanName }
+                } ?: return null
+                val cfg = McpServerConfig(
+                    id = "builtin-${matchingKind.name.lowercase(Locale.ROOT)}",
+                    name = matchingKind.serverName,
+                    command = matchingKind.idPrefix
+                )
+                callTool(appCtx, cfg, cleanName, arguments, projectRoot)
+            }
+        }
+    }
+
+    data class RishBridgeStatus(
+        val installed: Boolean,
+        val active: Boolean,
+        val rishPath: String,
+        val dexPath: String,
+        val detail: String
+    )
+
+    fun resolveUsrBinDir(context: Context): File {
+        val envBin = runCatching { Environment.BIN_DIR }.getOrNull()
+        if (envBin != null && (envBin.exists() || envBin.mkdirs())) return envBin
+        val direct = File("/data/user/0/com.tom.rv2ide/files/usr/bin")
+        if (direct.exists()) return direct
+        return File(context.filesDir, "usr/bin").also { it.mkdirs() }
+    }
+
+    fun resolveRishBinary(context: Context): File? {
+        val candidates = listOfNotNull(
+            runCatching { Environment.BIN_DIR?.let { File(it, "rish") } }.getOrNull(),
+            File("/data/user/0/com.tom.rv2ide/files/usr/bin/rish"),
+            File(context.filesDir, "usr/bin/rish")
+        )
+        return candidates.firstOrNull { it.exists() && it.isFile }
+    }
+
+    private fun resolveHostBin(context: Context, name: String): String? {
+        val usrBin = resolveUsrBinDir(context)
+        val homeDir = runCatching { Environment.HOME }.getOrNull() ?: File(context.filesDir, "home")
+        val candidates = listOf(
+            File(usrBin, name),
+            File("/data/user/0/com.tom.rv2ide/files/usr/bin/$name"),
+            File(homeDir, ".acs/bin/$name"),
+            File("/system/bin/$name"),
+            File("/system/xbin/$name")
+        )
+        candidates.firstOrNull { it.exists() && it.isFile }?.let { f ->
+            runCatching { f.setExecutable(true, false) }
+            return f.absolutePath
+        }
+        return findExecutable(name)
+    }
+
+    private fun resolveSuBinary(): String? {
+        val candidates = listOf(
+            "/system/bin/su",
+            "/system/xbin/su",
+            "/sbin/su",
+            "/su/bin/su",
+            "/debug_ramdisk/su"
+        )
+        return candidates.firstOrNull { File(it).exists() } ?: findExecutable("su")
+    }
+
+    fun testShizukuRishStatus(context: Context): RishBridgeStatus {
+        val appCtx = context.applicationContext ?: context
+        val usrBin = resolveUsrBinDir(appCtx)
+        val rishFile = File(usrBin, "rish")
+        val dexFile = File(usrBin, "rish_shizuku.dex")
+        if (!rishFile.exists() || !dexFile.exists()) {
+            return RishBridgeStatus(
+                installed = false,
+                active = false,
+                rishPath = rishFile.absolutePath,
+                dexPath = dexFile.absolutePath,
+                detail = if (!rishFile.exists() && !dexFile.exists()) {
+                    "Not Installed"
+                } else if (!rishFile.exists()) {
+                    "Missing rish script in ${usrBin.absolutePath}"
+                } else {
+                    "Missing rish_shizuku.dex in ${usrBin.absolutePath}"
+                }
+            )
+        }
+        // Enforce Android 14/15 safer dynamic code loading permissions: rish 0755, dex 0400
+        runCatching { android.system.Os.chmod(rishFile.absolutePath, 0b111_101_101) }
+        runCatching { android.system.Os.chmod(dexFile.absolutePath, 0b100_000_000) }
+
+        val (exit, out) = runQuickHostProcess(
+            cmd = listOf(rishFile.absolutePath, "-c", "id"),
+            workDir = usrBin,
+            context = appCtx,
+            projectRoot = null,
+            forSystemBinary = true,
+            timeoutMs = 5_000L
+        )
+        val ok = exit == 0 && out.contains("uid=")
+        val firstLine = out.lineSequence().firstOrNull { it.isNotBlank() }?.trim().orEmpty()
+        return RishBridgeStatus(
+            installed = true,
+            active = ok,
+            rishPath = rishFile.absolutePath,
+            dexPath = dexFile.absolutePath,
+            detail = if (ok) {
+                if (out.contains("uid=2000")) "Active · UID 2000 Ready ($firstLine)"
+                else "Active · $firstLine"
+            } else {
+                "Installed · Waiting for Shizuku service${if (firstLine.isNotBlank()) " ($firstLine)" else ""}"
+            }
+        )
+    }
+
+    private fun shellSingleQuote(value: String): String =
+        "'" + value.replace("'", "'\"'\"'") + "'"
+
+    private fun buildHostEnvironment(
+        env: MutableMap<String, String>,
+        context: Context,
+        projectRoot: File?,
+        workDir: File,
+        forSystemBinary: Boolean
+    ) {
+        if (!forSystemBinary) {
+            runCatching { Environment.putEnvironment(env, false) }
+        } else {
+            runCatching { Environment.HOME?.absolutePath }.getOrNull()?.let { env["HOME"] = it }
+            runCatching { Environment.ANDROID_HOME?.absolutePath }.getOrNull()?.let {
+                env["ANDROID_HOME"] = it
+                env["ANDROID_SDK_ROOT"] = it
+            }
+            runCatching { Environment.TMP_DIR?.absolutePath }.getOrNull()?.let { env["TMPDIR"] = it }
+        }
+        env.keys.filter { it.startsWith("PROOT_") }.forEach { env.remove(it) }
+        env.remove("LD_PRELOAD")
+        if (forSystemBinary) {
+            env.remove("LD_LIBRARY_PATH")
+        }
+        val usrBin = resolveUsrBinDir(context).absolutePath
+        val homeDir = runCatching { Environment.HOME }.getOrNull() ?: File(context.filesDir, "home")
+        val acsBin = File(homeDir, ".acs/bin").also { it.mkdirs() }.absolutePath
+        val existingPath = env["PATH"] ?: System.getenv("PATH").orEmpty()
+        env["PATH"] = listOf(
+            "/data/user/0/com.tom.rv2ide/files/usr/bin",
+            usrBin,
+            acsBin,
+            "/system/bin",
+            "/system/xbin",
+            existingPath
+        ).flatMap { it.split(':') }
+            .filter { it.isNotBlank() }
+            .distinct()
+            .joinToString(":")
+        env["HOME"] = homeDir.absolutePath
+        env["PWD"] = workDir.absolutePath
+        env["RISH_APPLICATION_ID"] = context.packageName.ifBlank { "com.tom.rv2ide" }
+        val androidHome = runCatching { Environment.ANDROID_HOME?.takeIf { it.exists() }?.absolutePath }.getOrNull()
+        if (!androidHome.isNullOrBlank()) {
+            env["ANDROID_HOME"] = androidHome
+            env["ANDROID_SDK_ROOT"] = androidHome
+        }
+        val buildMode = runCatching { SharedBuildOrchestrator.getCurrentBuildMode() }.getOrDefault(BuildMode.GRADLE)
+        val ndkDir = runCatching { NdkResolver.findActiveNdkDir(projectRoot, buildMode) }.getOrNull()
+        if (ndkDir != null && ndkDir.exists()) {
+            env["ANDROID_NDK_HOME"] = ndkDir.absolutePath
+            env["ANDROID_NDK_ROOT"] = ndkDir.absolutePath
+            env["NDK_ROOT"] = ndkDir.absolutePath
+        }
+    }
+
+    private fun runQuickHostProcess(
+        cmd: List<String>,
+        workDir: File,
+        context: Context,
+        projectRoot: File?,
+        forSystemBinary: Boolean,
+        timeoutMs: Long = 10_000L,
+        cancellationToken: TransportCancellationToken? = null
+    ): Pair<Int, String> {
+        return try {
+            val safeDir = if (workDir.exists() && workDir.isDirectory) workDir else context.filesDir
+            val pb = ProcessBuilder(cmd)
+                .directory(safeDir)
+                .redirectErrorStream(true)
+            buildHostEnvironment(pb.environment(), context, projectRoot, safeDir, forSystemBinary)
+            val proc = ProcessTreeKiller.startIsolated(pb)
+            val out = StringBuilder()
+            val readerThread = Thread({
+                try {
+                    proc.inputStream.bufferedReader(Charsets.UTF_8).use { br ->
+                        var line: String?
+                        while (br.readLine().also { line = it } != null) {
+                            out.appendLine(line)
+                            if (out.length > 48_000) {
+                                out.delete(0, out.length - 36_000)
+                            }
+                        }
+                    }
+                } catch (_: Throwable) {}
+            }, "cursed-host-proc").apply {
+                isDaemon = true
+                start()
+            }
+
+            val deadline = System.currentTimeMillis() + timeoutMs.coerceIn(500L, 600_000L)
+            var cancelledOrTimedOut = false
+            var reasonTag = ""
+            while (proc.isAlive) {
+                if (cancellationToken?.isCancelled() == true || Thread.currentThread().isInterrupted) {
+                    cancelledOrTimedOut = true
+                    reasonTag = "[Cancelled by user]"
+                    break
+                }
+                if (System.currentTimeMillis() >= deadline) {
+                    cancelledOrTimedOut = true
+                    reasonTag = "[Timed out after ${timeoutMs / 1000}s]"
+                    break
+                }
+                try {
+                    Thread.sleep(25L)
+                } catch (_: InterruptedException) {
+                    cancelledOrTimedOut = true
+                    reasonTag = "[Interrupted]"
+                    break
+                }
+            }
+            if (cancelledOrTimedOut) {
+                ProcessTreeKiller.killProcessTree(proc, forceImmediate = true)
+                runCatching { readerThread.join(600L) }
+                val text = listOf(out.toString().trim(), reasonTag).filter { it.isNotBlank() }.joinToString("\n")
+                return -1 to text
+            }
+            runCatching { readerThread.join(1200L) }
+            proc.exitValue() to out.toString().trim()
+        } catch (t: Throwable) {
+            -1 to (t.message ?: t.javaClass.simpleName)
+        }
+    }
+
+    fun executeLaunchAndroidApp(
+        context: Context,
+        arguments: JSONObject,
+        projectRoot: File? = null
+    ): String {
+        val pkg = arguments.optString("package_name", "")
+            .ifBlank { arguments.optString("packageName", "") }
+            .ifBlank { arguments.optString("package", "") }
+            .ifBlank { arguments.optString("pkg", "") }
+            .trim()
+        val rawActivity = arguments.optString("activity", "")
+            .ifBlank { arguments.optString("activity_name", "") }
+            .ifBlank { arguments.optString("activityName", "") }
+            .trim()
+        val forceStopFirst = arguments.optBoolean(
+            "force_stop_first",
+            arguments.optBoolean("forceStopFirst", arguments.optBoolean("force_stop", false))
+        )
+
+        fun resultJson(
+            launched: Boolean,
+            method: String,
+            component: String?,
+            error: String?
+        ): String = JSONObject().apply {
+            put("launched", launched)
+            put("method", method)
+            put("packageName", pkg)
+            put("component", component ?: JSONObject.NULL)
+            put("error", error ?: JSONObject.NULL)
+        }.toString(2)
+
+        if (pkg.isBlank() || !Regex("""^[A-Za-z0-9_]+(\.[A-Za-z0-9_]+)+$""").matches(pkg)) {
+            return resultJson(false, "none", null, "Invalid or missing package_name: '$pkg'")
+        }
+        val resolvedActivity = if (rawActivity.isNotBlank()) {
+            val full = when {
+                rawActivity.startsWith(".") -> "$pkg$rawActivity"
+                !rawActivity.contains(".") -> "$pkg.$rawActivity"
+                else -> rawActivity
+            }
+            if (!Regex("""^[A-Za-z0-9_.$]+$""").matches(full)) {
+                return resultJson(false, "none", null, "Invalid activity name: '$rawActivity'")
+            }
+            full
+        } else null
+
+        val workDir = projectRoot?.takeIf { it.isDirectory } ?: context.filesDir
+        val rishFile = resolveRishBinary(context)
+        val suBin = resolveSuBinary()
+
+        // 1. Optional force-stop via rish or su (ignore if unprivileged)
+        if (forceStopFirst) {
+            var stopped = false
+            if (rishFile != null) {
+                val (rc, _) = runQuickHostProcess(
+                    listOf(rishFile.absolutePath, "-c", "am force-stop $pkg"),
+                    workDir, context, projectRoot, forSystemBinary = true, timeoutMs = 5_000L
+                )
+                if (rc == 0) stopped = true
+            }
+            if (!stopped && suBin != null) {
+                runQuickHostProcess(
+                    listOf(suBin, "-c", "am force-stop $pkg"),
+                    workDir, context, projectRoot, forSystemBinary = true, timeoutMs = 5_000L
+                )
+            }
+        }
+
+        // 2. Resolve Intent via PackageManager and call startActivity on the main thread
+        val pm = context.packageManager
+        var explicitComponentStr: String? = resolvedActivity?.let { ComponentName(pkg, it).flattenToShortString() }
+        val launchIntent: Intent? = try {
+            if (resolvedActivity != null) {
+                Intent(Intent.ACTION_MAIN).apply {
+                    component = ComponentName(pkg, resolvedActivity)
+                }
+            } else {
+                pm.getLaunchIntentForPackage(pkg)
+            }
+        } catch (_: Throwable) {
+            null
+        }
+        if (launchIntent?.component != null) {
+            explicitComponentStr = launchIntent.component!!.flattenToShortString()
+        }
+
+        var pmError: String? = null
+        if (launchIntent != null) {
+            launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED)
+            var uiErr: Throwable? = null
+            if (Looper.myLooper() == Looper.getMainLooper()) {
+                try {
+                    context.startActivity(launchIntent)
+                } catch (t: Throwable) {
+                    uiErr = t
+                }
+            } else {
+                val latch = CountDownLatch(1)
+                Handler(Looper.getMainLooper()).post {
+                    try {
+                        context.startActivity(launchIntent)
+                    } catch (t: Throwable) {
+                        uiErr = t
+                    } finally {
+                        latch.countDown()
+                    }
+                }
+                if (!latch.await(5L, TimeUnit.SECONDS)) {
+                    uiErr = IllegalStateException("Main thread startActivity timed out")
+                }
+            }
+            if (uiErr == null) {
+                return resultJson(true, "PackageManager", explicitComponentStr, null)
+            }
+            pmError = uiErr?.message ?: uiErr?.javaClass?.simpleName ?: "startActivity failed"
+        } else {
+            pmError = "PackageManager.getLaunchIntentForPackage($pkg) returned null"
+        }
+
+        // 3. Privileged / host shell fallbacks: rish -> su -> host am
+        val amStartShellCmd = if (explicitComponentStr != null) {
+            "am start -W -n ${shellSingleQuote(explicitComponentStr)}"
+        } else {
+            "COMP=\$(cmd package resolve-activity --brief ${shellSingleQuote(pkg)} 2>/dev/null | tail -n 1); " +
+                "case \"\$COMP\" in */*) am start -W -n \"\$COMP\" ;; *) monkey -p ${shellSingleQuote(pkg)} -c android.intent.category.LAUNCHER 1 ;; esac"
+        }
+        fun looksLikeAmSuccess(exit: Int, output: String): Boolean {
+            if (exit != 0) return false
+            val l = output.lowercase(Locale.ROOT)
+            return !l.contains("error:") &&
+                !l.contains("exception") &&
+                !l.contains("permission denial") &&
+                !l.contains("activity not started, unable to resolve") &&
+                !l.contains("does not exist")
+        }
+
+        val errors = mutableListOf("PackageManager: $pmError")
+
+        if (rishFile != null) {
+            val (rc, out) = runQuickHostProcess(
+                listOf(rishFile.absolutePath, "-c", amStartShellCmd),
+                workDir, context, projectRoot, forSystemBinary = true, timeoutMs = 8_000L
+            )
+            if (looksLikeAmSuccess(rc, out)) {
+                return resultJson(true, "rish", explicitComponentStr ?: pkg, null)
+            }
+            errors.add("rish (exit=$rc): ${out.take(220)}")
+        }
+
+        if (suBin != null) {
+            val (rc, out) = runQuickHostProcess(
+                listOf(suBin, "-c", amStartShellCmd),
+                workDir, context, projectRoot, forSystemBinary = true, timeoutMs = 8_000L
+            )
+            if (looksLikeAmSuccess(rc, out)) {
+                return resultJson(true, "su", explicitComponentStr ?: pkg, null)
+            }
+            errors.add("su (exit=$rc): ${out.take(220)}")
+        }
+
+        val amBin = File("/data/user/0/com.tom.rv2ide/files/usr/bin/am").takeIf { it.exists() }?.absolutePath
+            ?: resolveHostBin(context, "am")
+        if (amBin != null) {
+            val amArgs = if (explicitComponentStr != null) {
+                listOf(amBin, "start", "-n", explicitComponentStr)
+            } else {
+                listOf(amBin, "start", "-a", "android.intent.action.MAIN", "-c", "android.intent.category.LAUNCHER", pkg)
+            }
+            val (rc, out) = runQuickHostProcess(
+                amArgs,
+                workDir, context, projectRoot, forSystemBinary = false, timeoutMs = 8_000L
+            )
+            if (looksLikeAmSuccess(rc, out)) {
+                return resultJson(true, "am", explicitComponentStr ?: pkg, null)
+            }
+            errors.add("am (exit=$rc): ${out.take(220)}")
+        }
+
+        return resultJson(false, "am", explicitComponentStr, errors.joinToString(" | "))
+    }
+
+    fun executeReadDeviceLogcat(
+        context: Context,
+        arguments: JSONObject,
+        projectRoot: File? = null,
+        cancellationToken: TransportCancellationToken? = null
+    ): String {
+        val filter = arguments.optString("filter", "").trim()
+        val pkg = arguments.optString("package_name", "")
+            .ifBlank { arguments.optString("packageName", "") }
+            .ifBlank { arguments.optString("pkg", "") }
+            .trim()
+        val lines = arguments.optInt("lines", 80).coerceIn(10, 500)
+        val crashOnly = arguments.optBoolean("crash_only", arguments.optBoolean("crashOnly", false))
+
+        val validPkg = pkg.takeIf { it.isNotBlank() && Regex("""^[A-Za-z0-9_.$]+$""").matches(it) }
+        val fetchLines = if (filter.isNotBlank() || validPkg != null || crashOnly) {
+            (lines * 6).coerceIn(300, 1500)
+        } else {
+            lines
+        }
+
+        val filterRegex = if (filter.isNotBlank()) {
+            runCatching { Regex(filter, RegexOption.IGNORE_CASE) }.getOrNull()
+        } else null
+
+        fun matchesCrashLine(line: String): Boolean {
+            return line.contains(" E ") ||
+                line.contains(" F ") ||
+                line.contains("AndroidRuntime", ignoreCase = true) ||
+                line.contains("FATAL EXCEPTION", ignoreCase = true) ||
+                line.contains("DEBUG", ignoreCase = false) ||
+                line.contains("libc", ignoreCase = true) ||
+                line.contains("Fatal signal", ignoreCase = true) ||
+                line.contains("Abort message", ignoreCase = true) ||
+                line.contains("backtrace:", ignoreCase = true) ||
+                line.contains("CRASH", ignoreCase = true)
+        }
+
+        fun filterLogLines(rawText: String, resolvedPid: String?): List<String> {
+            val all = rawText.lines().filter { it.isNotBlank() }
+            var filtered = all
+            if (crashOnly) {
+                val crashes = filtered.filter(::matchesCrashLine)
+                if (crashes.isNotEmpty()) filtered = crashes
+            }
+            if (validPkg != null) {
+                val pkgMatches = filtered.filter { line ->
+                    line.contains(validPkg, ignoreCase = true) ||
+                        (resolvedPid != null && (line.contains(" $resolvedPid ") || line.contains("($resolvedPid)") || line.contains(" $resolvedPid:")))
+                }
+                if (pkgMatches.isNotEmpty() || !crashOnly) {
+                    filtered = pkgMatches
+                }
+            }
+            if (filter.isNotBlank()) {
+                filtered = if (filterRegex != null) {
+                    filtered.filter { filterRegex.containsMatchIn(it) }
+                } else {
+                    filtered.filter { it.contains(filter, ignoreCase = true) }
+                }
+            }
+            return filtered.takeLast(lines)
+        }
+
+        val workDir = projectRoot?.takeIf { it.isDirectory } ?: context.filesDir
+        val rishFile = resolveRishBinary(context)
+        val suBin = resolveSuBinary()
+
+        fun buildLogcatCmd(pid: String?): String = when {
+            crashOnly -> "logcat -d -b main -b crash -v threadtime -t $fetchLines AndroidRuntime:V DEBUG:V libc:V *:E"
+            pid != null -> "logcat -d -v threadtime --pid=$pid -t $fetchLines"
+            else -> "logcat -d -v threadtime -t $fetchLines"
+        }
+
+        fun collectLocalProjectLogFiles(): String {
+            val searchRoots = listOfNotNull(
+                projectRoot?.takeIf { it.isDirectory },
+                File("/sdcard/Download").takeIf { it.isDirectory },
+                File("/storage/emulated/0/Download").takeIf { it.isDirectory }
+            ).distinctBy { runCatching { it.canonicalPath }.getOrDefault(it.absolutePath) }
+            val now = System.currentTimeMillis()
+            val maxAgeMs = 48L * 60L * 60L * 1000L
+            val candidates = mutableListOf<File>()
+            val ignoredDirs = setOf(".git", ".gradle", "build", "intermediates", ".cxx", "node_modules")
+
+            for (root in searchRoots) {
+                val maxDepth = if (root == projectRoot) 4 else 2
+                runCatching {
+                    root.walkTopDown()
+                        .maxDepth(maxDepth)
+                        .onEnter { dir -> dir == root || dir.name !in ignoredDirs }
+                        .filter { f ->
+                            if (!f.isFile || f.length() !in 1L..(2L * 1024L * 1024L)) return@filter false
+                            if ((now - f.lastModified()) > maxAgeMs) return@filter false
+                            val n = f.name.lowercase(Locale.ROOT)
+                            n.endsWith("_log.txt") ||
+                                n.startsWith("crash") && n.endsWith(".txt") ||
+                                n.startsWith("logcat") && n.endsWith(".txt") ||
+                                n.endsWith(".log") ||
+                                n.contains("native_log") ||
+                                n.contains("imgui_log")
+                        }
+                        .forEach { candidates.add(it) }
+                }
+            }
+            val topFiles = candidates
+                .distinctBy { runCatching { it.canonicalPath }.getOrDefault(it.absolutePath) }
+                .sortedByDescending { it.lastModified() }
+                .take(4)
+            if (topFiles.isEmpty()) return ""
+            return buildString {
+                appendLine("=== Local / Native App Log Files ===")
+                for (f in topFiles) {
+                    val fileLines = runCatching { f.readLines(Charsets.UTF_8) }.getOrDefault(emptyList())
+                    val matched = if (filter.isNotBlank()) {
+                        fileLines.filter { l -> filterRegex?.containsMatchIn(l) ?: l.contains(filter, ignoreCase = true) }
+                    } else if (crashOnly) {
+                        fileLines.filter(::matchesCrashLine).ifEmpty { fileLines }
+                    } else {
+                        fileLines
+                    }
+                    val tail = matched.takeLast(lines.coerceAtMost(60))
+                    if (tail.isNotEmpty()) {
+                        appendLine("--- ${f.absolutePath} (${tail.size} lines) ---")
+                        tail.forEach { appendLine(it) }
+                    }
+                }
+            }.trim()
+        }
+
+        // Tier 1: Shizuku UID 2000 (rish)
+        if (rishFile != null) {
+            val (idRc, idOut) = runQuickHostProcess(
+                listOf(rishFile.absolutePath, "-c", "id"),
+                workDir, context, projectRoot, forSystemBinary = true, timeoutMs = 4_000L, cancellationToken = cancellationToken
+            )
+            if (idRc == 0 && idOut.contains("uid=")) {
+                var pid: String? = null
+                if (validPkg != null && !crashOnly) {
+                    val (pidRc, pidOut) = runQuickHostProcess(
+                        listOf(rishFile.absolutePath, "-c", "pidof -s ${shellSingleQuote(validPkg)} 2>/dev/null || pidof ${shellSingleQuote(validPkg)} 2>/dev/null"),
+                        workDir, context, projectRoot, forSystemBinary = true, timeoutMs = 3_000L, cancellationToken = cancellationToken
+                    )
+                    if (pidRc == 0) {
+                        pid = pidOut.trim().split(Regex("""\s+""")).firstOrNull { it.all(Char::isDigit) && it.isNotEmpty() }
+                    }
+                }
+                val (lcRc, lcOut) = runQuickHostProcess(
+                    listOf(rishFile.absolutePath, "-c", buildLogcatCmd(pid)),
+                    workDir, context, projectRoot, forSystemBinary = true, timeoutMs = 12_000L, cancellationToken = cancellationToken
+                )
+                if (lcRc == 0 && lcOut.isNotBlank()) {
+                    val filtered = filterLogLines(lcOut, pid)
+                    if (filtered.isNotEmpty()) {
+                        return "[Tier 1: Shizuku rish]\n" + filtered.joinToString("\n")
+                    }
+                    val localLogs = collectLocalProjectLogFiles()
+                    return buildString {
+                        appendLine("[Tier 1: Shizuku rish] No logcat lines matched filters (pkg=${validPkg ?: "*"}, crash_only=$crashOnly, filter='${filter.ifBlank { "*" }}').")
+                        if (localLogs.isNotBlank()) {
+                            appendLine()
+                            append(localLogs)
+                        }
+                    }.trim()
+                }
+            }
+        }
+
+        // Tier 2: Root (su)
+        if (suBin != null) {
+            val (idRc, idOut) = runQuickHostProcess(
+                listOf(suBin, "-c", "id"),
+                workDir, context, projectRoot, forSystemBinary = true, timeoutMs = 4_000L, cancellationToken = cancellationToken
+            )
+            if (idRc == 0 && idOut.contains("uid=0")) {
+                var pid: String? = null
+                if (validPkg != null && !crashOnly) {
+                    val (pidRc, pidOut) = runQuickHostProcess(
+                        listOf(suBin, "-c", "pidof -s ${shellSingleQuote(validPkg)} 2>/dev/null || pidof ${shellSingleQuote(validPkg)} 2>/dev/null"),
+                        workDir, context, projectRoot, forSystemBinary = true, timeoutMs = 3_000L, cancellationToken = cancellationToken
+                    )
+                    if (pidRc == 0) {
+                        pid = pidOut.trim().split(Regex("""\s+""")).firstOrNull { it.all(Char::isDigit) && it.isNotEmpty() }
+                    }
+                }
+                val (lcRc, lcOut) = runQuickHostProcess(
+                    listOf(suBin, "-c", buildLogcatCmd(pid)),
+                    workDir, context, projectRoot, forSystemBinary = true, timeoutMs = 12_000L, cancellationToken = cancellationToken
+                )
+                if (lcRc == 0 && lcOut.isNotBlank()) {
+                    val filtered = filterLogLines(lcOut, pid)
+                    if (filtered.isNotEmpty()) {
+                        return "[Tier 2: Root su]\n" + filtered.joinToString("\n")
+                    }
+                }
+            }
+        }
+
+        // Tier 3: Connected Loopback ADB
+        val adbBin = resolveHostBin(context, "adb")
+        if (adbBin != null) {
+            val (devRc, devOut) = runQuickHostProcess(
+                listOf(adbBin, "devices"),
+                workDir, context, projectRoot, forSystemBinary = false, timeoutMs = 4_000L, cancellationToken = cancellationToken
+            )
+            if (devRc == 0) {
+                val onlineSerial = devOut.lineSequence()
+                    .map { it.trim() }
+                    .firstOrNull { line ->
+                        !line.startsWith("List of devices") && Regex("""^\S+\s+device$""").matches(line)
+                    }?.substringBefore('\t')?.substringBefore(' ')?.trim()
+                if (!onlineSerial.isNullOrBlank()) {
+                    var pid: String? = null
+                    if (validPkg != null && !crashOnly) {
+                        val (pidRc, pidOut) = runQuickHostProcess(
+                            listOf(adbBin, "-s", onlineSerial, "shell", "pidof", "-s", validPkg),
+                            workDir, context, projectRoot, forSystemBinary = false, timeoutMs = 3_000L, cancellationToken = cancellationToken
+                        )
+                        if (pidRc == 0) {
+                            pid = pidOut.trim().split(Regex("""\s+""")).firstOrNull { it.all(Char::isDigit) && it.isNotEmpty() }
+                        }
+                    }
+                    val (lcRc, lcOut) = runQuickHostProcess(
+                        listOf(adbBin, "-s", onlineSerial, "shell", buildLogcatCmd(pid)),
+                        workDir, context, projectRoot, forSystemBinary = false, timeoutMs = 12_000L, cancellationToken = cancellationToken
+                    )
+                    if (lcRc == 0 && lcOut.isNotBlank()) {
+                        val filtered = filterLogLines(lcOut, pid)
+                        if (filtered.isNotEmpty()) {
+                            return "[Tier 3: ADB ($onlineSerial)]\n" + filtered.joinToString("\n")
+                        }
+                    }
+                }
+            }
+        }
+
+        // Tier 4: Host logcat + Project/Download native log file fallback
+        val hostLogcat = File("/data/user/0/com.tom.rv2ide/files/usr/bin/logcat").takeIf { it.exists() }?.absolutePath
+            ?: resolveHostBin(context, "logcat")
+            ?: "/system/bin/logcat"
+        val (hostRc, hostOut) = runQuickHostProcess(
+            listOf(hostLogcat, "-d", "-v", "threadtime", "-t", fetchLines.toString()),
+            workDir, context, projectRoot, forSystemBinary = hostLogcat.startsWith("/system/"), timeoutMs = 8_000L, cancellationToken = cancellationToken
+        )
+        val hostFiltered = if (hostRc == 0 && hostOut.isNotBlank()) filterLogLines(hostOut, null) else emptyList()
+        val localFilesText = collectLocalProjectLogFiles()
+
+        return buildString {
+            appendLine("[Tier 4: Host logcat + local log files]")
+            if (hostFiltered.isNotEmpty()) {
+                appendLine("=== Host logcat (${hostFiltered.size} lines) ===")
+                appendLine(hostFiltered.joinToString("\n"))
+            } else {
+                appendLine("Host logcat returned no matching entries (non-privileged apps only see their own PID without Shizuku/root).")
+            }
+            if (localFilesText.isNotBlank()) {
+                appendLine()
+                append(localFilesText)
+            }
+        }.trim()
+    }
+
+    fun executeRunHostShell(
+        context: Context,
+        arguments: JSONObject,
+        projectRoot: File? = null,
+        cancellationToken: TransportCancellationToken? = null
+    ): String {
+        val cmd = arguments.optString("command", "")
+            .ifBlank { arguments.optString("cmd", "") }
+            .ifBlank { arguments.optString("CommandLine", "") }
+            .ifBlank { arguments.optString("commandLine", "") }
+            .ifBlank { arguments.optString("input", "") }
+            .trim()
+        if (cmd.isBlank()) {
+            return "[MCP Tool Error] Missing required 'command' parameter."
+        }
+        val baseRoot = resolveRootDir(context, projectRoot)
+        if (ActionPolicyGate.isCatastrophicShellCommand(cmd, baseRoot)) {
+            return "[MCP Tool Error] Blocked catastrophic host shell command: '$cmd'"
+        }
+
+        val rawWorkdir = arguments.optString("workdir", "")
+            .ifBlank { arguments.optString("workingDir", "") }
+            .ifBlank { arguments.optString("working_dir", "") }
+            .ifBlank { arguments.optString("cwd", "") }
+            .trim()
+        val targetDir = if (rawWorkdir.isNotBlank()) {
+            val f = File(rawWorkdir)
+            val resolved = if (f.isAbsolute) f else File(baseRoot, rawWorkdir)
+            if (!resolved.exists() || !resolved.isDirectory) {
+                return "[MCP Tool Error] Working directory does not exist: ${resolved.absolutePath}"
+            }
+            resolved
+        } else {
+            baseRoot
+        }
+
+        val timeoutMs = arguments.optInt(
+            "timeout_ms",
+            arguments.optInt("timeoutMs", arguments.optInt("timeout", 120_000))
+        ).toLong().coerceIn(1_000L, 600_000L)
+        val preferPrivileged = arguments.optBoolean(
+            "prefer_privileged",
+            arguments.optBoolean("preferPrivileged", false)
+        )
+
+        val quotedCwd = shellSingleQuote(targetDir.absolutePath)
+        val startMs = System.currentTimeMillis()
+        var method = "host_bash"
+        var exitCode = -1
+        var output = ""
+
+        if (preferPrivileged) {
+            val rishFile = resolveRishBinary(context)
+            if (rishFile != null) {
+                val (idRc, idOut) = runQuickHostProcess(
+                    listOf(rishFile.absolutePath, "-c", "id"),
+                    targetDir, context, baseRoot, forSystemBinary = true, timeoutMs = 4_000L, cancellationToken = cancellationToken
+                )
+                if (idRc == 0 && idOut.contains("uid=")) {
+                    method = "rish"
+                    val res = runQuickHostProcess(
+                        listOf(rishFile.absolutePath, "-c", "cd $quotedCwd && $cmd"),
+                        targetDir, context, baseRoot, forSystemBinary = true, timeoutMs = timeoutMs, cancellationToken = cancellationToken
+                    )
+                    exitCode = res.first
+                    output = res.second
+                    return formatHostShellOutput(method, targetDir, exitCode, System.currentTimeMillis() - startMs, output)
+                }
+            }
+            val suBin = resolveSuBinary()
+            if (suBin != null) {
+                val (idRc, idOut) = runQuickHostProcess(
+                    listOf(suBin, "-c", "id"),
+                    targetDir, context, baseRoot, forSystemBinary = true, timeoutMs = 4_000L, cancellationToken = cancellationToken
+                )
+                if (idRc == 0 && idOut.contains("uid=0")) {
+                    method = "su"
+                    val res = runQuickHostProcess(
+                        listOf(suBin, "-c", "cd $quotedCwd && $cmd"),
+                        targetDir, context, baseRoot, forSystemBinary = true, timeoutMs = timeoutMs, cancellationToken = cancellationToken
+                    )
+                    exitCode = res.first
+                    output = res.second
+                    return formatHostShellOutput(method, targetDir, exitCode, System.currentTimeMillis() - startMs, output)
+                }
+            }
+        }
+
+        val bashBin = File("/data/user/0/com.tom.rv2ide/files/usr/bin/bash").takeIf { it.exists() }?.absolutePath
+            ?: resolveHostBin(context, "bash")
+            ?: resolveHostBin(context, "sh")
+            ?: "/system/bin/sh"
+        method = File(bashBin).name
+        val res = runQuickHostProcess(
+            listOf(bashBin, "-c", cmd),
+            targetDir,
+            context,
+            baseRoot,
+            forSystemBinary = bashBin.startsWith("/system/"),
+            timeoutMs = timeoutMs,
+            cancellationToken = cancellationToken
+        )
+        exitCode = res.first
+        output = res.second
+        return formatHostShellOutput(method, targetDir, exitCode, System.currentTimeMillis() - startMs, output)
+    }
+
+    private fun formatHostShellOutput(
+        method: String,
+        workDir: File,
+        exitCode: Int,
+        durationMs: Long,
+        output: String
+    ): String {
+        val body = output.take(16_000).ifBlank { "(no output)" }
+        return buildString {
+            appendLine("Method: $method | Exit Code: $exitCode | Duration: ${durationMs}ms")
+            appendLine("CWD: ${workDir.absolutePath}")
+            appendLine()
+            append(body)
+        }.trim()
+    }
+
+    fun ideBuildApkToolDef(server: McpServerConfig? = null): McpDiscoveredTool {
+        return McpDiscoveredTool(
+            name = TOOL_IDE_BUILD_APK,
+            description = "Invoke the IDE's Build APK button pipeline directly (Gradle or Offline NDK according to project mode) and return structured build status, generated APK path, and top Diagnostics errors.",
+            inputSchemaJson = IDE_BUILD_APK_SCHEMA,
+            serverId = server?.id ?: "cursed-acs-host-build",
+            serverName = server?.name ?: "CURSED ACS IDE Build",
+            readOnlyHint = false
+        )
+    }
 
     fun androidHostBuildToolDef(server: McpServerConfig? = null): McpDiscoveredTool {
         return McpDiscoveredTool(
@@ -1598,6 +2572,128 @@ object BuiltInMcpServerBridge {
         } catch (t: Throwable) {
             "[MCP Tool Error] Failed reading IDE diagnostics: ${t.message ?: t.javaClass.simpleName}"
         }
+    }
+
+    fun executeIdeBuildApk(
+        context: Context,
+        arguments: JSONObject,
+        projectRoot: File?
+    ): String {
+        val baseRoot = resolveRootDir(context, projectRoot)
+        val rawProjPath = arguments.optString("project_path", "").trim()
+        val resolvedProjectDir = if (rawProjPath.isNotBlank()) {
+            val f = resolveInspectableFile(baseRoot, rawProjPath)
+            if (f == null || !f.isDirectory) {
+                return JSONObject()
+                    .put("status", "failed")
+                    .put("error", "Invalid or missing project_path: $rawProjPath")
+                    .toString(2)
+            }
+            f
+        } else {
+            projectRoot?.takeIf { it.isDirectory }
+                ?: SharedBuildOrchestrator.getActiveProjectDir()?.takeIf { it.isDirectory }
+                ?: baseRoot
+        }
+
+        if (!resolvedProjectDir.exists() || !resolvedProjectDir.isDirectory) {
+            return JSONObject()
+                .put("status", "failed")
+                .put("error", "Project directory does not exist: ${resolvedProjectDir.absolutePath}")
+                .toString(2)
+        }
+
+        val modeArg = arguments.optString("mode", "auto").trim().lowercase(Locale.ROOT)
+        val effectiveMode = when (modeArg) {
+            "offline_ndk", "offline_apk", "ndk", "offline" -> BuildMode.OFFLINE_NDK
+            "gradle", "online", "gradlew" -> BuildMode.GRADLE
+            else -> SharedBuildOrchestrator.getCurrentBuildMode()
+        }
+        val clean = arguments.optBoolean("clean", false)
+
+        val isTurbo = com.tom.rv2ide.artificial.policy.AgentExecutionMode.getSavedMode(context) ==
+            com.tom.rv2ide.artificial.policy.AgentExecutionMode.AUTONOMOUS ||
+            com.tom.rv2ide.artificial.policy.ApprovalManager.isTurbo(context)
+        val buildPermAlways = ActionPolicyGate.getBuildPermission(context) == ActionPolicyGate.PERM_ALWAYS_APPROVE
+        if (!isTurbo && !buildPermAlways) {
+            val modeLabel = if (effectiveMode == BuildMode.OFFLINE_NDK) {
+                "IDE Build — Offline NDK (Debug APK)"
+            } else {
+                "IDE Build — Gradle (assembleDebug)"
+            }
+            val decision = runBlocking {
+                ActionPolicyGate.requestPreBuildConfirmation(
+                    projectName = resolvedProjectDir.name,
+                    buildModeLabel = modeLabel,
+                    modifiedFilesCount = 0
+                )
+            }
+            if (decision != BuildApprovalDecision.BUILD_AND_FIX_ERRORS) {
+                return JSONObject()
+                    .put("status", "cancelled")
+                    .put("error", "Build cancelled by user.")
+                    .toString(2)
+            }
+        }
+
+        if (clean && effectiveMode == BuildMode.OFFLINE_NDK) {
+            runCatching {
+                File(resolvedProjectDir, "app/bin").deleteRecursively()
+                File(resolvedProjectDir, "bin").deleteRecursively()
+                File(resolvedProjectDir, "obj").deleteRecursively()
+            }
+        }
+        val tasks = if (clean && effectiveMode == BuildMode.GRADLE) {
+            listOf("clean", "assembleDebug")
+        } else {
+            listOf("assembleDebug")
+        }
+        val customTmp = runCatching { File(context.cacheDir, "offline_build_tmp") }.getOrNull()
+        val res = runBlocking {
+            SharedBuildOrchestrator.executeBuild(
+                projectDir = resolvedProjectDir,
+                customTmpDir = customTmp,
+                requestedMode = effectiveMode,
+                gradleTasks = tasks
+            )
+        }
+
+        val apkPath = res.apkFile?.absolutePath
+        val relApk = res.apkFile?.let { apk ->
+            runCatching { apk.relativeTo(resolvedProjectDir).path.replace('\\', '/') }.getOrNull()
+        }
+        val topErrors = mutableListOf<String>()
+        for (d in res.diagnostics) {
+            if (d.severity == com.tom.rv2ide.artificial.coding.BuildDiagnostic.Severity.ERROR) {
+                val loc = d.filePath?.let { p ->
+                    val shortP = runCatching { File(p).relativeTo(resolvedProjectDir).path.replace('\\', '/') }.getOrDefault(p)
+                    if (d.line != null && d.line > 0) "$shortP:${d.line}" else shortP
+                } ?: "[Project Build]"
+                topErrors.add("[${d.stage}] $loc: ${d.message.trim().take(240)}")
+                if (topErrors.size >= 15) break
+            }
+        }
+        if (!res.isSuccess && topErrors.isEmpty()) {
+            res.errorMessage?.lines()?.map { it.trim() }?.filter { it.isNotBlank() }?.take(10)?.forEach {
+                topErrors.add(it.take(240))
+            }
+        }
+
+        return JSONObject().apply {
+            put("status", if (res.isSuccess) "success" else "failed")
+            put("build_mode", res.buildMode.name)
+            put("duration_ms", res.durationMs)
+            if (!apkPath.isNullOrBlank()) put("apk_path", apkPath)
+            if (!relApk.isNullOrBlank()) put("apk_relative_path", relApk)
+            if (res.apkSizeBytes > 0L) put("apk_size_bytes", res.apkSizeBytes)
+            if (!res.failedStage.isNullOrBlank()) put("failed_stage", res.failedStage)
+            if (!res.errorMessage.isNullOrBlank() && !res.isSuccess) {
+                put("error_summary", res.errorMessage.lines().firstOrNull()?.take(300).orEmpty())
+            }
+            if (topErrors.isNotEmpty()) {
+                put("top_errors", JSONArray(topErrors))
+            }
+        }.toString(2)
     }
 
     /**

@@ -17,6 +17,7 @@
 
 package com.tom.rv2ide.fragments.sidebar
 
+import android.content.Context
 import android.os.Bundle
 import android.view.View
 import android.view.ViewGroup.MarginLayoutParams
@@ -68,6 +69,27 @@ class EditorSidebarFragment :
     }
   }
 
+  companion object {
+    private const val PREFS_SIDEBAR = "editor_sidebar_state"
+    private const val KEY_ACTIVE_TAB = "active_sidebar_tab_id"
+  }
+
+  private fun getActiveSidebarTabTag(): String? {
+    if (!isAdded) return null
+    return childFragmentManager.fragments
+        .firstOrNull { it.isAdded && !it.isHidden && !it.tag.isNullOrBlank() }
+        ?.tag
+  }
+
+  private fun persistActiveSidebarTab() {
+    val ctx = context ?: return
+    val tag = getActiveSidebarTabTag() ?: return
+    ctx.getSharedPreferences(PREFS_SIDEBAR, Context.MODE_PRIVATE)
+        .edit()
+        .putString(KEY_ACTIVE_TAB, tag)
+        .apply()
+  }
+
   override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
     super.onViewCreated(view, savedInstanceState)
 
@@ -87,6 +109,44 @@ class EditorSidebarFragment :
     }
 
     EditorSidebarActions.setup(this)
+
+    val savedTabId =
+        savedInstanceState?.getString(KEY_ACTIVE_TAB)
+            ?: requireContext()
+                .getSharedPreferences(PREFS_SIDEBAR, Context.MODE_PRIVATE)
+                .getString(KEY_ACTIVE_TAB, null)
+    if (!savedTabId.isNullOrBlank() &&
+        savedTabId != com.tom.rv2ide.actions.sidebar.FileTreeSidebarAction.ID
+    ) {
+      view.post {
+        if (isAdded && !childFragmentManager.isStateSaved) {
+          EditorSidebarActions.switchToSecondaryAction(savedTabId)
+        }
+      }
+    }
+  }
+
+  override fun onPause() {
+    persistActiveSidebarTab()
+    super.onPause()
+  }
+
+  override fun onStop() {
+    persistActiveSidebarTab()
+    super.onStop()
+  }
+
+  override fun onSaveInstanceState(outState: Bundle) {
+    getActiveSidebarTabTag()?.let { tag ->
+      outState.putString(KEY_ACTIVE_TAB, tag)
+    }
+    persistActiveSidebarTab()
+    super.onSaveInstanceState(outState)
+  }
+
+  override fun onDestroyView() {
+    persistActiveSidebarTab()
+    super.onDestroyView()
   }
 
   fun setKeyboardActive(active: Boolean) {

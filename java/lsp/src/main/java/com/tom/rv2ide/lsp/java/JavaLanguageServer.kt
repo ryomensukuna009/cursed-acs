@@ -206,7 +206,7 @@ class JavaLanguageServer : ILanguageServer {
   override suspend fun signatureHelp(params: SignatureHelpParams): SignatureHelp {
     val compiler = getCompiler(params.file)
     return if (!settings.signatureHelpEnabled()) {
-      SignatureHelp(emptyList(), -1, -1)
+      SignatureHelp(mutableListOf(), -1, -1)
     } else SignatureProvider(compiler, params.cancelChecker).signatureHelp(params)
   }
 

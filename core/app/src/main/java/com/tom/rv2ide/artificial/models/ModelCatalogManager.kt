@@ -28,13 +28,15 @@ data class CatalogModelInfo(
     val supportsReasoning: Boolean,
     val contextLength: Int?,
     val maxOutputTokens: Int?,
-    val reasoningEfforts: List<String> = emptyList()
+    val reasoningEfforts: List<String> = emptyList(),
+    val fromLiveApi: Boolean = false
 )
 
 class ModelCatalogManager private constructor(context: Context) {
 
     private val appContext = context.applicationContext
     private val modelCache = ConcurrentHashMap<String, CatalogModelInfo>()
+    private val providerModelCache = ConcurrentHashMap<String, CatalogModelInfo>()
     @Volatile private var isLoaded = false
     private val loadLock = Any()
 
@@ -268,47 +270,94 @@ class ModelCatalogManager private constructor(context: Context) {
         }
     }
 
-    private fun normalizeId(rawId: String): String {
-        return rawId.trim().lowercase(Locale.ROOT).removePrefix("models/")
+    private fun normalizeProviderId(providerId: String?): String {
+        return when (providerId?.trim()?.lowercase(Locale.ROOT).orEmpty()) {
+            "anthropic" -> "claude"
+            "agy" -> "antigravity"
+            "openrouter_oauth", "openrouter-oauth" -> "openrouter"
+            "opencode_zen", "opencode-zen" -> "opencode"
+            "qwen_oauth", "qwen-code", "dashscope" -> "qwen"
+            else -> providerId?.trim()?.lowercase(Locale.ROOT).orEmpty()
+        }
+    }
+
+    private fun normalizeId(rawId: String, providerId: String? = null): String {
+        var norm = rawId.trim().lowercase(Locale.ROOT).removePrefix("models/")
+        val normProv = normalizeProviderId(providerId)
+        if (normProv.isNotBlank() && norm.startsWith("$normProv/")) {
+            norm = norm.removePrefix("$normProv/")
+        }
+        if (norm.startsWith("opencode/") && (normProv.isBlank() || normProv == "opencode")) {
+            norm = norm.removePrefix("opencode/")
+        }
+        return norm
+    }
+
+    private fun lookupCatalogEntry(rawModelId: String, providerId: String? = null): CatalogModelInfo? {
+        val rawNorm = rawModelId.trim().lowercase(Locale.ROOT).removePrefix("models/")
+        val normId = normalizeId(rawModelId, providerId)
+        val bareId = if (normId.contains("/")) normId.substringAfterLast("/") else normId
+        val normProv = normalizeProviderId(providerId)
+        if (normProv.isNotBlank()) {
+            providerModelCache["$normProv::$rawNorm"]?.let { return it }
+            providerModelCache["$normProv::$normId"]?.let { return it }
+            providerModelCache["$normProv::$bareId"]?.let { return it }
+        }
+        return modelCache[rawNorm] ?: modelCache[normId] ?: modelCache[bareId]
     }
 
     fun registerModel(
         providerId: String,
         modelId: String,
         displayName: String,
-        supportsVision: Boolean = false,
+        supportsVision: Boolean? = null,
         supportsReasoning: Boolean = false,
         supportsTools: Boolean = true,
         contextLength: Int = 128000,
         maxOutputTokens: Int? = null
     ) {
-        val normId = normalizeId(modelId)
-        val effectiveVision = !isExplicitlyTextOnlyModel(normId) && (supportsVision || checkVisionHeuristics(normId))
-        modelCache[normId] = CatalogModelInfo(
+        val normProv = normalizeProviderId(providerId)
+        val normId = normalizeId(modelId, providerId)
+        val bareId = if (normId.contains("/")) normId.substringAfterLast("/") else normId
+        val existing = modelCache[normId] ?: modelCache[bareId]
+        val textOnly = isExplicitlyTextOnlyModel(normId)
+        // Strict priority: Live API metadata ALWAYS wins over catalog and heuristics
+        val effectiveVision = when {
+            supportsVision != null -> supportsVision
+            existing != null -> existing.supportsVision
+            textOnly -> false
+            else -> checkVisionHeuristics(normId)
+        }
+        val info = CatalogModelInfo(
             id = modelId,
             name = displayName,
-            family = providerId,
+            family = existing?.family ?: providerId,
             supportsVision = effectiveVision,
-            supportsTools = supportsTools || checkToolHeuristics(normId),
-            supportsReasoning = supportsReasoning || checkReasoningHeuristics(normId),
-            contextLength = contextLength,
-            maxOutputTokens = maxOutputTokens ?: estimateMaxOutputTokens(normId)
+            supportsTools = supportsTools || existing?.supportsTools == true || checkToolHeuristics(normId),
+            supportsReasoning = supportsReasoning || existing?.supportsReasoning == true || checkReasoningHeuristics(normId),
+            contextLength = existing?.contextLength ?: contextLength,
+            maxOutputTokens = maxOutputTokens ?: existing?.maxOutputTokens ?: estimateMaxOutputTokens(normId),
+            reasoningEfforts = existing?.reasoningEfforts ?: emptyList(),
+            fromLiveApi = supportsVision != null
         )
+        if (normProv.isNotBlank()) {
+            providerModelCache["$normProv::$normId"] = info
+            providerModelCache["$normProv::$bareId"] = info
+        } else {
+            modelCache[normId] = info
+        }
     }
 
     /**
-     * Looks up capabilities from the catalog with intelligent pattern fallbacks.
+     * Looks up capabilities from the catalog with conservative pattern fallbacks.
      */
     fun inferCapabilities(providerId: String?, rawModelId: String): ModelCapabilities {
         return getCapabilities(rawModelId, providerId)
     }
 
     fun getCapabilities(rawModelId: String, providerId: String? = null): ModelCapabilities {
-        val normId = normalizeId(rawModelId)
-        val bareId = if (normId.contains("/")) normId.substringAfterLast("/") else normId
-
-        // Try exact / bare lookup in catalog
-        val catalogInfo = modelCache[normId] ?: modelCache[bareId]
+        val normId = normalizeId(rawModelId, providerId)
+        val catalogInfo = lookupCatalogEntry(rawModelId, providerId)
         val textOnly = isExplicitlyTextOnlyModel(normId)
 
         if (catalogInfo != null) {
@@ -319,16 +368,19 @@ class ModelCatalogManager private constructor(context: Context) {
                 supportsToolCalling = if (catalogInfo.supportsTools) TriStateCapability.SUPPORTED else TriStateCapability.UNSUPPORTED,
                 supportsThinking = if (catalogInfo.supportsReasoning) TriStateCapability.SUPPORTED else TriStateCapability.UNSUPPORTED,
                 supportsSearchGrounding = if (providerId == "gemini" || normId.contains("gemini")) TriStateCapability.SUPPORTED else TriStateCapability.UNKNOWN,
-                inputModalities = if (!textOnly && catalogInfo.supportsVision) listOf("text", "image") else listOf("text")
+                inputModalities = if (catalogInfo.supportsVision) listOf("text", "image") else listOf("text")
             )
         }
 
-        // Strict vision default: unknown models default to false unless explicitly matched as verified vision
-        val isVision = !textOnly && checkVisionHeuristics(normId)
         val isReasoning = checkReasoningHeuristics(normId)
         val isTools = checkToolHeuristics(normId)
         val estimatedContext = estimateContextLength(normId)
         val estimatedMaxOutput = estimateMaxOutputTokens(normId)
+        val heuristicInMods = when {
+            textOnly -> listOf("text")
+            checkVisionHeuristics(normId) -> listOf("text", "image")
+            else -> null
+        }
 
         return ModelCapabilities(
             contextLength = estimatedContext,
@@ -337,7 +389,7 @@ class ModelCatalogManager private constructor(context: Context) {
             supportsToolCalling = if (isTools) TriStateCapability.SUPPORTED else TriStateCapability.UNKNOWN,
             supportsThinking = if (isReasoning) TriStateCapability.SUPPORTED else TriStateCapability.UNSUPPORTED,
             supportsSearchGrounding = if (providerId == "gemini" || normId.contains("gemini")) TriStateCapability.SUPPORTED else TriStateCapability.UNKNOWN,
-            inputModalities = if (isVision) listOf("text", "image") else listOf("text")
+            inputModalities = heuristicInMods
         )
     }
 
@@ -346,11 +398,17 @@ class ModelCatalogManager private constructor(context: Context) {
         val bareId = if (normId.contains("/")) normId.substringAfterLast("/") else normId
         if (bareId.isBlank()) return true
         // Explicit vision-capable variants override family exclusions
-        if (Regex("""(-vl\b|vl-|vision|multimodal|pixtral|llava|minicpm-v|internvl|glm-4v|glm-4\.5v|glm-4\.6v)""", RegexOption.IGNORE_CASE).containsMatchIn(bareId)) {
+        if (Regex("""(-vl\b|vl-|vision|multimodal|omni|pixtral|llava|minicpm-v|internvl|glm-4v|glm-4\.5v|glm-4\.6v|deepseek-vl)""", RegexOption.IGNORE_CASE).containsMatchIn(bareId)) {
             return false
         }
         val textOnlyMarkers = listOf(
-            "deepseek",
+            "deepseek-coder",
+            "deepseek-chat",
+            "deepseek-reasoner",
+            "deepseek-r1",
+            "deepseek-v2",
+            "deepseek-v3",
+            "deepseek-v4",
             "coder",
             "big-pickle",
             "mimo",
@@ -380,7 +438,7 @@ class ModelCatalogManager private constructor(context: Context) {
     }
 
     private val KELIVO_VISION_REGEX = Regex(
-        """(gpt-4o|gpt-4\.1|gpt-5(?!(?:-nano))|\bo[134](?:-|\b)|gemini|claude-3-5|claude-3\.5|claude-3-7|claude-3\.7|claude-4|claude-(?:sonnet|opus|haiku)-4|grok-(?:2-vision|3|4)|kimi-(?:vl|k2\.5|k2\.6|k3)|vision|-vl\b|vl-|omni|pixtral|llava|minicpm-v|internvl|phi-3-vision|phi-4-multimodal|qwen-?vl|qwen2\.5-vl|qwen2-vl|qwen3-vl|glm-4v|glm-4\.5v|glm-4\.6v)""",
+        """(gpt-4o|gpt-4\.1|gpt-4\.5|gpt-5(?!(?:-nano))|gpt-6(?!(?:-nano))|\bo[134](?:-|\b)|gemini|claude-3-5|claude-3\.5|claude-3-7|claude-3\.7|claude-4|claude-(?:sonnet|opus|haiku)-4|grok-(?:2-vision|3|4)|kimi-(?:vl|k2\.5|k2\.6|k3)|deepseek-vl|vision|-vl\b|vl-|omni|pixtral|llava|minicpm-v|internvl|phi-3-vision|phi-4-multimodal|qwen-?vl|qwen2\.5-vl|qwen2-vl|qwen3-vl|glm-4v|glm-4\.5v|glm-4\.6v)""",
         RegexOption.IGNORE_CASE
     )
 
@@ -394,14 +452,13 @@ class ModelCatalogManager private constructor(context: Context) {
         RegexOption.IGNORE_CASE
     )
 
-    fun isVisionSupported(rawModelId: String): Boolean {
-        val normId = normalizeId(rawModelId)
-        if (isExplicitlyTextOnlyModel(normId)) return false
-        val bareId = if (normId.contains("/")) normId.substringAfterLast("/") else normId
-        val catalogInfo = modelCache[normId] ?: modelCache[bareId]
+    fun isVisionSupported(rawModelId: String, providerId: String? = null): Boolean {
+        val normId = normalizeId(rawModelId, providerId)
+        val catalogInfo = lookupCatalogEntry(rawModelId, providerId)
         if (catalogInfo != null) {
             return catalogInfo.supportsVision
         }
+        if (isExplicitlyTextOnlyModel(normId)) return false
         return checkVisionHeuristics(normId)
     }
 

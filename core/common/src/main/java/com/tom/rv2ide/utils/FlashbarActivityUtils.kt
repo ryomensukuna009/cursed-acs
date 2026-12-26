@@ -32,6 +32,7 @@ import com.blankj.utilcode.util.ThreadUtils
 import com.tom.rv2ide.flashbar.Flashbar
 import com.tom.rv2ide.flashbar.Flashbar.Gravity.TOP
 import com.tom.rv2ide.resources.R
+import com.tom.rv2ide.ui.design.DesignTokens
 import com.tom.rv2ide.utils.FlashType.ERROR
 import com.tom.rv2ide.utils.FlashType.INFO
 import com.tom.rv2ide.utils.FlashType.SUCCESS
@@ -40,16 +41,16 @@ const val DURATION_SHORT = 2000L
 const val DURATION_LONG = 3500L
 const val DURATION_INDEFINITE = Flashbar.DURATION_INDEFINITE
 
-val COLOR_SUCCESS = Color.parseColor("#4CAF50")
-val COLOR_ERROR = Color.parseColor("#f44336")
-const val COLOR_INFO = Color.DKGRAY
+val COLOR_SUCCESS = Color.parseColor("#34D399")
+val COLOR_ERROR = Color.parseColor("#FF5C6C")
+val COLOR_INFO = Color.parseColor("#5AB0FF")
 
 @JvmOverloads
 fun Activity.flashbarBuilder(
     gravity: Flashbar.Gravity = TOP,
     duration: Long = DURATION_SHORT,
-    backgroundColor: Int = resolveAttr(R.attr.colorPrimaryContainer),
-    messageColor: Int = resolveAttr(R.attr.colorOnPrimaryContainer),
+    backgroundColor: Int = DesignTokens.surfaceRaised(this),
+    messageColor: Int = DesignTokens.textPrimary(this),
 ): Flashbar.Builder {
   return Flashbar.Builder(this)
       .gravity(gravity)
@@ -134,15 +135,15 @@ fun Flashbar.showOnUiThread() {
 }
 
 fun Flashbar.Builder.successIcon(): Flashbar.Builder {
-  return withIcon(R.drawable.ic_ok, colorFilter = COLOR_SUCCESS)
+  return withIcon(R.drawable.ic_lucide_check_circle_2, colorFilter = COLOR_SUCCESS)
 }
 
 fun Flashbar.Builder.errorIcon(): Flashbar.Builder {
-  return withIcon(R.drawable.ic_error, colorFilter = COLOR_ERROR)
+  return withIcon(R.drawable.ic_lucide_x_circle, colorFilter = COLOR_ERROR)
 }
 
 fun Flashbar.Builder.infoIcon(): Flashbar.Builder {
-  return withIcon(R.drawable.ic_info, colorFilter = COLOR_INFO)
+  return withIcon(R.drawable.ic_lucide_info, colorFilter = COLOR_INFO)
 }
 
 fun Flashbar.Builder.withIcon(

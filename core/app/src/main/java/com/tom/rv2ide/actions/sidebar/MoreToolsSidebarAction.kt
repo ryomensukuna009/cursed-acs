@@ -18,6 +18,8 @@ import com.tom.rv2ide.activities.IDEConfigurations
 import com.tom.rv2ide.activities.PreferencesActivity
 import com.tom.rv2ide.activities.editor.BaseEditorActivity
 import com.tom.rv2ide.databinding.LayoutSidebarOverflowSheetBinding
+import com.tom.rv2ide.ui.design.CursedDialogHelper
+import com.tom.rv2ide.ui.design.CursedToast
 import com.tom.rv2ide.utils.EditorSidebarActions
 import kotlin.reflect.KClass
 import kotlinx.coroutines.launch
@@ -30,8 +32,8 @@ class MoreToolsSidebarAction(context: Context, override val order: Int) : Abstra
     init {
         label = "More"
         subtitle = "IDE tools & overflow"
-        icon = ContextCompat.getDrawable(context, com.tom.rv2ide.resources.R.drawable.ic_nav_more_badass)
-        iconRes = com.tom.rv2ide.resources.R.drawable.ic_nav_more_badass
+        icon = ContextCompat.getDrawable(context, com.tom.rv2ide.resources.R.drawable.ic_lucide_layout_grid)
+        iconRes = com.tom.rv2ide.resources.R.drawable.ic_lucide_layout_grid
     }
 
     companion object {
@@ -43,6 +45,7 @@ class MoreToolsSidebarAction(context: Context, override val order: Int) : Abstra
         val dialog = BottomSheetDialog(context)
         val binding = LayoutSidebarOverflowSheetBinding.inflate(dialog.layoutInflater)
         dialog.setContentView(binding.root)
+        CursedDialogHelper.styleBottomSheetDialog(dialog)
 
         val isOffline = com.tom.rv2ide.preferences.internal.BuildPreferences.isOfflineNdkBuild
         binding.switchBuildMode.isChecked = isOffline
@@ -84,7 +87,7 @@ class MoreToolsSidebarAction(context: Context, override val order: Int) : Abstra
             }
 
             val modeName = if (isChecked) "Offline NDK Builder" else "Standard Gradle"
-            com.tom.rv2ide.utils.flashInfo("Switched build mode to: " + modeName)
+            CursedToast.info(context, "Build mode: $modeName")
         }
 
         binding.toolGitClient.setOnClickListener {
@@ -233,7 +236,7 @@ class MoreToolsSidebarAction(context: Context, override val order: Int) : Abstra
         binding.toolAssetStudio.setOnClickListener {
             dialog.dismiss()
             if (!com.tom.rv2ide.preferences.internal.GeneralPreferences.enableAssetStudio) {
-                com.tom.rv2ide.utils.flashInfo("Asset Studio is disabled. Enable it in Settings → General → Project.")
+                CursedToast.info(context, "Asset Studio is disabled. Enable it in Settings → General → Project.")
                 return@setOnClickListener
             }
             context.startActivity(Intent(context, AssetStudioActivity::class.java))
@@ -242,7 +245,7 @@ class MoreToolsSidebarAction(context: Context, override val order: Int) : Abstra
         binding.toolSubModules.setOnClickListener {
             dialog.dismiss()
             if (!com.tom.rv2ide.preferences.internal.GeneralPreferences.enableSubModuleMaker) {
-                com.tom.rv2ide.utils.flashInfo("Sub-Module Maker is disabled. Enable it in Settings → General → Project.")
+                CursedToast.info(context, "Sub-Module Maker is disabled. Enable it in Settings → General → Project.")
                 return@setOnClickListener
             }
             EditorSidebarActions.switchToSecondaryAction("ide.editor.sidebar.subModule")

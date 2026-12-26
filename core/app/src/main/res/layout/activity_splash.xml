@@ -5,15 +5,16 @@
     android:id="@+id/splashRoot"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
-    android:background="#000000">
+    android:background="?attr/dsBg">
 
-    <!-- 1. Real Initial IDE Loading & Branding Surface (Always present at startup) -->
+    <!-- 1. Clean dual-theme IDE branding surface (immediate first paint) -->
     <LinearLayout
         android:id="@+id/splashContainer"
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
         android:orientation="vertical"
         android:gravity="center"
+        android:padding="24dp"
         android:visibility="visible"
         app:layout_constraintTop_toTopOf="parent"
         app:layout_constraintBottom_toBottomOf="parent"
@@ -22,51 +23,47 @@
 
         <com.google.android.material.imageview.ShapeableImageView
             android:id="@+id/splashLogo"
-            android:layout_width="140dp"
-            android:layout_height="140dp"
+            android:layout_width="120dp"
+            android:layout_height="120dp"
             android:src="@drawable/logo_sukuna_full"
             android:scaleType="fitCenter"
             android:padding="4dp"
-            app:strokeWidth="2.5dp"
-            app:strokeColor="#FF2A55" />
+            app:strokeWidth="2dp"
+            app:strokeColor="?attr/dsAccent" />
 
         <TextView
             android:id="@+id/splashTitle"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
-            android:layout_marginTop="20dp"
+            android:layout_marginTop="24dp"
             android:text="CURSED ACS"
-            android:textColor="#FF2A55"
-            android:textSize="26sp"
-            android:textStyle="bold"
-            android:letterSpacing="0.08" />
+            android:textAppearance="@style/TextAppearance.Cursed.ScreenTitle"
+            android:textColor="?attr/dsTextPrimary" />
 
         <TextView
             android:id="@+id/splashSubtitle"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
-            android:layout_marginTop="6dp"
-            android:text="UNLEASH THE CURSED CODE"
-            android:textColor="#A0AAB8"
-            android:textSize="12sp"
-            android:textStyle="bold"
-            android:letterSpacing="0.12" />
+            android:layout_marginTop="8dp"
+            android:text="NATIVE ANDROID IDE &amp; AI STUDIO"
+            android:textAppearance="@style/TextAppearance.Cursed.Caption"
+            android:textColor="?attr/dsTextSecondary"
+            android:letterSpacing="0.08" />
 
-        <!-- Realtime active startup initialization progress indicator -->
         <com.google.android.material.progressindicator.LinearProgressIndicator
             android:id="@+id/splashLoadingProgress"
-            android:layout_width="160dp"
+            android:layout_width="168dp"
             android:layout_height="wrap_content"
-            android:layout_marginTop="22dp"
+            android:layout_marginTop="24dp"
             android:indeterminate="true"
-            app:indicatorColor="#FF2A55"
-            app:trackColor="#33FF2A55"
-            app:trackCornerRadius="4dp"
+            app:indicatorColor="?attr/dsAccent"
+            app:trackColor="?attr/dsBorder"
+            app:trackCornerRadius="999dp"
             app:trackThickness="3dp" />
 
     </LinearLayout>
 
-    <!-- 2. Sukuna Domain Expansion HTML5 Canvas 60fps Surface (Layered OVER Loading Experience) -->
+    <!-- 2. Optional Sukuna Launch Canvas Layer -->
     <WebView
         android:id="@+id/splashWebView"
         android:layout_width="match_parent"
@@ -78,21 +75,28 @@
         app:layout_constraintStart_toStartOf="parent"
         app:layout_constraintEnd_toEndOf="parent" />
 
-    <!-- 3. Minimalist tap to skip button -->
+    <!-- 3. Pill skip CTA (48dp touch height, Lucide chevron/arrow) -->
     <TextView
         android:id="@+id/splashSkipHint"
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
-        android:layout_marginBottom="36dp"
-        android:background="@drawable/bg_skip_pill"
+        android:minHeight="48dp"
+        android:gravity="center"
+        android:layout_marginBottom="32dp"
+        android:paddingStart="20dp"
+        android:paddingEnd="16dp"
+        android:paddingTop="10dp"
+        android:paddingBottom="10dp"
+        android:background="@drawable/bg_cursed_pill_search"
         android:clickable="true"
-        android:elevation="6dp"
+        android:elevation="4dp"
         android:focusable="true"
-        android:letterSpacing="0.03"
-        android:text="Tap to skip ➔"
-        android:textColor="#D9FFFFFF"
-        android:textSize="12sp"
-        android:textStyle="normal"
+        android:drawablePadding="8dp"
+        app:drawableEndCompat="@drawable/ic_lucide_arrow_right"
+        app:drawableTint="?attr/dsAccent"
+        android:text="Skip intro"
+        android:textAppearance="@style/TextAppearance.Cursed.Label"
+        android:textColor="?attr/dsTextPrimary"
         android:visibility="gone"
         app:layout_constraintBottom_toBottomOf="parent"
         app:layout_constraintStart_toStartOf="parent"

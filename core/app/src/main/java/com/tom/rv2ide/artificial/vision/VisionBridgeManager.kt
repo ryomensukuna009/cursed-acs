@@ -1,8 +1,10 @@
 package com.tom.rv2ide.artificial.vision
 
 import android.content.Context
+import android.util.Base64
 import com.tom.rv2ide.artificial.auth.AntigravityManager
 import com.tom.rv2ide.artificial.auth.OAuthAccountRegistry
+import com.tom.rv2ide.artificial.auth.ProviderOAuthManager
 import com.tom.rv2ide.artificial.chat.ImageShrinker
 import com.tom.rv2ide.artificial.models.ModelCatalogManager
 import com.tom.rv2ide.artificial.preferences.AIAgentPreferences
@@ -13,12 +15,27 @@ import com.tom.rv2ide.artificial.providers.ProviderRegistryManager
 import com.tom.rv2ide.artificial.providers.TriStateCapability
 import com.tom.rv2ide.artificial.secrets.SecureKeyStore
 import com.tom.rv2ide.artificial.transport.ChatRole
+import com.tom.rv2ide.artificial.transport.TransportCancellationToken
 import com.tom.rv2ide.artificial.transport.UnifiedChatMessage
 import com.tom.rv2ide.artificial.transport.UnifiedChatRequest
 import com.tom.rv2ide.artificial.transport.UnifiedTransportClient
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import okhttp3.Dns
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.BufferedReader
+import java.io.InputStreamReader
+import java.net.Inet4Address
+import java.net.InetAddress
+import java.nio.charset.StandardCharsets
+import java.util.UUID
+import java.util.concurrent.TimeUnit
 
 data class VisionBridgeCandidate(
     val profile: ProviderProfile,
@@ -47,41 +64,139 @@ class VisionBridgeManager private constructor(context: Context) {
     private val oauthRegistry = OAuthAccountRegistry.getInstance(appContext)
     private val keyPool = ProviderKeyPoolManager.getInstance(appContext)
 
+    @Volatile
+    private var cachedCandidatesSnapshot: List<VisionBridgeCandidate>? = null
+
+    private val bridgeHttp = OkHttpClient.Builder()
+        .dns(object : Dns {
+            override fun lookup(hostname: String): List<InetAddress> {
+                return Dns.SYSTEM.lookup(hostname).sortedBy { if (it is Inet4Address) 0 else 1 }
+            }
+        })
+        .connectTimeout(12, TimeUnit.SECONDS)
+        .writeTimeout(20, TimeUnit.SECONDS)
+        .readTimeout(28, TimeUnit.SECONDS)
+        .build()
+
     fun isVisionCapable(providerId: String, modelId: String): Boolean {
         if (modelId.isBlank()) return false
-        if (modelCatalog.isExplicitlyTextOnlyModel(modelId)) return false
-        val caps = registryManager.getEffectiveModelCapabilities(providerId, modelId)
+        val normalizedModel = if (providerId.equals("opencode", ignoreCase = true)) {
+            modelId.trim().removePrefix("opencode/").removePrefix("OPENCODE/")
+        } else {
+            modelId.trim()
+        }
+        val caps = registryManager.getEffectiveModelCapabilities(providerId, normalizedModel)
         return when (caps.supportsVision) {
             TriStateCapability.SUPPORTED -> true
             TriStateCapability.UNSUPPORTED -> false
-            TriStateCapability.UNKNOWN -> modelCatalog.isVisionSupported(modelId)
+            TriStateCapability.UNKNOWN -> modelCatalog.isVisionSupported(normalizedModel, providerId)
+        }
+    }
+
+    fun getCachedBestCandidateOrNull(): VisionBridgeCandidate? = cachedCandidatesSnapshot?.firstOrNull()
+
+    suspend fun findBestCandidateAsync(): VisionBridgeCandidate? = withContext(Dispatchers.IO) {
+        findBestCandidate()
+    }
+
+    suspend fun refreshCandidatesCache(): List<VisionBridgeCandidate> = withContext(Dispatchers.IO) {
+        findAllCandidates()
+    }
+
+    fun invalidateCandidatesCache() {
+        cachedCandidatesSnapshot = null
+    }
+
+    private fun resolveOAuthAlias(providerId: String): String {
+        return when (providerId.trim().lowercase()) {
+            "agy" -> "antigravity"
+            "anthropic" -> "claude"
+            else -> providerId.trim().lowercase()
         }
     }
 
     private fun resolveCredentialForProfile(profile: ProviderProfile): String? {
         if (profile.authStyle == AuthStyle.NONE) return ""
-        val oauthToken = oauthRegistry.getActiveAccount(profile.id)?.accessToken?.takeIf { it.isNotBlank() }
+        val oauthAlias = resolveOAuthAlias(profile.id)
+        val oauthToken = (oauthRegistry.getActiveAccount(profile.id)
+            ?: oauthRegistry.getActiveAccount(oauthAlias))
+            ?.accessToken?.takeIf { it.isNotBlank() }
         if (oauthToken != null) return oauthToken
         val poolKey = keyPool.getActiveHealthyKey(profile.id)?.second?.takeIf { it.isNotBlank() }
             ?: keyPool.getActiveEntry(profile.id)?.let { e -> keyPool.getPlaintextKey(profile.id, e.id) }?.takeIf { it.isNotBlank() }
         if (poolKey != null) return poolKey
         return SecureKeyStore.getProviderApiKey(appContext, profile.id)?.takeIf { it.isNotBlank() }
+            ?: SecureKeyStore.getProviderApiKey(appContext, oauthAlias)?.takeIf { it.isNotBlank() }
     }
 
-    fun findBestCandidate(): VisionBridgeCandidate? {
+    private suspend fun resolveFreshCredentialForExecution(candidate: VisionBridgeCandidate): String? {
+        val profile = candidate.profile
+        if (profile.authStyle == AuthStyle.NONE) return ""
+        val oauthAlias = resolveOAuthAlias(profile.id)
+        val isAgy = profile.id.equals("antigravity", ignoreCase = true) ||
+            profile.id.equals("agy", ignoreCase = true) ||
+            profile.baseUrl.contains("cloudcode-pa", ignoreCase = true)
+        if (isAgy) {
+            val resolved = runCatching {
+                AntigravityManager.resolveValidTokenSync(candidate.apiKey.orEmpty(), appContext)
+            }.getOrNull()?.takeIf { it.isNotBlank() }
+            if (resolved != null) return resolved
+        } else {
+            val acc = oauthRegistry.getActiveAccount(profile.id) ?: oauthRegistry.getActiveAccount(oauthAlias)
+            if (acc != null && (candidate.apiKey.isNullOrBlank() || candidate.apiKey == acc.accessToken || candidate.apiKey.startsWith("ey"))) {
+                val refreshed = runCatching {
+                    ProviderOAuthManager.refreshOAuthTokenIfNeeded(appContext, acc)
+                }.getOrNull()
+                if (refreshed != null && refreshed.accessToken.isNotBlank()) {
+                    return refreshed.accessToken
+                }
+            }
+        }
+        return candidate.apiKey ?: resolveCredentialForProfile(profile)?.takeIf { it.isNotBlank() }
+    }
+
+    fun isMasterEnabled(): Boolean {
+        return AIAgentPreferences.isVisionBridgeEnabled(appContext)
+    }
+
+    fun findAllCandidates(): List<VisionBridgeCandidate> {
+        if (!isMasterEnabled()) {
+            cachedCandidatesSnapshot = emptyList()
+            return emptyList()
+        }
+        val result = mutableListOf<VisionBridgeCandidate>()
+        val seen = HashSet<String>()
+        fun addIfUnique(candidate: VisionBridgeCandidate) {
+            val key = "${candidate.profile.id.lowercase()}::${candidate.modelId.lowercase()}"
+            if (seen.add(key)) result.add(candidate)
+        }
+
         // 1. User-pinned Vision Bridge model in AI Settings
         val pinned = AIAgentPreferences.getVisionBridgeModel(appContext)
         if (pinned != null) {
             val profile = registryManager.getProfile(pinned.first)
             if (profile != null && profile.enabled) {
                 val key = resolveCredentialForProfile(profile)
-                if (key != null && isVisionCapable(profile.id, pinned.second)) {
-                    return VisionBridgeCandidate(profile, pinned.second, key.takeIf { it.isNotBlank() })
+                val notExplicitlyTextOnly = !modelCatalog.isExplicitlyTextOnlyModel(pinned.second)
+                if (key != null && (isVisionCapable(profile.id, pinned.second) || notExplicitlyTextOnly)) {
+                    addIfUnique(VisionBridgeCandidate(profile, pinned.second, key.takeIf { it.isNotBlank() }))
                 }
             }
         }
 
-        // 2. Auto-select fast vision model from configured accounts / key pool / API keys
+        // 2. Configured Backup / Failover model if vision-capable
+        val backup = AIAgentPreferences.getBackupModel(appContext)
+        if (backup != null) {
+            val profile = registryManager.getProfile(backup.first)
+            if (profile != null && profile.enabled) {
+                val key = resolveCredentialForProfile(profile)
+                if (key != null && isVisionCapable(profile.id, backup.second)) {
+                    addIfUnique(VisionBridgeCandidate(profile, backup.second, key.takeIf { it.isNotBlank() }))
+                }
+            }
+        }
+
+        // 3. Auto-select fast vision model from configured accounts / key pool / API keys
         val enabledProfiles = registryManager.getAllProfiles().filter { it.enabled }
         val priorityProviderPrefixes = listOf(
             "antigravity",
@@ -104,20 +219,34 @@ class VisionBridgeManager private constructor(context: Context) {
         for (profile in sortedProfiles) {
             val key = resolveCredentialForProfile(profile) ?: continue
             val chosenModel = pickFastVisionModelForProfile(profile) ?: continue
-            return VisionBridgeCandidate(
-                profile = profile,
-                modelId = chosenModel,
-                apiKey = key.takeIf { it.isNotBlank() }
+            addIfUnique(
+                VisionBridgeCandidate(
+                    profile = profile,
+                    modelId = chosenModel,
+                    apiKey = key.takeIf { it.isNotBlank() }
+                )
             )
         }
-        return null
+        cachedCandidatesSnapshot = result.toList()
+        return result
     }
 
+    fun findBestCandidate(): VisionBridgeCandidate? = findAllCandidates().firstOrNull()
+
     private fun pickFastVisionModelForProfile(profile: ProviderProfile): String? {
-        val cached = registryManager.getCachedModels(profile.id).map { it.id }
+        val cachedModels = registryManager.getCachedModels(profile.id)
+        val cachedCapsByNorm = HashMap<String, TriStateCapability>(cachedModels.size * 2)
+        for (m in cachedModels) {
+            val norm = m.id.trim().lowercase().removePrefix("models/").removePrefix("${profile.id.lowercase()}/").removePrefix("opencode/")
+            val v = m.capabilities.supportsVision
+            cachedCapsByNorm[m.id.trim().lowercase()] = v
+            cachedCapsByNorm[norm] = v
+            cachedCapsByNorm[norm.substringAfterLast('/')] = v
+        }
+
         val candidates = buildList {
             if (profile.selectedModelId.isNotBlank()) add(profile.selectedModelId)
-            addAll(cached)
+            for (m in cachedModels) add(m.id)
             when {
                 profile.id.contains("antigravity", ignoreCase = true) ||
                     profile.id.contains("agy", ignoreCase = true) ||
@@ -141,7 +270,20 @@ class VisionBridgeManager private constructor(context: Context) {
             }
         }.distinct()
 
-        val visionModels = candidates.filter { isVisionCapable(profile.id, it) }
+        fun isCandidateVisionFast(modelId: String): Boolean {
+            val norm = modelId.trim().lowercase().removePrefix("models/").removePrefix("${profile.id.lowercase()}/").removePrefix("opencode/")
+            val apiVision = cachedCapsByNorm[modelId.trim().lowercase()]
+                ?: cachedCapsByNorm[norm]
+                ?: cachedCapsByNorm[norm.substringAfterLast('/')]
+                ?: TriStateCapability.UNKNOWN
+            return when (apiVision) {
+                TriStateCapability.SUPPORTED -> true
+                TriStateCapability.UNSUPPORTED -> false
+                TriStateCapability.UNKNOWN -> modelCatalog.isVisionSupported(norm, profile.id)
+            }
+        }
+
+        val visionModels = candidates.filter { isCandidateVisionFast(it) }
         if (visionModels.isEmpty()) return null
 
         // Prefer fast lightweight vision models (flash / mini / haiku) to minimize latency
@@ -152,16 +294,181 @@ class VisionBridgeManager private constructor(context: Context) {
         return visionModels.first()
     }
 
+    private fun isChatGptOAuthCandidate(profile: ProviderProfile, apiKey: String?): Boolean {
+        val cleanKey = apiKey?.trim().orEmpty()
+        val isOpenAiProfile = profile.id.equals("openai", ignoreCase = true) ||
+            profile.id.equals("chatgpt", ignoreCase = true) ||
+            profile.baseUrl.contains("openai.com", ignoreCase = true) ||
+            profile.baseUrl.contains("chatgpt.com", ignoreCase = true)
+        return isOpenAiProfile && (cleanKey.startsWith("ey") || cleanKey.length > 150)
+    }
+
+    private fun executeChatGptOAuthVision(
+        profile: ProviderProfile,
+        modelId: String,
+        accessToken: String,
+        systemPrompt: String,
+        promptText: String,
+        imageBase64: String,
+        imageMimeType: String,
+        activeCallRef: java.util.concurrent.atomic.AtomicReference<okhttp3.Call?>
+    ): String {
+        val cleanKey = accessToken.trim()
+        val sessId = UUID.randomUUID().toString()
+        val contentArr = JSONArray().apply {
+            put(JSONObject().apply {
+                put("type", "input_text")
+                put("text", promptText)
+            })
+            put(JSONObject().apply {
+                put("type", "input_image")
+                put("image_url", "data:$imageMimeType;base64,$imageBase64")
+            })
+        }
+        val inputArr = JSONArray().put(
+            JSONObject().apply {
+                put("type", "message")
+                put("role", "user")
+                put("content", contentArr)
+            }
+        )
+        val bodyJson = JSONObject().apply {
+            put("model", modelId)
+            put("instructions", systemPrompt)
+            put("input", inputArr)
+            put("stream", true)
+            put("store", false)
+            put("prompt_cache_key", sessId)
+        }
+
+        val reqBuilder = Request.Builder()
+            .url("https://chatgpt.com/backend-api/codex/responses")
+            .header("Authorization", "Bearer $cleanKey")
+            .header("Content-Type", "application/json")
+            .header("Accept", "text/event-stream")
+            .header("originator", "kelivo")
+            .header("version", "0.159.0")
+            .header("User-Agent", "Kelivo")
+            .header("OpenAI-Beta", "responses=experimental")
+            .header("x-codex-routing-hint", "model=$modelId")
+            .header("session_id", sessId)
+            .header("conversation_id", sessId)
+            .header("x-client-request-id", sessId)
+            .post(bodyJson.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
+
+        val oauthAcc = oauthRegistry.getActiveAccount(profile.id) ?: oauthRegistry.getActiveAccount("openai")
+        var acctId = oauthAcc?.accountId?.takeIf { it.isNotBlank() && !it.startsWith("auth0|") }
+        var residency: String? = null
+        runCatching {
+            val parts = cleanKey.split(".")
+            if (parts.size >= 2) {
+                val decoded = String(
+                    Base64.decode(parts[1], Base64.URL_SAFE or Base64.NO_PADDING),
+                    StandardCharsets.UTF_8
+                )
+                val jwt = JSONObject(decoded)
+                val authObj = jwt.optJSONObject("https://api.openai.com/auth")
+                val profObj = jwt.optJSONObject("https://api.openai.com/profile")
+                if (acctId.isNullOrBlank()) {
+                    acctId = authObj?.optString("chatgpt_account_id")?.takeIf { it.isNotBlank() && !it.startsWith("auth0|") }
+                        ?: profObj?.optString("chatgpt_account_id")?.takeIf { it.isNotBlank() && !it.startsWith("auth0|") }
+                        ?: jwt.optString("chatgpt_account_id")?.takeIf { it.isNotBlank() && !it.startsWith("auth0|") }
+                }
+                residency = authObj?.optString("chatgpt_data_residency")?.takeIf { it.isNotBlank() }
+                    ?: authObj?.optString("chatgpt_compute_residency")?.takeIf { it.isNotBlank() }
+            }
+        }
+        if (!acctId.isNullOrBlank()) reqBuilder.header("chatgpt-account-id", acctId!!)
+        if (!residency.isNullOrBlank()) reqBuilder.header("x-openai-internal-codex-residency", residency!!)
+
+        val call = bridgeHttp.newCall(reqBuilder.build())
+        activeCallRef.set(call)
+        call.execute().use { resp ->
+            if (!resp.isSuccessful) {
+                val errBody = runCatching { resp.body?.string().orEmpty() }.getOrDefault("")
+                val parsedMsg = runCatching {
+                    val obj = JSONObject(errBody)
+                    obj.optJSONObject("error")?.optString("message").orEmpty()
+                        .ifBlank { obj.optString("message", "") }
+                }.getOrDefault("").ifBlank { errBody.take(260) }
+                error("HTTP ${resp.code}: ${parsedMsg.ifBlank { resp.message }}")
+            }
+
+            val bodyStream = resp.body?.byteStream() ?: error("Empty response stream")
+            val reader = BufferedReader(InputStreamReader(bodyStream, StandardCharsets.UTF_8))
+            val outText = StringBuilder()
+            var completedText: String? = null
+            val dataBuf = StringBuilder()
+
+            fun processSseEvent(raw: String) {
+                if (raw.isBlank() || raw == "[DONE]") return
+                val obj = runCatching { JSONObject(raw) }.getOrNull() ?: return
+                val evType = obj.optString("type", "")
+                when (evType) {
+                    "response.output_text.delta", "response.text.delta" -> {
+                        val delta = obj.optString("delta", "")
+                        if (delta.isNotEmpty()) outText.append(delta)
+                    }
+                    "response.completed", "response.done" -> {
+                        val outputArr = obj.optJSONObject("response")?.optJSONArray("output")
+                        if (outputArr != null && outText.isEmpty()) {
+                            val sb = StringBuilder()
+                            for (i in 0 until outputArr.length()) {
+                                val item = outputArr.optJSONObject(i) ?: continue
+                                val cArr = item.optJSONArray("content") ?: continue
+                                for (j in 0 until cArr.length()) {
+                                    val cObj = cArr.optJSONObject(j) ?: continue
+                                    val txt = cObj.optString("text", "")
+                                    if (txt.isNotBlank()) sb.append(txt)
+                                }
+                            }
+                            if (sb.isNotEmpty()) completedText = sb.toString()
+                        }
+                    }
+                    "error", "response.failed" -> {
+                        val msg = obj.optJSONObject("error")?.optString("message").orEmpty()
+                            .ifBlank { obj.optJSONObject("response")?.optJSONObject("error")?.optString("message").orEmpty() }
+                            .ifBlank { obj.optString("message", "Codex Responses API error") }
+                        error(msg)
+                    }
+                }
+            }
+
+            while (true) {
+                val line = reader.readLine() ?: break
+                if (line.isEmpty()) {
+                    if (dataBuf.isNotEmpty()) {
+                        processSseEvent(dataBuf.toString())
+                        dataBuf.setLength(0)
+                    }
+                } else if (line.startsWith("data:")) {
+                    if (dataBuf.isNotEmpty()) dataBuf.append('\n')
+                    dataBuf.append(line.removePrefix("data:").removePrefix(" "))
+                }
+            }
+            if (dataBuf.isNotEmpty()) processSseEvent(dataBuf.toString())
+            return (outText.toString().ifBlank { completedText.orEmpty() }).trim()
+        }
+    }
+
     suspend fun analyzeImage(
         imageBase64: String,
         imageMimeType: String?,
         userQuestion: String? = null
     ): VisionBridgeResult = withContext(Dispatchers.IO) {
-        val candidate = findBestCandidate()
-            ?: return@withContext VisionBridgeResult(
+        if (!isMasterEnabled()) {
+            return@withContext VisionBridgeResult(
+                success = false,
+                errorMessage = "Vision Bridge is disabled in AI Settings."
+            )
+        }
+        val candidates = findAllCandidates()
+        if (candidates.isEmpty()) {
+            return@withContext VisionBridgeResult(
                 success = false,
                 errorMessage = "No vision-capable model or API key/account is available for Vision Bridge. Add a Gemini, Antigravity, OpenAI, or Claude account/key in AI Settings, or switch to a vision model."
             )
+        }
 
         val (optB64, optMime) = ImageShrinker.optimizeForVision(
             base64 = imageBase64,
@@ -189,64 +496,114 @@ class VisionBridgeManager private constructor(context: Context) {
             }
         }
 
-        val baseReq = UnifiedChatRequest(
-            profile = candidate.profile,
-            modelId = candidate.modelId,
-            messages = listOf(
-                UnifiedChatMessage(
-                    role = ChatRole.USER,
-                    content = promptText,
-                    imageBase64 = optB64,
-                    imageMimeType = optMime
+        val deadlineMs = System.currentTimeMillis() + 28_000L
+        val errors = mutableListOf<String>()
+        for (candidate in candidates.take(3)) {
+            val remainingMs = (deadlineMs - System.currentTimeMillis())
+            if (remainingMs <= 1_000L) break
+            val freshKey = resolveFreshCredentialForExecution(candidate)
+            val isChatGptOAuth = isChatGptOAuthCandidate(candidate.profile, freshKey)
+
+            val attemptRes: Result<String> = if (isChatGptOAuth && !freshKey.isNullOrBlank()) {
+                val activeCallRef = java.util.concurrent.atomic.AtomicReference<okhttp3.Call?>(null)
+                try {
+                    val out = withTimeoutOrNull(remainingMs.coerceAtMost(28_000L)) {
+                        executeChatGptOAuthVision(
+                            profile = candidate.profile,
+                            modelId = candidate.modelId,
+                            accessToken = freshKey,
+                            systemPrompt = systemPrompt,
+                            promptText = promptText,
+                            imageBase64 = optB64,
+                            imageMimeType = optMime,
+                            activeCallRef = activeCallRef
+                        )
+                    }
+                    if (out == null) {
+                        runCatching { activeCallRef.getAndSet(null)?.cancel() }
+                        Result.failure(IllegalStateException("Timed out after 28s"))
+                    } else if (out.isBlank()) {
+                        Result.failure(IllegalStateException("Returned empty analysis"))
+                    } else {
+                        Result.success(out)
+                    }
+                } catch (t: Throwable) {
+                    runCatching { activeCallRef.getAndSet(null)?.cancel() }
+                    Result.failure(t)
+                }
+            } else {
+                val baseReq = UnifiedChatRequest(
+                    profile = candidate.profile,
+                    modelId = candidate.modelId,
+                    messages = listOf(
+                        UnifiedChatMessage(
+                            role = ChatRole.USER,
+                            content = promptText,
+                            imageBase64 = optB64,
+                            imageMimeType = optMime
+                        )
+                    ),
+                    systemPrompt = systemPrompt,
+                    tools = emptyList(),
+                    enableGeminiNativeGrounding = false,
+                    stream = false,
+                    temperature = 0.1,
+                    maxTokens = 800
                 )
-            ),
-            systemPrompt = systemPrompt,
-            tools = emptyList(),
-            enableGeminiNativeGrounding = false,
-            stream = false,
-            temperature = 0.1,
-            maxTokens = 800
-        )
 
-        val isAgy = candidate.profile.id.equals("antigravity", ignoreCase = true) ||
-            candidate.profile.id.equals("agy", ignoreCase = true) ||
-            candidate.profile.baseUrl.contains("cloudcode-pa", ignoreCase = true)
-        val effectiveReq = if (isAgy) {
-            AntigravityManager.normalizeAntigravityChatRequest(baseReq, appContext)
-        } else {
-            baseReq
-        }
-
-        return@withContext try {
-            UnifiedTransportClient.attachAppContext(appContext)
-            val transport = UnifiedTransportClient(callerTag = "VISION_BRIDGE")
-            val resp = withTimeoutOrNull(18_000L) {
-                transport.executeChat(request = effectiveReq, apiKey = candidate.apiKey)
+                val isAgy = candidate.profile.id.equals("antigravity", ignoreCase = true) ||
+                    candidate.profile.id.equals("agy", ignoreCase = true) ||
+                    candidate.profile.baseUrl.contains("cloudcode-pa", ignoreCase = true)
+                val effectiveReq = if (isAgy) {
+                    AntigravityManager.normalizeAntigravityChatRequest(baseReq, appContext)
+                } else {
+                    baseReq
+                }
+                val cancelTok = TransportCancellationToken()
+                try {
+                    UnifiedTransportClient.attachAppContext(appContext)
+                    val transport = UnifiedTransportClient(callerTag = "VISION_BRIDGE")
+                    val resp = withTimeoutOrNull(remainingMs.coerceAtMost(28_000L)) {
+                        transport.executeChat(
+                            request = effectiveReq,
+                            apiKey = freshKey,
+                            cancellationToken = cancelTok,
+                            maxRetries = 0
+                        )
+                    }
+                    if (resp == null) {
+                        cancelTok.cancel()
+                        Result.failure(IllegalStateException("Timed out after 28s"))
+                    } else {
+                        val text = resp.text.trim()
+                        if (text.isBlank()) Result.failure(IllegalStateException("Returned empty analysis"))
+                        else Result.success(text)
+                    }
+                } catch (t: Throwable) {
+                    cancelTok.cancel()
+                    Result.failure(t)
+                }
             }
-            val text = resp?.text?.trim().orEmpty()
-            if (text.isNotBlank()) {
-                VisionBridgeResult(
+
+            val text = attemptRes.getOrNull()
+            if (!text.isNullOrBlank()) {
+                return@withContext VisionBridgeResult(
                     success = true,
                     analysisText = text,
                     providerName = candidate.profile.displayName,
                     modelId = candidate.modelId
                 )
-            } else {
-                VisionBridgeResult(
-                    success = false,
-                    providerName = candidate.profile.displayName,
-                    modelId = candidate.modelId,
-                    errorMessage = "Vision Bridge (${candidate.modelId}) timed out or returned empty analysis."
-                )
             }
-        } catch (t: Throwable) {
-            VisionBridgeResult(
-                success = false,
-                providerName = candidate.profile.displayName,
-                modelId = candidate.modelId,
-                errorMessage = "Vision Bridge (${candidate.modelId}) failed: ${t.message ?: t.javaClass.simpleName}"
-            )
+            val errMsg = attemptRes.exceptionOrNull()?.let { it.message ?: it.javaClass.simpleName } ?: "Failed"
+            errors.add("${candidate.profile.displayName} (${candidate.modelId}): $errMsg")
         }
+
+        return@withContext VisionBridgeResult(
+            success = false,
+            providerName = candidates.first().profile.displayName,
+            modelId = candidates.first().modelId,
+            errorMessage = errors.joinToString(" | ")
+        )
     }
 
     companion object {

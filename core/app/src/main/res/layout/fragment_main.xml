@@ -1,64 +1,91 @@
 <?xml version="1.0" encoding="utf-8"?>
-<androidx.constraintlayout.widget.ConstraintLayout
+<androidx.core.widget.NestedScrollView
   xmlns:android="http://schemas.android.com/apk/res/android"
   xmlns:app="http://schemas.android.com/apk/res-auto"
   xmlns:tools="http://schemas.android.com/tools"
   android:id="@+id/coordinator"
   android:layout_width="match_parent"
   android:layout_height="match_parent"
-  app:layout_behavior="com.google.android.material.appbar.AppBarLayout$ScrollingViewBehavior">
+  android:background="?attr/dsBg"
+  android:fillViewport="true">
 
-
-  <com.google.android.material.imageview.ShapeableImageView
-    android:id="@+id/main_image"
-    android:layout_width="84dp"
-    android:layout_height="84dp"
-    android:layout_marginTop="12dp"
-    android:src="@drawable/logo_dual_aura"
-    app:layout_constraintEnd_toEndOf="parent"
-    app:layout_constraintStart_toStartOf="parent"
-    app:layout_constraintTop_toTopOf="parent"
-    app:shapeAppearance="@style/AppTheme.ShapeAppearance.MainFragment.Logo" />
-
-  <TextView
-    android:id="@+id/getStarted"
-    android:layout_width="wrap_content"
+  <LinearLayout
+    android:layout_width="match_parent"
     android:layout_height="wrap_content"
-    android:text="CURSED ACS"
-    android:textColor="?attr/colorPrimary"
-    android:letterSpacing="0.05"
-    android:layout_marginTop="12dp"
-    android:textAppearance="@style/TextAppearance.Material3.TitleLarge"
-    android:textStyle="bold"
-    app:layout_constraintEnd_toEndOf="parent"
-    app:layout_constraintStart_toStartOf="parent"
-    app:layout_constraintTop_toBottomOf="@id/main_image" />
+    android:orientation="vertical"
+    android:paddingStart="@dimen/ds_screen_margin"
+    android:paddingEnd="@dimen/ds_screen_margin"
+    android:paddingTop="16dp"
+    android:paddingBottom="24dp">
 
-  <TextView
-    android:id="@+id/greetingText"
-    android:layout_width="wrap_content"
-    android:layout_height="wrap_content"
-    android:layout_marginBottom="4dp"
-    android:text="UNLEASH THE CURSED CODE"
-    android:textColor="?attr/colorOnSurfaceVariant"
-    android:letterSpacing="0.08"
-    android:textSize="12sp"
-    android:textStyle="bold"
-    app:layout_constraintEnd_toEndOf="parent"
-    app:layout_constraintStart_toStartOf="parent"
-    app:layout_constraintTop_toBottomOf="@id/getStarted" />
+    <!-- Brand Hero Header Card -->
+    <LinearLayout
+      android:layout_width="match_parent"
+      android:layout_height="wrap_content"
+      android:background="@drawable/bg_cursed_card"
+      android:gravity="center_vertical"
+      android:orientation="horizontal"
+      android:padding="16dp">
 
-  <androidx.recyclerview.widget.RecyclerView
-    android:id="@+id/actions"
-    android:layout_width="0dp"
-    android:layout_height="0dp"
-    android:layout_marginTop="16dp"
-    android:layout_marginBottom="16dp"
-    app:layout_constraintBottom_toBottomOf="parent"
-    app:layout_constraintEnd_toEndOf="@id/greetingText"
-    app:layout_constraintStart_toStartOf="@id/greetingText"
-    app:layout_constraintTop_toBottomOf="@id/greetingText"
-    app:layoutManager="androidx.recyclerview.widget.LinearLayoutManager"
-    tools:listitem="@layout/layout_main_action_item" />
-    
-</androidx.constraintlayout.widget.ConstraintLayout>
+      <com.google.android.material.imageview.ShapeableImageView
+        android:id="@+id/main_image"
+        android:layout_width="56dp"
+        android:layout_height="56dp"
+        android:src="@drawable/logo_dual_aura"
+        app:shapeAppearance="@style/AppTheme.ShapeAppearance.MainFragment.Logo" />
+
+      <LinearLayout
+        android:layout_width="0dp"
+        android:layout_height="wrap_content"
+        android:layout_marginStart="16dp"
+        android:layout_weight="1"
+        android:orientation="vertical">
+
+        <TextView
+          android:id="@+id/getStarted"
+          android:layout_width="wrap_content"
+          android:layout_height="wrap_content"
+          android:text="CURSED ACS"
+          android:textAppearance="@style/TextAppearance.Cursed.CardTitle"
+          android:textColor="?attr/dsTextPrimary" />
+
+        <TextView
+          android:id="@+id/greetingText"
+          android:layout_width="wrap_content"
+          android:layout_height="wrap_content"
+          android:layout_marginTop="2dp"
+          android:text="Build, edit, and ship Android apps on-device"
+          android:textAppearance="@style/TextAppearance.Cursed.Caption"
+          android:textColor="?attr/dsTextSecondary" />
+      </LinearLayout>
+
+      <com.google.android.material.button.MaterialButton
+        android:id="@+id/btnHeroAbout"
+        style="@style/Widget.Cursed.Button.Primary"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:text="About"
+        app:icon="@drawable/ic_lucide_info" />
+    </LinearLayout>
+
+    <!-- Quick Actions Section -->
+    <TextView
+      android:layout_width="wrap_content"
+      android:layout_height="wrap_content"
+      android:layout_marginTop="24dp"
+      android:layout_marginBottom="12dp"
+      android:text="Workspace Actions"
+      android:textAppearance="@style/TextAppearance.Cursed.SectionTitle"
+      android:textSize="18sp"
+      android:textColor="?attr/dsTextPrimary" />
+
+    <androidx.recyclerview.widget.RecyclerView
+      android:id="@+id/actions"
+      android:layout_width="match_parent"
+      android:layout_height="wrap_content"
+      android:nestedScrollingEnabled="false"
+      app:layoutManager="androidx.recyclerview.widget.LinearLayoutManager"
+      tools:listitem="@layout/layout_main_action_item" />
+
+  </LinearLayout>
+</androidx.core.widget.NestedScrollView>

@@ -1,144 +1,124 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!--
-  ~  This file is part of AndroidCodeStudio (CURSED ACS).
-  ~  App-wide Obsidian Theme (Light + Dark).
-  -->
 <resources>
 
   <!-- ======================================================== -->
-  <!--  Obsidian Light Palette (Preserves Light Mode)           -->
+  <!--  CURSED Light Theme Palette (Aligned with Design System) -->
   <!-- ======================================================== -->
-
-  <color name="_obsidian_light_colorPrimary">#4C6EF5</color>
-  <color name="_obsidian_light_colorPrimaryContainer">#E7ECFF</color>
-  <color name="_obsidian_light_colorPrimaryDark">#364FC7</color>
-  <color name="_obsidian_light_colorPrimaryInverse">#6E8BFF</color>
+  <color name="_obsidian_light_colorPrimary">#7C3AED</color>
+  <color name="_obsidian_light_colorPrimaryContainer">#EDE9FE</color>
+  <color name="_obsidian_light_colorPrimaryDark">#6D28D9</color>
+  <color name="_obsidian_light_colorPrimaryInverse">#8B5CF6</color>
   <color name="_obsidian_light_colorOnPrimary">#FFFFFF</color>
-  <color name="_obsidian_light_colorOnPrimaryContainer">#16214D</color>
+  <color name="_obsidian_light_colorOnPrimaryContainer">#2E1065</color>
 
-  <color name="_obsidian_light_colorSecondary">#4B5563</color>
-  <color name="_obsidian_light_colorSecondaryContainer">#E5E7EB</color>
+  <color name="_obsidian_light_colorSecondary">#B86E00</color>
+  <color name="_obsidian_light_colorSecondaryContainer">#FEF6E6</color>
   <color name="_obsidian_light_colorOnSecondary">#FFFFFF</color>
-  <color name="_obsidian_light_colorOnSecondaryContainer">#111827</color>
+  <color name="_obsidian_light_colorOnSecondaryContainer">#14171C</color>
 
-  <color name="_obsidian_light_colorTertiary">#0969DA</color>
-  <color name="_obsidian_light_colorTertiaryContainer">#DDF4FF</color>
+  <color name="_obsidian_light_colorTertiary">#1D6FD6</color>
+  <color name="_obsidian_light_colorTertiaryContainer">#EBF3FE</color>
   <color name="_obsidian_light_colorOnTertiary">#FFFFFF</color>
-  <color name="_obsidian_light_colorOnTertiaryContainer">#0A3069</color>
+  <color name="_obsidian_light_colorOnTertiaryContainer">#0D3366</color>
 
-  <color name="_obsidian_light_colorError">#CF222E</color>
-  <color name="_obsidian_light_colorErrorContainer">#FFEBE9</color>
+  <color name="_obsidian_light_colorError">#D92D43</color>
+  <color name="_obsidian_light_colorErrorContainer">#FDECEE</color>
   <color name="_obsidian_light_colorOnError">#FFFFFF</color>
-  <color name="_obsidian_light_colorOnErrorContainer">#82071E</color>
+  <color name="_obsidian_light_colorOnErrorContainer">#68101C</color>
 
-  <color name="_obsidian_light_colorBackground">#F6F8FA</color>
-  <color name="_obsidian_light_colorOnBackground">#111827</color>
+  <color name="_obsidian_light_colorBackground">#F7F8FA</color>
+  <color name="_obsidian_light_colorOnBackground">#14171C</color>
   <color name="_obsidian_light_colorSurface">#FFFFFF</color>
   <color name="_obsidian_light_colorSurfaceDim">#EEF1F5</color>
-  <color name="_obsidian_light_colorSurfaceInverse">#16191F</color>
-  <color name="_obsidian_light_colorSurfaceVariant">#EAECEF</color>
+  <color name="_obsidian_light_colorSurfaceInverse">#16191E</color>
+  <color name="_obsidian_light_colorSurfaceVariant">#EEF1F5</color>
   <color name="_obsidian_light_colorSurfaceContainerLowest">#FFFFFF</color>
-  <color name="_obsidian_light_colorSurfaceContainerLow">#F6F8FA</color>
-  <color name="_obsidian_light_colorSurfaceContainer">#EFF2F6</color>
-  <color name="_obsidian_light_colorSurfaceContainerHigh">#E5E9F0</color>
-  <color name="_obsidian_light_colorSurfaceContainerHighest">#DCE2EC</color>
-  <color name="_obsidian_light_colorOnSurface">#111827</color>
-  <color name="_obsidian_light_colorOnSurfaceInverse">#F1F3F5</color>
-  <color name="_obsidian_light_colorOnSurfaceVariant">#4B5563</color>
-  <color name="_obsidian_light_colorOutline">#9CA3AF</color>
-  <color name="_obsidian_light_colorOutlineVariant">#D0D7DE</color>
+  <color name="_obsidian_light_colorSurfaceContainerLow">#F7F8FA</color>
+  <color name="_obsidian_light_colorSurfaceContainer">#FFFFFF</color>
+  <color name="_obsidian_light_colorSurfaceContainerHigh">#EEF1F5</color>
+  <color name="_obsidian_light_colorSurfaceContainerHighest">#E5E9F0</color>
+  <color name="_obsidian_light_colorOnSurface">#14171C</color>
+  <color name="_obsidian_light_colorOnSurfaceInverse">#ECEEF2</color>
+  <color name="_obsidian_light_colorOnSurfaceVariant">#5B6472</color>
+  <color name="_obsidian_light_colorOutline">#DDE2EA</color>
+  <color name="_obsidian_light_colorOutlineVariant">#DDE2EA</color>
 
   <!-- ======================================================== -->
-  <!--  Obsidian Dark Palette (Default / Recommended)           -->
+  <!--  CURSED Dark Theme Palette (Default / Recommended)       -->
   <!-- ======================================================== -->
+  <color name="_obsidian_dark_colorPrimary">#8B5CF6</color>
+  <color name="_obsidian_dark_colorPrimaryContainer">#21183B</color>
+  <color name="_obsidian_dark_colorPrimaryDark">#0E1013</color>
+  <color name="_obsidian_dark_colorPrimaryInverse">#7C3AED</color>
+  <color name="_obsidian_dark_colorOnPrimary">#FFFFFF</color>
+  <color name="_obsidian_dark_colorOnPrimaryContainer">#DDD6FE</color>
 
-  <color name="_obsidian_dark_colorPrimary">#6E8BFF</color>
-  <color name="_obsidian_dark_colorPrimaryContainer">#1A2238</color>
-  <color name="_obsidian_dark_colorPrimaryDark">#090B0E</color>
-  <color name="_obsidian_dark_colorPrimaryInverse">#4C6EF5</color>
-  <color name="_obsidian_dark_colorOnPrimary">#0D0F12</color>
-  <color name="_obsidian_dark_colorOnPrimaryContainer">#D6E2FF</color>
+  <color name="_obsidian_dark_colorSecondary">#FFB454</color>
+  <color name="_obsidian_dark_colorSecondaryContainer">#2C2214</color>
+  <color name="_obsidian_dark_colorOnSecondary">#1E1405</color>
+  <color name="_obsidian_dark_colorOnSecondaryContainer">#ECEEF2</color>
 
-  <color name="_obsidian_dark_colorSecondary">#8B949E</color>
-  <color name="_obsidian_dark_colorSecondaryContainer">#1D212A</color>
-  <color name="_obsidian_dark_colorOnSecondary">#0D0F12</color>
-  <color name="_obsidian_dark_colorOnSecondaryContainer">#E6EDF3</color>
-
-  <color name="_obsidian_dark_colorTertiary">#79C0FF</color>
-  <color name="_obsidian_dark_colorTertiaryContainer">#162233</color>
-  <color name="_obsidian_dark_colorOnTertiary">#0D0F12</color>
+  <color name="_obsidian_dark_colorTertiary">#5AB0FF</color>
+  <color name="_obsidian_dark_colorTertiaryContainer">#152436</color>
+  <color name="_obsidian_dark_colorOnTertiary">#07182B</color>
   <color name="_obsidian_dark_colorOnTertiaryContainer">#D6ECFF</color>
 
-  <color name="_obsidian_dark_colorError">#F85149</color>
-  <color name="_obsidian_dark_colorErrorContainer">#261316</color>
-  <color name="_obsidian_dark_colorOnError">#0D0F12</color>
+  <color name="_obsidian_dark_colorError">#FF5C6C</color>
+  <color name="_obsidian_dark_colorErrorContainer">#2D1519</color>
+  <color name="_obsidian_dark_colorOnError">#26080B</color>
   <color name="_obsidian_dark_colorOnErrorContainer">#FFDAD6</color>
 
-  <color name="_obsidian_dark_colorSuccess">#3FB950</color>
-  <color name="_obsidian_dark_colorWarning">#D29922</color>
+  <color name="_obsidian_dark_colorSuccess">#34D399</color>
+  <color name="_obsidian_dark_colorWarning">#FFB454</color>
 
-  <color name="_obsidian_dark_colorBackground">#0D0F12</color>
-  <color name="_obsidian_dark_colorOnBackground">#F1F3F5</color>
-  <color name="_obsidian_dark_colorSurface">#0D0F12</color>
-  <color name="_obsidian_dark_colorSurfaceDim">#090B0E</color>
-  <color name="_obsidian_dark_colorSurfaceInverse">#F1F3F5</color>
-  <color name="_obsidian_dark_colorSurfaceVariant">#1D212A</color>
-  <color name="_obsidian_dark_colorSurfaceContainerLowest">#090B0E</color>
-  <color name="_obsidian_dark_colorSurfaceContainerLow">#12151B</color>
-  <color name="_obsidian_dark_colorSurfaceContainer">#16191F</color>
-  <color name="_obsidian_dark_colorSurfaceContainerHigh">#1D212A</color>
-  <color name="_obsidian_dark_colorSurfaceContainerHighest">#242936</color>
-  <color name="_obsidian_dark_colorOnSurface">#F1F3F5</color>
-  <color name="_obsidian_dark_colorOnSurfaceInverse">#0D0F12</color>
+  <color name="_obsidian_dark_colorBackground">#0E1013</color>
+  <color name="_obsidian_dark_colorOnBackground">#ECEEF2</color>
+  <color name="_obsidian_dark_colorSurface">#16191E</color>
+  <color name="_obsidian_dark_colorSurfaceDim">#0E1013</color>
+  <color name="_obsidian_dark_colorSurfaceInverse">#ECEEF2</color>
+  <color name="_obsidian_dark_colorSurfaceVariant">#1E2229</color>
+  <color name="_obsidian_dark_colorSurfaceContainerLowest">#0E1013</color>
+  <color name="_obsidian_dark_colorSurfaceContainerLow">#16191E</color>
+  <color name="_obsidian_dark_colorSurfaceContainer">#16191E</color>
+  <color name="_obsidian_dark_colorSurfaceContainerHigh">#1E2229</color>
+  <color name="_obsidian_dark_colorSurfaceContainerHighest">#252A33</color>
+  <color name="_obsidian_dark_colorOnSurface">#ECEEF2</color>
+  <color name="_obsidian_dark_colorOnSurfaceInverse">#0E1013</color>
   <color name="_obsidian_dark_colorOnSurfaceVariant">#9AA3B2</color>
-  <color name="_obsidian_dark_colorOutline">#363E4F</color>
-  <color name="_obsidian_dark_colorOutlineVariant">#282E3A</color>
+  <color name="_obsidian_dark_colorOutline">#2A2F38</color>
+  <color name="_obsidian_dark_colorOutlineVariant">#2A2F38</color>
 
-  <!-- ======================================================== -->
-  <!--  Obsidian Rounded-Square Shape Overlays (6dp / 8dp / 10dp) -->
-  <!-- ======================================================== -->
-
-  <style name="ShapeAppearance.AndroidIDE.Obsidian.Small" parent="">
-    <item name="cornerFamily">rounded</item>
-    <item name="cornerSize">6dp</item>
-  </style>
-
-  <style name="ShapeAppearance.AndroidIDE.Obsidian.Medium" parent="">
-    <item name="cornerFamily">rounded</item>
-    <item name="cornerSize">8dp</item>
-  </style>
-
-  <style name="ShapeAppearance.AndroidIDE.Obsidian.Large" parent="">
-    <item name="cornerFamily">rounded</item>
-    <item name="cornerSize">10dp</item>
-  </style>
-
-  <style name="ShapeAppearance.AndroidIDE.Obsidian.Sheet" parent="">
-    <item name="cornerFamily">rounded</item>
-    <item name="cornerSizeTopLeft">10dp</item>
-    <item name="cornerSizeTopRight">10dp</item>
-    <item name="cornerSizeBottomLeft">0dp</item>
-    <item name="cornerSizeBottomRight">0dp</item>
-  </style>
+  <!-- Legacy Obsidian Shape Overlays kept for external references, aligned to Design System -->
+  <style name="ShapeAppearance.AndroidIDE.Obsidian.Small" parent="@style/ShapeAppearance.Cursed.Input" />
+  <style name="ShapeAppearance.AndroidIDE.Obsidian.Medium" parent="@style/ShapeAppearance.Cursed.Card" />
+  <style name="ShapeAppearance.AndroidIDE.Obsidian.Large" parent="@style/ShapeAppearance.Cursed.Dialog" />
+  <style name="ShapeAppearance.AndroidIDE.Obsidian.Sheet" parent="@style/ShapeAppearance.Cursed.BottomSheet" />
 
   <style name="ThemeOverlay.AndroidIDE.Obsidian.MaterialAlertDialog" parent="ThemeOverlay.Material3.MaterialAlertDialog">
-    <item name="colorSurface">@color/_obsidian_dark_colorSurfaceContainer</item>
-    <item name="colorSurfaceContainerHigh">@color/_obsidian_dark_colorSurfaceContainer</item>
+    <item name="colorSurface">@color/_obsidian_dark_colorSurfaceContainerHigh</item>
+    <item name="colorSurfaceContainerHigh">@color/_obsidian_dark_colorSurfaceContainerHigh</item>
     <item name="colorOnSurface">@color/_obsidian_dark_colorOnSurface</item>
     <item name="colorOnSurfaceVariant">@color/_obsidian_dark_colorOnSurfaceVariant</item>
     <item name="colorPrimary">@color/_obsidian_dark_colorPrimary</item>
+    <item name="colorOnPrimary">@color/_obsidian_dark_colorOnPrimary</item>
     <item name="colorOutlineVariant">@color/_obsidian_dark_colorOutlineVariant</item>
-    <item name="shapeAppearanceOverlay">@style/ShapeAppearance.AndroidIDE.Obsidian.Medium</item>
+    <item name="shapeAppearanceOverlay">@style/ShapeAppearance.Cursed.Dialog</item>
   </style>
 
   <style name="ThemeOverlay.AndroidIDE.Obsidian.Light.MaterialAlertDialog" parent="ThemeOverlay.Material3.MaterialAlertDialog">
-    <item name="shapeAppearanceOverlay">@style/ShapeAppearance.AndroidIDE.Obsidian.Medium</item>
+    <item name="colorSurface">@color/_obsidian_light_colorSurfaceVariant</item>
+    <item name="colorSurfaceContainerHigh">@color/_obsidian_light_colorSurfaceVariant</item>
+    <item name="colorOnSurface">@color/_obsidian_light_colorOnSurface</item>
+    <item name="colorOnSurfaceVariant">@color/_obsidian_light_colorOnSurfaceVariant</item>
+    <item name="colorPrimary">@color/_obsidian_light_colorPrimary</item>
+    <item name="colorOnPrimary">@color/_obsidian_light_colorOnPrimary</item>
+    <item name="colorOutlineVariant">@color/_obsidian_light_colorOutlineVariant</item>
+    <item name="shapeAppearanceOverlay">@style/ShapeAppearance.Cursed.Dialog</item>
   </style>
 
   <!-- ======================================================== -->
-  <!--  Obsidian Light Theme                                    -->
+  <!--  CURSED Light Theme                                      -->
   <!-- ======================================================== -->
-
   <style name="Theme.AndroidIDE.Obsidian" parent="Theme.AndroidIDE.Base.Light">
     <item name="isLightTheme">true</item>
     <item name="colorPrimary">@color/_obsidian_light_colorPrimary</item>
@@ -159,6 +139,7 @@
     <item name="colorErrorContainer">@color/_obsidian_light_colorErrorContainer</item>
     <item name="colorOnError">@color/_obsidian_light_colorOnError</item>
     <item name="colorOnErrorContainer">@color/_obsidian_light_colorOnErrorContainer</item>
+    <item name="colorSuccess">@color/ds_success</item>
     <item name="android:colorBackground">@color/_obsidian_light_colorBackground</item>
     <item name="android:windowBackground">@color/_obsidian_light_colorBackground</item>
     <item name="colorOnBackground">@color/_obsidian_light_colorOnBackground</item>
@@ -176,6 +157,8 @@
     <item name="colorOnSurfaceVariant">@color/_obsidian_light_colorOnSurfaceVariant</item>
     <item name="colorOutline">@color/_obsidian_light_colorOutline</item>
     <item name="colorOutlineVariant">@color/_obsidian_light_colorOutlineVariant</item>
+    <item name="android:statusBarColor">@color/_obsidian_light_colorSurface</item>
+    <item name="android:navigationBarColor">@color/_obsidian_light_colorSurface</item>
     <item name="android:textColorPrimary">@color/_obsidian_light_colorOnSurface</item>
     <item name="android:textColorSecondary">@color/_obsidian_light_colorOnSurfaceVariant</item>
     <item name="android:textColor">@color/_obsidian_light_colorOnSurface</item>
@@ -185,29 +168,47 @@
     <item name="subtitleTextColor">@color/_obsidian_light_colorOnSurfaceVariant</item>
     <item name="colorControlNormal">@color/_obsidian_light_colorOnSurface</item>
     <item name="colorControlActivated">@color/_obsidian_light_colorPrimary</item>
-    <item name="colorControlHighlight">#224C6EF5</item>
-    <item name="colorButtonNormal">@color/_obsidian_light_colorSurfaceContainer</item>
+    <item name="colorControlHighlight">#1A7C3AED</item>
+    <item name="colorButtonNormal">@color/_obsidian_light_colorSurfaceContainerHigh</item>
 
-    <item name="shapeAppearanceSmallComponent">@style/ShapeAppearance.AndroidIDE.Obsidian.Small</item>
-    <item name="shapeAppearanceMediumComponent">@style/ShapeAppearance.AndroidIDE.Obsidian.Medium</item>
-    <item name="shapeAppearanceLargeComponent">@style/ShapeAppearance.AndroidIDE.Obsidian.Sheet</item>
+    <item name="dsBg">@color/_obsidian_light_colorBackground</item>
+    <item name="dsSurface">@color/_obsidian_light_colorSurface</item>
+    <item name="dsSurfaceRaised">@color/_obsidian_light_colorSurfaceVariant</item>
+    <item name="dsBorder">@color/_obsidian_light_colorOutline</item>
+    <item name="dsTextPrimary">@color/_obsidian_light_colorOnSurface</item>
+    <item name="dsTextSecondary">@color/_obsidian_light_colorOnSurfaceVariant</item>
+    <item name="dsAccent">@color/_obsidian_light_colorPrimary</item>
+    <item name="dsOnAccent">@color/_obsidian_light_colorOnPrimary</item>
+    <item name="dsAccentTint">@color/_obsidian_light_colorPrimaryContainer</item>
+    <item name="dsAccentSecondary">@color/_obsidian_light_colorSecondary</item>
+    <item name="dsSuccess">@color/ds_success</item>
+    <item name="dsSuccessTint">@color/ds_success_tint</item>
+    <item name="dsWarning">@color/_obsidian_light_colorSecondary</item>
+    <item name="dsWarningTint">@color/_obsidian_light_colorSecondaryContainer</item>
+    <item name="dsError">@color/_obsidian_light_colorError</item>
+    <item name="dsErrorTint">@color/_obsidian_light_colorErrorContainer</item>
+    <item name="dsInfo">@color/_obsidian_light_colorTertiary</item>
+    <item name="dsInfoTint">@color/_obsidian_light_colorTertiaryContainer</item>
+
+    <item name="shapeAppearanceSmallComponent">@style/ShapeAppearance.Cursed.Input</item>
+    <item name="shapeAppearanceMediumComponent">@style/ShapeAppearance.Cursed.Card</item>
+    <item name="shapeAppearanceLargeComponent">@style/ShapeAppearance.Cursed.BottomSheet</item>
     <item name="alertDialogTheme">@style/ThemeOverlay.AndroidIDE.Obsidian.Light.MaterialAlertDialog</item>
     <item name="materialAlertDialogTheme">@style/ThemeOverlay.AndroidIDE.Obsidian.Light.MaterialAlertDialog</item>
 
     <item name="tabTextColor">@color/_obsidian_light_colorOnSurfaceVariant</item>
-    <item name="tabSelectedTextColor">@color/_obsidian_light_colorPrimary</item>
+    <item name="tabSelectedTextColor">@color/_obsidian_light_colorOnSurface</item>
     <item name="tabIndicatorColor">@color/_obsidian_light_colorPrimary</item>
 
     <item name="extraKeysButtonTextColor">@color/_obsidian_light_colorOnSurface</item>
     <item name="extraKeysButtonActiveTextColor">@color/_obsidian_light_colorPrimary</item>
-    <item name="extraKeysButtonBackgroundColor">@color/_obsidian_light_colorSurfaceContainer</item>
+    <item name="extraKeysButtonBackgroundColor">@color/_obsidian_light_colorSurfaceVariant</item>
     <item name="extraKeysButtonActiveBackgroundColor">@color/_obsidian_light_colorPrimaryContainer</item>
   </style>
 
   <!-- ======================================================== -->
-  <!--  Obsidian Dark Theme                                     -->
+  <!--  CURSED Dark Theme                                       -->
   <!-- ======================================================== -->
-
   <style name="Theme.AndroidIDE.Obsidian.Dark" parent="Theme.AndroidIDE.Base.Dark">
     <item name="isLightTheme">false</item>
     <item name="colorPrimary">@color/_obsidian_dark_colorPrimary</item>
@@ -246,8 +247,8 @@
     <item name="colorOnSurfaceVariant">@color/_obsidian_dark_colorOnSurfaceVariant</item>
     <item name="colorOutline">@color/_obsidian_dark_colorOutline</item>
     <item name="colorOutlineVariant">@color/_obsidian_dark_colorOutlineVariant</item>
-    <item name="android:statusBarColor">@color/_obsidian_dark_colorBackground</item>
-    <item name="android:navigationBarColor">@color/_obsidian_dark_colorBackground</item>
+    <item name="android:statusBarColor">@color/_obsidian_dark_colorSurface</item>
+    <item name="android:navigationBarColor">@color/_obsidian_dark_colorSurface</item>
     <item name="android:textColorPrimary">@color/_obsidian_dark_colorOnSurface</item>
     <item name="android:textColorSecondary">@color/_obsidian_dark_colorOnSurfaceVariant</item>
     <item name="android:textColor">@color/_obsidian_dark_colorOnSurface</item>
@@ -257,24 +258,43 @@
     <item name="subtitleTextColor">@color/_obsidian_dark_colorOnSurfaceVariant</item>
     <item name="colorControlNormal">@color/_obsidian_dark_colorOnSurface</item>
     <item name="colorControlActivated">@color/_obsidian_dark_colorPrimary</item>
-    <item name="colorControlHighlight">#336E8BFF</item>
+    <item name="colorControlHighlight">#268B5CF6</item>
     <item name="colorButtonNormal">@color/_obsidian_dark_colorSurfaceContainerHigh</item>
 
-    <item name="shapeAppearanceSmallComponent">@style/ShapeAppearance.AndroidIDE.Obsidian.Small</item>
-    <item name="shapeAppearanceMediumComponent">@style/ShapeAppearance.AndroidIDE.Obsidian.Medium</item>
-    <item name="shapeAppearanceLargeComponent">@style/ShapeAppearance.AndroidIDE.Obsidian.Sheet</item>
+    <item name="dsBg">@color/_obsidian_dark_colorBackground</item>
+    <item name="dsSurface">@color/_obsidian_dark_colorSurface</item>
+    <item name="dsSurfaceRaised">@color/_obsidian_dark_colorSurfaceVariant</item>
+    <item name="dsBorder">@color/_obsidian_dark_colorOutline</item>
+    <item name="dsTextPrimary">@color/_obsidian_dark_colorOnSurface</item>
+    <item name="dsTextSecondary">@color/_obsidian_dark_colorOnSurfaceVariant</item>
+    <item name="dsAccent">@color/_obsidian_dark_colorPrimary</item>
+    <item name="dsOnAccent">@color/_obsidian_dark_colorOnPrimary</item>
+    <item name="dsAccentTint">@color/_obsidian_dark_colorPrimaryContainer</item>
+    <item name="dsAccentSecondary">@color/_obsidian_dark_colorSecondary</item>
+    <item name="dsSuccess">@color/ds_success</item>
+    <item name="dsSuccessTint">@color/ds_success_tint</item>
+    <item name="dsWarning">@color/_obsidian_dark_colorWarning</item>
+    <item name="dsWarningTint">@color/_obsidian_dark_colorSecondaryContainer</item>
+    <item name="dsError">@color/_obsidian_dark_colorError</item>
+    <item name="dsErrorTint">@color/_obsidian_dark_colorErrorContainer</item>
+    <item name="dsInfo">@color/_obsidian_dark_colorTertiary</item>
+    <item name="dsInfoTint">@color/_obsidian_dark_colorTertiaryContainer</item>
+
+    <item name="shapeAppearanceSmallComponent">@style/ShapeAppearance.Cursed.Input</item>
+    <item name="shapeAppearanceMediumComponent">@style/ShapeAppearance.Cursed.Card</item>
+    <item name="shapeAppearanceLargeComponent">@style/ShapeAppearance.Cursed.BottomSheet</item>
     <item name="alertDialogTheme">@style/ThemeOverlay.AndroidIDE.Obsidian.MaterialAlertDialog</item>
     <item name="materialAlertDialogTheme">@style/ThemeOverlay.AndroidIDE.Obsidian.MaterialAlertDialog</item>
 
     <item name="tabTextColor">@color/_obsidian_dark_colorOnSurfaceVariant</item>
-    <item name="tabSelectedTextColor">@color/_obsidian_dark_colorPrimary</item>
+    <item name="tabSelectedTextColor">@color/_obsidian_dark_colorOnSurface</item>
     <item name="tabIndicatorColor">@color/_obsidian_dark_colorPrimary</item>
 
-    <item name="termuxActivityDrawerBackground">@color/_obsidian_dark_colorBackground</item>
+    <item name="termuxActivityDrawerBackground">@color/_obsidian_dark_colorSurface</item>
     <item name="termuxActivityDrawerImageTint">@color/_obsidian_dark_colorOnSurface</item>
     <item name="extraKeysButtonTextColor">@color/_obsidian_dark_colorOnSurface</item>
     <item name="extraKeysButtonActiveTextColor">@color/_obsidian_dark_colorPrimary</item>
-    <item name="extraKeysButtonBackgroundColor">@color/_obsidian_dark_colorSurfaceContainer</item>
+    <item name="extraKeysButtonBackgroundColor">@color/_obsidian_dark_colorSurfaceVariant</item>
     <item name="extraKeysButtonActiveBackgroundColor">@color/_obsidian_dark_colorPrimaryContainer</item>
   </style>
 

@@ -260,9 +260,10 @@ internal class ProxyAntigravityAdapter(
         maxChars: Int = 6000
     ): String {
         val cursedHeader = "You are \"Cursed AI\", the expert Android software engineering & reverse-engineering assistant in CURSED ACS. Use the provided tools directly to inspect, read, edit, search, and run commands in the active workspace. Verify comment-only or single-line edits with read_file only (never run compilers, ndk-build, or /tmp scripts), and give one concise final summary."
+        val executionPolicy = com.tom.rv2ide.artificial.mcp.BuiltInMcpServerBridge.ANDROID_EXECUTION_PERSISTENCE_POLICY
         val workspaceLine = activeProjectRoot?.absolutePath?.let { "Active workspace root: $it" }.orEmpty()
         if (raw.isNullOrBlank()) {
-            return listOf(cursedHeader, workspaceLine).filter { it.isNotBlank() }.joinToString("\n\n")
+            return listOf(cursedHeader, executionPolicy, workspaceLine).filter { it.isNotBlank() }.joinToString("\n\n")
         }
         val blocks = raw.split(Regex("\n{2,}"))
         val mandatoryRuleBlocks = ArrayList<String>()
@@ -320,6 +321,7 @@ internal class ProxyAntigravityAdapter(
                 append(mandatoryRuleBlocks.joinToString("\n\n")).append("\n\n")
             }
             append(cursedHeader)
+            append("\n").append(executionPolicy)
             if (workspaceLine.isNotBlank()) append("\n").append(workspaceLine)
             val nonRuleBlocks = priorityBlocks + otherBlocks
             if (nonRuleBlocks.isNotEmpty()) {
@@ -345,7 +347,11 @@ internal class ProxyAntigravityAdapter(
             raw == "patch" -> "patch_project_file"
             raw == "list_dir" || raw == "list_files" -> "list_directory"
             lower.endsWith("android_host_build") -> "android_host_build"
+            lower.endsWith("ide_build_apk") -> "ide_build_apk"
             lower.endsWith("get_ide_diagnostics") -> "get_ide_diagnostics"
+            lower.endsWith("launch_android_app") -> "launch_android_app"
+            lower.endsWith("read_device_logcat") -> "read_device_logcat"
+            lower.endsWith("run_host_shell") -> "run_host_shell"
             else -> sanitizeGeminiToolName(raw)
         }
         if (raw.isNotBlank() && mapped != raw) {
@@ -385,7 +391,7 @@ internal class ProxyAntigravityAdapter(
     ): List<ToolDefinition> {
         if (arr == null) return emptyList()
         val hasRelevantMcpHint = compactForAntigravity && promptHint.isNotBlank()
-        val maxTools = if (compactForAntigravity) (if (hasRelevantMcpHint) 9 else 8) else Int.MAX_VALUE
+        val maxTools = if (compactForAntigravity) (if (hasRelevantMcpHint) 12 else 10) else Int.MAX_VALUE
         val maxToolDesc = if (compactForAntigravity) 70 else if (sanitizeForGemini) 280 else Int.MAX_VALUE
         val maxParamDesc = if (compactForAntigravity) 50 else 180
 
@@ -663,13 +669,25 @@ internal class ProxyAntigravityAdapter(
         val wantsDiag = hint.contains("error") || hint.contains("fix") || hint.contains("diagnostic") ||
             hint.contains("crash") || hint.contains("log") || hint.contains("warning") ||
             hint.contains("problem") || hint.contains("fail") || hint.contains("undefined") ||
-            hint.contains("unresolved") || hint.contains("get_ide_diagnostics")
+            hint.contains("unresolved") || hint.contains("get_ide_diagnostics") || hint.contains("logcat")
+        val wantsLaunch = hint.contains("launch") || hint.contains("open app") || hint.contains("start app") ||
+            hint.contains("run app") || hint.contains("package") || hint.contains("activity") ||
+            hint.contains("com.")
+        val wantsHostShell = hint.contains("shell") || hint.contains("adb") || hint.contains("rish") ||
+            hint.contains("shizuku") || hint.contains("termux") || hint.contains("am ") ||
+            hint.contains("pm ") || hint.contains("host") || hint.contains("command") ||
+            hint.contains("execute") || hint.contains("run ")
         val wantsMcpExplicit = hint.contains("mcp")
 
-        val isCoreHostTool = n.contains("android_host_build") || n.contains("get_ide_diagnostics")
+        val isCoreHostTool = n.contains("android_host_build") || n.contains("ide_build_apk") ||
+            n.contains("get_ide_diagnostics") || n.contains("launch_android_app") ||
+            n.contains("read_device_logcat") || n.contains("run_host_shell")
         val isRelevantMcp = when {
-            (wantsBuild || wantsDiag || wantsMcpExplicit) && n.contains("android_host_build") -> true
+            (wantsBuild || wantsDiag || wantsMcpExplicit) && (n.contains("android_host_build") || n.contains("ide_build_apk")) -> true
             (wantsBuild || wantsDiag || wantsMcpExplicit) && n.contains("get_ide_diagnostics") -> true
+            (wantsLaunch || wantsMcpExplicit) && n.contains("launch_android_app") -> true
+            (wantsDiag || wantsLaunch || wantsMcpExplicit) && n.contains("read_device_logcat") -> true
+            (wantsHostShell || wantsLaunch || wantsBuild || wantsMcpExplicit) && n.contains("run_host_shell") -> true
             (wantsRe || wantsMcpExplicit) && (n.contains("apk_") || n.contains("dex_") || n.contains("elf_") || n.contains("il2cpp_") || n.contains("arm_patch")) -> true
             (wantsGit || wantsMcpExplicit) && n.contains("git_") -> true
             (wantsDb || wantsMcpExplicit) && n.contains("sqlite_") -> true

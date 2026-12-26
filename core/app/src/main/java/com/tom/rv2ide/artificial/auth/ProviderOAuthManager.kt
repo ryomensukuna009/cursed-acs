@@ -158,13 +158,13 @@ object ProviderOAuthManager {
         var hubDialog: androidx.appcompat.app.AlertDialog? = null
 
         val accounts = listOf(
-            AccountItem("antigravity", "Google Antigravity", "Antigravity Session • Zero Quota Drain", "⚡") {
+            AccountItem("antigravity", "Google Antigravity", "Antigravity Session · Zero Quota Drain", "AG") {
                 showAntigravityLogin(context, scope) { _ ->
                     onAccountConnected("antigravity")
                     hubDialog?.dismiss()
                 }
             },
-            AccountItem("openai", "ChatGPT", "OpenAI Codex Chrome OAuth • Multi-Account Pool", "✨") {
+            AccountItem("openai", "ChatGPT", "OpenAI Codex Chrome OAuth · Multi-Account Pool", "AI") {
                 showOpenAiBrowserLogin(context, scope) { _ ->
                     onAccountConnected("openai")
                     hubDialog?.dismiss()
@@ -179,10 +179,11 @@ object ProviderOAuthManager {
             val activeAcc = registry.getActiveAccount(acc.id)
 
             val card = MaterialCardView(context).apply {
-                radius = 12 * density
-                strokeWidth = (1 * density).toInt()
-                strokeColor = resolveAttr(context, com.google.android.material.R.attr.colorOutlineVariant)
-                setCardBackgroundColor(resolveAttr(context, com.google.android.material.R.attr.colorSurfaceContainer))
+                radius = com.tom.rv2ide.ui.design.DesignTokens.RADIUS_CARD_DP * density
+                strokeWidth = com.tom.rv2ide.ui.design.DesignTokens.dp(context, 1)
+                strokeColor = com.tom.rv2ide.ui.design.DesignTokens.border(context)
+                setCardBackgroundColor(com.tom.rv2ide.ui.design.DesignTokens.surface(context))
+                cardElevation = 0f
                 layoutParams = LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT,
                     LinearLayout.LayoutParams.WRAP_CONTENT
@@ -211,12 +212,26 @@ object ProviderOAuthManager {
                 }
                 cardContent.addView(ringView)
             } else {
-                val iconTv = TextView(context).apply {
+                val badgeTv = TextView(context).apply {
                     text = acc.iconEmoji
-                    textSize = 24f
-                    setPadding(0, 0, (10 * density).toInt(), 0)
-                    cardContent.addView(this)
+                    textSize = 11.5f
+                    typeface = com.tom.rv2ide.ui.design.DesignTokens.figtreeSemibold(context)
+                    setTextColor(com.tom.rv2ide.ui.design.DesignTokens.accent(context))
+                    gravity = Gravity.CENTER
+                    background = com.tom.rv2ide.ui.design.DesignTokens.pillDrawable(
+                        context,
+                        com.tom.rv2ide.ui.design.DesignTokens.accentTint(context),
+                        com.tom.rv2ide.ui.design.DesignTokens.accent(context),
+                        1
+                    )
+                    layoutParams = LinearLayout.LayoutParams(
+                        com.tom.rv2ide.ui.design.DesignTokens.dp(context, 32),
+                        com.tom.rv2ide.ui.design.DesignTokens.dp(context, 32)
+                    ).apply {
+                        marginEnd = com.tom.rv2ide.ui.design.DesignTokens.dp(context, 10)
+                    }
                 }
+                cardContent.addView(badgeTv)
             }
 
             val infoLayout = LinearLayout(context).apply {
@@ -227,8 +242,8 @@ object ProviderOAuthManager {
             val nameTv = TextView(context).apply {
                 text = acc.name
                 textSize = 15f
-                typeface = android.graphics.Typeface.DEFAULT_BOLD
-                setTextColor(resolveAttr(context, com.google.android.material.R.attr.colorOnSurface))
+                typeface = com.tom.rv2ide.ui.design.DesignTokens.figtreeSemibold(context)
+                setTextColor(com.tom.rv2ide.ui.design.DesignTokens.textPrimary(context))
                 infoLayout.addView(this)
             }
 
@@ -239,20 +254,20 @@ object ProviderOAuthManager {
                 val countSuffix = if (providerAccounts.size > 1) " · ${providerAccounts.size} accounts" else ""
                 val usageSuffix = if (activeAcc != null && activeAcc.usageSummary.isNotBlank()) " · ${activeAcc.usageSummary}" else ""
                 text = if (activeAcc != null) {
-                    "✓ Active: $displayEmail (${activeAcc.plan})$countSuffix$usageSuffix"
+                    "Active: $displayEmail (${activeAcc.plan})$countSuffix$usageSuffix"
                 } else {
                     acc.subtitle
                 }
-                textSize = 11.5f
+                textSize = 12f
                 val statusColor = when {
-                    activeAcc == null -> resolveAttr(context, com.google.android.material.R.attr.colorOnSurfaceVariant)
+                    activeAcc == null -> com.tom.rv2ide.ui.design.DesignTokens.textSecondary(context)
                     activeAcc.isQuotaExhausted || activeAcc.status == OAuthAccountStatus.EXHAUSTED || activeAcc.status == OAuthAccountStatus.EXPIRED ->
-                        android.graphics.Color.parseColor("#F85149")
+                        com.tom.rv2ide.ui.design.DesignTokens.error(context)
                     activeAcc.status == OAuthAccountStatus.RATE_LIMITED ->
-                        android.graphics.Color.parseColor("#D29922")
+                        com.tom.rv2ide.ui.design.DesignTokens.warning(context)
                     activeAcc.status == OAuthAccountStatus.UNKNOWN ->
-                        android.graphics.Color.parseColor("#9AA3B2")
-                    else -> android.graphics.Color.parseColor("#10B981")
+                        com.tom.rv2ide.ui.design.DesignTokens.textSecondary(context)
+                    else -> com.tom.rv2ide.ui.design.DesignTokens.success(context)
                 }
                 setTextColor(statusColor)
                 infoLayout.addView(this)
@@ -263,9 +278,9 @@ object ProviderOAuthManager {
             val actionBtn = MaterialButton(context, null, com.google.android.material.R.attr.materialButtonOutlinedStyle).apply {
                 if (hasKey) {
                     text = "Manage"
-                    setTextColor(android.graphics.Color.parseColor("#10B981"))
+                    setTextColor(com.tom.rv2ide.ui.design.DesignTokens.accent(context))
                 } else {
-                    text = "🔑 Sign In"
+                    text = "Sign In"
                 }
                 textSize = 12f
                 insetTop = 0
@@ -309,27 +324,28 @@ object ProviderOAuthManager {
                                             "antigravity" -> fetchAndRegisterAntigravityModels(context, activeKey)
                                             "openai" -> fetchAndRegisterCodexModels(context, activeKey)
                                         }
-                                        Toast.makeText(context, "🔄 Fetching latest ${acc.name} models...", Toast.LENGTH_SHORT).show()
+                                        Toast.makeText(context, "Fetching latest ${acc.name} models...", Toast.LENGTH_SHORT).show()
                                     }
                                     selected.startsWith("Switch Active") -> {
                                         val accNames = providerAccounts.map { item ->
-                                            val mark = if (item.isActive) "✓ (Active) " else ""
+                                            val mark = if (item.isActive) "Active · " else ""
                                             val mail = EmailMasker.formatEmailForDisplay(context, item.email.ifBlank { item.id })
                                             "$mark$mail [${item.plan.ifBlank { "Standard" }}]"
                                         }.toTypedArray()
 
-                                        MaterialAlertDialogBuilder(context)
+                                        val swDlg = MaterialAlertDialogBuilder(context)
                                             .setTitle("Select Active ${acc.name} Account")
                                             .setItems(accNames) { _, idx ->
                                                 val chosen = providerAccounts[idx]
                                                 registry.setActiveAccount(acc.id, chosen.id)
                                                 val maskedChosen = EmailMasker.formatEmailForDisplay(context, chosen.email.ifBlank { chosen.id })
-                                                Toast.makeText(context, "Active ${acc.name} set to $maskedChosen", Toast.LENGTH_SHORT).show()
+                                                com.tom.rv2ide.ui.design.CursedToast.success(context, "Active ${acc.name} set to $maskedChosen")
                                                 hubDialog?.dismiss()
                                                 showOAuthAccountsHubDialog(context, scope, onAccountConnected)
                                             }
                                             .setNegativeButton("Cancel", null)
                                             .show()
+                                        com.tom.rv2ide.ui.design.CursedDialogHelper.applyDialogWindowEffects(swDlg, 0.90f)
                                     }
                                     selected.startsWith("+ Add") -> acc.action()
                                     selected.startsWith("Log Out") -> {
@@ -357,10 +373,11 @@ object ProviderOAuthManager {
         }
 
         hubDialog = MaterialAlertDialogBuilder(context)
-            .setTitle("🔑 Connected AI Accounts (Kelivo Hub)")
+            .setTitle("Connected AI Accounts")
             .setView(scrollView)
             .setNegativeButton("Close", null)
             .show()
+        hubDialog?.let { com.tom.rv2ide.ui.design.CursedDialogHelper.applyDialogWindowEffects(it, 0.92f) }
     }
 
     private fun generatePkceVerifier(): String {
@@ -596,7 +613,7 @@ object ProviderOAuthManager {
                 if (!exchangeResp.isSuccessful) {
                     withContext(Dispatchers.Main) {
                         progressBar.visibility = View.GONE
-                        statusTv.text = "❌ Token exchange failed: HTTP ${exchangeResp.code}\n${exchangeBody.take(150)}"
+                        statusTv.text = "Token exchange failed: HTTP ${exchangeResp.code}\n${exchangeBody.take(150)}"
                     }
                     return@launch
                 }
@@ -608,7 +625,7 @@ object ProviderOAuthManager {
                 if (acquiredToken.isBlank()) {
                     withContext(Dispatchers.Main) {
                         progressBar.visibility = View.GONE
-                        statusTv.text = "❌ No access token returned by OpenAI."
+                        statusTv.text = "No access token returned by OpenAI."
                     }
                     return@launch
                 }
@@ -638,7 +655,7 @@ object ProviderOAuthManager {
                     }
 
                     fetchAndRegisterCodexModels(context, acquiredToken)
-                    Toast.makeText(context, "✅ Signed in to OpenAI successfully! (${account.email})", Toast.LENGTH_LONG).show()
+                    com.tom.rv2ide.ui.design.CursedToast.success(context, "Signed in to OpenAI (${account.email})")
                     dialog.dismiss()
                     onSuccess(acquiredToken)
                 }
@@ -646,13 +663,13 @@ object ProviderOAuthManager {
             } catch (_: SocketTimeoutException) {
                 withContext(Dispatchers.Main) {
                     progressBar.visibility = View.GONE
-                    statusTv.text = "⏱️ Sign-in timed out. Tap cancel and try again."
+                    statusTv.text = "Sign-in timed out. Tap cancel and try again."
                 }
             } catch (_: CancellationException) {
             } catch (e: Exception) {
                 withContext(Dispatchers.Main) {
                     progressBar.visibility = View.GONE
-                    statusTv.text = "❌ Login error: ${e.message}"
+                    statusTv.text = "Login error: ${e.message}"
                 }
             } finally {
                 try { serverSocket?.close() } catch (_: Exception) {}
@@ -2274,7 +2291,7 @@ object ProviderOAuthManager {
                 } catch (_: Exception) {}
             }
             val displayEmail = EmailMasker.formatEmailForDisplay(context, detectedEmail)
-            Toast.makeText(context, "✅ Connected Google Antigravity: $displayEmail", Toast.LENGTH_LONG).show()
+            com.tom.rv2ide.ui.design.CursedToast.success(context, "Connected Google Antigravity: $displayEmail")
             onSuccess(token)
             dialog.dismiss()
         }
@@ -2412,8 +2429,8 @@ object ProviderOAuthManager {
                                             <h2>Authentication Successful</h2>
                                             <p>Antigravity authorization complete! Return to Cursed ACS to start coding.</p>
                                             <div class="btns">
-                                                <button class="btn btn-pri" onclick="navigator.clipboard.writeText('$rawFullUrl')">📋 Copy URL</button>
-                                                <button class="btn btn-sec" onclick="navigator.clipboard.writeText('$safeCode')">🔑 Copy Code</button>
+                                                <button class="btn btn-pri" onclick="navigator.clipboard.writeText('$rawFullUrl')">Copy URL</button>
+                                                <button class="btn btn-sec" onclick="navigator.clipboard.writeText('$safeCode')">Copy Code</button>
                                             </div>
                                             <div class="box">$rawFullUrl</div>
                                         </div>
@@ -3123,16 +3140,21 @@ object ProviderOAuthManager {
             val freeCard = LinearLayout(context).apply {
                 orientation = LinearLayout.VERTICAL
                 setPadding(helper.dp(context, 12), helper.dp(context, 10), helper.dp(context, 12), helper.dp(context, 10))
-                background = helper.roundedSurface(context, android.graphics.Color.parseColor("#112419"), android.graphics.Color.parseColor("#1F4A2E"), 8)
+                background = helper.roundedSurface(
+                    context,
+                    com.tom.rv2ide.ui.design.DesignTokens.successTint(context),
+                    com.tom.rv2ide.ui.design.DesignTokens.success(context),
+                    12
+                )
                 layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
                     bottomMargin = helper.dp(context, 10)
                 }
             }
             freeCard.addView(TextView(context).apply {
                 text = "OpenCode Built-in Free Models"
-                textSize = 13.5f
-                typeface = android.graphics.Typeface.DEFAULT_BOLD
-                setTextColor(android.graphics.Color.parseColor("#3FB950"))
+                textSize = 14f
+                typeface = com.tom.rv2ide.ui.design.DesignTokens.figtreeSemibold(context)
+                setTextColor(com.tom.rv2ide.ui.design.DesignTokens.success(context))
             })
             freeCard.addView(TextView(context).apply {
                 text = if (engineMgr.isReady()) {
@@ -3140,8 +3162,8 @@ object ProviderOAuthManager {
                 } else {
                     "OpenCode binary not installed yet. Switch to OpenCode engine pill in Chat to download (~zero PRoot bloat) or connect keys below."
                 }
-                textSize = 11.5f
-                setTextColor(helper.TEXT_SECONDARY)
+                textSize = 12f
+                setTextColor(com.tom.rv2ide.ui.design.DesignTokens.textSecondary(context))
                 setPadding(0, helper.dp(context, 3), 0, 0)
             })
             body.addView(freeCard)
@@ -3331,7 +3353,7 @@ object ProviderOAuthManager {
         shell.addView(TextView(context).apply {
             text = "Paste one or more OpenCode Zen API keys (one per line, e.g. oc_sk_...). Free-tier public fallback works automatically when no key is added. Zero background quota polling."
             textSize = 12f
-            setTextColor(helper.TEXT_SECONDARY)
+            setTextColor(com.tom.rv2ide.ui.design.DesignTokens.textSecondary(context))
             setPadding(0, helper.dp(context, 6), 0, helper.dp(context, 10))
         })
         val input = helper.createInput(

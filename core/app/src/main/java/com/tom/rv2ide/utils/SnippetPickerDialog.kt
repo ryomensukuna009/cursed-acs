@@ -71,6 +71,7 @@ object SnippetPickerDialog {
         }
 
         dialog.show()
+        com.tom.rv2ide.ui.design.CursedDialogHelper.applyDialogWindowEffects(dialog, 0.92f)
     }
 
     private fun insertSnippet(editor: CodeEditor, snippet: IdeSnippet) {
@@ -95,7 +96,7 @@ object SnippetPickerDialog {
             val s = items[position]
             holder.title.text = s.prefix
             holder.subtitle.text = s.description
-            holder.icon.text = "✂"
+            holder.icon.text = "SNP"
             holder.shortcut.visibility = View.VISIBLE
             holder.shortcut.text = s.language.uppercase()
             holder.itemView.setOnClickListener { onSelect(s) }

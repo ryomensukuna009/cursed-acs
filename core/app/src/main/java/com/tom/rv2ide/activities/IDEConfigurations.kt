@@ -52,6 +52,7 @@ import com.tom.rv2ide.R
 import com.tom.rv2ide.activities.IdeConfigurations.net.isOnline
 import com.tom.rv2ide.app.BaseApplication
 import com.tom.rv2ide.app.EdgeToEdgeIDEActivity
+import com.tom.rv2ide.ui.design.DesignTokens
 import com.tom.rv2ide.databinding.ActivityMainCrashBinding
 import com.tom.rv2ide.lookup.Lookup
 import com.tom.rv2ide.managers.PreferenceManager
@@ -103,17 +104,6 @@ class IDEConfigurations : EdgeToEdgeIDEActivity() {
     const val EXTRA_AUTO_START_DOWNLOAD = "extra.auto_start_download"
     const val EXTRA_TARGET_TAB = "extra.target_tab"
     const val EXTRA_OPEN_TASK_KEY = "extra.open_task_key"
-
-    private const val COLOR_BG = "#0D0F12"
-    private const val COLOR_CARD = "#16191F"
-    private const val COLOR_SURFACE = "#1D212A"
-    private const val COLOR_STROKE = "#282E3A"
-    private const val COLOR_TEXT_PRIMARY = "#F1F3F5"
-    private const val COLOR_TEXT_SECONDARY = "#9AA3B2"
-    private const val COLOR_INDIGO = "#6E8BFF"
-    private const val COLOR_EMERALD = "#3FB950"
-    private const val COLOR_CORAL = "#F85149"
-    private const val COLOR_AMBER = "#D29922"
   }
 
   private val viewModel by viewModels<MainViewModel>()
@@ -163,6 +153,11 @@ class IDEConfigurations : EdgeToEdgeIDEActivity() {
   private var rgStatusTv: android.widget.TextView? = null
   private var rgInstallBtn: MaterialButton? = null
   private var rgDeleteBtn: MaterialButton? = null
+  private var rishStatusTv: android.widget.TextView? = null
+  private var rishInstallBtn: MaterialButton? = null
+  private var rishTestBtn: MaterialButton? = null
+  private var pendingRishBytes: ByteArray? = null
+  private var pendingDexBytes: ByteArray? = null
   private var skillPackagesDialog: AlertDialog? = null
   private var skillPackagesDialogJob: Job? = null
   private var skillPackagesDismissedToBackground: Boolean = false
@@ -171,6 +166,13 @@ class IDEConfigurations : EdgeToEdgeIDEActivity() {
       registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) {
           importOfflineNdkArchive(uri)
+        }
+      }
+
+  val importRishLauncher =
+      registerForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
+        if (!uris.isNullOrEmpty()) {
+          importRishFilesFromUris(uris)
         }
       }
 
@@ -415,7 +417,7 @@ class IDEConfigurations : EdgeToEdgeIDEActivity() {
                 root = binding.cardToolchainJdk.root,
                 title = "Java Development Kit (JDK)",
                 subtitle = MultiVersionToolchainManager.getJvmBaseDir().absolutePath,
-                iconRes = R.drawable.ic_language_java,
+                iconRes = com.tom.rv2ide.resources.R.drawable.ic_lucide_code_2,
                 pickerHint = "Select OpenJDK version",
                 customActionLabel = "Custom",
                 onCustomAction = { showCustomJdkDownloadDialog() },
@@ -430,7 +432,7 @@ class IDEConfigurations : EdgeToEdgeIDEActivity() {
                 root = binding.cardToolchainGradle.root,
                 title = "Gradle Distributions",
                 subtitle = MultiVersionToolchainManager.getManagedGradleBaseDir().absolutePath,
-                iconRes = R.drawable.ic_gradle,
+                iconRes = com.tom.rv2ide.resources.R.drawable.ic_lucide_hammer,
                 pickerHint = "Select Gradle version",
                 customActionLabel = "Custom",
                 onCustomAction = { showCustomGradleDownloadDialog() },
@@ -443,7 +445,7 @@ class IDEConfigurations : EdgeToEdgeIDEActivity() {
                 root = binding.cardToolchainOnlineNdk.root,
                 title = "Online Gradle NDK",
                 subtitle = "${NdkResolver.getOnlineSdkNdkBaseDir().absolutePath} (Gradle mode only)",
-                iconRes = R.drawable.ic_cfg,
+                iconRes = com.tom.rv2ide.resources.R.drawable.ic_lucide_wrench,
                 pickerHint = "Select Online NDK version",
                 customActionLabel = "Custom",
                 onCustomAction = { showCustomNdkDownloadDialog() },
@@ -457,7 +459,7 @@ class IDEConfigurations : EdgeToEdgeIDEActivity() {
                 root = binding.cardSdkPlatforms.root,
                 title = "Android SDK Platforms",
                 subtitle = MultiVersionToolchainManager.getSdkPlatformsDir().absolutePath,
-                iconRes = R.drawable.ic_package,
+                iconRes = com.tom.rv2ide.resources.R.drawable.ic_lucide_layers,
                 pickerHint = "Select Android API level",
             )
       }
@@ -468,7 +470,7 @@ class IDEConfigurations : EdgeToEdgeIDEActivity() {
                 root = binding.cardSdkBuildTools.root,
                 title = "Android SDK Build-Tools",
                 subtitle = MultiVersionToolchainManager.getSdkBuildToolsDir().absolutePath,
-                iconRes = R.drawable.ic_tune,
+                iconRes = com.tom.rv2ide.resources.R.drawable.ic_lucide_sliders_horizontal,
                 pickerHint = "Select Build-Tools version",
             )
       }
@@ -479,7 +481,7 @@ class IDEConfigurations : EdgeToEdgeIDEActivity() {
                 root = binding.cardSdkCmake.root,
                 title = "CMake Native Build",
                 subtitle = MultiVersionToolchainManager.getSdkCmakeDir().absolutePath,
-                iconRes = R.drawable.ic_code,
+                iconRes = com.tom.rv2ide.resources.R.drawable.ic_lucide_cpu,
                 pickerHint = "Select CMake version",
             )
       }
@@ -581,7 +583,10 @@ class IDEConfigurations : EdgeToEdgeIDEActivity() {
         val hasActive = !activeLabel.isNullOrBlank()
         tvActiveSummary.text = if (hasActive) "Active: $activeLabel" else "Active: None installed"
         viewActiveDot.backgroundTintList =
-            ColorStateList.valueOf(Color.parseColor(if (hasActive) COLOR_EMERALD else COLOR_AMBER))
+            ColorStateList.valueOf(
+                if (hasActive) DesignTokens.success(this@IDEConfigurations)
+                else DesignTokens.warning(this@IDEConfigurations)
+            )
         btnCustom.visibility = if (hasCustomAction) View.VISIBLE else View.GONE
         btnSecondary.visibility = if (showSecondaryAction) View.VISIBLE else View.GONE
       }
@@ -888,12 +893,12 @@ class IDEConfigurations : EdgeToEdgeIDEActivity() {
     )
 
     binding.tvGitRow.text = if (hasGit) "Installed & Ready" else "Not Installed"
-    binding.tvGitRow.setTextColor(Color.parseColor(if (hasGit) COLOR_EMERALD else COLOR_TEXT_SECONDARY))
+    binding.tvGitRow.setTextColor(if (hasGit) DesignTokens.success(this) else DesignTokens.textSecondary(this))
     binding.btnInstallGit.text = if (hasGit) "Reinstall" else "Install"
     btnDeleteGit?.visibility = if (hasGit) View.VISIBLE else View.GONE
 
     binding.tvOpensshRow.text = if (hasSsh) "Installed & Ready" else "Not Installed"
-    binding.tvOpensshRow.setTextColor(Color.parseColor(if (hasSsh) COLOR_EMERALD else COLOR_TEXT_SECONDARY))
+    binding.tvOpensshRow.setTextColor(if (hasSsh) DesignTokens.success(this) else DesignTokens.textSecondary(this))
     binding.btnInstallOpenssh.text = if (hasSsh) "Reinstall" else "Install"
     btnDeleteOpenssh?.visibility = if (hasSsh) View.VISIBLE else View.GONE
     applyActiveDownloadsToUi(PackageDownloadManager.activeDownloads.value)
@@ -1004,13 +1009,13 @@ class IDEConfigurations : EdgeToEdgeIDEActivity() {
       binding.btnInstallGit.isEnabled = !gitState.isCancelling
       binding.btnInstallGit.text = if (gitState.isCancelling) "Cancelling..." else "Cancel"
       binding.tvGitRow.text = gitState.formattedProgressText()
-      binding.tvGitRow.setTextColor(Color.parseColor(COLOR_INDIGO))
+      binding.tvGitRow.setTextColor(DesignTokens.accent(this))
     } else if (PackageDownloadManager.TASK_UTILITY_GIT in clearedKeys) {
       val hasGit = File(Environment.BIN_DIR, "git").exists()
       binding.btnInstallGit.isEnabled = true
       binding.btnInstallGit.text = if (hasGit) "Reinstall" else "Install"
       binding.tvGitRow.text = if (hasGit) "Installed & Ready" else "Not Installed"
-      binding.tvGitRow.setTextColor(Color.parseColor(if (hasGit) COLOR_EMERALD else COLOR_TEXT_SECONDARY))
+      binding.tvGitRow.setTextColor(if (hasGit) DesignTokens.success(this) else DesignTokens.textSecondary(this))
     }
 
     val sshState = activeMap[PackageDownloadManager.TASK_UTILITY_OPENSSH]
@@ -1018,13 +1023,13 @@ class IDEConfigurations : EdgeToEdgeIDEActivity() {
       binding.btnInstallOpenssh.isEnabled = !sshState.isCancelling
       binding.btnInstallOpenssh.text = if (sshState.isCancelling) "Cancelling..." else "Cancel"
       binding.tvOpensshRow.text = sshState.formattedProgressText()
-      binding.tvOpensshRow.setTextColor(Color.parseColor(COLOR_INDIGO))
+      binding.tvOpensshRow.setTextColor(DesignTokens.accent(this))
     } else if (PackageDownloadManager.TASK_UTILITY_OPENSSH in clearedKeys) {
       val hasSsh = File(Environment.BIN_DIR, "ssh").exists()
       binding.btnInstallOpenssh.isEnabled = true
       binding.btnInstallOpenssh.text = if (hasSsh) "Reinstall" else "Install"
       binding.tvOpensshRow.text = if (hasSsh) "Installed & Ready" else "Not Installed"
-      binding.tvOpensshRow.setTextColor(Color.parseColor(if (hasSsh) COLOR_EMERALD else COLOR_TEXT_SECONDARY))
+      binding.tvOpensshRow.setTextColor(if (hasSsh) DesignTokens.success(this) else DesignTokens.textSecondary(this))
     }
 
     // 3. Offline NDK import
@@ -1049,7 +1054,7 @@ class IDEConfigurations : EdgeToEdgeIDEActivity() {
       hermesInstallBtn?.isEnabled = !hermesState.isCancelling
       hermesInstallBtn?.text = if (hermesState.isCancelling) "Cancelling..." else "Cancel"
       hermesStatusTv?.text = hermesState.formattedProgressText()
-      hermesStatusTv?.setTextColor(Color.parseColor(COLOR_AMBER))
+      hermesStatusTv?.setTextColor(DesignTokens.warning(this))
     } else if (PackageDownloadManager.TASK_HERMES in clearedKeys) {
       hermesProgressBar?.visibility = View.GONE
       hermesProgressLabel?.visibility = View.GONE
@@ -1067,7 +1072,7 @@ class IDEConfigurations : EdgeToEdgeIDEActivity() {
       openCodeInstallBtn?.isEnabled = !ocState.isCancelling
       openCodeInstallBtn?.text = if (ocState.isCancelling) "Cancelling..." else "Cancel"
       openCodeStatusTv?.text = ocState.formattedProgressText()
-      openCodeStatusTv?.setTextColor(Color.parseColor(COLOR_AMBER))
+      openCodeStatusTv?.setTextColor(DesignTokens.warning(this))
     } else if (PackageDownloadManager.TASK_OPENCODE in clearedKeys) {
       openCodeProgressBar?.visibility = View.GONE
       openCodeProgressLabel?.visibility = View.GONE
@@ -1080,7 +1085,7 @@ class IDEConfigurations : EdgeToEdgeIDEActivity() {
       rgInstallBtn?.isEnabled = !rgState.isCancelling
       rgInstallBtn?.text = if (rgState.isCancelling) "Cancelling..." else "Cancel"
       rgStatusTv?.text = rgState.formattedProgressText()
-      rgStatusTv?.setTextColor(Color.parseColor(COLOR_AMBER))
+      rgStatusTv?.setTextColor(DesignTokens.warning(this))
       rgDeleteBtn?.isEnabled = false
       rgDeleteBtn?.alpha = 0.45f
     } else if (PackageDownloadManager.TASK_RIPGREP in clearedKeys) {
@@ -1116,7 +1121,7 @@ class IDEConfigurations : EdgeToEdgeIDEActivity() {
     val skillBusy = skillState != null
     if (skillState != null) {
       binding.tvSkillsPackagesStatus.text = skillState.formattedProgressText()
-      binding.tvSkillsPackagesStatus.setTextColor(Color.parseColor(COLOR_AMBER))
+      binding.tvSkillsPackagesStatus.setTextColor(DesignTokens.warning(this))
       binding.btnInstallAllSkillsPackages.text =
           if (skillState.isCancelling) "Cancelling..." else "View Progress"
     } else if (PackageDownloadManager.TASK_SKILL_PACKAGES in clearedKeys) {
@@ -1160,10 +1165,10 @@ class IDEConfigurations : EdgeToEdgeIDEActivity() {
               showObsidianDialog(
                   title = "JDK ${event.version} Installation Failed",
                   body = event.message,
-                  titleColor = COLOR_CORAL,
+                  titleColor = DesignTokens.error(this@IDEConfigurations),
                   positiveLabel = "Repair & Retry",
-                  positiveFillHex = COLOR_INDIGO,
-                  positiveTextHex = COLOR_BG,
+                  positiveFillColor = DesignTokens.accent(this@IDEConfigurations),
+                  positiveTextColor = DesignTokens.onAccent(this@IDEConfigurations),
                   negativeLabel = "Close",
               ) { dialog ->
                 dialog.dismiss()
@@ -1180,10 +1185,10 @@ class IDEConfigurations : EdgeToEdgeIDEActivity() {
               showObsidianDialog(
                   title = "${kind.displayName} ${event.version} Download Failed",
                   body = "${event.message}\n\nPartial files were removed safely. Retry download?",
-                  titleColor = COLOR_CORAL,
+                  titleColor = DesignTokens.error(this@IDEConfigurations),
                   positiveLabel = "Retry",
-                  positiveFillHex = COLOR_INDIGO,
-                  positiveTextHex = COLOR_BG,
+                  positiveFillColor = DesignTokens.accent(this@IDEConfigurations),
+                  positiveTextColor = DesignTokens.onAccent(this@IDEConfigurations),
                   negativeLabel = "Close",
               ) { dialog ->
                 dialog.dismiss()
@@ -1202,10 +1207,10 @@ class IDEConfigurations : EdgeToEdgeIDEActivity() {
             showObsidianDialog(
                 title = "${event.title} Installation Failed",
                 body = event.message,
-                titleColor = COLOR_CORAL,
+                titleColor = DesignTokens.error(this@IDEConfigurations),
                 positiveLabel = "Repair & Retry",
-                positiveFillHex = COLOR_INDIGO,
-                positiveTextHex = COLOR_BG,
+                positiveFillColor = DesignTokens.accent(this@IDEConfigurations),
+                positiveTextColor = DesignTokens.onAccent(this@IDEConfigurations),
                 negativeLabel = "Close",
             ) { dialog ->
               dialog.dismiss()
@@ -1349,14 +1354,16 @@ class IDEConfigurations : EdgeToEdgeIDEActivity() {
     fun dp(v: Int) = (v * density).toInt()
     return EditText(this).apply {
       hint = hintText
-      setTextColor(Color.parseColor(COLOR_TEXT_PRIMARY))
-      setHintTextColor(Color.parseColor("#6B7280"))
+      typeface = DesignTokens.figtreeRegular(this@IDEConfigurations)
+      setTextColor(DesignTokens.textPrimary(this@IDEConfigurations))
+      setHintTextColor(DesignTokens.textSecondary(this@IDEConfigurations))
       setPadding(dp(12), dp(10), dp(12), dp(10))
-      background = GradientDrawable().apply {
-        setColor(Color.parseColor(COLOR_SURFACE))
-        cornerRadius = dp(6).toFloat()
-        setStroke(dp(1), Color.parseColor(COLOR_STROKE))
-      }
+      background = DesignTokens.roundedSurface(
+          this@IDEConfigurations,
+          fillColor = DesignTokens.surfaceRaised(this@IDEConfigurations),
+          strokeColor = DesignTokens.border(this@IDEConfigurations),
+          cornerDp = DesignTokens.RADIUS_INPUT_DP,
+      )
       setSingleLine(true)
     }
   }
@@ -1582,15 +1589,15 @@ class IDEConfigurations : EdgeToEdgeIDEActivity() {
       minimumHeight = 0
       minHeight = 0
       setPadding(0, 0, 0, 0)
-      backgroundTintList = ColorStateList.valueOf(Color.parseColor("#261316"))
-      strokeColor = ColorStateList.valueOf(Color.parseColor("#522328"))
+      backgroundTintList = ColorStateList.valueOf(DesignTokens.errorTint(this@IDEConfigurations))
+      strokeColor = ColorStateList.valueOf(DesignTokens.error(this@IDEConfigurations))
       strokeWidth = dp(1)
-      cornerRadius = dp(6)
-      setIconResource(R.drawable.ic_delete)
+      cornerRadius = dp(8)
+      setIconResource(com.tom.rv2ide.resources.R.drawable.ic_lucide_trash_2)
       iconGravity = MaterialButton.ICON_GRAVITY_TEXT_START
       iconPadding = 0
       iconSize = dp(16)
-      iconTint = ColorStateList.valueOf(Color.parseColor(COLOR_CORAL))
+      iconTint = ColorStateList.valueOf(DesignTokens.error(this@IDEConfigurations))
       visibility = View.GONE
       layoutParams = LinearLayout.LayoutParams(dp(34), dp(34)).apply {
         marginStart = dp(8)
@@ -1739,14 +1746,14 @@ class IDEConfigurations : EdgeToEdgeIDEActivity() {
 
     if (rows.isEmpty()) {
       binding.tvActiveOfflineNdkSummary.text = "No Offline NDK installed"
-      binding.viewOfflineNdkDot.backgroundTintList = ColorStateList.valueOf(Color.parseColor(COLOR_AMBER))
+      binding.viewOfflineNdkDot.backgroundTintList = ColorStateList.valueOf(DesignTokens.warning(this))
       binding.tvEmptyOfflineNdk.visibility = View.VISIBLE
       binding.containerOfflineNdkVersions.removeAllViews()
       return
     }
 
     binding.tvActiveOfflineNdkSummary.text = "Active: ${activeVersion ?: rows.first().first}"
-    binding.viewOfflineNdkDot.backgroundTintList = ColorStateList.valueOf(Color.parseColor(COLOR_EMERALD))
+    binding.viewOfflineNdkDot.backgroundTintList = ColorStateList.valueOf(DesignTokens.success(this))
     binding.tvEmptyOfflineNdk.visibility = View.GONE
 
     binding.containerOfflineNdkVersions.removeAllViews()
@@ -1996,10 +2003,10 @@ class IDEConfigurations : EdgeToEdgeIDEActivity() {
     val hermesMgr = com.tom.rv2ide.artificial.hermes.HermesEngineManager.getInstance(this)
 
     val card = com.google.android.material.card.MaterialCardView(this).apply {
-      radius = 8 * d
+      radius = DesignTokens.RADIUS_CARD_DP * d
       strokeWidth = px(1)
-      strokeColor = Color.parseColor(COLOR_STROKE)
-      setCardBackgroundColor(Color.parseColor(COLOR_CARD))
+      strokeColor = DesignTokens.border(this@IDEConfigurations)
+      setCardBackgroundColor(DesignTokens.surface(this@IDEConfigurations))
       cardElevation = 0f
       layoutParams = android.widget.LinearLayout.LayoutParams(
           android.widget.LinearLayout.LayoutParams.MATCH_PARENT,
@@ -2015,14 +2022,15 @@ class IDEConfigurations : EdgeToEdgeIDEActivity() {
     col.addView(android.widget.TextView(this).apply {
       text = "Agent Engines · Hermes Agent (ACP)"
       textSize = 15f
-      setTypeface(typeface, android.graphics.Typeface.BOLD)
-      setTextColor(Color.parseColor(COLOR_TEXT_PRIMARY))
+      typeface = DesignTokens.soraMedium(this@IDEConfigurations)
+      setTextColor(DesignTokens.textPrimary(this@IDEConfigurations))
     })
 
     val statusTv = android.widget.TextView(this).apply {
       text = "Checking Hermes status..."
       textSize = 12f
-      setTextColor(Color.parseColor(COLOR_TEXT_SECONDARY))
+      typeface = DesignTokens.figtreeMedium(this@IDEConfigurations)
+      setTextColor(DesignTokens.textSecondary(this@IDEConfigurations))
       setPadding(0, px(4), 0, px(6))
     }
     hermesStatusTv = statusTv
@@ -2031,13 +2039,15 @@ class IDEConfigurations : EdgeToEdgeIDEActivity() {
     col.addView(android.widget.TextView(this).apply {
       text = "Zero-APK-bloat on-demand setup into ~/.acs/engines/hermes/. Uses CURSED ACS's local proxy so ALL API keys, OAuth accounts, Rules, Skills, Plugins & MCP servers work automatically."
       textSize = 12f
-      setTextColor(Color.parseColor(COLOR_TEXT_SECONDARY))
+      typeface = DesignTokens.figtreeRegular(this@IDEConfigurations)
+      setTextColor(DesignTokens.textSecondary(this@IDEConfigurations))
       setPadding(0, 0, 0, px(10))
     })
 
     val progBar = android.widget.ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
       max = 100
       progress = 0
+      progressTintList = android.content.res.ColorStateList.valueOf(DesignTokens.accent(this@IDEConfigurations))
       visibility = View.GONE
       layoutParams = android.widget.LinearLayout.LayoutParams(
           android.widget.LinearLayout.LayoutParams.MATCH_PARENT,
@@ -2049,7 +2059,8 @@ class IDEConfigurations : EdgeToEdgeIDEActivity() {
 
     val progLabel = android.widget.TextView(this).apply {
       textSize = 11f
-      setTextColor(Color.parseColor(COLOR_INDIGO))
+      typeface = DesignTokens.jetbrainsMonoRegular(this@IDEConfigurations)
+      setTextColor(DesignTokens.accent(this@IDEConfigurations))
       visibility = View.GONE
       setPadding(0, 0, 0, px(8))
     }
@@ -2066,12 +2077,14 @@ class IDEConfigurations : EdgeToEdgeIDEActivity() {
 
     val installBtn = MaterialButton(this).apply {
       text = "Download & Setup"
+      isAllCaps = false
       textSize = 12f
-      cornerRadius = px(6)
+      typeface = DesignTokens.figtreeSemibold(this@IDEConfigurations)
+      cornerRadius = px(10)
       insetTop = 0
       insetBottom = 0
-      setTextColor(Color.parseColor(COLOR_BG))
-      backgroundTintList = android.content.res.ColorStateList.valueOf(Color.parseColor(COLOR_INDIGO))
+      setTextColor(DesignTokens.onAccent(this@IDEConfigurations))
+      backgroundTintList = android.content.res.ColorStateList.valueOf(DesignTokens.accent(this@IDEConfigurations))
       layoutParams = android.widget.LinearLayout.LayoutParams(0, px(38), 1f).apply { marginEnd = px(6) }
       setOnClickListener {
         if (PackageDownloadManager.isDownloading(PackageDownloadManager.TASK_HERMES) || hermesMgr.isInstalling) {
@@ -2092,13 +2105,15 @@ class IDEConfigurations : EdgeToEdgeIDEActivity() {
 
     val testBtn = MaterialButton(this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle).apply {
       text = "Test ACP"
+      isAllCaps = false
       textSize = 12f
-      cornerRadius = px(6)
+      typeface = DesignTokens.figtreeMedium(this@IDEConfigurations)
+      cornerRadius = px(10)
       insetTop = 0
       insetBottom = 0
-      setTextColor(Color.parseColor(COLOR_TEXT_PRIMARY))
-      backgroundTintList = android.content.res.ColorStateList.valueOf(Color.parseColor(COLOR_SURFACE))
-      strokeColor = android.content.res.ColorStateList.valueOf(Color.parseColor(COLOR_STROKE))
+      setTextColor(DesignTokens.textPrimary(this@IDEConfigurations))
+      backgroundTintList = android.content.res.ColorStateList.valueOf(DesignTokens.surfaceRaised(this@IDEConfigurations))
+      strokeColor = android.content.res.ColorStateList.valueOf(DesignTokens.border(this@IDEConfigurations))
       strokeWidth = px(1)
       layoutParams = android.widget.LinearLayout.LayoutParams(0, px(38), 1f)
       setOnClickListener {
@@ -2129,13 +2144,15 @@ class IDEConfigurations : EdgeToEdgeIDEActivity() {
 
     val cleanCacheBtn = MaterialButton(this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle).apply {
       text = "Clean Cache"
+      isAllCaps = false
       textSize = 12f
-      cornerRadius = px(6)
+      typeface = DesignTokens.figtreeMedium(this@IDEConfigurations)
+      cornerRadius = px(10)
       insetTop = 0
       insetBottom = 0
-      setTextColor(Color.parseColor(COLOR_TEXT_PRIMARY))
-      backgroundTintList = android.content.res.ColorStateList.valueOf(Color.parseColor(COLOR_SURFACE))
-      strokeColor = android.content.res.ColorStateList.valueOf(Color.parseColor(COLOR_STROKE))
+      setTextColor(DesignTokens.textPrimary(this@IDEConfigurations))
+      backgroundTintList = android.content.res.ColorStateList.valueOf(DesignTokens.surfaceRaised(this@IDEConfigurations))
+      strokeColor = android.content.res.ColorStateList.valueOf(DesignTokens.border(this@IDEConfigurations))
       strokeWidth = px(1)
       layoutParams = android.widget.LinearLayout.LayoutParams(0, px(38), 1f).apply { marginEnd = px(6) }
       setOnClickListener {
@@ -2160,13 +2177,15 @@ class IDEConfigurations : EdgeToEdgeIDEActivity() {
 
     val uninstallBtn = MaterialButton(this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle).apply {
       text = "Uninstall"
+      isAllCaps = false
       textSize = 12f
-      cornerRadius = px(6)
+      typeface = DesignTokens.figtreeMedium(this@IDEConfigurations)
+      cornerRadius = px(10)
       insetTop = 0
       insetBottom = 0
-      setTextColor(Color.parseColor(COLOR_CORAL))
-      backgroundTintList = android.content.res.ColorStateList.valueOf(Color.parseColor("#261316"))
-      strokeColor = android.content.res.ColorStateList.valueOf(Color.parseColor("#522328"))
+      setTextColor(DesignTokens.error(this@IDEConfigurations))
+      backgroundTintList = android.content.res.ColorStateList.valueOf(DesignTokens.errorTint(this@IDEConfigurations))
+      strokeColor = android.content.res.ColorStateList.valueOf(DesignTokens.error(this@IDEConfigurations))
       strokeWidth = px(1)
       layoutParams = android.widget.LinearLayout.LayoutParams(0, px(38), 1f)
       setOnClickListener {
@@ -2195,23 +2214,36 @@ class IDEConfigurations : EdgeToEdgeIDEActivity() {
     val customToggle = com.google.android.material.materialswitch.MaterialSwitch(this).apply {
       text = "Use Custom / Termux ACP Command"
       textSize = 12f
-      setTextColor(Color.parseColor(COLOR_TEXT_PRIMARY))
+      typeface = DesignTokens.figtreeMedium(this@IDEConfigurations)
+      setTextColor(DesignTokens.textPrimary(this@IDEConfigurations))
       isChecked = hermesMgr.isCustomCommandEnabled()
     }
     val customCmdInput = android.widget.EditText(this).apply {
       hint = "e.g. hermes acp"
       setText(hermesMgr.getCustomAcpCommand())
       textSize = 12f
-      setTextColor(Color.parseColor(COLOR_TEXT_PRIMARY))
-      setHintTextColor(Color.parseColor(COLOR_TEXT_SECONDARY))
+      typeface = DesignTokens.jetbrainsMonoRegular(this@IDEConfigurations)
+      setTextColor(DesignTokens.textPrimary(this@IDEConfigurations))
+      setHintTextColor(DesignTokens.textSecondary(this@IDEConfigurations))
       visibility = if (customToggle.isChecked) View.VISIBLE else View.GONE
-      setPadding(px(10), px(8), px(10), px(8))
-      setBackgroundColor(Color.parseColor(COLOR_SURFACE))
+      setPadding(px(12), px(9), px(12), px(9))
+      background = DesignTokens.roundedSurface(
+          this@IDEConfigurations,
+          fillColor = DesignTokens.surfaceRaised(this@IDEConfigurations),
+          strokeColor = DesignTokens.border(this@IDEConfigurations),
+          cornerDp = DesignTokens.RADIUS_INPUT_DP,
+      )
     }
     val saveCustomBtn = MaterialButton(this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle).apply {
       text = "Save Custom ACP Command"
+      isAllCaps = false
       textSize = 11.5f
-      cornerRadius = px(6)
+      typeface = DesignTokens.figtreeMedium(this@IDEConfigurations)
+      cornerRadius = px(10)
+      setTextColor(DesignTokens.textPrimary(this@IDEConfigurations))
+      backgroundTintList = android.content.res.ColorStateList.valueOf(DesignTokens.surfaceRaised(this@IDEConfigurations))
+      strokeColor = android.content.res.ColorStateList.valueOf(DesignTokens.border(this@IDEConfigurations))
+      strokeWidth = px(1)
       visibility = if (customToggle.isChecked) View.VISIBLE else View.GONE
       setOnClickListener {
         hermesMgr.setCustomAcpCommand(customCmdInput.text?.toString().orEmpty())
@@ -2245,10 +2277,10 @@ class IDEConfigurations : EdgeToEdgeIDEActivity() {
     val ocMgr = com.tom.rv2ide.artificial.opencode.OpenCodeEngineManager.getInstance(this)
 
     val card = com.google.android.material.card.MaterialCardView(this).apply {
-      radius = 8 * d
+      radius = DesignTokens.RADIUS_CARD_DP * d
       strokeWidth = px(1)
-      strokeColor = Color.parseColor(COLOR_STROKE)
-      setCardBackgroundColor(Color.parseColor(COLOR_CARD))
+      strokeColor = DesignTokens.border(this@IDEConfigurations)
+      setCardBackgroundColor(DesignTokens.surface(this@IDEConfigurations))
       cardElevation = 0f
       layoutParams = android.widget.LinearLayout.LayoutParams(
           android.widget.LinearLayout.LayoutParams.MATCH_PARENT,
@@ -2262,13 +2294,14 @@ class IDEConfigurations : EdgeToEdgeIDEActivity() {
     col.addView(android.widget.TextView(this).apply {
       text = "Agent Engines · OpenCode Agent (Native)"
       textSize = 15f
-      setTypeface(typeface, android.graphics.Typeface.BOLD)
-      setTextColor(Color.parseColor(COLOR_TEXT_PRIMARY))
+      typeface = DesignTokens.soraMedium(this@IDEConfigurations)
+      setTextColor(DesignTokens.textPrimary(this@IDEConfigurations))
     })
     val statusTv = android.widget.TextView(this).apply {
       text = "Checking OpenCode status..."
       textSize = 12f
-      setTextColor(Color.parseColor(COLOR_TEXT_SECONDARY))
+      typeface = DesignTokens.figtreeMedium(this@IDEConfigurations)
+      setTextColor(DesignTokens.textSecondary(this@IDEConfigurations))
       setPadding(0, px(4), 0, px(6))
     }
     openCodeStatusTv = statusTv
@@ -2276,12 +2309,14 @@ class IDEConfigurations : EdgeToEdgeIDEActivity() {
     col.addView(android.widget.TextView(this).apply {
       text = "Option A Native On-Demand (0 MB APK bloat, NO 2.5 GB Ubuntu PRoot). Installs into ~/.acs/engines/opencode/ and routes through CURSED ACS's 127.0.0.1 proxy + /mcp bridge."
       textSize = 12f
-      setTextColor(Color.parseColor(COLOR_TEXT_SECONDARY))
+      typeface = DesignTokens.figtreeRegular(this@IDEConfigurations)
+      setTextColor(DesignTokens.textSecondary(this@IDEConfigurations))
       setPadding(0, 0, 0, px(10))
     })
     val progBar = android.widget.ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
       max = 100
       progress = 0
+      progressTintList = android.content.res.ColorStateList.valueOf(DesignTokens.accent(this@IDEConfigurations))
       visibility = View.GONE
       layoutParams = android.widget.LinearLayout.LayoutParams(
           android.widget.LinearLayout.LayoutParams.MATCH_PARENT,
@@ -2292,7 +2327,8 @@ class IDEConfigurations : EdgeToEdgeIDEActivity() {
     col.addView(progBar)
     val progLabel = android.widget.TextView(this).apply {
       textSize = 11f
-      setTextColor(Color.parseColor(COLOR_INDIGO))
+      typeface = DesignTokens.jetbrainsMonoRegular(this@IDEConfigurations)
+      setTextColor(DesignTokens.accent(this@IDEConfigurations))
       visibility = View.GONE
       setPadding(0, 0, 0, px(8))
     }
@@ -2302,11 +2338,13 @@ class IDEConfigurations : EdgeToEdgeIDEActivity() {
     val row = android.widget.LinearLayout(this).apply { orientation = android.widget.LinearLayout.HORIZONTAL }
     val installBtn = MaterialButton(this).apply {
       text = "Download & Setup"
+      isAllCaps = false
       textSize = 11.5f
-      cornerRadius = px(6)
+      typeface = DesignTokens.figtreeSemibold(this@IDEConfigurations)
+      cornerRadius = px(10)
       insetTop = 0; insetBottom = 0
-      setTextColor(Color.parseColor(COLOR_BG))
-      backgroundTintList = android.content.res.ColorStateList.valueOf(Color.parseColor(COLOR_INDIGO))
+      setTextColor(DesignTokens.onAccent(this@IDEConfigurations))
+      backgroundTintList = android.content.res.ColorStateList.valueOf(DesignTokens.accent(this@IDEConfigurations))
       layoutParams = android.widget.LinearLayout.LayoutParams(0, px(36), 1.3f).apply { marginEnd = px(6) }
       setOnClickListener {
         if (PackageDownloadManager.isDownloading(PackageDownloadManager.TASK_OPENCODE) || ocMgr.isInstalling) {
@@ -2327,9 +2365,15 @@ class IDEConfigurations : EdgeToEdgeIDEActivity() {
 
     val testBtn = MaterialButton(this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle).apply {
       text = "Test"
+      isAllCaps = false
       textSize = 11.5f
-      cornerRadius = px(6)
+      typeface = DesignTokens.figtreeMedium(this@IDEConfigurations)
+      cornerRadius = px(10)
       insetTop = 0; insetBottom = 0
+      setTextColor(DesignTokens.textPrimary(this@IDEConfigurations))
+      backgroundTintList = android.content.res.ColorStateList.valueOf(DesignTokens.surfaceRaised(this@IDEConfigurations))
+      strokeColor = android.content.res.ColorStateList.valueOf(DesignTokens.border(this@IDEConfigurations))
+      strokeWidth = px(1)
       layoutParams = android.widget.LinearLayout.LayoutParams(0, px(36), 0.7f).apply { marginEnd = px(6) }
       setOnClickListener {
         flashInfo("Testing OpenCode serve...")
@@ -2350,9 +2394,15 @@ class IDEConfigurations : EdgeToEdgeIDEActivity() {
 
     val uninstallBtn = MaterialButton(this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle).apply {
       text = "Uninstall"
+      isAllCaps = false
       textSize = 11.5f
-      cornerRadius = px(6)
+      typeface = DesignTokens.figtreeMedium(this@IDEConfigurations)
+      cornerRadius = px(10)
       insetTop = 0; insetBottom = 0
+      setTextColor(DesignTokens.error(this@IDEConfigurations))
+      backgroundTintList = android.content.res.ColorStateList.valueOf(DesignTokens.errorTint(this@IDEConfigurations))
+      strokeColor = android.content.res.ColorStateList.valueOf(DesignTokens.error(this@IDEConfigurations))
+      strokeWidth = px(1)
       layoutParams = android.widget.LinearLayout.LayoutParams(0, px(36), 0.9f)
       setOnClickListener {
         lifecycleScope.launch {
@@ -2382,10 +2432,10 @@ class IDEConfigurations : EdgeToEdgeIDEActivity() {
     val rgMgr = com.tom.rv2ide.artificial.tools.RipgrepBinaryManager.getInstance(this)
 
     val card = com.google.android.material.card.MaterialCardView(this).apply {
-      radius = 8 * d
+      radius = DesignTokens.RADIUS_CARD_DP * d
       strokeWidth = px(1)
-      strokeColor = Color.parseColor(COLOR_STROKE)
-      setCardBackgroundColor(Color.parseColor(COLOR_CARD))
+      strokeColor = DesignTokens.border(this@IDEConfigurations)
+      setCardBackgroundColor(DesignTokens.surface(this@IDEConfigurations))
       cardElevation = 0f
       layoutParams = android.widget.LinearLayout.LayoutParams(
           android.widget.LinearLayout.LayoutParams.MATCH_PARENT,
@@ -2406,13 +2456,14 @@ class IDEConfigurations : EdgeToEdgeIDEActivity() {
     textCol.addView(android.widget.TextView(this).apply {
       text = "ripgrep (rg) Fast Search"
       textSize = 14.5f
-      setTypeface(typeface, android.graphics.Typeface.BOLD)
-      setTextColor(Color.parseColor(COLOR_TEXT_PRIMARY))
+      typeface = DesignTokens.soraMedium(this@IDEConfigurations)
+      setTextColor(DesignTokens.textPrimary(this@IDEConfigurations))
     })
     val statusTv = android.widget.TextView(this).apply {
       text = "Checking..."
       textSize = 11.5f
-      setTextColor(Color.parseColor(COLOR_TEXT_SECONDARY))
+      typeface = DesignTokens.figtreeRegular(this@IDEConfigurations)
+      setTextColor(DesignTokens.textSecondary(this@IDEConfigurations))
       setPadding(0, px(2), 0, 0)
     }
     rgStatusTv = statusTv
@@ -2421,11 +2472,13 @@ class IDEConfigurations : EdgeToEdgeIDEActivity() {
 
     val installBtn = MaterialButton(this).apply {
       text = "Install"
+      isAllCaps = false
       textSize = 11.5f
-      cornerRadius = px(6)
+      typeface = DesignTokens.figtreeSemibold(this@IDEConfigurations)
+      cornerRadius = px(10)
       insetTop = 0; insetBottom = 0
-      setTextColor(Color.parseColor(COLOR_BG))
-      backgroundTintList = android.content.res.ColorStateList.valueOf(Color.parseColor(COLOR_INDIGO))
+      setTextColor(DesignTokens.onAccent(this@IDEConfigurations))
+      backgroundTintList = android.content.res.ColorStateList.valueOf(DesignTokens.accent(this@IDEConfigurations))
       layoutParams = android.widget.LinearLayout.LayoutParams(
           android.widget.LinearLayout.LayoutParams.WRAP_CONTENT,
           px(34)
@@ -2448,12 +2501,14 @@ class IDEConfigurations : EdgeToEdgeIDEActivity() {
 
     val deleteBtn = MaterialButton(this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle).apply {
       text = "Delete"
+      isAllCaps = false
       textSize = 11.5f
-      cornerRadius = px(6)
+      typeface = DesignTokens.figtreeMedium(this@IDEConfigurations)
+      cornerRadius = px(10)
       insetTop = 0; insetBottom = 0
-      setTextColor(Color.parseColor(COLOR_CORAL))
-      backgroundTintList = android.content.res.ColorStateList.valueOf(Color.parseColor("#261316"))
-      strokeColor = android.content.res.ColorStateList.valueOf(Color.parseColor("#522328"))
+      setTextColor(DesignTokens.error(this@IDEConfigurations))
+      backgroundTintList = android.content.res.ColorStateList.valueOf(DesignTokens.errorTint(this@IDEConfigurations))
+      strokeColor = android.content.res.ColorStateList.valueOf(DesignTokens.error(this@IDEConfigurations))
       strokeWidth = px(1)
       layoutParams = android.widget.LinearLayout.LayoutParams(
           android.widget.LinearLayout.LayoutParams.WRAP_CONTENT,
@@ -2471,15 +2526,338 @@ class IDEConfigurations : EdgeToEdgeIDEActivity() {
     card.addView(row)
     binding.tabContentMisc.addView(card, 2)
     refreshRipgrepFastSearchStatus()
+    setupShizukuRishCard()
+  }
+
+  private fun setupShizukuRishCard() {
+    if (rishStatusTv != null) return
+    val d = resources.displayMetrics.density
+    fun px(v: Int) = (v * d).toInt()
+
+    val card = com.google.android.material.card.MaterialCardView(this).apply {
+      radius = DesignTokens.RADIUS_CARD_DP * d
+      strokeWidth = px(1)
+      strokeColor = DesignTokens.border(this@IDEConfigurations)
+      setCardBackgroundColor(DesignTokens.surface(this@IDEConfigurations))
+      cardElevation = 0f
+      layoutParams = android.widget.LinearLayout.LayoutParams(
+          android.widget.LinearLayout.LayoutParams.MATCH_PARENT,
+          android.widget.LinearLayout.LayoutParams.WRAP_CONTENT
+      ).apply { bottomMargin = px(12) }
+    }
+    val col = android.widget.LinearLayout(this).apply {
+      orientation = android.widget.LinearLayout.VERTICAL
+      setPadding(px(16), px(16), px(16), px(16))
+    }
+    col.addView(android.widget.TextView(this).apply {
+      text = "Shizuku (rish) Privileged Shell Bridge"
+      textSize = 15f
+      typeface = DesignTokens.soraMedium(this@IDEConfigurations)
+      setTextColor(DesignTokens.textPrimary(this@IDEConfigurations))
+    })
+    val statusTv = android.widget.TextView(this).apply {
+      text = "Checking Shizuku rish..."
+      textSize = 12f
+      typeface = DesignTokens.figtreeMedium(this@IDEConfigurations)
+      setTextColor(DesignTokens.textSecondary(this@IDEConfigurations))
+      setPadding(0, px(4), 0, px(6))
+    }
+    rishStatusTv = statusTv
+    col.addView(statusTv)
+    col.addView(android.widget.TextView(this).apply {
+      text = "Installs rish & rish_shizuku.dex into /data/user/0/com.tom.rv2ide/files/usr/bin/ (chmod 755 / 400 for Android 14/15) so CURSED, Hermes & OpenCode get UID 2000 logcat & am shell access."
+      textSize = 12f
+      typeface = DesignTokens.figtreeRegular(this@IDEConfigurations)
+      setTextColor(DesignTokens.textSecondary(this@IDEConfigurations))
+      setPadding(0, 0, 0, px(10))
+    })
+
+    val row = android.widget.LinearLayout(this).apply {
+      orientation = android.widget.LinearLayout.HORIZONTAL
+    }
+    val installBtn = MaterialButton(this).apply {
+      text = "1-Tap Install / Import"
+      isAllCaps = false
+      textSize = 11.5f
+      typeface = DesignTokens.figtreeSemibold(this@IDEConfigurations)
+      cornerRadius = px(10)
+      insetTop = 0; insetBottom = 0
+      setTextColor(DesignTokens.onAccent(this@IDEConfigurations))
+      backgroundTintList = android.content.res.ColorStateList.valueOf(DesignTokens.accent(this@IDEConfigurations))
+      layoutParams = android.widget.LinearLayout.LayoutParams(0, px(36), 1.4f).apply { marginEnd = px(6) }
+      setOnClickListener { oneTapInstallOrImportRish() }
+    }
+    rishInstallBtn = installBtn
+    row.addView(installBtn)
+
+    val browseBtn = MaterialButton(this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle).apply {
+      text = "Browse"
+      isAllCaps = false
+      textSize = 11.5f
+      typeface = DesignTokens.figtreeMedium(this@IDEConfigurations)
+      cornerRadius = px(10)
+      insetTop = 0; insetBottom = 0
+      setTextColor(DesignTokens.textPrimary(this@IDEConfigurations))
+      backgroundTintList = android.content.res.ColorStateList.valueOf(DesignTokens.surfaceRaised(this@IDEConfigurations))
+      strokeColor = android.content.res.ColorStateList.valueOf(DesignTokens.border(this@IDEConfigurations))
+      strokeWidth = px(1)
+      layoutParams = android.widget.LinearLayout.LayoutParams(0, px(36), 0.75f).apply { marginEnd = px(6) }
+      setOnClickListener {
+        flashInfo("Select rish and rish_shizuku.dex...")
+        importRishLauncher.launch(arrayOf("*/*"))
+      }
+    }
+    row.addView(browseBtn)
+
+    val testBtn = MaterialButton(this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle).apply {
+      text = "Test"
+      isAllCaps = false
+      textSize = 11.5f
+      typeface = DesignTokens.figtreeMedium(this@IDEConfigurations)
+      cornerRadius = px(10)
+      insetTop = 0; insetBottom = 0
+      setTextColor(DesignTokens.textPrimary(this@IDEConfigurations))
+      backgroundTintList = android.content.res.ColorStateList.valueOf(DesignTokens.surfaceRaised(this@IDEConfigurations))
+      strokeColor = android.content.res.ColorStateList.valueOf(DesignTokens.border(this@IDEConfigurations))
+      strokeWidth = px(1)
+      layoutParams = android.widget.LinearLayout.LayoutParams(0, px(36), 0.65f)
+      setOnClickListener {
+        flashInfo("Testing rish -c id...")
+        lifecycleScope.launch(Dispatchers.IO) {
+          val st = com.tom.rv2ide.artificial.mcp.BuiltInMcpServerBridge.testShizukuRishStatus(this@IDEConfigurations)
+          withContext(Dispatchers.Main) {
+            if (isFinishing || isDestroyed) return@withContext
+            applyRishStatusUi(st)
+            val body = buildString {
+              appendLine("Status: ${st.detail}")
+              appendLine("rish: ${st.rishPath}")
+              appendLine("dex: ${st.dexPath}")
+              if (st.installed && !st.active) {
+                appendLine()
+                appendLine("Tip: Start Shizuku in the Shizuku app and grant CURSED Android Code Studio permission, then tap Test again.")
+              }
+            }.trim()
+            showObsidianInfoDialog(
+                if (st.active) "Shizuku (rish) Active" else "Shizuku (rish) Status",
+                body
+            )
+          }
+        }
+      }
+    }
+    rishTestBtn = testBtn
+    row.addView(testBtn)
+
+    col.addView(row)
+    card.addView(col)
+    binding.tabContentMisc.addView(card, 3)
+    refreshShizukuRishStatus()
+  }
+
+  private fun refreshShizukuRishStatus() {
+    lifecycleScope.launch(Dispatchers.IO) {
+      val st = com.tom.rv2ide.artificial.mcp.BuiltInMcpServerBridge.testShizukuRishStatus(this@IDEConfigurations)
+      withContext(Dispatchers.Main) {
+        if (!isFinishing && !isDestroyed) {
+          applyRishStatusUi(st)
+        }
+      }
+    }
+  }
+
+  private fun applyRishStatusUi(st: com.tom.rv2ide.artificial.mcp.BuiltInMcpServerBridge.RishBridgeStatus) {
+    val green = DesignTokens.success(this)
+    val amber = DesignTokens.warning(this)
+    val muted = DesignTokens.textSecondary(this)
+    when {
+      st.active -> {
+        rishStatusTv?.text = "● Active · UID 2000 Ready"
+        rishStatusTv?.setTextColor(green)
+        rishInstallBtn?.text = "Re-install / Import"
+      }
+      st.installed -> {
+        rishStatusTv?.text = "Installed · Waiting for Shizuku service"
+        rishStatusTv?.setTextColor(amber)
+        rishInstallBtn?.text = "Re-install / Import"
+      }
+      else -> {
+        rishStatusTv?.text = "Not Installed"
+        rishStatusTv?.setTextColor(muted)
+        rishInstallBtn?.text = "1-Tap Install / Import"
+      }
+    }
+    rishTestBtn?.isEnabled = st.installed
+    rishTestBtn?.alpha = if (st.installed) 1f else 0.45f
+  }
+
+  private fun oneTapInstallOrImportRish() {
+    flashInfo("Scanning Downloads for rish & rish_shizuku.dex...")
+    lifecycleScope.launch(Dispatchers.IO) {
+      val scanDirs = listOf(
+          File("/sdcard/Download/rish"),
+          File("/sdcard/Download"),
+          File("/storage/emulated/0/Download/rish"),
+          File("/storage/emulated/0/Download")
+      ).filter { it.exists() && it.isDirectory }
+          .distinctBy { runCatching { it.canonicalPath }.getOrDefault(it.absolutePath) }
+
+      var foundRish: File? = null
+      var foundDex: File? = null
+      for (dir in scanDirs) {
+        runCatching {
+          dir.walkTopDown().maxDepth(2).forEach { f ->
+            if (!f.isFile || f.length() <= 0L || f.length() > 10_000_000L) return@forEach
+            val n = f.name.lowercase(java.util.Locale.ROOT)
+            if (foundDex == null && (n == "rish_shizuku.dex" || (n.contains("rish") && n.endsWith(".dex")))) {
+              foundDex = f
+            } else if (foundRish == null && (n == "rish" || n == "rish.sh")) {
+              foundRish = f
+            }
+          }
+        }
+      }
+
+      if (foundRish != null && foundDex != null) {
+        val rishBytes = runCatching { foundRish!!.readBytes() }.getOrNull()
+        val dexBytes = runCatching { foundDex!!.readBytes() }.getOrNull()
+        if (rishBytes != null && dexBytes != null) {
+          val st = installRishPairSync(rishBytes, dexBytes)
+          withContext(Dispatchers.Main) {
+            if (!isFinishing && !isDestroyed) {
+              applyRishStatusUi(st)
+              if (st.active) {
+                flashSuccess("Shizuku rish installed & verified (${st.detail})")
+              } else {
+                flashInfo("Installed rish into usr/bin: ${st.detail}")
+              }
+            }
+          }
+          return@launch
+        }
+      }
+
+      if (foundRish != null) pendingRishBytes = runCatching { foundRish!!.readBytes() }.getOrNull()
+      if (foundDex != null) pendingDexBytes = runCatching { foundDex!!.readBytes() }.getOrNull()
+      withContext(Dispatchers.Main) {
+        if (!isFinishing && !isDestroyed) {
+          flashInfo("Pick rish and rish_shizuku.dex exported from Shizuku app...")
+          importRishLauncher.launch(arrayOf("*/*"))
+        }
+      }
+    }
+  }
+
+  private fun importRishFilesFromUris(uris: List<Uri>) {
+    lifecycleScope.launch(Dispatchers.IO) {
+      var rishBytes = pendingRishBytes
+      var dexBytes = pendingDexBytes
+
+      for (uri in uris) {
+        val displayName = runCatching {
+          contentResolver.query(uri, arrayOf(android.provider.OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+            if (c.moveToFirst()) c.getString(0) else null
+          }
+        }.getOrNull().orEmpty().lowercase(java.util.Locale.ROOT)
+        val bytes = runCatching { contentResolver.openInputStream(uri)?.use { it.readBytes() } }.getOrNull() ?: continue
+        val isDexMagic = bytes.size >= 8 &&
+            bytes[0] == 'd'.code.toByte() &&
+            bytes[1] == 'e'.code.toByte() &&
+            bytes[2] == 'x'.code.toByte() &&
+            bytes[3] == '\n'.code.toByte()
+        if (isDexMagic || displayName.endsWith(".dex")) {
+          dexBytes = bytes
+        } else {
+          val asText = runCatching { String(bytes, Charsets.UTF_8) }.getOrDefault("")
+          if (displayName.startsWith("rish") ||
+              asText.contains("ShizukuShellLoader") ||
+              asText.contains("RISH_APPLICATION_ID")
+          ) {
+            rishBytes = bytes
+          }
+        }
+      }
+
+      val usrBin = com.tom.rv2ide.artificial.mcp.BuiltInMcpServerBridge.resolveUsrBinDir(this@IDEConfigurations)
+      if (rishBytes == null && File(usrBin, "rish").isFile) {
+        rishBytes = runCatching { File(usrBin, "rish").readBytes() }.getOrNull()
+      }
+      if (dexBytes == null && File(usrBin, "rish_shizuku.dex").isFile) {
+        dexBytes = runCatching { File(usrBin, "rish_shizuku.dex").readBytes() }.getOrNull()
+      }
+
+      if (rishBytes != null && dexBytes != null) {
+        pendingRishBytes = null
+        pendingDexBytes = null
+        val st = installRishPairSync(rishBytes, dexBytes)
+        withContext(Dispatchers.Main) {
+          if (!isFinishing && !isDestroyed) {
+            applyRishStatusUi(st)
+            if (st.active) {
+              flashSuccess("Shizuku rish installed & verified (${st.detail})")
+            } else {
+              flashInfo("Installed rish into usr/bin: ${st.detail}")
+            }
+          }
+        }
+      } else {
+        pendingRishBytes = rishBytes
+        pendingDexBytes = dexBytes
+        val missing = when {
+          rishBytes == null && dexBytes == null -> "rish and rish_shizuku.dex"
+          rishBytes == null -> "rish"
+          else -> "rish_shizuku.dex"
+        }
+        withContext(Dispatchers.Main) {
+          if (!isFinishing && !isDestroyed) {
+            flashError("Still missing $missing — please select it via Browse.")
+          }
+        }
+      }
+    }
+  }
+
+  private fun installRishPairSync(
+      rawRishBytes: ByteArray,
+      dexBytes: ByteArray
+  ): com.tom.rv2ide.artificial.mcp.BuiltInMcpServerBridge.RishBridgeStatus {
+    val usrBin = com.tom.rv2ide.artificial.mcp.BuiltInMcpServerBridge.resolveUsrBinDir(this)
+    if (!usrBin.exists()) usrBin.mkdirs()
+
+    val rishFile = File(usrBin, "rish")
+    val dexFile = File(usrBin, "rish_shizuku.dex")
+
+    // Remove or unlock prior files before writing (0400 dex is read-only on Android 14/15)
+    if (rishFile.exists()) {
+      runCatching { android.system.Os.chmod(rishFile.absolutePath, 0b110_000_000) }
+      runCatching { rishFile.delete() }
+    }
+    if (dexFile.exists()) {
+      runCatching { android.system.Os.chmod(dexFile.absolutePath, 0b110_000_000) }
+      runCatching { dexFile.delete() }
+    }
+
+    val normalizedScript = String(rawRishBytes, Charsets.UTF_8)
+        .replace("\r\n", "\n")
+        .replace("PKG", "com.tom.rv2ide")
+    rishFile.writeText(normalizedScript, Charsets.UTF_8)
+    dexFile.writeBytes(dexBytes)
+
+    // chmod 755 rish and chmod 400 rish_shizuku.dex (required by Android 14/15 safer dynamic code loading)
+    runCatching { android.system.Os.chmod(rishFile.absolutePath, 0b111_101_101) }
+    runCatching { android.system.Os.chmod(dexFile.absolutePath, 0b100_000_000) }
+    runCatching { ProcessBuilder("/system/bin/chmod", "755", rishFile.absolutePath).start().waitFor() }
+    runCatching { ProcessBuilder("/system/bin/chmod", "400", dexFile.absolutePath).start().waitFor() }
+
+    return com.tom.rv2ide.artificial.mcp.BuiltInMcpServerBridge.testShizukuRishStatus(this)
   }
 
   private fun refreshRipgrepFastSearchStatus() {
     val rgMgr = com.tom.rv2ide.artificial.tools.RipgrepBinaryManager.getInstance(this)
     val managed = rgMgr.isManagedInstalled()
     val anyReady = rgMgr.isReady()
-    val green = Color.parseColor(COLOR_EMERALD)
-    val amber = Color.parseColor(COLOR_AMBER)
-    val muted = Color.parseColor(COLOR_TEXT_SECONDARY)
+    val green = DesignTokens.success(this)
+    val amber = DesignTokens.warning(this)
+    val muted = DesignTokens.textSecondary(this)
     when {
       rgMgr.isInstalling -> {
         rgStatusTv?.text = "Installing static ripgrep..."
@@ -2513,9 +2891,9 @@ class IDEConfigurations : EdgeToEdgeIDEActivity() {
     val st = ocMgr.getStatus()
     val ver = ocMgr.getInstalledVersion()
     val variant = ocMgr.getInstalledVariant()
-    val green = Color.parseColor(COLOR_EMERALD)
-    val amber = Color.parseColor(COLOR_AMBER)
-    val muted = Color.parseColor(COLOR_TEXT_SECONDARY)
+    val green = DesignTokens.success(this)
+    val amber = DesignTokens.warning(this)
+    val muted = DesignTokens.textSecondary(this)
     when (st) {
       com.tom.rv2ide.artificial.opencode.OpenCodeInstallStatus.DOWNLOADING -> {
         openCodeStatusTv?.text = "Downloading / Installing..."
@@ -2553,9 +2931,9 @@ class IDEConfigurations : EdgeToEdgeIDEActivity() {
     val hermesMgr = com.tom.rv2ide.artificial.hermes.HermesEngineManager.getInstance(this)
     val st = hermesMgr.getStatus()
     val ver = hermesMgr.getInstalledVersion()
-    val green = Color.parseColor(COLOR_EMERALD)
-    val amber = Color.parseColor(COLOR_AMBER)
-    val muted = Color.parseColor(COLOR_TEXT_SECONDARY)
+    val green = DesignTokens.success(this)
+    val amber = DesignTokens.warning(this)
+    val muted = DesignTokens.textSecondary(this)
 
     when (st) {
       com.tom.rv2ide.artificial.hermes.HermesInstallStatus.DOWNLOADING -> {
@@ -2637,8 +3015,9 @@ class IDEConfigurations : EdgeToEdgeIDEActivity() {
             hermesHasCacheCached = hermesHasCache
             refreshAgentEnginesStatus(sizeMb = hermesCachedMb, hasFiles = hermesHasFiles, hasCache = hermesHasCache)
             refreshRipgrepFastSearchStatus()
-            val green = Color.parseColor(COLOR_EMERALD)
-            val muted = Color.parseColor(COLOR_TEXT_SECONDARY)
+            refreshShizukuRishStatus()
+            val green = DesignTokens.success(this@IDEConfigurations)
+            val muted = DesignTokens.textSecondary(this@IDEConfigurations)
 
             binding.tvKotlinLspStatus.text = if (isKotlinInstalled) "Installed & Ready" else "Not Installed"
             binding.tvKotlinLspStatus.setTextColor(if (isKotlinInstalled) green else muted)
@@ -2664,7 +3043,7 @@ class IDEConfigurations : EdgeToEdgeIDEActivity() {
             binding.tvSkillsPackagesStatus.setTextColor(
                 when {
                   count == 8 -> green
-                  count > 0 -> Color.parseColor(COLOR_AMBER)
+                  count > 0 -> DesignTokens.warning(this@IDEConfigurations)
                   else -> muted
                 }
             )
@@ -2757,15 +3136,16 @@ class IDEConfigurations : EdgeToEdgeIDEActivity() {
     val titleTv = TextView(this).apply {
       text = initialSnapshot.title
       textSize = 15.5f
-      typeface = Typeface.DEFAULT_BOLD
-      setTextColor(Color.parseColor(COLOR_TEXT_PRIMARY))
+      typeface = DesignTokens.soraMedium(this@IDEConfigurations)
+      setTextColor(DesignTokens.textPrimary(this@IDEConfigurations))
     }
     root.addView(titleTv)
 
     val statusTv = TextView(this).apply {
       text = initialSnapshot.statusText
       textSize = 12f
-      setTextColor(Color.parseColor(COLOR_AMBER))
+      typeface = DesignTokens.figtreeMedium(this@IDEConfigurations)
+      setTextColor(DesignTokens.warning(this@IDEConfigurations))
       setPadding(0, dp(4), 0, dp(8))
     }
     root.addView(statusTv)
@@ -2775,16 +3155,17 @@ class IDEConfigurations : EdgeToEdgeIDEActivity() {
           LinearLayout.LayoutParams.MATCH_PARENT,
           dp(260),
       )
-      background = GradientDrawable().apply {
-        setColor(Color.parseColor(COLOR_BG))
-        cornerRadius = dp(6).toFloat()
-        setStroke(dp(1), Color.parseColor(COLOR_STROKE))
-      }
+      background = DesignTokens.roundedSurface(
+          this@IDEConfigurations,
+          fillColor = DesignTokens.bg(this@IDEConfigurations),
+          strokeColor = DesignTokens.border(this@IDEConfigurations),
+          cornerDp = DesignTokens.RADIUS_CODE_DP,
+      )
     }
     val logTv = TextView(this).apply {
       textSize = 11f
-      typeface = Typeface.MONOSPACE
-      setTextColor(Color.parseColor(COLOR_TEXT_SECONDARY))
+      typeface = DesignTokens.jetbrainsMonoRegular(this@IDEConfigurations)
+      setTextColor(DesignTokens.textSecondary(this@IDEConfigurations))
       setPadding(dp(10), dp(10), dp(10), dp(10))
       text = initialSnapshot.logText
     }
@@ -2803,13 +3184,14 @@ class IDEConfigurations : EdgeToEdgeIDEActivity() {
       text = "Background"
       isAllCaps = false
       textSize = 12f
-      cornerRadius = dp(6)
+      typeface = DesignTokens.figtreeMedium(this@IDEConfigurations)
+      cornerRadius = dp(10)
       insetTop = 0
       insetBottom = 0
       minHeight = dp(38)
-      setTextColor(Color.parseColor(COLOR_INDIGO))
-      backgroundTintList = ColorStateList.valueOf(Color.parseColor("#1A2238"))
-      strokeColor = ColorStateList.valueOf(Color.parseColor("#3A4D8F"))
+      setTextColor(DesignTokens.accent(this@IDEConfigurations))
+      backgroundTintList = ColorStateList.valueOf(DesignTokens.accentTint(this@IDEConfigurations))
+      strokeColor = ColorStateList.valueOf(DesignTokens.accent(this@IDEConfigurations))
       strokeWidth = dp(1)
       layoutParams = LinearLayout.LayoutParams(
           LinearLayout.LayoutParams.WRAP_CONTENT,
@@ -2820,7 +3202,10 @@ class IDEConfigurations : EdgeToEdgeIDEActivity() {
       text = "Cancel"
       isAllCaps = false
       textSize = 12f
-      cornerRadius = dp(6)
+      typeface = DesignTokens.figtreeSemibold(this@IDEConfigurations)
+      cornerRadius = dp(10)
+      setTextColor(DesignTokens.onAccent(this@IDEConfigurations))
+      backgroundTintList = ColorStateList.valueOf(DesignTokens.accent(this@IDEConfigurations))
       insetTop = 0
       insetBottom = 0
       minHeight = dp(38)
@@ -2886,13 +3271,11 @@ class IDEConfigurations : EdgeToEdgeIDEActivity() {
         titleTv.text = snap.title
         statusTv.text = snap.statusText
         statusTv.setTextColor(
-            Color.parseColor(
-                when (snap.statusTone) {
-                  "OK" -> COLOR_EMERALD
-                  "FAIL" -> COLOR_CORAL
-                  else -> COLOR_AMBER
-                }
-            )
+            when (snap.statusTone) {
+              "OK" -> DesignTokens.success(this@IDEConfigurations)
+              "FAIL" -> DesignTokens.error(this@IDEConfigurations)
+              else -> DesignTokens.warning(this@IDEConfigurations)
+            }
         )
         if (snap.logText.length != lastRenderedLogLen || logTv.text.isNullOrEmpty() && snap.logText.isNotEmpty()) {
           lastRenderedLogLen = snap.logText.length
@@ -2991,11 +3374,11 @@ class IDEConfigurations : EdgeToEdgeIDEActivity() {
     showObsidianDialog(
         title = title,
         body = body,
-        titleColor = COLOR_CORAL,
+        titleColor = DesignTokens.error(this),
         positiveLabel = "Delete",
-        positiveFillHex = "#261316",
-        positiveTextHex = COLOR_CORAL,
-        positiveStrokeHex = "#522328",
+        positiveFillColor = DesignTokens.errorTint(this),
+        positiveTextColor = DesignTokens.error(this),
+        positiveStrokeColor = DesignTokens.error(this),
         negativeLabel = "Cancel",
     ) { dialog ->
       dialog.dismiss()
@@ -3016,22 +3399,23 @@ class IDEConfigurations : EdgeToEdgeIDEActivity() {
     val titleView = TextView(this).apply {
       text = "Repairing Package Database (APT/DPKG)..."
       textSize = 15.5f
-      typeface = Typeface.DEFAULT_BOLD
-      setTextColor(Color.parseColor(COLOR_TEXT_PRIMARY))
+      typeface = DesignTokens.soraMedium(this@IDEConfigurations)
+      setTextColor(DesignTokens.textPrimary(this@IDEConfigurations))
     }
     root.addView(titleView)
 
     val statusText = TextView(this).apply {
       text = "Running non-interactive dpkg/apt self-heal..."
       textSize = 12f
-      typeface = Typeface.MONOSPACE
-      setTextColor(Color.parseColor(COLOR_TEXT_SECONDARY))
+      typeface = DesignTokens.jetbrainsMonoRegular(this@IDEConfigurations)
+      setTextColor(DesignTokens.textSecondary(this@IDEConfigurations))
       setPadding(dp(10), dp(10), dp(10), dp(10))
-      background = GradientDrawable().apply {
-        setColor(Color.parseColor(COLOR_BG))
-        cornerRadius = dp(6).toFloat()
-        setStroke(dp(1), Color.parseColor(COLOR_STROKE))
-      }
+      background = DesignTokens.roundedSurface(
+          this@IDEConfigurations,
+          fillColor = DesignTokens.bg(this@IDEConfigurations),
+          strokeColor = DesignTokens.border(this@IDEConfigurations),
+          cornerDp = DesignTokens.RADIUS_CODE_DP,
+      )
     }
 
     val scroll = ScrollView(this).apply {
@@ -3066,10 +3450,10 @@ class IDEConfigurations : EdgeToEdgeIDEActivity() {
       isEnabled = false
       isAllCaps = false
       textSize = 13f
-      typeface = Typeface.DEFAULT_BOLD
-      setTextColor(Color.parseColor(COLOR_BG))
-      backgroundTintList = ColorStateList.valueOf(Color.parseColor(COLOR_INDIGO))
-      cornerRadius = dp(6)
+      typeface = DesignTokens.figtreeSemibold(this@IDEConfigurations)
+      setTextColor(DesignTokens.onAccent(this@IDEConfigurations))
+      backgroundTintList = ColorStateList.valueOf(DesignTokens.accent(this@IDEConfigurations))
+      cornerRadius = dp(10)
       insetTop = 0
       insetBottom = 0
       minHeight = dp(38)
@@ -3101,7 +3485,10 @@ class IDEConfigurations : EdgeToEdgeIDEActivity() {
         if (isFinishing || isDestroyed) return@withContext
         dialog.setCancelable(true)
         titleView.text = if (ok) "Package Database Repaired" else "Package Repair Warning"
-        titleView.setTextColor(Color.parseColor(if (ok) COLOR_EMERALD else COLOR_CORAL))
+        titleView.setTextColor(
+            if (ok) DesignTokens.success(this@IDEConfigurations)
+            else DesignTokens.error(this@IDEConfigurations)
+        )
         statusText.text = (if (fullLog.isNotBlank()) fullLog else summary).trim()
         scroll.post { scroll.fullScroll(View.FOCUS_DOWN) }
         btnAction.isEnabled = true
@@ -3138,12 +3525,12 @@ class IDEConfigurations : EdgeToEdgeIDEActivity() {
   private fun showObsidianDialog(
       title: String,
       body: String,
-      titleColor: String = COLOR_TEXT_PRIMARY,
+      titleColor: Int = DesignTokens.textPrimary(this),
       extraContent: View? = null,
       positiveLabel: String,
-      positiveFillHex: String = COLOR_INDIGO,
-      positiveTextHex: String = COLOR_BG,
-      positiveStrokeHex: String? = null,
+      positiveFillColor: Int = DesignTokens.accent(this),
+      positiveTextColor: Int = DesignTokens.onAccent(this),
+      positiveStrokeColor: Int? = null,
       negativeLabel: String? = null,
       onPositive: (AlertDialog) -> Unit,
   ) {
@@ -3159,8 +3546,8 @@ class IDEConfigurations : EdgeToEdgeIDEActivity() {
     root.addView(TextView(this).apply {
       text = title
       textSize = 15.5f
-      typeface = Typeface.DEFAULT_BOLD
-      setTextColor(Color.parseColor(titleColor))
+      typeface = DesignTokens.soraMedium(this@IDEConfigurations)
+      setTextColor(titleColor)
     })
 
     val bodyScroll = ScrollView(this).apply {
@@ -3175,7 +3562,8 @@ class IDEConfigurations : EdgeToEdgeIDEActivity() {
     bodyScroll.addView(TextView(this).apply {
       text = body
       textSize = 12.5f
-      setTextColor(Color.parseColor(COLOR_TEXT_SECONDARY))
+      typeface = DesignTokens.figtreeRegular(this@IDEConfigurations)
+      setTextColor(DesignTokens.textSecondary(this@IDEConfigurations))
     })
     root.addView(bodyScroll)
 
@@ -3211,11 +3599,12 @@ class IDEConfigurations : EdgeToEdgeIDEActivity() {
         text = negativeLabel
         isAllCaps = false
         textSize = 13f
-        setTextColor(Color.parseColor(COLOR_TEXT_SECONDARY))
-        backgroundTintList = ColorStateList.valueOf(Color.parseColor(COLOR_SURFACE))
-        strokeColor = ColorStateList.valueOf(Color.parseColor(COLOR_STROKE))
+        typeface = DesignTokens.figtreeMedium(this@IDEConfigurations)
+        setTextColor(DesignTokens.textSecondary(this@IDEConfigurations))
+        backgroundTintList = ColorStateList.valueOf(DesignTokens.surfaceRaised(this@IDEConfigurations))
+        strokeColor = ColorStateList.valueOf(DesignTokens.border(this@IDEConfigurations))
         strokeWidth = dp(1)
-        cornerRadius = dp(6)
+        cornerRadius = dp(10)
         insetTop = 0
         insetBottom = 0
         minHeight = dp(38)
@@ -3234,14 +3623,14 @@ class IDEConfigurations : EdgeToEdgeIDEActivity() {
       text = positiveLabel
       isAllCaps = false
       textSize = 13f
-      typeface = Typeface.DEFAULT_BOLD
-      setTextColor(Color.parseColor(positiveTextHex))
-      backgroundTintList = ColorStateList.valueOf(Color.parseColor(positiveFillHex))
-      if (positiveStrokeHex != null) {
-        strokeColor = ColorStateList.valueOf(Color.parseColor(positiveStrokeHex))
+      typeface = DesignTokens.figtreeSemibold(this@IDEConfigurations)
+      setTextColor(positiveTextColor)
+      backgroundTintList = ColorStateList.valueOf(positiveFillColor)
+      if (positiveStrokeColor != null) {
+        strokeColor = ColorStateList.valueOf(positiveStrokeColor)
         strokeWidth = dp(1)
       }
-      cornerRadius = dp(6)
+      cornerRadius = dp(10)
       insetTop = 0
       insetBottom = 0
       minHeight = dp(38)
@@ -3257,25 +3646,25 @@ class IDEConfigurations : EdgeToEdgeIDEActivity() {
     dialog.window?.apply {
       setBackgroundDrawableResource(android.R.color.transparent)
       addFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND)
-      setDimAmount(0.72f)
+      setDimAmount(0.55f)
     }
     dialog.show()
   }
 
   private fun obsidianDialogBg(): GradientDrawable {
-    val density = resources.displayMetrics.density
-    return GradientDrawable().apply {
-      setColor(Color.parseColor(COLOR_CARD))
-      cornerRadius = 8f * density
-      setStroke((1f * density).toInt(), Color.parseColor(COLOR_STROKE))
-    }
+    return DesignTokens.roundedSurface(
+        this,
+        fillColor = DesignTokens.surface(this),
+        strokeColor = DesignTokens.border(this),
+        cornerDp = DesignTokens.RADIUS_DIALOG_DP,
+    )
   }
 
   private fun createHairlineDivider(): View {
     val density = resources.displayMetrics.density
     return View(this).apply {
       layoutParams = ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, (1f * density).toInt().coerceAtLeast(1))
-      setBackgroundColor(Color.parseColor("#222733"))
+      setBackgroundColor(DesignTokens.border(this@IDEConfigurations))
     }
   }
 

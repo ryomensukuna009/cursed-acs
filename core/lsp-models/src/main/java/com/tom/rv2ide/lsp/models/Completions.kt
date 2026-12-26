@@ -17,7 +17,6 @@
 
 package com.tom.rv2ide.lsp.models
 
-import com.tom.rv2ide.fuzzysearch.FuzzySearch
 import com.tom.rv2ide.lsp.CancellableRequestParams
 import com.tom.rv2ide.lsp.edits.DefaultEditHandler
 import com.tom.rv2ide.lsp.edits.IEditHandler
@@ -158,6 +157,7 @@ open class CompletionItem(
   var additionalEditHandler: IEditHandler? = null
   var snippetDescription: SnippetDescription? = null
   var overrideTypeText: String? = null
+  var isAiPrediction: Boolean = false
 
   constructor() :
       this(
@@ -175,6 +175,8 @@ open class CompletionItem(
 
   companion object {
 
+    private const val STRICT_SUBSTRING_FALLBACK_THRESHOLD = 8
+
     @JvmStatic
     @JvmOverloads
     fun matchLevel(
@@ -182,30 +184,157 @@ open class CompletionItem(
         partial: String,
         minMatchRatio: Int = DEFAULT_MIN_MATCH_RATIO,
     ): MatchLevel {
-      if (candidate.startsWith(partial)) {
-        return if (candidate.length == partial.length) {
-          CASE_SENSITIVE_EQUAL
+      return when (strictMatchTier(candidate, partial)) {
+        0 -> CASE_SENSITIVE_EQUAL
+        1 -> CASE_INSENSITIVE_EQUAL
+        2 -> CASE_SENSITIVE_PREFIX
+        3 -> CASE_INSENSITIVE_PREFIX
+        4, 5 -> PARTIAL_MATCH
+        else -> NO_MATCH
+      }
+    }
+
+    /**
+     * Strict 5-tier matching for IntelliSense filtering & ranking:
+     * 0 = exact case-sensitive
+     * 1 = exact case-insensitive
+     * 2 = case-sensitive prefix
+     * 3 = case-insensitive prefix
+     * 4 = tight CamelCase / word-boundary acronym (first char must align with candidate[0])
+     * 5 = contiguous substring
+     * -1 = reject (never include loose scattered characters or unrelated symbols)
+     */
+    @JvmStatic
+    fun strictMatchTier(candidate: String, partial: String): Int {
+      val trimmedCandidate = candidate.trim()
+      if (trimmedCandidate.isEmpty()) return -1
+      val p = partial.trim()
+      if (p.isEmpty()) return 2
+
+      val cleanPartial = p.trimStart('<', '"', '@')
+      val cleanCand = trimmedCandidate.trimStart('<', '"', '@')
+      val targetCand =
+          if (cleanPartial.length < p.length && !trimmedCandidate.startsWith(p.first())) {
+            cleanCand
+          } else {
+            trimmedCandidate
+          }
+      val targetPartial =
+          if (cleanPartial.length < p.length && !trimmedCandidate.startsWith(p.first())) {
+            cleanPartial
+          } else {
+            p
+          }
+      if (targetPartial.isEmpty()) return 3
+
+      if (targetCand == targetPartial) return 0
+      if (targetCand.equals(targetPartial, ignoreCase = true)) return 1
+      if (targetCand.startsWith(targetPartial, ignoreCase = false)) return 2
+      if (targetCand.startsWith(targetPartial, ignoreCase = true)) return 3
+
+      if (targetPartial.length >= 2 && isTightWordBoundaryMatch(targetCand, targetPartial)) {
+        return 4
+      }
+      if (targetPartial.length >= 2 && targetCand.contains(targetPartial, ignoreCase = true)) {
+        return 5
+      }
+      return -1
+    }
+
+    @JvmStatic
+    fun filterAndRank(items: List<CompletionItem>, partial: String): List<CompletionItem> {
+      val cleanPartial = partial.trim()
+      if (cleanPartial.isEmpty()) {
+        return items.sortedWith(CompletionItemComparator::compare)
+      }
+
+      val primary = ArrayList<CompletionItem>(items.size)
+      val substringFallback = ArrayList<CompletionItem>()
+
+      for (item in items) {
+        if (item.isAiPrediction) {
+          primary.add(item)
+          continue
+        }
+        val tier = strictMatchTier(item.ideLabel, cleanPartial)
+        if (tier < 0) continue
+
+        item.matchLevel = when (tier) {
+          0 -> CASE_SENSITIVE_EQUAL
+          1 -> CASE_INSENSITIVE_EQUAL
+          2 -> CASE_SENSITIVE_PREFIX
+          3 -> CASE_INSENSITIVE_PREFIX
+          else -> PARTIAL_MATCH
+        }
+        if (tier <= 4) {
+          primary.add(item)
         } else {
-          CASE_SENSITIVE_PREFIX
+          substringFallback.add(item)
         }
       }
 
-      val lowerCandidate = candidate.lowercase()
-      val lowerPartial = partial.lowercase()
-      if (lowerCandidate.startsWith(lowerPartial)) {
-        return if (lowerCandidate.length == lowerPartial.length) {
-          CASE_INSENSITIVE_EQUAL
-        } else {
-          CASE_INSENSITIVE_PREFIX
+      val combined =
+          if (primary.size < STRICT_SUBSTRING_FALLBACK_THRESHOLD && substringFallback.isNotEmpty()) {
+            ArrayList<CompletionItem>(primary.size + substringFallback.size).apply {
+              addAll(primary)
+              addAll(substringFallback)
+            }
+          } else {
+            primary
+          }
+
+      combined.sortWith { a, b ->
+        if (cleanPartial.isNotEmpty()) {
+          val tierA = if (a.isAiPrediction) -1 else strictMatchTier(a.ideLabel, cleanPartial)
+          val tierB = if (b.isAiPrediction) -1 else strictMatchTier(b.ideLabel, cleanPartial)
+          // Keep exact tier 0 match above AI suggestion if identical, otherwise tier order
+          val adjA = if (tierA == 0) 0 else if (a.isAiPrediction) 1 else tierA + 1
+          val adjB = if (tierB == 0) 0 else if (b.isAiPrediction) 1 else tierB + 1
+          val tierCmp = adjA.compareTo(adjB)
+          if (tierCmp != 0) return@sortWith tierCmp
         }
+        CompletionItemComparator.compare(a, b)
       }
+      return combined
+    }
 
-      val ratio = FuzzySearch.ratio(candidate, partial)
-      if (ratio > minMatchRatio) {
-        return PARTIAL_MATCH
+    private fun isWordBoundary(text: String, idx: Int): Boolean {
+      if (idx <= 0 || idx >= text.length) return idx == 0
+      val cur = text[idx]
+      val prev = text[idx - 1]
+      if (prev == '_' || prev == '-' || prev == '.' || prev == '$' || prev == ':' || prev == '/') {
+        return true
       }
+      if (cur.isUpperCase() && !prev.isUpperCase()) {
+        return true
+      }
+      return false
+    }
 
-      return NO_MATCH
+    private fun isTightWordBoundaryMatch(candidate: String, partial: String): Boolean {
+      if (!candidate[0].equals(partial[0], ignoreCase = true)) return false
+      if (partial[0].isUpperCase() && !candidate[0].isUpperCase()) return false
+
+      var lastMatched = 0
+      var pi = 1
+      var ci = 1
+      while (pi < partial.length && ci < candidate.length) {
+        val pc = partial[pi]
+        val cc = candidate[ci]
+        if (cc.equals(pc, ignoreCase = true)) {
+          val contiguous = (ci == lastMatched + 1)
+          val boundary = isWordBoundary(candidate, ci)
+          val caseValid = !pc.isUpperCase() || cc.isUpperCase() || boundary
+          if ((contiguous || boundary) && caseValid) {
+            lastMatched = ci
+            pi++
+            ci++
+            continue
+          }
+        }
+        ci++
+      }
+      return pi == partial.length
     }
   }
 

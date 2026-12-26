@@ -101,9 +101,7 @@
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:padding="14dp"
-        android:text="⚡ Instant Setup Selected!
-
-Bundled offline Clang/Make toolchain will be used for C/C++ builds without requiring any terminal package downloads. You can install Gradle packages later via Settings > Build System."
+        android:text="Instant Setup Selected.\n\nBundled offline Clang/Make toolchain will be used for C/C++ builds without requiring any terminal package downloads. You can install Gradle packages later via Settings > Build System."
         android:textAppearance="?attr/textAppearanceBodySmall" />
 
     </com.google.android.material.card.MaterialCardView>
@@ -285,7 +283,7 @@ Bundled offline Clang/Make toolchain will be used for C/C++ builds without requi
           android:layout_width="match_parent"
           android:layout_height="wrap_content"
           android:layout_marginTop="4dp"
-          android:text="❌ NDK Not Installed. Please install an offline NDK archive to continue."
+          android:text="NDK Not Installed. Please install an offline NDK archive to continue."
           android:textAppearance="?attr/textAppearanceBodySmall"
           android:textColor="?attr/colorError" />
 

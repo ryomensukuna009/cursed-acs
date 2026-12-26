@@ -66,7 +66,7 @@ import openjdk.source.util.Trees;
 public class SignatureProvider extends CancelableServiceProvider {
 
   public static final SignatureHelp NOT_SUPPORTED =
-      new SignatureHelp(Collections.emptyList(), -1, -1);
+      new SignatureHelp(new ArrayList<>(), -1, -1);
   private final CompilerProvider compiler;
 
   public SignatureProvider(CompilerProvider compiler, ICancelChecker cancelChecker) {
@@ -171,7 +171,7 @@ public class SignatureProvider extends CancelableServiceProvider {
     TypeElement type = typeElement(trees.getTypeMirror(path));
 
     if (type == null) {
-      return Collections.emptyList();
+      return new ArrayList<>();
     }
 
     List<ExecutableElement> list = new ArrayList<>();

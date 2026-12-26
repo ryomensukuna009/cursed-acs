@@ -117,6 +117,11 @@ class QuotaRingView @JvmOverloads constructor(
         super.onDraw(canvas)
         if (arcRect.width() <= 0f || arcRect.height() <= 0f) return
 
+        trackPaint.color = com.tom.rv2ide.ui.design.DesignTokens.border(context)
+        greenPaint.color = com.tom.rv2ide.ui.design.DesignTokens.success(context)
+        redPaint.color = com.tom.rv2ide.ui.design.DesignTokens.error(context)
+        amberPaint.color = com.tom.rv2ide.ui.design.DesignTokens.warning(context)
+
         when (ringState) {
             RingState.UNCHECKED -> {
                 canvas.drawArc(arcRect, 0f, 360f, false, trackPaint)
@@ -142,8 +147,9 @@ class QuotaRingView @JvmOverloads constructor(
                     canvas.drawArc(arcRect, 0f, 360f, false, trackPaint)
                     val usedSweep = used * 360f
                     val remSweep = 360f - usedSweep
-                    // Green = remaining quota, Red = used quota starting at 12 o'clock
-                    canvas.drawArc(arcRect, -90f + usedSweep, remSweep, false, greenPaint)
+                    val remPaint = if (used >= 0.80f) amberPaint else greenPaint
+                    // Green/Amber = remaining quota, Red = used quota starting at 12 o'clock
+                    canvas.drawArc(arcRect, -90f + usedSweep, remSweep, false, remPaint)
                     canvas.drawArc(arcRect, -90f, usedSweep, false, redPaint)
                 }
             }
@@ -151,9 +157,9 @@ class QuotaRingView @JvmOverloads constructor(
     }
 
     companion object {
-        val COLOR_GREEN = Color.parseColor("#3FB950")
-        val COLOR_RED = Color.parseColor("#F85149")
-        val COLOR_AMBER = Color.parseColor("#D29922")
-        val COLOR_TRACK = Color.parseColor("#282E3A")
+        val COLOR_GREEN = Color.parseColor("#34D399")
+        val COLOR_RED = Color.parseColor("#FF5C6C")
+        val COLOR_AMBER = Color.parseColor("#FFB454")
+        val COLOR_TRACK = Color.parseColor("#2A2F38")
     }
 }

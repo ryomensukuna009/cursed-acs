@@ -1,67 +1,43 @@
 <?xml version="1.0" encoding="utf-8"?>
-
-<!--
-  ~  This file is part of AndroidIDE.
-  ~
-  ~  AndroidIDE is free software: you can redistribute it and/or modify
-  ~  it under the terms of the GNU General Public License as published by
-  ~  the Free Software Foundation, either version 3 of the License, or
-  ~  (at your option) any later version.
-  ~
-  ~  AndroidIDE is distributed in the hope that it will be useful,
-  ~  but WITHOUT ANY WARRANTY; without even the implied warranty of
-  ~  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-  ~  GNU General Public License for more details.
-  ~
-  ~  You should have received a copy of the GNU General Public License
-  ~   along with AndroidIDE.  If not, see <https://www.gnu.org/licenses/>.
-  -->
-
 <resources>
     <!--  Color used for success drawables-->
-    <attr
-        format="color"
-        name="colorSuccess" />
+    <attr format="color" name="colorSuccess" />
+
+    <!-- CURSED ACS Design System Semantic Attributes -->
+    <attr format="color" name="dsBg" />
+    <attr format="color" name="dsSurface" />
+    <attr format="color" name="dsSurfaceRaised" />
+    <attr format="color" name="dsBorder" />
+    <attr format="color" name="dsTextPrimary" />
+    <attr format="color" name="dsTextSecondary" />
+    <attr format="color" name="dsAccent" />
+    <attr format="color" name="dsOnAccent" />
+    <attr format="color" name="dsAccentTint" />
+    <attr format="color" name="dsAccentSecondary" />
+    <attr format="color" name="dsSuccess" />
+    <attr format="color" name="dsSuccessTint" />
+    <attr format="color" name="dsWarning" />
+    <attr format="color" name="dsWarningTint" />
+    <attr format="color" name="dsError" />
+    <attr format="color" name="dsErrorTint" />
+    <attr format="color" name="dsInfo" />
+    <attr format="color" name="dsInfoTint" />
 
     <declare-styleable name="VectorMasterView">
-        <attr
-            format="reference"
-            name="vector_src" />
-        <attr
-            format="boolean"
-            name="use_legacy_parser" />
+        <attr format="reference" name="vector_src" />
+        <attr format="boolean" name="use_legacy_parser" />
     </declare-styleable>
 
     <declare-styleable name="FbProgress">
-        <attr
-            name="fbp_progressIndeterminate"
-            format="boolean" />
-        <attr
-            name="fbp_barColor"
-            format="color" />
-        <attr
-            name="fbp_rimColor"
-            format="color" />
-        <attr
-            name="fbp_rimWidth"
-            format="dimension" />
-        <attr
-            name="fbp_spinSpeed"
-            format="float" />
-        <attr
-            name="fbp_barSpinCycleTime"
-            format="integer" />
-        <attr
-            name="fbp_circleRadius"
-            format="dimension" />
-        <attr
-            name="fbp_fillRadius"
-            format="boolean" />
-        <attr
-            name="fbp_barWidth"
-            format="dimension" />
-        <attr
-            name="fbp_linearProgress"
-            format="boolean" />
+        <attr name="fbp_progressIndeterminate" format="boolean" />
+        <attr name="fbp_barColor" format="color" />
+        <attr name="fbp_rimColor" format="color" />
+        <attr name="fbp_rimWidth" format="dimension" />
+        <attr name="fbp_spinSpeed" format="float" />
+        <attr name="fbp_barSpinCycleTime" format="integer" />
+        <attr name="fbp_circleRadius" format="dimension" />
+        <attr name="fbp_fillRadius" format="boolean" />
+        <attr name="fbp_barWidth" format="dimension" />
+        <attr name="fbp_linearProgress" format="boolean" />
     </declare-styleable>
 </resources>

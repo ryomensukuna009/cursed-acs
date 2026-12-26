@@ -284,14 +284,18 @@ class NdkSmokeTester(
     }
   }
 
-  fun verifyElfSharedLibrary(file: File): ElfVerificationResult = Companion.verifyElfSharedLibrary(file)
+  @JvmOverloads
+  fun verifyElfSharedLibrary(file: File, expectedAbi: String? = null): ElfVerificationResult =
+      Companion.verifyElfSharedLibrary(file, expectedAbi)
 
   companion object {
     /**
-     * Verifies that the specified file exists, is non-empty, contains a valid 64-bit ELF header,
-     * and targets the arm64-v8a (EM_AARCH64) machine architecture.
+     * Verifies that the specified file exists, is non-empty, contains a valid ELF header,
+     * and matches [expectedAbi] (e.g. `armeabi-v7a`, `arm64-v8a`, `x86`, `x86_64`), or any
+     * supported Android ABI when [expectedAbi] is null or unspecified.
      */
-    fun verifyElfSharedLibrary(file: File): ElfVerificationResult {
+    @JvmOverloads
+    fun verifyElfSharedLibrary(file: File, expectedAbi: String? = null): ElfVerificationResult {
     if (!file.exists() || !file.isFile) {
       return ElfVerificationResult(
           isValid = false,
@@ -344,15 +348,6 @@ class NdkSmokeTester(
 
         val elfClass = header[4].toInt() and 0xFF // 1 = 32-bit, 2 = 64-bit
         val is64Bit = elfClass == 2
-        if (!is64Bit) {
-          return ElfVerificationResult(
-              isValid = false,
-              sizeBytes = size,
-              is64Bit = false,
-              errorMessage = "ELF class is not 64-bit (EI_CLASS = $elfClass, expected 2 for arm64-v8a)",
-          )
-        }
-
         val dataEncoding = header[5].toInt() and 0xFF // 1 = little endian, 2 = big endian
         val isLittleEndian = dataEncoding == 1
 
@@ -373,23 +368,59 @@ class NdkSmokeTester(
               else -> "machine-$machine"
             }
 
-        if (machine != 183) { // 183 = EM_AARCH64
-          return ElfVerificationResult(
-              isValid = false,
-              sizeBytes = size,
-              is64Bit = is64Bit,
-              isLittleEndian = isLittleEndian,
-              machine = machine,
-              architecture = arch,
-              errorMessage =
-                  "Incompatible machine architecture: $arch (EM_MACHINE = $machine, expected 183 for arm64-v8a)",
-          )
+        val normAbi = expectedAbi?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
+        val (expectedClass, expectedMachine, abiLabel) = when (normAbi) {
+          "armeabi-v7a", "armeabi" -> Triple(1, 40, normAbi)
+          "arm64-v8a" -> Triple(2, 183, "arm64-v8a")
+          "x86" -> Triple(1, 3, "x86")
+          "x86_64" -> Triple(2, 62, "x86_64")
+          else -> Triple(null, null, null)
+        }
+
+        if (expectedClass != null && expectedMachine != null) {
+          if (elfClass != expectedClass) {
+            val bitDesc = if (expectedClass == 2) "64-bit" else "32-bit"
+            return ElfVerificationResult(
+                isValid = false,
+                sizeBytes = size,
+                is64Bit = is64Bit,
+                isLittleEndian = isLittleEndian,
+                machine = machine,
+                architecture = arch,
+                errorMessage = "ELF class is not $bitDesc (EI_CLASS = $elfClass, expected $expectedClass for $abiLabel)",
+            )
+          }
+          if (machine != expectedMachine) {
+            return ElfVerificationResult(
+                isValid = false,
+                sizeBytes = size,
+                is64Bit = is64Bit,
+                isLittleEndian = isLittleEndian,
+                machine = machine,
+                architecture = arch,
+                errorMessage = "Incompatible machine architecture: $arch (e_machine = $machine, expected $expectedMachine for $abiLabel)",
+            )
+          }
+        } else {
+          val validAndroidElf = (elfClass == 1 && (machine == 40 || machine == 3)) ||
+              (elfClass == 2 && (machine == 183 || machine == 62))
+          if (!validAndroidElf) {
+            return ElfVerificationResult(
+                isValid = false,
+                sizeBytes = size,
+                is64Bit = is64Bit,
+                isLittleEndian = isLittleEndian,
+                machine = machine,
+                architecture = arch,
+                errorMessage = "Unsupported Android ELF binary: EI_CLASS=$elfClass, e_machine=$machine ($arch)",
+            )
+          }
         }
 
         ElfVerificationResult(
             isValid = true,
             sizeBytes = size,
-            is64Bit = true,
+            is64Bit = is64Bit,
             isLittleEndian = isLittleEndian,
             machine = machine,
             architecture = arch,

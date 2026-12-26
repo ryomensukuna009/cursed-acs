@@ -61,6 +61,8 @@ import android.view.View
 
 import android.view.ViewGroup
 
+import android.view.WindowManager
+
 import android.view.inputmethod.InputMethodManager
 
 import android.widget.EditText
@@ -516,18 +518,23 @@ class ChatFragment : Fragment() {
 
     private var visibleMessageLimit: Int = CHAT_PAGE_SIZE
     private var isLoadingEarlierMessages: Boolean = false
+    private var lastUiStreamApplyMs: Long = 0L
 
     private val conversationUpdateRunnable = Runnable {
         if (!isAdded || view == null) return@Runnable
         val conversation = pendingConversationUpdate ?: return@Runnable
         pendingConversationUpdate = null
+        lastUiStreamApplyMs = System.currentTimeMillis()
         if (currentDisplayedSessionId.isNotBlank() && conversation.id != currentDisplayedSessionId) {
             return@Runnable
         }
         val lastMsg = conversation.messages.lastOrNull()
         val expectedVisibleCount = conversation.messages.size.coerceAtMost(visibleMessageLimit)
         conversationTitleText.text = conversation.title.ifBlank { "New Conversation" }
-        if (lastMsg != null && lastMsg.isStreaming && chatMessageAdapter.displayedMessageCount == expectedVisibleCount) {
+        if (lastMsg != null && lastMsg.isStreaming &&
+            chatMessageAdapter.displayedMessageCount == expectedVisibleCount &&
+            chatMessageAdapter.isLastDisplayedMessage(lastMsg.id)
+        ) {
             // Read follow state before the streamed row changes height; otherwise a
             // layout update may look like a user-requested jump to the newest item.
             val shouldFollowStream = !chatRecyclerView.canScrollVertically(1) &&
@@ -560,9 +567,16 @@ class ChatFragment : Fragment() {
                 return
             }
             pendingConversationUpdate = conversation
+            val isStreamingTail = conversation.messages.lastOrNull()?.isStreaming == true
+            val now = System.currentTimeMillis()
+            val elapsed = now - lastUiStreamApplyMs
             view?.let { v ->
                 v.removeCallbacks(conversationUpdateRunnable)
-                v.post(conversationUpdateRunnable)
+                if (isStreamingTail && elapsed in 0 until STREAM_UI_COALESCE_MS) {
+                    v.postDelayed(conversationUpdateRunnable, (STREAM_UI_COALESCE_MS - elapsed).coerceAtLeast(16L))
+                } else {
+                    v.post(conversationUpdateRunnable)
+                }
             }
         }
 
@@ -592,6 +606,9 @@ class ChatFragment : Fragment() {
 
         private const val ACTIVE_PROVIDER_PING_TTL_MS = 5 * 60 * 1000L
         private const val CHAT_PAGE_SIZE = 20
+        private const val STREAM_UI_COALESCE_MS = 65L
+        private const val KEY_AGENT_KEEP_SCREEN_ON = "KEY_AGENT_KEEP_SCREEN_ON"
+        private const val ACTION_KEEP_SCREEN_ON = -1001
 
         @Volatile
         private var lastLazyVerifiedProviderId: String? = null
@@ -813,6 +830,10 @@ class ChatFragment : Fragment() {
 
         super.onResume()
         cachedUserRootProject = null
+        applyKeepScreenOnFlag()
+        com.tom.rv2ide.ui.design.CursedDialogHelper.providerKeyLookup = { c, hintOrTitle, maskedOrLabel ->
+            resolveSecretForCopy(c, hintOrTitle, maskedOrLabel)
+        }
 
         val prefs = androidx.preference.PreferenceManager.getDefaultSharedPreferences(requireContext())
         val lastProj = prefs.getString("last_opened_project_path", null)
@@ -898,7 +919,10 @@ class ChatFragment : Fragment() {
         attachedFileContainer?.visibility = View.VISIBLE
         attachmentStrip?.visibility = View.VISIBLE
         attachedFileName?.text = if (file.isDirectory) "${file.name}/" else "${file.name} · ${formatFileSize(file.length())}"
-        attachedFileIcon?.setImageResource(if (file.isDirectory) R.drawable.ic_folder else R.drawable.ic_file)
+        attachedFileIcon?.setImageResource(
+            if (file.isDirectory) com.tom.rv2ide.resources.R.drawable.ic_lucide_folder
+            else com.tom.rv2ide.resources.R.drawable.ic_lucide_file
+        )
         applyComposerSendStopState(aiRequestHandler.isGenerating())
         showSnackbar("Attached '${file.name}' to Agent context")
     }
@@ -938,15 +962,15 @@ class ChatFragment : Fragment() {
             val d = resources.displayMetrics.density
             fun px(v: Int) = (v * d).toInt()
             var folderDlg: androidx.appcompat.app.AlertDialog? = null
-            val shell = com.tom.rv2ide.artificial.dialogs.ObsidianDialogHelper.createDialogShell(ctx, 14)
-            shell.addView(com.tom.rv2ide.artificial.dialogs.ObsidianDialogHelper.createHeader(
+            val shell = com.tom.rv2ide.ui.design.CursedDialogHelper.createDialogShell(ctx, 20)
+            shell.addView(com.tom.rv2ide.ui.design.CursedDialogHelper.createHeader(
                 ctx, "Attach Project Folder", "Include directory layout in prompt"
             ) { folderDlg?.dismiss() })
             val scroll = ScrollView(ctx).apply {
                 layoutParams = LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
                     (300 * d).toInt()
-                ).apply { topMargin = px(10) }
+                ).apply { topMargin = px(12) }
             }
             val list = LinearLayout(ctx).apply { orientation = LinearLayout.VERTICAL }
             scroll.addView(list)
@@ -955,15 +979,16 @@ class ChatFragment : Fragment() {
                 val label = if (rel.isBlank()) "[Project Root] ${root.name}" else "$rel/"
                 val row = TextView(ctx).apply {
                     text = label
-                    textSize = 12.5f
-                    typeface = android.graphics.Typeface.MONOSPACE
-                    setTextColor(com.tom.rv2ide.artificial.dialogs.ObsidianDialogHelper.TEXT_PRIMARY)
+                    textSize = 13f
+                    typeface = com.tom.rv2ide.ui.design.DesignTokens.jetbrainsMonoRegular(ctx)
+                    setTextColor(com.tom.rv2ide.ui.design.DesignTokens.textPrimary(ctx))
                     setPadding(px(12), px(10), px(12), px(10))
-                    background = com.tom.rv2ide.artificial.dialogs.ObsidianDialogHelper.rippleSurface(
+                    background = com.tom.rv2ide.ui.design.DesignTokens.roundedSurface(
                         ctx,
-                        com.tom.rv2ide.artificial.dialogs.ObsidianDialogHelper.BG_SURFACE,
-                        com.tom.rv2ide.artificial.dialogs.ObsidianDialogHelper.STROKE_HAIRLINE,
-                        8
+                        fillColor = com.tom.rv2ide.ui.design.DesignTokens.surface(ctx),
+                        strokeColor = com.tom.rv2ide.ui.design.DesignTokens.border(ctx),
+                        cornerDp = com.tom.rv2ide.ui.design.DesignTokens.RADIUS_ROW_DP,
+                        strokeDp = 1
                     )
                     layoutParams = LinearLayout.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT,
@@ -979,7 +1004,7 @@ class ChatFragment : Fragment() {
                 list.addView(row)
             }
             shell.addView(scroll)
-            folderDlg = com.tom.rv2ide.artificial.dialogs.ObsidianDialogHelper.showCustomDialog(ctx, shell, 0.90f)
+            folderDlg = com.tom.rv2ide.ui.design.CursedDialogHelper.showCustomDialog(ctx, shell, 0.90f)
         } catch (e: Exception) {
             showSnackbar("Failed to list project folders: ${e.message}")
         }
@@ -1367,6 +1392,13 @@ class ChatFragment : Fragment() {
 
                     }
 
+                    if (dy < -4 && !isLoadingEarlierMessages && chatMessageAdapter.hasMoreEarlierMessages()) {
+                        val firstVis = chatLayoutManager.findFirstVisibleItemPosition()
+                        if (firstVis in 0..2) {
+                            loadEarlierMessages()
+                        }
+                    }
+
                 }
 
             })
@@ -1592,10 +1624,7 @@ class ChatFragment : Fragment() {
             if (!explicitWebSearchActive && !cfg.enabled) {
                 val statusWhenEnabled = webSearchManager.getSearchStatus(cfg.copy(enabled = true), geminiGrounding)
                 if (statusWhenEnabled == WebSearchStatus.NEEDS_CONFIG) {
-                    ProviderProfileDialogs.showWebSearchConfigDialog(
-                        context = requireContext(),
-                        scope = viewLifecycleOwner.lifecycleScope
-                    ) { newCfg ->
+                    openWebSearchSettingsDialog { newCfg ->
                         explicitWebSearchActive = newCfg.enabled
                         refreshHeaderBar()
                     }
@@ -1610,10 +1639,7 @@ class ChatFragment : Fragment() {
         }
 
         webSearchToggleBtn.setOnLongClickListener {
-            ProviderProfileDialogs.showWebSearchConfigDialog(
-                context = requireContext(),
-                scope = viewLifecycleOwner.lifecycleScope
-            ) { newCfg ->
+            openWebSearchSettingsDialog { newCfg ->
                 explicitWebSearchActive = newCfg.enabled
                 refreshHeaderBar()
             }
@@ -2133,17 +2159,16 @@ class ChatFragment : Fragment() {
             val chipLayout = LinearLayout(ctx).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
-                setPadding(px(8), px(4), px(4), px(4))
-                background = com.tom.rv2ide.artificial.dialogs.ObsidianDialogHelper.roundedSurface(
+                setPadding(px(10), px(4), px(6), px(4))
+                background = com.tom.rv2ide.ui.design.DesignTokens.pillDrawable(
                     ctx,
-                    Color.parseColor("#1D212A"),
-                    Color.parseColor("#282E3A"),
-                    6,
-                    1
+                    fillColor = com.tom.rv2ide.ui.design.DesignTokens.surfaceRaised(ctx),
+                    strokeColor = com.tom.rv2ide.ui.design.DesignTokens.border(ctx),
+                    strokeDp = 1
                 )
                 layoutParams = LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.WRAP_CONTENT,
-                    px(26)
+                    px(28)
                 ).apply { marginEnd = px(6) }
             }
 
@@ -2155,17 +2180,17 @@ class ChatFragment : Fragment() {
                         if (!rel.isNullOrBlank()) {
                             FileTypeIconHelper.bindIconView(this, rel)
                         } else {
-                            setImageResource(R.drawable.ic_code)
-                            imageTintList = android.content.res.ColorStateList.valueOf(Color.parseColor("#6E8BFF"))
+                            setImageResource(com.tom.rv2ide.resources.R.drawable.ic_lucide_code_2)
+                            imageTintList = android.content.res.ColorStateList.valueOf(com.tom.rv2ide.ui.design.DesignTokens.accent(ctx))
                         }
                     }
                     MentionKind.ERRORS -> {
-                        setImageResource(R.drawable.ic_error)
-                        imageTintList = android.content.res.ColorStateList.valueOf(Color.parseColor("#F85149"))
+                        setImageResource(com.tom.rv2ide.resources.R.drawable.ic_lucide_alert_circle)
+                        imageTintList = android.content.res.ColorStateList.valueOf(com.tom.rv2ide.ui.design.DesignTokens.error(ctx))
                     }
                     MentionKind.LOGCAT -> {
-                        setImageResource(R.drawable.ic_terminal)
-                        imageTintList = android.content.res.ColorStateList.valueOf(Color.parseColor("#D29922"))
+                        setImageResource(com.tom.rv2ide.resources.R.drawable.ic_lucide_terminal)
+                        imageTintList = android.content.res.ColorStateList.valueOf(com.tom.rv2ide.ui.design.DesignTokens.warning(ctx))
                     }
                     MentionKind.FILE, MentionKind.EXTERNAL_FILE -> {
                         FileTypeIconHelper.bindIconView(this, chip.relativePath ?: chip.label)
@@ -2177,8 +2202,8 @@ class ChatFragment : Fragment() {
             val labelTv = TextView(ctx).apply {
                 text = chip.label
                 textSize = 11.5f
-                typeface = Typeface.MONOSPACE
-                setTextColor(Color.parseColor("#F1F3F5"))
+                typeface = com.tom.rv2ide.ui.design.DesignTokens.jetbrainsMonoRegular(ctx)
+                setTextColor(com.tom.rv2ide.ui.design.DesignTokens.textPrimary(ctx))
                 maxLines = 1
                 ellipsize = android.text.TextUtils.TruncateAt.MIDDLE
                 maxWidth = px(140)
@@ -2190,8 +2215,8 @@ class ChatFragment : Fragment() {
                 val sizeTv = TextView(ctx).apply {
                     text = sizeText
                     textSize = 10.5f
-                    typeface = Typeface.MONOSPACE
-                    setTextColor(Color.parseColor("#8B949E"))
+                    typeface = com.tom.rv2ide.ui.design.DesignTokens.jetbrainsMonoRegular(ctx)
+                    setTextColor(com.tom.rv2ide.ui.design.DesignTokens.textSecondary(ctx))
                     maxLines = 1
                     layoutParams = LinearLayout.LayoutParams(
                         ViewGroup.LayoutParams.WRAP_CONTENT,
@@ -2213,9 +2238,9 @@ class ChatFragment : Fragment() {
                 }
             }
             removeBtn.addView(ImageView(ctx).apply {
-                layoutParams = FrameLayout.LayoutParams(px(11), px(11), Gravity.CENTER)
-                setImageResource(R.drawable.ic_clear)
-                imageTintList = android.content.res.ColorStateList.valueOf(Color.parseColor("#9AA3B2"))
+                layoutParams = FrameLayout.LayoutParams(px(12), px(12), Gravity.CENTER)
+                setImageResource(com.tom.rv2ide.resources.R.drawable.ic_lucide_x)
+                imageTintList = android.content.res.ColorStateList.valueOf(com.tom.rv2ide.ui.design.DesignTokens.textSecondary(ctx))
             })
             chipLayout.addView(removeBtn)
             container.addView(chipLayout)
@@ -2224,7 +2249,7 @@ class ChatFragment : Fragment() {
 
     private fun armSkill(skill: com.tom.rv2ide.artificial.skills.SkillRecord) {
         armedSkillRecord = skill
-        tvArmedSkillName?.text = "⚡ /${skill.id}"
+        tvArmedSkillName?.text = "/${skill.id}"
         activeSkillChipRow?.visibility = View.VISIBLE
     }
 
@@ -2429,7 +2454,7 @@ class ChatFragment : Fragment() {
                     isFocusable = true
                 }
                 val cb = android.widget.CheckBox(ctx).apply {
-                    buttonTintList = android.content.res.ColorStateList.valueOf(Color.parseColor("#6E8BFF"))
+                    buttonTintList = android.content.res.ColorStateList.valueOf(com.tom.rv2ide.ui.design.DesignTokens.accent(ctx))
                     isClickable = false
                     isFocusable = false
                     layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
@@ -2444,16 +2469,16 @@ class ChatFragment : Fragment() {
                     layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
                 }
                 val nameTv = TextView(ctx).apply {
-                    textSize = 12.5f
-                    typeface = Typeface.DEFAULT_BOLD
-                    setTextColor(Color.parseColor("#F1F3F5"))
+                    textSize = 13.5f
+                    typeface = com.tom.rv2ide.ui.design.DesignTokens.figtreeSemibold(ctx)
+                    setTextColor(com.tom.rv2ide.ui.design.DesignTokens.textPrimary(ctx))
                     maxLines = 1
                     ellipsize = android.text.TextUtils.TruncateAt.MIDDLE
                 }
                 val pathTv = TextView(ctx).apply {
-                    textSize = 10.5f
-                    typeface = Typeface.MONOSPACE
-                    setTextColor(Color.parseColor("#9AA3B2"))
+                    textSize = 11f
+                    typeface = com.tom.rv2ide.ui.design.DesignTokens.jetbrainsMonoRegular(ctx)
+                    setTextColor(com.tom.rv2ide.ui.design.DesignTokens.textSecondary(ctx))
                     maxLines = 1
                     ellipsize = android.text.TextUtils.TruncateAt.START
                 }
@@ -2647,31 +2672,41 @@ class ChatFragment : Fragment() {
                 is SlashSuggestion.SkillItem -> {
                     holder.iconIv.visibility = View.GONE
                     holder.badgeTv.text = "SKILL"
-                    holder.badgeTv.setTextColor(Color.parseColor("#6E8BFF"))
-                    holder.badgeTv.background = android.graphics.drawable.GradientDrawable().apply {
-                        cornerRadius = 4 * d
-                        setColor(Color.parseColor("#1A2238"))
-                        setStroke(d.toInt(), Color.parseColor("#3A4D8F"))
-                    }
+                    holder.badgeTv.setTextColor(com.tom.rv2ide.ui.design.DesignTokens.accent(ctx))
+                    holder.badgeTv.background = com.tom.rv2ide.ui.design.DesignTokens.roundedSurface(
+                        ctx,
+                        fillColor = com.tom.rv2ide.ui.design.DesignTokens.accentTint(ctx),
+                        strokeColor = com.tom.rv2ide.ui.design.DesignTokens.accent(ctx),
+                        cornerDp = 8,
+                        strokeDp = 1
+                    )
                     holder.scopeTv.visibility = View.VISIBLE
                     val isProject = item.skill.scope == com.tom.rv2ide.artificial.skills.SkillScope.WORKSPACE
                     holder.scopeTv.text = if (isProject) "Project" else "Global"
-                    holder.scopeTv.setTextColor(Color.parseColor(if (isProject) "#3FB950" else "#9AA3B2"))
-                    holder.scopeTv.background = android.graphics.drawable.GradientDrawable().apply {
-                        cornerRadius = 4 * d
-                        setColor(Color.parseColor(if (isProject) "#112419" else "#1D212A"))
-                    }
+                    holder.scopeTv.setTextColor(
+                        if (isProject) com.tom.rv2ide.ui.design.DesignTokens.success(ctx)
+                        else com.tom.rv2ide.ui.design.DesignTokens.textSecondary(ctx)
+                    )
+                    holder.scopeTv.background = com.tom.rv2ide.ui.design.DesignTokens.roundedSurface(
+                        ctx,
+                        fillColor = if (isProject) com.tom.rv2ide.ui.design.DesignTokens.successTint(ctx) else com.tom.rv2ide.ui.design.DesignTokens.surfaceRaised(ctx),
+                        strokeColor = Color.TRANSPARENT,
+                        cornerDp = 8,
+                        strokeDp = 0
+                    )
                 }
                 is SlashSuggestion.BuiltInItem -> {
                     holder.iconIv.visibility = View.GONE
                     holder.scopeTv.visibility = View.GONE
                     holder.badgeTv.text = item.badge
-                    holder.badgeTv.setTextColor(Color.parseColor("#CBD5E1"))
-                    holder.badgeTv.background = android.graphics.drawable.GradientDrawable().apply {
-                        cornerRadius = 4 * d
-                        setColor(Color.parseColor("#1D212A"))
-                        setStroke(d.toInt(), Color.parseColor("#282E3A"))
-                    }
+                    holder.badgeTv.setTextColor(com.tom.rv2ide.ui.design.DesignTokens.textPrimary(ctx))
+                    holder.badgeTv.background = com.tom.rv2ide.ui.design.DesignTokens.roundedSurface(
+                        ctx,
+                        fillColor = com.tom.rv2ide.ui.design.DesignTokens.surfaceRaised(ctx),
+                        strokeColor = com.tom.rv2ide.ui.design.DesignTokens.border(ctx),
+                        cornerDp = 8,
+                        strokeDp = 1
+                    )
                 }
                 is SlashSuggestion.MentionItem -> {
                     holder.scopeTv.visibility = View.GONE
@@ -2682,17 +2717,17 @@ class ChatFragment : Fragment() {
                             if (!item.relativePath.isNullOrBlank()) {
                                 FileTypeIconHelper.bindIconView(holder.iconIv, item.relativePath)
                             } else {
-                                holder.iconIv.setImageResource(R.drawable.ic_code)
-                                holder.iconIv.imageTintList = android.content.res.ColorStateList.valueOf(Color.parseColor("#6E8BFF"))
+                                holder.iconIv.setImageResource(com.tom.rv2ide.resources.R.drawable.ic_lucide_code_2)
+                                holder.iconIv.imageTintList = android.content.res.ColorStateList.valueOf(com.tom.rv2ide.ui.design.DesignTokens.accent(ctx))
                             }
                         }
                         MentionKind.ERRORS -> {
-                            holder.iconIv.setImageResource(R.drawable.ic_error)
-                            holder.iconIv.imageTintList = android.content.res.ColorStateList.valueOf(Color.parseColor("#F85149"))
+                            holder.iconIv.setImageResource(com.tom.rv2ide.resources.R.drawable.ic_lucide_alert_circle)
+                            holder.iconIv.imageTintList = android.content.res.ColorStateList.valueOf(com.tom.rv2ide.ui.design.DesignTokens.error(ctx))
                         }
                         MentionKind.LOGCAT -> {
-                            holder.iconIv.setImageResource(R.drawable.ic_terminal)
-                            holder.iconIv.imageTintList = android.content.res.ColorStateList.valueOf(Color.parseColor("#D29922"))
+                            holder.iconIv.setImageResource(com.tom.rv2ide.resources.R.drawable.ic_lucide_terminal)
+                            holder.iconIv.imageTintList = android.content.res.ColorStateList.valueOf(com.tom.rv2ide.ui.design.DesignTokens.warning(ctx))
                         }
                         MentionKind.FILE, MentionKind.EXTERNAL_FILE -> {
                             FileTypeIconHelper.bindIconView(holder.iconIv, item.relativePath ?: item.label)
@@ -2700,12 +2735,17 @@ class ChatFragment : Fragment() {
                     }
                     val isPinned = item.kind != MentionKind.FILE
                     holder.badgeTv.text = item.badge
-                    holder.badgeTv.setTextColor(Color.parseColor(if (isPinned) "#6E8BFF" else "#CBD5E1"))
-                    holder.badgeTv.background = android.graphics.drawable.GradientDrawable().apply {
-                        cornerRadius = 4 * d
-                        setColor(Color.parseColor(if (isPinned) "#1A2238" else "#1D212A"))
-                        setStroke(d.toInt(), Color.parseColor(if (isPinned) "#3A4D8F" else "#282E3A"))
-                    }
+                    holder.badgeTv.setTextColor(
+                        if (isPinned) com.tom.rv2ide.ui.design.DesignTokens.accent(ctx)
+                        else com.tom.rv2ide.ui.design.DesignTokens.textPrimary(ctx)
+                    )
+                    holder.badgeTv.background = com.tom.rv2ide.ui.design.DesignTokens.roundedSurface(
+                        ctx,
+                        fillColor = if (isPinned) com.tom.rv2ide.ui.design.DesignTokens.accentTint(ctx) else com.tom.rv2ide.ui.design.DesignTokens.surfaceRaised(ctx),
+                        strokeColor = if (isPinned) com.tom.rv2ide.ui.design.DesignTokens.accent(ctx) else com.tom.rv2ide.ui.design.DesignTokens.border(ctx),
+                        cornerDp = 8,
+                        strokeDp = 1
+                    )
                 }
             }
 
@@ -2859,16 +2899,193 @@ class ChatFragment : Fragment() {
         dialog = com.tom.rv2ide.artificial.dialogs.ObsidianDialogHelper.showCustomDialog(ctx, shell, 0.90f)
     }
 
+    private fun isKeepScreenOnEnabled(): Boolean {
+        val ctx = context ?: return false
+        return ctx.applicationContext
+            .getSharedPreferences(com.tom.rv2ide.artificial.preferences.AIAgentPreferences.PREFS_NAME, Context.MODE_PRIVATE)
+            .getBoolean(KEY_AGENT_KEEP_SCREEN_ON, false)
+    }
+
+    private fun setKeepScreenOnEnabled(enabled: Boolean) {
+        val ctx = context ?: return
+        ctx.applicationContext
+            .getSharedPreferences(com.tom.rv2ide.artificial.preferences.AIAgentPreferences.PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_AGENT_KEEP_SCREEN_ON, enabled)
+            .apply()
+        applyKeepScreenOnFlag(forceClear = !enabled)
+    }
+
+    private fun applyKeepScreenOnFlag(forceClear: Boolean = false) {
+        val win = activity?.window ?: return
+        val shouldKeepOn = !forceClear && isAdded && isKeepScreenOnEnabled()
+        if (shouldKeepOn) {
+            win.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        } else {
+            win.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+    }
+
+    private fun resolveSecretForCopy(ctx: Context, hintOrTitle: String, maskedOrLabel: String?): String? {
+        val poolMgr = com.tom.rv2ide.artificial.providers.ProviderKeyPoolManager.getInstance(ctx)
+        if (!maskedOrLabel.isNullOrBlank()) {
+            for (prof in registryManager.getAllProfiles()) {
+                for (entry in poolMgr.getKeys(prof.id)) {
+                    if (maskedOrLabel.contains(entry.maskedPreview) &&
+                        (hintOrTitle.isBlank() || hintOrTitle.contains(prof.displayName, ignoreCase = true) || hintOrTitle.contains(prof.baseUrl, ignoreCase = true))
+                    ) {
+                        return poolMgr.getPlaintextKey(prof.id, entry.id)
+                    }
+                }
+            }
+        }
+        val matchedProfile = registryManager.getAllProfiles().firstOrNull { p ->
+            (hintOrTitle.contains(p.displayName, ignoreCase = true) && p.displayName.isNotBlank()) ||
+                (p.baseUrl.isNotBlank() && hintOrTitle.contains(p.baseUrl, ignoreCase = true))
+        }
+        val pid = matchedProfile?.id ?: agentsHelper.getProvider()
+        return poolMgr.getActiveHealthyKey(pid)?.second
+            ?: poolMgr.getKeys(pid).firstOrNull()?.let { poolMgr.getPlaintextKey(pid, it.id) }
+            ?: com.tom.rv2ide.artificial.secrets.SecureKeyStore.getProviderApiKey(ctx, pid)
+    }
+
+    private fun openWebSearchSettingsDialog(onSaved: (com.tom.rv2ide.artificial.tools.WebSearchConfig) -> Unit) {
+        val ctx = context ?: return
+        if (!com.tom.rv2ide.ui.design.CursedDialogHelper.isCopyApiKeyButtonEnabled(ctx)) {
+            ProviderProfileDialogs.showWebSearchConfigDialog(
+                context = ctx,
+                scope = viewLifecycleOwner.lifecycleScope,
+                onConfigSaved = onSaved
+            )
+            return
+        }
+        val currentCfg = webSearchManager.getConfig()
+        val d = resources.displayMetrics.density
+        fun px(v: Int) = (v * d).toInt()
+        var dlg: androidx.appcompat.app.AlertDialog? = null
+        val shell = com.tom.rv2ide.ui.design.CursedDialogHelper.createDialogShell(ctx, 18)
+        shell.addView(com.tom.rv2ide.ui.design.CursedDialogHelper.createHeader(ctx, "Web Search & Grounding Tools") { dlg?.dismiss() })
+
+        val scroll = ScrollView(ctx).apply {
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = px(10)
+                bottomMargin = px(10)
+            }
+        }
+        val body = LinearLayout(ctx).apply { orientation = LinearLayout.VERTICAL }
+        val enabledCheck = android.widget.CheckBox(ctx).apply {
+            text = "Enable Live Web Search & URL Fetching Tools"
+            isChecked = currentCfg.enabled
+        }
+        body.addView(enabledCheck)
+
+        val types = com.tom.rv2ide.artificial.tools.SearchProviderType.entries
+        val typeSpinner = android.widget.Spinner(ctx).apply {
+            adapter = android.widget.ArrayAdapter(ctx, android.R.layout.simple_spinner_dropdown_item, types.map { it.displayName })
+            setSelection(types.indexOf(currentCfg.providerType).coerceAtLeast(0))
+        }
+        body.addView(TextView(ctx).apply { text = "Web Search Provider"; textSize = 12f; setPadding(0, px(8), 0, px(4)) })
+        body.addView(typeSpinner)
+
+        val existingSearchKey = webSearchManager.getSearchApiKey(currentCfg.providerType).orEmpty()
+        val keyHint = if (existingSearchKey.isNotBlank()) "Saved API Key (leave blank to keep)" else "Enter Search API Key"
+        body.addView(TextView(ctx).apply { text = "Search API Key"; textSize = 12f; setPadding(0, px(8), 0, px(4)) })
+
+        val keyRow = LinearLayout(ctx).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val searchKeyInput = com.tom.rv2ide.ui.design.CursedDialogHelper.createInput(ctx, keyHint).apply {
+            inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val copySearchKeyBtn = com.tom.rv2ide.ui.design.CursedDialogHelper.createCompactCopyIconButton(ctx, "Copy Search API Key") {
+            val selectedType = types[typeSpinner.selectedItemPosition]
+            val secret = searchKeyInput.text?.toString()?.trim()?.takeIf { it.isNotEmpty() }
+                ?: webSearchManager.getSearchApiKey(selectedType)
+            com.tom.rv2ide.ui.design.CursedDialogHelper.copySecretToClipboard(ctx, "Search API Key", secret)
+        }.apply {
+            (layoutParams as? LinearLayout.LayoutParams)?.marginStart = px(6)
+        }
+        keyRow.addView(searchKeyInput)
+        keyRow.addView(copySearchKeyBtn)
+        body.addView(keyRow)
+
+        body.addView(TextView(ctx).apply { text = "Custom Search Endpoint URL (optional)"; textSize = 12f; setPadding(0, px(8), 0, px(4)) })
+        val customUrlInput = com.tom.rv2ide.ui.design.CursedDialogHelper.createInput(ctx, "https://search.example.com/search", currentCfg.customEndpointUrl).apply {
+            inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_VARIATION_URI
+        }
+        body.addView(customUrlInput)
+
+        val cleartextCheck = android.widget.CheckBox(ctx).apply {
+            text = "Allow Cleartext HTTP for Custom Search Endpoint (LAN only)"
+            isChecked = currentCfg.allowCleartextCustomEndpoint
+        }
+        body.addView(cleartextCheck)
+
+        body.addView(TextView(ctx).apply { text = "Max Search Results (1 - 10)"; textSize = 12f; setPadding(0, px(8), 0, px(4)) })
+        val limitInput = com.tom.rv2ide.ui.design.CursedDialogHelper.createInput(ctx, "5", currentCfg.resultLimit.toString()).apply {
+            inputType = android.text.InputType.TYPE_CLASS_NUMBER
+        }
+        body.addView(limitInput)
+
+        body.addView(TextView(ctx).apply { text = "Timeout (seconds, 5 - 60)"; textSize = 12f; setPadding(0, px(8), 0, px(4)) })
+        val timeoutInput = com.tom.rv2ide.ui.design.CursedDialogHelper.createInput(ctx, "15", currentCfg.timeoutSec.toString()).apply {
+            inputType = android.text.InputType.TYPE_CLASS_NUMBER
+        }
+        body.addView(timeoutInput)
+
+        scroll.addView(body)
+        shell.addView(scroll)
+
+        val btnRow = LinearLayout(ctx).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.END
+        }
+        btnRow.addView(com.tom.rv2ide.ui.design.CursedDialogHelper.createPillButton(ctx, "Cancel", com.tom.rv2ide.ui.design.CursedDialogHelper.ButtonRole.OUTLINE, heightDp = 38) {
+            dlg?.dismiss()
+        }.apply { (layoutParams as LinearLayout.LayoutParams).marginEnd = px(8) })
+        btnRow.addView(com.tom.rv2ide.ui.design.CursedDialogHelper.createPillButton(ctx, "Save", com.tom.rv2ide.ui.design.CursedDialogHelper.ButtonRole.PRIMARY, heightDp = 38) {
+            val selectedType = types[typeSpinner.selectedItemPosition]
+            val enteredKey = searchKeyInput.text?.toString()?.trim().orEmpty()
+            if (enteredKey.isNotEmpty()) {
+                webSearchManager.setSearchApiKey(selectedType, enteredKey)
+            }
+            val newCfg = com.tom.rv2ide.artificial.tools.WebSearchConfig(
+                enabled = enabledCheck.isChecked,
+                providerType = selectedType,
+                customEndpointUrl = customUrlInput.text?.toString()?.trim().orEmpty(),
+                allowCleartextCustomEndpoint = cleartextCheck.isChecked,
+                resultLimit = limitInput.text?.toString()?.toIntOrNull()?.coerceIn(1, 10) ?: 5,
+                timeoutSec = timeoutInput.text?.toString()?.toIntOrNull()?.coerceIn(5, 60) ?: 15
+            )
+            webSearchManager.saveConfig(newCfg)
+            dlg?.dismiss()
+            onSaved(newCfg)
+        })
+        shell.addView(btnRow)
+        dlg = com.tom.rv2ide.ui.design.CursedDialogHelper.showCustomDialog(ctx, shell, 0.92f, softInputAdjustResize = true)
+    }
+
     private fun showChatOverflowMenu(anchorView: View) {
         val ctx = requireContext()
         val d = resources.displayMetrics.density
         fun px(v: Int) = (v * d).toInt()
 
         val isInline = com.tom.rv2ide.artificial.preferences.AIAgentPreferences.isInlineActivityStyle(ctx)
+        val isKeepScreenOn = isKeepScreenOnEnabled()
 
-        data class OverflowRow(val id: Int, val iconRes: Int, val title: String, val isDanger: Boolean = false)
+        data class OverflowRow(
+            val id: Int,
+            val iconRes: Int,
+            val title: String,
+            val isDanger: Boolean = false,
+            val isToggle: Boolean = false,
+            val isChecked: Boolean = false
+        )
 
         val rows = listOf(
+            OverflowRow(ACTION_KEEP_SCREEN_ON, com.tom.rv2ide.resources.R.drawable.ic_lucide_sun, "Keep Screen On", isToggle = true, isChecked = isKeepScreenOn),
             OverflowRow(R.id.action_plan_mode, R.drawable.ic_search, "Execution Mode"),
             OverflowRow(R.id.action_activity_style, R.drawable.ic_ai_agent, if (isInline) "Activity: Inline Stream" else "Activity: Compact Bar"),
             OverflowRow(R.id.action_rollback_edits, R.drawable.ic_undo_checkpoint, "Rollback Last Run"),
@@ -2898,7 +3115,7 @@ class ChatFragment : Fragment() {
 
         val popup = android.widget.PopupWindow(
             container,
-            px(236),
+            px(244),
             ViewGroup.LayoutParams.WRAP_CONTENT,
             true
         ).apply {
@@ -2925,8 +3142,11 @@ class ChatFragment : Fragment() {
                 layoutParams = LinearLayout.LayoutParams(px(16), px(16)).apply { marginEnd = px(10) }
                 setImageResource(r.iconRes)
                 imageTintList = android.content.res.ColorStateList.valueOf(
-                    if (r.isDanger) com.tom.rv2ide.artificial.dialogs.ObsidianDialogHelper.STATUS_ERROR
-                    else com.tom.rv2ide.artificial.dialogs.ObsidianDialogHelper.TEXT_SECONDARY
+                    when {
+                        r.isDanger -> com.tom.rv2ide.artificial.dialogs.ObsidianDialogHelper.STATUS_ERROR
+                        r.isToggle && r.isChecked -> com.tom.rv2ide.ui.design.DesignTokens.accent(ctx)
+                        else -> com.tom.rv2ide.artificial.dialogs.ObsidianDialogHelper.TEXT_SECONDARY
+                    }
                 )
             }
             val tv = TextView(ctx).apply {
@@ -2936,12 +3156,39 @@ class ChatFragment : Fragment() {
                     if (r.isDanger) com.tom.rv2ide.artificial.dialogs.ObsidianDialogHelper.STATUS_ERROR
                     else com.tom.rv2ide.artificial.dialogs.ObsidianDialogHelper.TEXT_PRIMARY
                 )
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
             }
             rowView.addView(iv)
             rowView.addView(tv)
+            if (r.isToggle) {
+                val badgeTv = TextView(ctx).apply {
+                    text = if (r.isChecked) "✓ ON" else "OFF"
+                    textSize = 11f
+                    typeface = com.tom.rv2ide.ui.design.DesignTokens.figtreeSemibold(ctx)
+                    setPadding(px(7), px(2), px(7), px(2))
+                    setTextColor(
+                        if (r.isChecked) com.tom.rv2ide.ui.design.DesignTokens.accent(ctx)
+                        else com.tom.rv2ide.ui.design.DesignTokens.textSecondary(ctx)
+                    )
+                    background = com.tom.rv2ide.ui.design.DesignTokens.pillDrawable(
+                        ctx,
+                        fillColor = if (r.isChecked) com.tom.rv2ide.ui.design.DesignTokens.accentTint(ctx)
+                        else com.tom.rv2ide.ui.design.DesignTokens.surfaceRaised(ctx),
+                        strokeColor = if (r.isChecked) com.tom.rv2ide.ui.design.DesignTokens.accent(ctx)
+                        else com.tom.rv2ide.ui.design.DesignTokens.border(ctx),
+                        strokeDp = 1
+                    )
+                }
+                rowView.addView(badgeTv)
+            }
             rowView.setOnClickListener {
                 popup.dismiss()
                 when (r.id) {
+                    ACTION_KEEP_SCREEN_ON -> {
+                        val next = !isKeepScreenOnEnabled()
+                        setKeepScreenOnEnabled(next)
+                        showSnackbar(if (next) "Keep Screen On enabled" else "Keep Screen On disabled")
+                    }
                     R.id.action_plan_mode -> showAgentModePickerDialog()
                     R.id.action_activity_style -> showActivityStyleDialog()
                     R.id.action_rollback_edits -> triggerLastSessionRollback()
@@ -3352,11 +3599,11 @@ class ChatFragment : Fragment() {
         updateModeSwitcherButton(next)
         val modeNotice = when (next) {
             com.tom.rv2ide.artificial.policy.AgentExecutionMode.AUTONOMOUS ->
-                "⚡ Turbo: Autonomous execution inside workspace with automatic snapshots."
+                "Turbo: Autonomous execution inside workspace with automatic snapshots."
             com.tom.rv2ide.artificial.policy.AgentExecutionMode.SIDE_AGENT ->
-                "🛡️ Approve: File edits, deletes, builds & commands require your approval."
+                "Approve: File edits, deletes, builds & commands require your approval."
             com.tom.rv2ide.artificial.policy.AgentExecutionMode.PLAN_MODE ->
-                "📋 Plan Mode: Read-only inspection and architectural planning."
+                "Plan Mode: Read-only inspection and architectural planning."
         }
         showSnackbar(modeNotice)
     }
@@ -3801,14 +4048,26 @@ class ChatFragment : Fragment() {
         val ctx = context ?: return
         viewLifecycleOwner.lifecycleScope.launch {
             try {
-                val shrunk = com.tom.rv2ide.artificial.chat.ImageShrinker.shrinkUri(ctx, uri)
+                val (allowed, blockReason, shrunk) = withContext(Dispatchers.IO) {
+                    val (ok, reason) = evaluateImageAttachmentAvailability()
+                    if (!ok) {
+                        Triple(false, reason, null)
+                    } else {
+                        val s = com.tom.rv2ide.artificial.chat.ImageShrinker.shrinkUri(ctx, uri)
+                        s?.cachedFilePath?.let { p ->
+                            com.tom.rv2ide.artificial.policy.ActionPolicyGate.registerUserAttachmentPath(File(p))
+                        }
+                        Triple(true, null, s)
+                    }
+                }
                 if (!isAdded || view == null) return@launch
+                if (!allowed) {
+                    showSnackbar(blockReason ?: "Selected model (${agentsHelper.getAgent()}) does not support images")
+                    return@launch
+                }
                 if (shrunk != null) {
                     currentPendingImageBase64 = shrunk.base64
                     currentPendingImageMime = shrunk.mimeType
-                    shrunk.cachedFilePath?.let { p ->
-                        com.tom.rv2ide.artificial.policy.ActionPolicyGate.registerUserAttachmentPath(File(p))
-                    }
 
                     val container = view?.findViewById<android.view.View>(R.id.attachedImageContainer)
                     val preview = view?.findViewById<android.widget.ImageView>(R.id.attachedImagePreview)
@@ -3856,30 +4115,55 @@ class ChatFragment : Fragment() {
             visionWarningBanner?.visibility = View.GONE
             return
         }
-        val ctx = context
-        val sid = currentDisplayedSessionId.ifBlank { sessionManager.getActiveConversation(userRootProject).id }
-        val isOpenCode = sessionManager.getConversationEngine(sid) == com.tom.rv2ide.artificial.chat.AgentEngineType.OPENCODE
-        val alwaysOpenCodeBridge = isOpenCode && ctx != null &&
-            com.tom.rv2ide.artificial.preferences.AIAgentPreferences.isAlwaysVisionBridgeInOpenCode(ctx)
-        val visionOk = isCurrentModelVisionSupported() && !alwaysOpenCodeBridge
-        if (visionOk) {
+        val ctx = context ?: return
+        val providerId = agentsHelper.getProvider()
+        val rawModelId = agentsHelper.getAgent()
+        val modelName = formatShortModelLabel(rawModelId).ifBlank { "Selected model" }
+        if (!com.tom.rv2ide.artificial.preferences.AIAgentPreferences.isVisionBridgeEnabled(ctx)) {
             visionWarningBanner?.visibility = View.GONE
-        } else {
-            val bridgeCandidate = ctx?.let {
-                com.tom.rv2ide.artificial.vision.VisionBridgeManager.getInstance(it).findBestCandidate()
-            }
-            val modelName = formatShortModelLabel(agentsHelper.getAgent()).ifBlank { "Selected model" }
-            tvVisionWarningText?.text = if (bridgeCandidate != null) {
-                if (alwaysOpenCodeBridge && isCurrentModelVisionSupported()) {
-                    "👁 OpenCode Vision Bridge active (${bridgeCandidate.modelId})"
-                } else {
-                    "👁 $modelName is text-only · Vision Bridge ready (${bridgeCandidate.modelId})"
-                }
-            } else {
-                "$modelName does not support images — add a vision account/key or switch model"
-            }
-            visionWarningBanner?.visibility = View.VISIBLE
+            return
         }
+        val lifecycleOwner = viewLifecycleOwnerOrNull() ?: return
+        lifecycleOwner.lifecycleScope.launch {
+            val state = withContext(Dispatchers.IO) {
+                val visionSupported = if (rawModelId.isBlank()) false
+                else com.tom.rv2ide.artificial.vision.VisionBridgeManager.getInstance(ctx)
+                    .isVisionCapable(providerId, rawModelId)
+                val autoBridge = com.tom.rv2ide.artificial.preferences.AIAgentPreferences.isAutoVisionBridgeEnabled(ctx)
+                val forceBridgeOnVision = com.tom.rv2ide.artificial.preferences.AIAgentPreferences.isForceVisionBridgeOnVisionModels(ctx)
+                val needsBridge = (visionSupported && forceBridgeOnVision) || (!visionSupported && autoBridge)
+                val candidate = if (!visionSupported || forceBridgeOnVision) {
+                    com.tom.rv2ide.artificial.vision.VisionBridgeManager.getInstance(ctx).findBestCandidate()
+                } else null
+                listOf(visionSupported, autoBridge, forceBridgeOnVision, needsBridge, candidate)
+            }
+            if (!isAdded || view == null || currentPendingImageBase64.isNullOrBlank()) return@launch
+            val visionSupported = state[0] as Boolean
+            val autoBridge = state[1] as Boolean
+            val forceBridgeOnVision = state[2] as Boolean
+            val bridgeCandidate = state[4] as? com.tom.rv2ide.artificial.vision.VisionBridgeCandidate
+
+            if (visionSupported && !forceBridgeOnVision) {
+                visionWarningBanner?.visibility = View.GONE
+            } else if (!visionSupported && !autoBridge) {
+                tvVisionWarningText?.text = "$modelName is text-only and Auto Vision Bridge is OFF — enable in AI Settings or switch model"
+                visionWarningBanner?.visibility = View.VISIBLE
+            } else if (bridgeCandidate != null) {
+                tvVisionWarningText?.text = if (visionSupported && forceBridgeOnVision) {
+                    "Via Vision Bridge: ${bridgeCandidate.modelId} (Forced in AI Settings)"
+                } else {
+                    "Via Vision Bridge: ${bridgeCandidate.modelId} ($modelName is text-only)"
+                }
+                visionWarningBanner?.visibility = View.VISIBLE
+            } else {
+                tvVisionWarningText?.text = "$modelName does not support images — add a vision account/key or switch model"
+                visionWarningBanner?.visibility = View.VISIBLE
+            }
+        }
+    }
+
+    private fun viewLifecycleOwnerOrNull(): androidx.lifecycle.LifecycleOwner? {
+        return if (view != null) viewLifecycleOwner else null
     }
 
     private fun formatFileSize(bytes: Long): String {
@@ -3904,15 +4188,14 @@ class ChatFragment : Fragment() {
 
     private fun handleGenericFilePicked(uri: android.net.Uri) {
         val ctx = context ?: return
-        val pickedMime = runCatching { ctx.contentResolver.getType(uri)?.lowercase(Locale.ROOT) }.getOrNull().orEmpty()
-        if (pickedMime.startsWith("image/") && currentPendingImageBase64 == null) {
-            handleImagePicked(uri)
-            return
-        }
         viewLifecycleOwner.lifecycleScope.launch {
             try {
                 val chip = withContext(Dispatchers.IO) {
                     val cr = ctx.contentResolver
+                    val pickedMime = runCatching { cr.getType(uri)?.lowercase(Locale.ROOT) }.getOrNull().orEmpty()
+                    if (pickedMime.startsWith("image/")) {
+                        return@withContext null
+                    }
                     var fileName = "attached_file"
                     var fileSize = 0L
                     cr.query(uri, null, null, null, null)?.use { cursor ->
@@ -3926,10 +4209,9 @@ class ChatFragment : Fragment() {
                     val safeName = fileName.replace(Regex("""[\\/:*?"<>|]"""), "_")
                     val mimeType = cr.getType(uri) ?: "application/octet-stream"
                     val lowerName = safeName.lowercase(Locale.ROOT)
-                    if ((mimeType.startsWith("image/", ignoreCase = true) ||
-                            lowerName.endsWith(".png") || lowerName.endsWith(".jpg") ||
-                            lowerName.endsWith(".jpeg") || lowerName.endsWith(".webp")) &&
-                        currentPendingImageBase64 == null
+                    if (mimeType.startsWith("image/", ignoreCase = true) ||
+                        lowerName.endsWith(".png") || lowerName.endsWith(".jpg") ||
+                        lowerName.endsWith(".jpeg") || lowerName.endsWith(".webp")
                     ) {
                         return@withContext null
                     }
@@ -4028,11 +4310,22 @@ class ChatFragment : Fragment() {
         )
 
         val items = mutableListOf(
-            AttachOption(R.drawable.ic_search, "Attach Image / Screenshot", "Vision input from gallery or screenshots") {
-                if (checkCurrentModelSupportsVision()) {
+            AttachOption(R.drawable.ic_search, "Attach Image / Screenshot", "Vision input or Vision Bridge analysis") {
+                val lifecycleOwner = viewLifecycleOwnerOrNull()
+                if (lifecycleOwner == null) {
                     pickImageLauncher.launch("image/*")
                 } else {
-                    showSnackbar("Selected model (${agentsHelper.getAgent()}) does not support vision")
+                    lifecycleOwner.lifecycleScope.launch {
+                        val (allowed, reason) = withContext(Dispatchers.IO) {
+                            evaluateImageAttachmentAvailability()
+                        }
+                        if (!isAdded) return@launch
+                        if (allowed) {
+                            pickImageLauncher.launch("image/*")
+                        } else {
+                            showSnackbar(reason ?: "Selected model (${agentsHelper.getAgent()}) does not support images")
+                        }
+                    }
                 }
             },
             AttachOption(R.drawable.ic_code, "Browse Project Files (Multi-Select)", "Search and attach multiple files across project") {
@@ -4133,12 +4426,52 @@ class ChatFragment : Fragment() {
         dialog = com.tom.rv2ide.artificial.dialogs.ObsidianDialogHelper.showCustomDialog(ctx, shell, 0.90f)
     }
 
-    private fun checkCurrentModelSupportsVision(): Boolean = isCurrentModelVisionSupported()
+    private fun evaluateImageAttachmentAvailability(): Pair<Boolean, String?> {
+        val ctx = context ?: return false to "Context unavailable"
+        if (!com.tom.rv2ide.artificial.preferences.AIAgentPreferences.isVisionBridgeEnabled(ctx)) {
+            return true to null
+        }
+        val providerId = agentsHelper.getProvider()
+        val modelId = agentsHelper.getAgent()
+        if (modelId.isNotBlank() &&
+            com.tom.rv2ide.artificial.vision.VisionBridgeManager.getInstance(ctx).isVisionCapable(providerId, modelId)
+        ) {
+            return true to null
+        }
+        val modelName = formatShortModelLabel(modelId).ifBlank { "Selected model" }
+        val autoBridge = com.tom.rv2ide.artificial.preferences.AIAgentPreferences.isAutoVisionBridgeEnabled(ctx)
+        if (!autoBridge) {
+            return false to "$modelName is text-only and Auto Vision Bridge is OFF. Enable Auto Vision Bridge in AI Settings or switch to a vision model."
+        }
+        val hasBridge = com.tom.rv2ide.artificial.vision.VisionBridgeManager.getInstance(ctx).findBestCandidate() != null
+        return if (hasBridge) {
+            true to null
+        } else {
+            false to "Selected model ($modelName) does not support vision and no Vision Bridge model/account is available"
+        }
+    }
+
+    private fun canAttachImageViaNativeOrBridge(): Boolean {
+        return evaluateImageAttachmentAvailability().first
+    }
+
+    private fun checkCurrentModelSupportsVision(): Boolean = canAttachImageViaNativeOrBridge()
 
     private fun updateVisionButtonState() {
         try {
             btnComposerAttach.isEnabled = true
             btnComposerAttach.alpha = 1.0f
+            val ctx = context
+            val lifecycleOwner = viewLifecycleOwnerOrNull()
+            if (ctx != null && lifecycleOwner != null) {
+                val provId = agentsHelper.getProvider()
+                lifecycleOwner.lifecycleScope.launch(Dispatchers.IO) {
+                    runCatching {
+                        com.tom.rv2ide.artificial.providers.ProviderRegistryManager.getInstance(ctx).getCachedModels(provId)
+                        com.tom.rv2ide.artificial.vision.VisionBridgeManager.getInstance(ctx).refreshCandidatesCache()
+                    }
+                }
+            }
         } catch (_: Exception) {}
     }
 
@@ -4611,6 +4944,7 @@ $detail
         val anchorView = if (anchorPos >= 0) lm.findViewByPosition(anchorPos) else null
         val anchorOffset = anchorView?.top ?: 0
         val prevDisplayedCount = chatMessageAdapter.displayedMessageCount
+        val hadHeaderBefore = chatMessageAdapter.hasMoreEarlierMessages()
         val appCtx = context?.applicationContext ?: return
         val nextLimit = visibleMessageLimit + CHAT_PAGE_SIZE
 
@@ -4634,9 +4968,10 @@ $detail
             val (sliced, remaining, newlyRevealed) = loaded
             visibleMessageLimit = nextLimit
             chatMessageAdapter.submitMessages(sliced, remaining)
+            val headerDelta = if (hadHeaderBefore && remaining == 0) 1 else 0
             if (anchorPos >= 0 && newlyRevealed > 0) {
                 (chatRecyclerView.layoutManager as? LinearLayoutManager)
-                    ?.scrollToPositionWithOffset(anchorPos + newlyRevealed, anchorOffset)
+                    ?.scrollToPositionWithOffset((anchorPos + newlyRevealed - headerDelta).coerceAtLeast(0), anchorOffset)
             }
         }
     }
@@ -4925,7 +5260,7 @@ $detail
 
         if (isRunning) {
             btnComposerSend.setBackgroundResource(R.drawable.bg_ai_stop_btn_8dp)
-            ivComposerSendIcon.setImageResource(R.drawable.ic_stop)
+            ivComposerSendIcon.setImageResource(com.tom.rv2ide.resources.R.drawable.ic_lucide_square)
             ivComposerSendIcon.imageTintList = android.content.res.ColorStateList.valueOf(
                 androidx.core.content.ContextCompat.getColor(ctx, R.color.white)
             )
@@ -4940,20 +5275,22 @@ $detail
             currentAttachedFile != null ||
             attachedMentions.isNotEmpty()
 
-        ivComposerSendIcon.setImageResource(R.drawable.ic_arrow_upward)
+        ivComposerSendIcon.setImageResource(com.tom.rv2ide.resources.R.drawable.ic_lucide_arrow_up)
         btnComposerSend.contentDescription = "Send message"
         if (hasInput) {
             btnComposerSend.setBackgroundResource(R.drawable.bg_ai_send_btn_8dp)
             ivComposerSendIcon.imageTintList = android.content.res.ColorStateList.valueOf(
-                androidx.core.content.ContextCompat.getColor(ctx, R.color.ai_send_btn_icon)
+                com.tom.rv2ide.ui.design.DesignTokens.onAccent(ctx)
             )
         } else {
             btnComposerSend.setBackgroundResource(R.drawable.bg_ai_send_btn_disabled_8dp)
             ivComposerSendIcon.imageTintList = android.content.res.ColorStateList.valueOf(
-                androidx.core.content.ContextCompat.getColor(ctx, R.color.ai_send_btn_disabled_icon)
+                com.tom.rv2ide.ui.design.DesignTokens.textSecondary(ctx)
             )
         }
     }
+
+
 
 
 
@@ -5906,7 +6243,7 @@ $detail
         val profile = registryManager.getProfile(providerId)
 
         val options = arrayOf(
-            "🔑 Connected Accounts (Google Antigravity, OpenAI / ChatGPT)",
+            "Connected Accounts (Google Antigravity, OpenAI / ChatGPT)",
             "Select / Search Model (${agentsHelper.getAgent()})",
             "Switch AI Provider (${profile?.displayName ?: providerId})",
             "Configure Current Provider / API Key",
@@ -7166,9 +7503,15 @@ $detail
         completionStateMonitorJob?.cancel()
 
         unregisterPreferenceListener()
+        applyKeepScreenOnFlag(forceClear = true)
 
         super.onDestroyView()
 
+    }
+
+    override fun onDestroy() {
+        applyKeepScreenOnFlag(forceClear = true)
+        super.onDestroy()
     }
 
 }

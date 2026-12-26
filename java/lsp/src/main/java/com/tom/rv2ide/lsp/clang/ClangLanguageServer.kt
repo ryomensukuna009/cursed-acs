@@ -134,7 +134,7 @@ class ClangLanguageServer(private val context: Context) : ILanguageServer {
     return if (initialized) {
       requestHandler.signatureHelp(params)
     } else {
-      SignatureHelp(emptyList(), 0, 0)
+      SignatureHelp(mutableListOf(), 0, 0)
     }
   }
 

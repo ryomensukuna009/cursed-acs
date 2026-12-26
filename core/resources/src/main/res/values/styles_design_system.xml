@@ -1,0 +1,315 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+  <!-- ================================================================ -->
+  <!--  Typography Scale (Sora Headings, Figtree UI, JetBrains Mono)    -->
+  <!-- ================================================================ -->
+
+  <style name="TextAppearance.Cursed.ScreenTitle" parent="TextAppearance.Material3.HeadlineMedium">
+    <item name="fontFamily">@font/sora_semibold</item>
+    <item name="android:fontFamily">@font/sora_semibold</item>
+    <item name="android:textSize">28sp</item>
+    <item name="android:textColor">?attr/dsTextPrimary</item>
+    <item name="android:letterSpacing">-0.015</item>
+  </style>
+
+  <style name="TextAppearance.Cursed.SectionTitle" parent="TextAppearance.Material3.TitleLarge">
+    <item name="fontFamily">@font/sora_semibold</item>
+    <item name="android:fontFamily">@font/sora_semibold</item>
+    <item name="android:textSize">22sp</item>
+    <item name="android:textColor">?attr/dsTextPrimary</item>
+    <item name="android:letterSpacing">-0.01</item>
+  </style>
+
+  <style name="TextAppearance.Cursed.CardTitle" parent="TextAppearance.Material3.TitleMedium">
+    <item name="fontFamily">@font/sora_medium</item>
+    <item name="android:fontFamily">@font/sora_medium</item>
+    <item name="android:textSize">18sp</item>
+    <item name="android:textColor">?attr/dsTextPrimary</item>
+  </style>
+
+  <style name="TextAppearance.Cursed.ToolbarTitle" parent="TextAppearance.Material3.TitleMedium">
+    <item name="fontFamily">@font/sora_semibold</item>
+    <item name="android:fontFamily">@font/sora_semibold</item>
+    <item name="android:textSize">18sp</item>
+    <item name="android:textColor">?attr/dsTextPrimary</item>
+    <item name="android:letterSpacing">-0.02</item>
+  </style>
+
+  <style name="TextAppearance.Cursed.Body" parent="TextAppearance.Material3.BodyLarge">
+    <item name="fontFamily">@font/figtree_regular</item>
+    <item name="android:fontFamily">@font/figtree_regular</item>
+    <item name="android:textSize">16sp</item>
+    <item name="android:textColor">?attr/dsTextPrimary</item>
+  </style>
+
+  <style name="TextAppearance.Cursed.Label" parent="TextAppearance.Material3.LabelLarge">
+    <item name="fontFamily">@font/figtree_medium</item>
+    <item name="android:fontFamily">@font/figtree_medium</item>
+    <item name="android:textSize">14sp</item>
+    <item name="android:textColor">?attr/dsTextPrimary</item>
+  </style>
+
+  <style name="TextAppearance.Cursed.Caption" parent="TextAppearance.Material3.BodySmall">
+    <item name="fontFamily">@font/figtree_regular</item>
+    <item name="android:fontFamily">@font/figtree_regular</item>
+    <item name="android:textSize">12sp</item>
+    <item name="android:textColor">?attr/dsTextSecondary</item>
+  </style>
+
+  <style name="TextAppearance.Cursed.Code" parent="TextAppearance.Material3.BodyMedium">
+    <item name="fontFamily">@font/jetbrains_mono_regular</item>
+    <item name="android:fontFamily">@font/jetbrains_mono_regular</item>
+    <item name="android:textSize">14sp</item>
+    <item name="android:textColor">?attr/dsTextPrimary</item>
+  </style>
+
+  <!-- ================================================================ -->
+  <!--  Corner Radius Scale                                             -->
+  <!-- ================================================================ -->
+
+  <style name="ShapeAppearance.Cursed.Pill" parent="">
+    <item name="cornerFamily">rounded</item>
+    <item name="cornerSize">10dp</item>
+  </style>
+
+  <style name="ShapeAppearance.Cursed.Tag" parent="">
+    <item name="cornerFamily">rounded</item>
+    <item name="cornerSize">8dp</item>
+  </style>
+
+  <style name="ShapeAppearance.Cursed.Input" parent="">
+    <item name="cornerFamily">rounded</item>
+    <item name="cornerSize">10dp</item>
+  </style>
+
+  <style name="ShapeAppearance.Cursed.Card" parent="">
+    <item name="cornerFamily">rounded</item>
+    <item name="cornerSize">14dp</item>
+  </style>
+
+  <style name="ShapeAppearance.Cursed.Dialog" parent="">
+    <item name="cornerFamily">rounded</item>
+    <item name="cornerSize">16dp</item>
+  </style>
+
+  <style name="ShapeAppearance.Cursed.BottomSheet" parent="">
+    <item name="cornerFamily">rounded</item>
+    <item name="cornerSizeTopLeft">20dp</item>
+    <item name="cornerSizeTopRight">20dp</item>
+    <item name="cornerSizeBottomLeft">0dp</item>
+    <item name="cornerSizeBottomRight">0dp</item>
+  </style>
+
+  <style name="ShapeAppearance.Cursed.Fab" parent="">
+    <item name="cornerFamily">rounded</item>
+    <item name="cornerSize">14dp</item>
+  </style>
+
+  <!-- ================================================================ -->
+  <!--  Unified Pill Buttons (Sm 32dp, Md 40dp, Lg 48dp, >=48dp tap)    -->
+  <!-- ================================================================ -->
+
+  <style name="Widget.Cursed.Button.Primary" parent="Widget.Material3.Button">
+    <item name="android:fontFamily">@font/figtree_medium</item>
+    <item name="fontFamily">@font/figtree_medium</item>
+    <item name="android:textAllCaps">false</item>
+    <item name="android:textSize">14sp</item>
+    <item name="android:minHeight">40dp</item>
+    <item name="android:minWidth">0dp</item>
+    <item name="android:paddingHorizontal">14dp</item>
+    <item name="android:paddingTop">6dp</item>
+    <item name="android:paddingBottom">6dp</item>
+    <item name="android:insetTop">0dp</item>
+    <item name="android:insetBottom">0dp</item>
+    <item name="android:gravity">center</item>
+    <item name="android:includeFontPadding">false</item>
+    <item name="android:maxLines">1</item>
+    <item name="android:ellipsize">end</item>
+    <item name="cornerRadius">10dp</item>
+    <item name="iconSize">20dp</item>
+    <item name="iconPadding">8dp</item>
+    <item name="backgroundTint">?attr/dsAccent</item>
+    <item name="android:textColor">?attr/dsOnAccent</item>
+    <item name="iconTint">?attr/dsOnAccent</item>
+    <item name="elevation">0dp</item>
+  </style>
+
+  <style name="Widget.Cursed.Button.Primary.Small" parent="Widget.Cursed.Button.Primary">
+    <item name="android:textSize">12sp</item>
+    <item name="android:minHeight">36dp</item>
+    <item name="android:paddingHorizontal">14dp</item>
+    <item name="android:paddingTop">6dp</item>
+    <item name="android:paddingBottom">6dp</item>
+    <item name="android:insetTop">0dp</item>
+    <item name="android:insetBottom">0dp</item>
+    <item name="android:gravity">center</item>
+    <item name="android:includeFontPadding">false</item>
+    <item name="android:maxLines">1</item>
+    <item name="android:ellipsize">end</item>
+    <item name="iconSize">16dp</item>
+    <item name="iconPadding">6dp</item>
+  </style>
+
+  <style name="Widget.Cursed.Button.Primary.Large" parent="Widget.Cursed.Button.Primary">
+    <item name="android:textSize">16sp</item>
+    <item name="android:minHeight">48dp</item>
+    <item name="android:paddingHorizontal">24dp</item>
+    <item name="android:paddingTop">6dp</item>
+    <item name="android:paddingBottom">6dp</item>
+    <item name="android:insetTop">0dp</item>
+    <item name="android:insetBottom">0dp</item>
+    <item name="android:gravity">center</item>
+    <item name="android:includeFontPadding">false</item>
+    <item name="android:maxLines">1</item>
+    <item name="android:ellipsize">end</item>
+    <item name="iconSize">24dp</item>
+  </style>
+
+  <style name="Widget.Cursed.Button.Secondary" parent="Widget.Material3.Button.TonalButton">
+    <item name="android:fontFamily">@font/figtree_medium</item>
+    <item name="fontFamily">@font/figtree_medium</item>
+    <item name="android:textAllCaps">false</item>
+    <item name="android:textSize">14sp</item>
+    <item name="android:minHeight">40dp</item>
+    <item name="android:minWidth">0dp</item>
+    <item name="android:paddingHorizontal">14dp</item>
+    <item name="android:paddingTop">6dp</item>
+    <item name="android:paddingBottom">6dp</item>
+    <item name="android:insetTop">0dp</item>
+    <item name="android:insetBottom">0dp</item>
+    <item name="android:gravity">center</item>
+    <item name="android:includeFontPadding">false</item>
+    <item name="android:maxLines">1</item>
+    <item name="android:ellipsize">end</item>
+    <item name="cornerRadius">10dp</item>
+    <item name="iconSize">20dp</item>
+    <item name="iconPadding">8dp</item>
+    <item name="backgroundTint">?attr/dsSurfaceRaised</item>
+    <item name="android:textColor">?attr/dsTextPrimary</item>
+    <item name="iconTint">?attr/dsTextPrimary</item>
+    <item name="strokeColor">?attr/dsBorder</item>
+    <item name="strokeWidth">1dp</item>
+    <item name="elevation">0dp</item>
+  </style>
+
+  <style name="Widget.Cursed.Button.Secondary.Small" parent="Widget.Cursed.Button.Secondary">
+    <item name="android:textSize">12sp</item>
+    <item name="android:minHeight">36dp</item>
+    <item name="android:paddingHorizontal">14dp</item>
+    <item name="android:paddingTop">6dp</item>
+    <item name="android:paddingBottom">6dp</item>
+    <item name="android:insetTop">0dp</item>
+    <item name="android:insetBottom">0dp</item>
+    <item name="android:gravity">center</item>
+    <item name="android:includeFontPadding">false</item>
+    <item name="android:maxLines">1</item>
+    <item name="android:ellipsize">end</item>
+    <item name="iconSize">16dp</item>
+    <item name="iconPadding">6dp</item>
+  </style>
+
+  <style name="Widget.Cursed.Button.Outline" parent="Widget.Material3.Button.OutlinedButton">
+    <item name="android:fontFamily">@font/figtree_medium</item>
+    <item name="fontFamily">@font/figtree_medium</item>
+    <item name="android:textAllCaps">false</item>
+    <item name="android:textSize">14sp</item>
+    <item name="android:minHeight">40dp</item>
+    <item name="android:minWidth">0dp</item>
+    <item name="android:paddingHorizontal">14dp</item>
+    <item name="android:paddingTop">6dp</item>
+    <item name="android:paddingBottom">6dp</item>
+    <item name="android:insetTop">0dp</item>
+    <item name="android:insetBottom">0dp</item>
+    <item name="android:gravity">center</item>
+    <item name="android:includeFontPadding">false</item>
+    <item name="android:maxLines">1</item>
+    <item name="android:ellipsize">end</item>
+    <item name="cornerRadius">10dp</item>
+    <item name="iconSize">20dp</item>
+    <item name="iconPadding">8dp</item>
+    <item name="backgroundTint">@android:color/transparent</item>
+    <item name="android:textColor">?attr/dsTextPrimary</item>
+    <item name="iconTint">?attr/dsTextPrimary</item>
+    <item name="strokeColor">?attr/dsBorder</item>
+    <item name="strokeWidth">1dp</item>
+  </style>
+
+  <style name="Widget.Cursed.Button.Text" parent="Widget.Material3.Button.TextButton">
+    <item name="android:fontFamily">@font/figtree_medium</item>
+    <item name="fontFamily">@font/figtree_medium</item>
+    <item name="android:textAllCaps">false</item>
+    <item name="android:textSize">14sp</item>
+    <item name="android:minHeight">40dp</item>
+    <item name="android:minWidth">0dp</item>
+    <item name="android:paddingHorizontal">12dp</item>
+    <item name="android:paddingTop">6dp</item>
+    <item name="android:paddingBottom">6dp</item>
+    <item name="android:insetTop">0dp</item>
+    <item name="android:insetBottom">0dp</item>
+    <item name="android:gravity">center</item>
+    <item name="android:includeFontPadding">false</item>
+    <item name="android:maxLines">1</item>
+    <item name="android:ellipsize">end</item>
+    <item name="cornerRadius">10dp</item>
+    <item name="iconSize">20dp</item>
+    <item name="android:textColor">?attr/dsAccent</item>
+    <item name="iconTint">?attr/dsAccent</item>
+  </style>
+
+  <style name="Widget.Cursed.Button.Danger" parent="Widget.Material3.Button">
+    <item name="android:fontFamily">@font/figtree_medium</item>
+    <item name="fontFamily">@font/figtree_medium</item>
+    <item name="android:textAllCaps">false</item>
+    <item name="android:textSize">14sp</item>
+    <item name="android:minHeight">40dp</item>
+    <item name="android:minWidth">0dp</item>
+    <item name="android:paddingHorizontal">14dp</item>
+    <item name="android:paddingTop">6dp</item>
+    <item name="android:paddingBottom">6dp</item>
+    <item name="android:insetTop">0dp</item>
+    <item name="android:insetBottom">0dp</item>
+    <item name="android:gravity">center</item>
+    <item name="android:includeFontPadding">false</item>
+    <item name="android:maxLines">1</item>
+    <item name="android:ellipsize">end</item>
+    <item name="cornerRadius">10dp</item>
+    <item name="iconSize">20dp</item>
+    <item name="backgroundTint">?attr/dsErrorTint</item>
+    <item name="android:textColor">?attr/dsError</item>
+    <item name="iconTint">?attr/dsError</item>
+    <item name="strokeColor">?attr/dsError</item>
+    <item name="strokeWidth">1dp</item>
+    <item name="elevation">0dp</item>
+  </style>
+
+  <style name="Widget.Cursed.IconButton" parent="Widget.Material3.Button.IconButton">
+    <item name="android:minWidth">48dp</item>
+    <item name="android:minHeight">48dp</item>
+    <item name="cornerRadius">10dp</item>
+    <item name="iconSize">20dp</item>
+    <item name="iconTint">?attr/dsTextSecondary</item>
+  </style>
+
+  <!-- Dialog & Bottom Sheet Theme Overlays -->
+  <style name="ThemeOverlay.Cursed.MaterialAlertDialog" parent="ThemeOverlay.Material3.MaterialAlertDialog">
+    <item name="colorSurface">@color/ds_surface_raised</item>
+    <item name="colorSurfaceContainerHigh">@color/ds_surface_raised</item>
+    <item name="colorOnSurface">@color/ds_text_primary</item>
+    <item name="colorOnSurfaceVariant">@color/ds_text_secondary</item>
+    <item name="colorPrimary">@color/ds_accent</item>
+    <item name="colorOnPrimary">@color/ds_on_accent</item>
+    <item name="colorOutlineVariant">@color/ds_border</item>
+    <item name="shapeAppearanceOverlay">@style/ShapeAppearance.Cursed.Dialog</item>
+    <item name="android:windowEnterAnimation">@animator/dialog_in</item>
+    <item name="android:windowExitAnimation">@animator/dialog_out</item>
+  </style>
+
+  <style name="ThemeOverlay.Cursed.BottomSheetDialog" parent="ThemeOverlay.Material3.BottomSheetDialog">
+    <item name="bottomSheetStyle">@style/Widget.Cursed.BottomSheet.Modal</item>
+  </style>
+
+  <style name="Widget.Cursed.BottomSheet.Modal" parent="Widget.Material3.BottomSheet.Modal">
+    <item name="shapeAppearanceOverlay">@style/ShapeAppearance.Cursed.BottomSheet</item>
+    <item name="backgroundTint">@color/ds_surface</item>
+  </style>
+</resources>

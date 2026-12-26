@@ -27,6 +27,7 @@ import com.tom.rv2ide.databinding.ActivityPreferencesBinding
 import com.tom.rv2ide.fragments.IDEPreferencesFragment
 import com.tom.rv2ide.preferences.IDEPreferences as prefs
 import com.tom.rv2ide.preferences.addRootPreferences
+import com.tom.rv2ide.ui.design.CursedToast
 import com.tom.rv2ide.utils.Environment
 import kotlin.system.exitProcess
 import android.provider.OpenableColumns
@@ -49,6 +50,7 @@ class PreferencesActivity : EdgeToEdgeIDEActivity() {
     setSupportActionBar(binding.toolbar)
     supportActionBar!!.setTitle(R.string.ide_preferences)
     supportActionBar!!.setDisplayHomeAsUpEnabled(true)
+    binding.toolbar.setNavigationIcon(com.tom.rv2ide.resources.R.drawable.ic_lucide_arrow_left)
 
     binding.toolbar.setNavigationOnClickListener { onBackPressedDispatcher.onBackPressed() }
 
@@ -87,9 +89,9 @@ class PreferencesActivity : EdgeToEdgeIDEActivity() {
                       }
                   }
                   
-                  Toast.makeText(this, "Font copied successfully: $fileName", Toast.LENGTH_SHORT).show()
+                  CursedToast.success(this, "Font imported: $fileName")
               } catch (e: Exception) {
-                  Toast.makeText(this, "Error copying font: ${e.message}", Toast.LENGTH_LONG).show()
+                  CursedToast.error(this, "Error copying font: ${e.message}")
               }
           }
       }

@@ -1,9 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
-    android:width="24dp"
-    android:height="24dp"
+    android:width="16dp"
+    android:height="16dp"
     android:viewportWidth="24"
     android:viewportHeight="24">
+    <!-- Crisp Antigravity default file rounded-square badge -->
     <path
-        android:fillColor="@android:color/darker_gray"
-        android:pathData="M14,2H6C4.9,2 4,2.9 4,4v16c0,1.1 0.9,2 2,2h12c1.1,0 2,-0.9 2,-2V8L14,2zM6,20V4h7v5h5v11H6z"/>
+        android:fillColor="#FFFFFF"
+        android:fillType="evenOdd"
+        android:pathData="M4.2,2.0H19.8A2.2,2.2 0,0 1,22.0 4.2V19.8A2.2,2.2 0,0 1,19.8 22.0H4.2A2.2,2.2 0,0 1,2.0 19.8V4.2A2.2,2.2 0,0 1,4.2 2.0ZM4.6,3.9A0.7,0.7 0,0 0,3.9 4.6V19.4A0.7,0.7 0,0 0,4.6 20.1H19.4A0.7,0.7 0,0 0,20.1 19.4V4.6A0.7,0.7 0,0 0,19.4 3.9H4.6Z" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M7.0,7.8H17.0V9.5H7.0V7.8ZM7.0,11.2H17.0V12.9H7.0V11.2ZM7.0,14.6H13.8V16.3H7.0V14.6Z" />
 </vector>

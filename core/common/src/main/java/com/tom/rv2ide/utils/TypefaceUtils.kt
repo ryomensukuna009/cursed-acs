@@ -3,6 +3,7 @@ package com.tom.rv2ide.utils
 import android.graphics.Typeface
 import com.tom.rv2ide.app.BaseApplication
 import com.tom.rv2ide.managers.PreferenceManager
+import com.tom.rv2ide.ui.design.DesignTokens
 import java.io.File
 
 const val SELECTED_CUSTOM_FONT = "idepref_selected_custom_font"
@@ -11,14 +12,11 @@ private val prefs by lazy {
     PreferenceManager(BaseApplication.getBaseInstance())
 }
 
-fun quicksand(): Typeface =
-    Typeface.createFromAsset(BaseApplication.getBaseInstance().assets, "fonts/quicksand.ttf")
+fun quicksand(): Typeface = DesignTokens.figtreeRegular(BaseApplication.getBaseInstance())
 
-fun jetbrainsMono(): Typeface =
-    Typeface.createFromAsset(BaseApplication.getBaseInstance().assets, "fonts/jetbrains-mono.ttf")
+fun jetbrainsMono(): Typeface = DesignTokens.jetbrainsMonoRegular(BaseApplication.getBaseInstance())
 
-fun josefinSans(): Typeface =
-    Typeface.createFromAsset(BaseApplication.getBaseInstance().assets, "fonts/josefin-sans.ttf")
+fun josefinSans(): Typeface = DesignTokens.soraMedium(BaseApplication.getBaseInstance())
 
 fun customOrJBMono(useCustom: Boolean = true): Typeface {
     if (!useCustom) return jetbrainsMono()

@@ -43,6 +43,8 @@ import com.tom.rv2ide.fragments.onboarding.PermissionsFragment
 import com.tom.rv2ide.preferences.internal.BuildPreferences
 import com.tom.rv2ide.preferences.internal.GeneralPreferences
 import com.tom.rv2ide.preferences.internal.StatPreferences
+import com.tom.rv2ide.ui.design.ThemePreferenceManager
+import com.tom.rv2ide.ui.themes.IThemeManager
 import com.tom.rv2ide.utils.AppLogoManager
 import com.tom.rv2ide.utils.Environment
 import java.util.concurrent.Executors
@@ -77,7 +79,8 @@ class SplashActivity : AppCompatActivity() {
 
   @SuppressLint("SetJavaScriptEnabled")
   override fun onCreate(savedInstanceState: Bundle?) {
-    setTheme(R.style.Theme_AndroidIDE)
+    ThemePreferenceManager.applySavedNightMode(this)
+    IThemeManager.getInstance().applyTheme(this)
     super.onCreate(savedInstanceState)
     setContentView(R.layout.activity_splash)
 
@@ -161,7 +164,7 @@ class SplashActivity : AppCompatActivity() {
           } else {
             // Background loading complete! Now reveal minimalist skip button
             skipHintView?.apply {
-              text = "Tap to skip ➔"
+              text = "Skip intro"
               visibility = View.VISIBLE
               alpha = 0f
               translationY = 24f

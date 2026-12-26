@@ -19,6 +19,7 @@ package com.tom.rv2ide.activities.editor
 
 import android.content.Context
 import android.content.Intent
+import com.tom.rv2ide.preferences.internal.EditorPreferences
 import android.content.pm.PackageInstaller.SessionCallback
 import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
@@ -72,6 +73,9 @@ import com.google.android.material.tabs.TabLayout.Tab
 import com.tom.rv2ide.R
 import com.tom.rv2ide.R.string
 import com.tom.rv2ide.actions.ActionItem.Location.EDITOR_FILE_TABS
+import com.tom.rv2ide.actions.sidebar.AIAgentSidebarAction
+import com.tom.rv2ide.actions.sidebar.FileTreeSidebarAction
+import com.tom.rv2ide.activities.PreferencesActivity
 import com.tom.rv2ide.adapters.DiagnosticsAdapter
 import com.tom.rv2ide.adapters.SearchListAdapter
 import com.tom.rv2ide.app.EdgeToEdgeIDEActivity
@@ -101,6 +105,10 @@ import com.tom.rv2ide.tasks.cancelIfActive
 import com.tom.rv2ide.ui.CodeEditorView
 import com.tom.rv2ide.ui.ContentTranslatingDrawerLayout
 import com.tom.rv2ide.ui.SwipeRevealLayout
+import com.tom.rv2ide.ui.design.CursedToast
+import com.tom.rv2ide.ui.design.DesignTokens
+import com.tom.rv2ide.ui.design.ThemePreferenceManager
+import com.tom.rv2ide.utils.EditorSidebarActions
 import com.tom.rv2ide.uidesigner.UIDesignerActivity
 import com.tom.rv2ide.utils.ActionMenuUtils.createMenu
 import com.tom.rv2ide.utils.ApkInstallationSessionCallback
@@ -419,7 +427,30 @@ abstract class BaseEditorActivity :
     const val KEY_STRING_EXT_HELPER = "editor_stringExtHelper"
     const val KEY_PROJECT_PATH = "saved_projectPath"
     const val KEY_AUTO_SAVE_ENABLED = "auto_save_enabled"
+    private const val KEY_SIDEBAR_DRAWER_OPEN = "editor_sidebar_drawer_open"
+    private const val KEY_SPLIT_FILES_WIDTH_DP = "workspace_split_files_width_dp"
+    private const val KEY_SPLIT_AGENT_WIDTH_DP = "workspace_split_agent_width_dp"
+    private const val KEY_SPLIT_FILES_VISIBLE = "workspace_split_files_visible"
+    private const val KEY_SPLIT_AGENT_VISIBLE = "workspace_split_agent_visible"
     private const val BOTTOM_SHEET_HIDE_REASON_EDITOR_SEARCH = "editor_search_overlay"
+  }
+
+  /** Inserts a code snippet directly at the cursor in the active editor tab. */
+  open fun insertCodeAtCursor(code: String): Boolean {
+    if (code.isBlank()) return false
+    val editorView = provideCurrentEditor() ?: return false
+    val editor = editorView.editor ?: return false
+    return runCatching {
+      val cur = editor.cursor
+      if (cur.isSelected) {
+        editor.text.replace(cur.leftLine, cur.leftColumn, cur.rightLine, cur.rightColumn, code)
+      } else {
+        editor.text.insert(cur.rightLine, cur.rightColumn, code)
+      }
+      editor.requestFocus()
+      CursedToast.success(this, "Inserted into ${editorView.file?.name ?: "active file"}")
+      true
+    }.getOrDefault(false)
   }
 
   protected abstract fun provideCurrentEditor(): CodeEditorView?
@@ -440,9 +471,25 @@ abstract class BaseEditorActivity :
    */
   protected abstract fun doSaveFile(editor: CodeEditorView): Boolean
 
-  /** Check if auto-save is enabled in preferences */
+  /** Check if auto-save is enabled in preferences (disabled by default). */
   protected open fun isAutoSaveEnabled(): Boolean {
-    return app.prefManager.getBoolean(KEY_AUTO_SAVE_ENABLED, true)
+    return EditorPreferences.autoSave_two
+  }
+
+  fun syncAutoSavePreferenceState() {
+    if (isAutoSaveEnabled()) {
+      if (autoSaveCoroutineJob?.isActive != true) {
+        startAutoSave()
+      }
+      val opened = getOpenedFiles()
+      for (i in opened.indices) {
+        provideEditorAt(i)?.let { initializeAutoSaveForEditor(it) }
+      }
+    } else {
+      pendingSaveFiles.clear()
+      editorContentHashes.clear()
+      stopAutoSave()
+    }
   }
 
   /** Check if string extractor helper is enabled */
@@ -598,6 +645,10 @@ abstract class BaseEditorActivity :
 
   /** Save all pending files immediately using SaveFileAction */
   protected fun saveAllPendingFiles() {
+    if (!isAutoSaveEnabled()) {
+      pendingSaveFiles.clear()
+      return
+    }
     if (pendingSaveFiles.isEmpty()) {
       return
     }
@@ -710,7 +761,11 @@ abstract class BaseEditorActivity :
     SeasonalEffects.setSnowflakeCount(20)
 
     if (isDestroying) {
-      saveAllPendingFiles()
+      if (isAutoSaveEnabled()) {
+        saveAllPendingFiles()
+      } else {
+        pendingSaveFiles.clear()
+      }
       stopAutoSave()
 
       // Clear content hashes and pending files
@@ -757,6 +812,7 @@ abstract class BaseEditorActivity :
     super.onApplyWindowInsets(insets)
     val height = contentCardRealHeight ?: return
     val imeInsets = insets.getInsets(WindowInsetsCompat.Type.ime())
+    val sysBars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
 
     _binding?.content?.bottomSheet?.setImeVisible(imeInsets.bottom > 0)
 
@@ -767,8 +823,9 @@ abstract class BaseEditorActivity :
     }
 
     _binding?.startNav?.apply {
+      val targetBottom = maxOf(imeInsets.bottom, sysBars.bottom)
       updateLayoutParams<ViewGroup.MarginLayoutParams> {
-        bottomMargin = imeInsets.bottom
+        bottomMargin = targetBottom
       }
     }
 
@@ -782,7 +839,9 @@ abstract class BaseEditorActivity :
 override fun onApplySystemBarInsets(insets: Insets) {
     super.onApplySystemBarInsets(insets)
     this._binding?.apply {
-      drawerSidebar.getFragment<EditorSidebarFragment>().onApplyWindowInsets(insets)
+      drawerSidebar.getFragment<EditorSidebarFragment>().onApplyWindowInsets(
+          Insets.of(insets.left, insets.top, insets.right, 0)
+      )
 
       content.apply {
         // editorAppBarLayout.updatePadding(top = insets.top)  // THIS IS THE PROBLEM!
@@ -939,9 +998,42 @@ override fun onApplySystemBarInsets(insets: Insets) {
     lifecycle.addObserver(mLifecycleObserver)
 
     setSupportActionBar(content.editorToolbar)
-    supportActionBar?.setDisplayShowTitleEnabled(false)
+    supportActionBar?.apply {
+      val projTitle =
+          runCatching {
+                val pm = IProjectManager.getInstance()
+                if (pm.isProjectOpened) File(pm.projectDirPath).name else null
+              }
+              .getOrNull()
+      if (!projTitle.isNullOrBlank()) {
+        setDisplayShowTitleEnabled(true)
+        title = projTitle
+      } else {
+        setDisplayShowTitleEnabled(false)
+      }
+    }
+    content.editorToolbar.onOverflowMenuRequested = {
+      val tag = com.tom.rv2ide.fragments.sheets.EditorOverflowBottomSheet.TAG
+      if (supportFragmentManager.findFragmentByTag(tag) == null) {
+        com.tom.rv2ide.fragments.sheets.EditorOverflowBottomSheet().show(supportFragmentManager, tag)
+      }
+      true
+    }
 
     setupDrawers()
+    val restoreDrawerOpen =
+        savedInstanceState?.getBoolean(KEY_SIDEBAR_DRAWER_OPEN, false)
+            ?: app.prefManager.getBoolean(KEY_SIDEBAR_DRAWER_OPEN, false)
+    if (restoreDrawerOpen) {
+      editorViewModel.startDrawerOpened = true
+      binding.editorDrawerLayout.post {
+        if (!isFinishing && !isDestroyed && _binding != null &&
+            !binding.editorDrawerLayout.isDrawerOpen(GravityCompat.START)
+        ) {
+          binding.editorDrawerLayout.openDrawer(GravityCompat.START, false)
+        }
+      }
+    }
     content.tabs.addOnTabSelectedListener(this)
 
     setupViews()
@@ -966,8 +1058,10 @@ override fun onApplySystemBarInsets(insets: Insets) {
     setupMemUsageChart()
     watchMemory()
 
-    // Start auto-save mechanism
-    startAutoSave()
+    // Start auto-save mechanism only if explicitly enabled by the user
+    if (isAutoSaveEnabled()) {
+      startAutoSave()
+    }
     
     SeasonalEffects.setSnowflakeCount(0)
     // Stagger non-critical LSP scan so the first editor frame renders instantly on project open
@@ -1237,8 +1331,18 @@ override fun onApplySystemBarInsets(insets: Insets) {
   override fun onPause() {
     super.onPause()
 
-    // Save all pending files before pausing
-    saveAllPendingFiles()
+    val drawerOpenNow =
+        _binding?.editorDrawerLayout?.let {
+          it.isDrawerOpen(GravityCompat.START) || it.isDrawerVisible(GravityCompat.START)
+        } ?: false
+    app.prefManager.putBoolean(KEY_SIDEBAR_DRAWER_OPEN, drawerOpenNow)
+    editorViewModel.startDrawerOpened = drawerOpenNow
+
+    if (isAutoSaveEnabled()) {
+      saveAllPendingFiles()
+    } else {
+      pendingSaveFiles.clear()
+    }
 
     try {
       memoryUsageWatcher.listener = null
@@ -1256,6 +1360,21 @@ override fun onApplySystemBarInsets(insets: Insets) {
     invalidateOptionsMenu()
     syncIndexingBannerState()
 
+    val shouldBeOpen = app.prefManager.getBoolean(KEY_SIDEBAR_DRAWER_OPEN, false)
+    if (shouldBeOpen && _binding != null) {
+      val dl = binding.editorDrawerLayout
+      if (!dl.isDrawerOpen(GravityCompat.START)) {
+        dl.post {
+          if (!isFinishing && !isDestroyed && _binding != null &&
+              app.prefManager.getBoolean(KEY_SIDEBAR_DRAWER_OPEN, false) &&
+              !binding.editorDrawerLayout.isDrawerOpen(GravityCompat.START)
+          ) {
+            binding.editorDrawerLayout.openDrawer(GravityCompat.START, false)
+          }
+        }
+      }
+    }
+
     try {
       memoryUsageWatcher.listener = memoryUsageListener
       memoryUsageWatcher.startWatching()
@@ -1266,9 +1385,14 @@ override fun onApplySystemBarInsets(insets: Insets) {
     // Watch for gradle processes
     watchGradleProcesses()
 
-    // Restart auto-save if it was stopped
-    if (autoSaveCoroutineJob?.isActive != true) {
-      startAutoSave()
+    // Sync auto-save state (OFF by default unless explicitly opted in)
+    if (isAutoSaveEnabled()) {
+      if (autoSaveCoroutineJob?.isActive != true) {
+        startAutoSave()
+      }
+    } else {
+      pendingSaveFiles.clear()
+      stopAutoSave()
     }
 
     try {
@@ -1282,7 +1406,11 @@ override fun onApplySystemBarInsets(insets: Insets) {
   override fun onStop() {
     super.onStop()
 
-    saveAllPendingFiles()
+    if (isAutoSaveEnabled()) {
+      saveAllPendingFiles()
+    } else {
+      pendingSaveFiles.clear()
+    }
 
     checkIsDestroying()
   }
@@ -1328,9 +1456,18 @@ override fun onApplySystemBarInsets(insets: Insets) {
   }
 
   override fun onSaveInstanceState(outState: Bundle) {
-    // Save all pending files before saving instance state
-    saveAllPendingFiles()
+    if (isAutoSaveEnabled()) {
+      saveAllPendingFiles()
+    } else {
+      pendingSaveFiles.clear()
+    }
 
+    val drawerOpenNow =
+        _binding?.editorDrawerLayout?.let {
+          it.isDrawerOpen(GravityCompat.START) || it.isDrawerVisible(GravityCompat.START)
+        } ?: app.prefManager.getBoolean(KEY_SIDEBAR_DRAWER_OPEN, false)
+    outState.putBoolean(KEY_SIDEBAR_DRAWER_OPEN, drawerOpenNow)
+    app.prefManager.putBoolean(KEY_SIDEBAR_DRAWER_OPEN, drawerOpenNow)
     outState.putString(KEY_PROJECT_PATH, IProjectManager.getInstance().projectDirPath)
     super.onSaveInstanceState(outState)
   }
@@ -1350,6 +1487,11 @@ override fun onApplySystemBarInsets(insets: Insets) {
       val position = tab.position
       val editorView = provideEditorAt(position) ?: return
 
+      tab.customView?.findViewById<android.widget.TextView>(R.id.tab_title)?.apply {
+        setTextColor(DesignTokens.textPrimary(this@BaseEditorActivity))
+        typeface = DesignTokens.figtreeSemibold(this@BaseEditorActivity)
+      }
+
       editorViewModel.setCurrentFile(position, editorView.file)
       editorViewModel.displayedFileIndex = position
 
@@ -1366,7 +1508,12 @@ override fun onApplySystemBarInsets(insets: Insets) {
       initializeAutoSaveForEditor(editorView)
   }
 
-  override fun onTabUnselected(tab: Tab) {}
+  override fun onTabUnselected(tab: Tab) {
+    tab.customView?.findViewById<android.widget.TextView>(R.id.tab_title)?.apply {
+      setTextColor(DesignTokens.textSecondary(this@BaseEditorActivity))
+      typeface = DesignTokens.figtreeRegular(this@BaseEditorActivity)
+    }
+  }
 
   override fun onTabReselected(tab: Tab) {
     createMenu(this, tab.view, EDITOR_FILE_TABS, true).show()
@@ -1453,11 +1600,41 @@ override fun onApplySystemBarInsets(insets: Insets) {
   }
 
   open fun getFileTreeFragment(): FileTreeFragment? {
-    if (filesTreeFragment == null) {
+    if (filesTreeFragment == null || filesTreeFragment?.view == null) {
       filesTreeFragment =
-          supportFragmentManager.findFragmentByTag(FileTreeFragment.TAG) as FileTreeFragment?
+          (supportFragmentManager.findFragmentByTag("split_file_tree") as? FileTreeFragment)
+              ?: (supportFragmentManager.findFragmentByTag(FileTreeFragment.TAG) as? FileTreeFragment)
+              ?: try {
+                _binding
+                    ?.drawerSidebar
+                    ?.getFragment<EditorSidebarFragment>()
+                    ?.childFragmentManager
+                    ?.findFragmentByTag(com.tom.rv2ide.actions.sidebar.FileTreeSidebarAction.ID)
+                    as? FileTreeFragment
+              } catch (_: Throwable) {
+                null
+              }
     }
     return filesTreeFragment
+  }
+
+  fun revealFileInFileManager(file: File) {
+    val b = _binding ?: return
+    val splitFiles = b.splitFilesPane
+    if (splitFiles != null) {
+      splitFiles.visibility = View.VISIBLE
+      b.dividerLeftPane?.visibility = View.VISIBLE
+      app.prefManager.putBoolean(KEY_SPLIT_FILES_VISIBLE, true)
+      b.railFilesBtn?.imageTintList =
+          android.content.res.ColorStateList.valueOf(DesignTokens.accent(this))
+      splitFiles.postDelayed({ getFileTreeFragment()?.revealFile(file) }, 120L)
+      return
+    }
+    binding.root.openDrawer(GravityCompat.START)
+    try {
+      EditorSidebarActions.switchToSecondaryAction(FileTreeSidebarAction.ID)
+    } catch (_: Throwable) {}
+    binding.root.postDelayed({ getFileTreeFragment()?.revealFile(file) }, 160L)
   }
 
   private fun hasNativeFiles(projectRoot: File): Boolean {
@@ -1583,6 +1760,27 @@ override fun onApplySystemBarInsets(insets: Insets) {
         )
 
     binding.editorDrawerLayout.addDrawerListener(toggle)
+    binding.editorDrawerLayout.addDrawerListener(
+        object : androidx.drawerlayout.widget.DrawerLayout.SimpleDrawerListener() {
+          override fun onDrawerOpened(drawerView: View) {
+            if (_binding != null && drawerView.id == binding.drawerSidebar.id) {
+              app.prefManager.putBoolean(KEY_SIDEBAR_DRAWER_OPEN, true)
+              if (!editorViewModel.startDrawerOpened) {
+                editorViewModel.startDrawerOpened = true
+              }
+            }
+          }
+
+          override fun onDrawerClosed(drawerView: View) {
+            if (_binding != null && drawerView.id == binding.drawerSidebar.id) {
+              app.prefManager.putBoolean(KEY_SIDEBAR_DRAWER_OPEN, false)
+              if (editorViewModel.startDrawerOpened) {
+                editorViewModel.startDrawerOpened = false
+              }
+            }
+          }
+        }
+    )
     toggle.syncState()
     binding.apply {
       editorDrawerLayout.apply {
@@ -1671,6 +1869,7 @@ override fun onApplySystemBarInsets(insets: Insets) {
 
     setupNoEditorView()
     setupBottomSheet()
+    setupResponsiveWorkspace()
     ViewCompat.setOnApplyWindowInsetsListener(content.bottomSheet) { v, windowInsets ->
       val systemBars = windowInsets.getInsets(WindowInsetsCompat.Type.systemBars())
 
@@ -1708,7 +1907,14 @@ override fun onApplySystemBarInsets(insets: Insets) {
     val filesSpan: ClickableSpan =
         object : ClickableSpan() {
           override fun onClick(widget: View) {
-            binding.root.openDrawer(GravityCompat.START)
+            val splitFiles = _binding?.splitFilesPane
+            if (splitFiles != null) {
+              splitFiles.visibility = View.VISIBLE
+              _binding?.dividerLeftPane?.visibility = View.VISIBLE
+              app.prefManager.putBoolean(KEY_SPLIT_FILES_VISIBLE, true)
+            } else {
+              binding.root.openDrawer(GravityCompat.START)
+            }
           }
         }
     val bottomSheetSpan: ClickableSpan =
@@ -1782,6 +1988,151 @@ override fun onApplySystemBarInsets(insets: Insets) {
     content.apply {
       viewContainer.viewTreeObserver.addOnGlobalLayoutListener(observer)
       bottomSheet.setOffsetAnchor(editorAppBarLayout)
+    }
+  }
+
+  @android.annotation.SuppressLint("ClickableViewAccessibility")
+  private fun setupResponsiveWorkspace() {
+    val b = _binding ?: return
+
+    // Tablet / Landscape: Vertical Navigation Rail + 3 Resizable Split Panes
+    if (b.workspaceNavRail != null) {
+      val splitFiles = b.splitFilesPane
+      val splitAgent = b.splitAgentPane
+      val leftDivider = b.dividerLeftPane
+      val rightDivider = b.dividerRightPane
+
+      if (splitFiles != null) {
+        if (supportFragmentManager.findFragmentByTag("split_file_tree") == null) {
+          supportFragmentManager
+              .beginTransaction()
+              .replace(splitFiles.id, FileTreeFragment.newInstance(), "split_file_tree")
+              .commitAllowingStateLoss()
+        }
+        val savedWidthDp = app.prefManager.getInt(KEY_SPLIT_FILES_WIDTH_DP, 240).coerceIn(180, 420)
+        splitFiles.updateLayoutParams { width = DesignTokens.dp(this@BaseEditorActivity, savedWidthDp) }
+      }
+
+      if (splitAgent != null) {
+        if (supportFragmentManager.findFragmentByTag("split_ai_agent") == null) {
+          supportFragmentManager
+              .beginTransaction()
+              .replace(splitAgent.id, com.tom.rv2ide.fragments.ChatFragment(), "split_ai_agent")
+              .commitAllowingStateLoss()
+        }
+        val savedWidthDp = app.prefManager.getInt(KEY_SPLIT_AGENT_WIDTH_DP, 320).coerceIn(240, 520)
+        splitAgent.updateLayoutParams { width = DesignTokens.dp(this@BaseEditorActivity, savedWidthDp) }
+      }
+
+      var filesVisible = app.prefManager.getBoolean(KEY_SPLIT_FILES_VISIBLE, true)
+      var agentVisible = app.prefManager.getBoolean(KEY_SPLIT_AGENT_VISIBLE, true)
+
+      fun syncRailState() {
+        val accent = DesignTokens.accent(this)
+        val secondary = DesignTokens.textSecondary(this)
+        splitFiles?.visibility = if (filesVisible) View.VISIBLE else View.GONE
+        leftDivider?.visibility = if (filesVisible) View.VISIBLE else View.GONE
+        b.railFilesBtn?.imageTintList =
+            android.content.res.ColorStateList.valueOf(if (filesVisible) accent else secondary)
+
+        splitAgent?.visibility = if (agentVisible) View.VISIBLE else View.GONE
+        rightDivider?.visibility = if (agentVisible) View.VISIBLE else View.GONE
+        b.railAgentBtn?.imageTintList =
+            android.content.res.ColorStateList.valueOf(if (agentVisible) accent else secondary)
+
+        val dark = ThemePreferenceManager.isDarkActive(this)
+        b.railThemeBtn?.setImageResource(
+            if (dark) com.tom.rv2ide.resources.R.drawable.ic_lucide_sun
+            else com.tom.rv2ide.resources.R.drawable.ic_lucide_moon
+        )
+      }
+      syncRailState()
+
+      b.railFilesBtn?.setOnClickListener {
+        filesVisible = !filesVisible
+        app.prefManager.putBoolean(KEY_SPLIT_FILES_VISIBLE, filesVisible)
+        syncRailState()
+      }
+      b.railEditorBtn?.setOnClickListener {
+        editorBottomSheet?.state = BottomSheetBehavior.STATE_COLLAPSED
+        provideCurrentEditor()?.editor?.requestFocus()
+      }
+      b.railAgentBtn?.setOnClickListener {
+        agentVisible = !agentVisible
+        app.prefManager.putBoolean(KEY_SPLIT_AGENT_VISIBLE, agentVisible)
+        syncRailState()
+      }
+      b.railProblemsBtn?.setOnClickListener {
+        val sheet = editorBottomSheet ?: return@setOnClickListener
+        if (sheet.state == BottomSheetBehavior.STATE_EXPANDED) {
+          sheet.state = BottomSheetBehavior.STATE_COLLAPSED
+        } else {
+          content.bottomSheet.showDiagnostics()
+          sheet.state = BottomSheetBehavior.STATE_EXPANDED
+        }
+      }
+      b.railThemeBtn?.setOnClickListener { ThemePreferenceManager.toggleDarkLight(this) }
+      b.railSettingsBtn?.setOnClickListener {
+        startActivity(Intent(this, PreferencesActivity::class.java))
+      }
+
+      if (leftDivider != null && splitFiles != null) {
+        var downX = 0f
+        var startWidth = 0
+        val minPx = DesignTokens.dp(this, 180)
+        val maxPx = DesignTokens.dp(this, 420)
+        leftDivider.setOnTouchListener { _, ev ->
+          when (ev.actionMasked) {
+            android.view.MotionEvent.ACTION_DOWN -> {
+              downX = ev.rawX
+              startWidth = splitFiles.width
+              true
+            }
+            android.view.MotionEvent.ACTION_MOVE -> {
+              val next = (startWidth + (ev.rawX - downX)).toInt().coerceIn(minPx, maxPx)
+              splitFiles.updateLayoutParams { width = next }
+              splitFiles.requestLayout()
+              true
+            }
+            android.view.MotionEvent.ACTION_UP,
+            android.view.MotionEvent.ACTION_CANCEL -> {
+              val dpVal = (splitFiles.width / resources.displayMetrics.density).toInt()
+              app.prefManager.putInt(KEY_SPLIT_FILES_WIDTH_DP, dpVal.coerceIn(180, 420))
+              true
+            }
+            else -> false
+          }
+        }
+      }
+
+      if (rightDivider != null && splitAgent != null) {
+        var downX = 0f
+        var startWidth = 0
+        val minPx = DesignTokens.dp(this, 240)
+        val maxPx = DesignTokens.dp(this, 520)
+        rightDivider.setOnTouchListener { _, ev ->
+          when (ev.actionMasked) {
+            android.view.MotionEvent.ACTION_DOWN -> {
+              downX = ev.rawX
+              startWidth = splitAgent.width
+              true
+            }
+            android.view.MotionEvent.ACTION_MOVE -> {
+              val next = (startWidth - (ev.rawX - downX)).toInt().coerceIn(minPx, maxPx)
+              splitAgent.updateLayoutParams { width = next }
+              splitAgent.requestLayout()
+              true
+            }
+            android.view.MotionEvent.ACTION_UP,
+            android.view.MotionEvent.ACTION_CANCEL -> {
+              val dpVal = (splitAgent.width / resources.displayMetrics.density).toInt()
+              app.prefManager.putInt(KEY_SPLIT_AGENT_WIDTH_DP, dpVal.coerceIn(240, 520))
+              true
+            }
+            else -> false
+          }
+        }
+      }
     }
   }
 

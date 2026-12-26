@@ -113,7 +113,7 @@ class XMLLanguageServer : ILanguageServer {
   }
 
   override suspend fun signatureHelp(params: SignatureHelpParams): SignatureHelp {
-    return SignatureHelp(emptyList(), -1, -1)
+    return SignatureHelp(mutableListOf(), -1, -1)
   }
 
   override suspend fun analyze(file: Path): DiagnosticResult {

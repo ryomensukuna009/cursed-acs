@@ -68,11 +68,29 @@ class OpenCodeAuthClient private constructor(context: Context) {
         val label: String,
         val active: Boolean,
         val type: String,
-        val email: String = ""
+        val email: String = "",
+        val plan: String = ""
+    )
+
+    data class OpenCodeQuotaInfo(
+        val remainingPercent: Int? = null,
+        val usedPercent: Float? = null,
+        val resetAtMs: Long = 0L,
+        val cooldownUntilMs: Long = 0L,
+        val isExhausted: Boolean = false,
+        val isRateLimited: Boolean = false,
+        val isAuthError: Boolean = false,
+        val isFreeTierReady: Boolean = false,
+        val statusText: String = "0 req today · Ready",
+        val plan: String = "",
+        val requestsToday: Int = 0,
+        val tokensToday: Long = 0L
     )
 
     private val appContext = context.applicationContext ?: context
     private val engineMgr = OpenCodeEngineManager.getInstance(appContext)
+    private val cachePrefs = appContext.getSharedPreferences("opencode_auth_cache_v1", Context.MODE_PRIVATE)
+    private val quotaPrefs = appContext.getSharedPreferences("opencode_quota_state_v1", Context.MODE_PRIVATE)
     private val jsonType = "application/json; charset=utf-8".toMediaType()
     private val ipv4FirstDns = object : Dns {
         override fun lookup(hostname: String): List<InetAddress> {
@@ -252,7 +270,10 @@ class OpenCodeAuthClient private constructor(context: Context) {
         return requestJson("GET", "/integration/${encodePath(integrationId)}/connect/oauth/${encodePath(attemptId)}").map { root ->
             val d = root.optJSONObject("data") ?: root
             when (d.optString("status").lowercase()) {
-                "complete" -> OAuthAttemptStatus.Complete
+                "complete" -> {
+                    runCatching { fetchCredentials() }
+                    OAuthAttemptStatus.Complete
+                }
                 "failed" -> OAuthAttemptStatus.Failed(d.optString("message").ifBlank { "Sign-in failed" })
                 else -> OAuthAttemptStatus.Pending
             }
@@ -261,7 +282,9 @@ class OpenCodeAuthClient private constructor(context: Context) {
 
     suspend fun completeOAuth(integrationId: String, attemptId: String, code: String): Result<Unit> {
         val body = JSONObject().put("code", code.trim())
-        return requestJson("POST", "/integration/${encodePath(integrationId)}/connect/oauth/${encodePath(attemptId)}/complete", body).map { }
+        return requestJson("POST", "/integration/${encodePath(integrationId)}/connect/oauth/${encodePath(attemptId)}/complete", body).map {
+            runCatching { fetchCredentials() }
+        }
     }
 
     suspend fun cancelOAuth(integrationId: String, attemptId: String): Result<Unit> {
@@ -273,7 +296,871 @@ class OpenCodeAuthClient private constructor(context: Context) {
             put("key", apiKey.trim())
             label?.trim()?.takeIf { it.isNotEmpty() }?.let { put("label", it) }
         }
-        return requestJson("POST", "/integration/${encodePath(integrationId)}/connect/key", body).map { }
+        return requestJson("POST", "/integration/${encodePath(integrationId)}/connect/key", body).map {
+            runCatching { fetchCredentials() }
+        }
+    }
+
+    fun getCachedCredentials(): List<SavedCredential> {
+        val raw = cachePrefs.getString("saved_credentials_json", null)?.trim()
+        if (raw.isNullOrBlank()) return emptyList()
+        return runCatching {
+            val arr = JSONArray(raw)
+            (0 until arr.length()).mapNotNull { i ->
+                val o = arr.optJSONObject(i) ?: return@mapNotNull null
+                val id = o.optString("id").trim()
+                if (id.isEmpty()) return@mapNotNull null
+                SavedCredential(
+                    id = id,
+                    integrationId = o.optString("integrationId", "opencode"),
+                    label = o.optString("label", "Account"),
+                    active = o.optBoolean("active", false),
+                    type = o.optString("type", "oauth"),
+                    email = o.optString("email", ""),
+                    plan = o.optString("plan", "")
+                )
+            }
+        }.getOrDefault(emptyList())
+    }
+
+    private fun saveCachedCredentials(creds: List<SavedCredential>) {
+        val arr = JSONArray()
+        for (c in creds) {
+            arr.put(JSONObject().apply {
+                put("id", c.id)
+                put("integrationId", c.integrationId)
+                put("label", c.label)
+                put("active", c.active)
+                put("type", c.type)
+                put("email", c.email)
+                put("plan", c.plan)
+            })
+        }
+        cachePrefs.edit().putString("saved_credentials_json", arr.toString()).apply()
+    }
+
+    private fun formatDurationShort(msRemaining: Long): String {
+        val sec = (msRemaining / 1000L).coerceAtLeast(1L)
+        return when {
+            sec >= 3600L -> "${sec / 3600L}h ${(sec % 3600L) / 60L}m"
+            sec >= 60L -> "${sec / 60L}m"
+            else -> "${sec}s"
+        }
+    }
+
+    private fun currentUtcDayKey(): String {
+        val sdf = java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.US)
+        sdf.timeZone = java.util.TimeZone.getTimeZone("UTC")
+        return sdf.format(java.util.Date())
+    }
+
+    private fun startOfUtcDayMs(): Long {
+        val cal = java.util.Calendar.getInstance(java.util.TimeZone.getTimeZone("UTC"))
+        cal.set(java.util.Calendar.HOUR_OF_DAY, 0)
+        cal.set(java.util.Calendar.MINUTE, 0)
+        cal.set(java.util.Calendar.SECOND, 0)
+        cal.set(java.util.Calendar.MILLISECOND, 0)
+        return cal.timeInMillis
+    }
+
+    private fun formatCompactTokens(tokens: Long): String {
+        return com.tom.rv2ide.artificial.providers.ProviderKeyPoolManager.formatCompactTokens(tokens)
+    }
+
+    fun resolveActiveCredentialId(): String {
+        val regTarget = runCatching {
+            com.tom.rv2ide.artificial.auth.OAuthAccountRegistry.getInstance(appContext).getGlobalActiveTargetKey()
+        }.getOrNull().orEmpty()
+        if (regTarget.startsWith("oauth:")) {
+            val id = regTarget.removePrefix("oauth:").trim()
+            if (id.isNotEmpty()) return id
+        }
+        val activeCred = getCachedCredentials()
+            .firstOrNull { it.integrationId.equals("opencode", ignoreCase = true) && it.active }
+            ?: getCachedCredentials().firstOrNull { it.integrationId.equals("opencode", ignoreCase = true) }
+        return activeCred?.id?.takeIf { it.isNotBlank() } ?: "builtin_free"
+    }
+
+    fun recordCredentialTurnUsage(
+        credId: String? = null,
+        requestsDelta: Int = 1,
+        tokensDelta: Long = 0L
+    ) {
+        val targetId = credId?.takeIf { it.isNotBlank() } ?: resolveActiveCredentialId()
+        val day = currentUtcDayKey()
+        val dayKey = "usage_day_$targetId"
+        val reqKey = "usage_req_$targetId"
+        val tokKey = "usage_tok_$targetId"
+        val prevDay = quotaPrefs.getString(dayKey, null)
+        val prevReq = if (prevDay == day) quotaPrefs.getInt(reqKey, 0) else 0
+        val prevTok = if (prevDay == day) quotaPrefs.getLong(tokKey, 0L) else 0L
+        val nextReq = (prevReq + requestsDelta.coerceAtLeast(0)).coerceAtLeast(0)
+        val nextTok = (prevTok + tokensDelta.coerceAtLeast(0L)).coerceAtLeast(0L)
+        quotaPrefs.edit()
+            .putString(dayKey, day)
+            .putInt(reqKey, nextReq)
+            .putLong(tokKey, nextTok)
+            .apply()
+    }
+
+    private fun readRecordedLocalUsage(credId: String): Pair<Int, Long> {
+        val day = currentUtcDayKey()
+        val savedDay = quotaPrefs.getString("usage_day_$credId", null)
+        if (savedDay != day) return 0 to 0L
+        return quotaPrefs.getInt("usage_req_$credId", 0) to quotaPrefs.getLong("usage_tok_$credId", 0L)
+    }
+
+    fun readOpenCodeDbTodayUsage(): Pair<Int, Long> {
+        val dbFile = java.io.File(engineMgr.getEngineRootDir(), "xdg/data/opencode/opencode.db")
+        if (!dbFile.exists() || !dbFile.isFile || dbFile.length() == 0L) return 0 to 0L
+        val dayStartMs = startOfUtcDayMs()
+        val dayStartSec = dayStartMs / 1000L
+        return runCatching {
+            android.database.sqlite.SQLiteDatabase.openDatabase(
+                dbFile.absolutePath,
+                null,
+                android.database.sqlite.SQLiteDatabase.OPEN_READONLY
+            ).use { db ->
+                val tables = mutableSetOf<String>()
+                db.rawQuery("SELECT name FROM sqlite_master WHERE type='table'", null).use { c ->
+                    while (c.moveToNext()) tables.add(c.getString(0).lowercase())
+                }
+                if ("message" !in tables) return@use 0 to 0L
+                val cols = mutableSetOf<String>()
+                db.rawQuery("PRAGMA table_info(message)", null).use { c ->
+                    val nameIdx = c.getColumnIndex("name")
+                    while (c.moveToNext() && nameIdx >= 0) {
+                        cols.add(c.getString(nameIdx).lowercase())
+                    }
+                }
+                val timeCol = listOf("time_created", "created_at", "timestamp", "updated_at")
+                    .firstOrNull { it in cols }
+                val hasDataCol = "data" in cols
+                val selectCols = buildList {
+                    if (timeCol != null) add(timeCol)
+                    if (hasDataCol) add("data")
+                    if ("role" in cols) add("role")
+                }.ifEmpty { return@use 0 to 0L }
+                val orderClause = if (timeCol != null) " ORDER BY $timeCol DESC LIMIT 400" else " LIMIT 400"
+                var reqs = 0
+                var toks = 0L
+                db.rawQuery("SELECT ${selectCols.joinToString(",")} FROM message$orderClause", null).use { cur ->
+                    val tIdx = timeCol?.let { cur.getColumnIndex(it) } ?: -1
+                    val dIdx = if (hasDataCol) cur.getColumnIndex("data") else -1
+                    val rIdx = cur.getColumnIndex("role")
+                    while (cur.moveToNext()) {
+                        val rawTime = if (tIdx >= 0 && !cur.isNull(tIdx)) cur.getLong(tIdx) else 0L
+                        val tsMs = if (rawTime in 1L..10_000_000_000L) rawTime * 1000L else rawTime
+                        if (tsMs > 0L && tsMs < dayStartMs) continue
+                        val roleVal = if (rIdx >= 0 && !cur.isNull(rIdx)) cur.getString(rIdx).orEmpty() else ""
+                        val dataStr = if (dIdx >= 0 && !cur.isNull(dIdx)) cur.getString(dIdx).orEmpty() else ""
+                        val dataObj = if (dataStr.startsWith("{")) runCatching { JSONObject(dataStr) }.getOrNull() else null
+                        val effectiveRole = roleVal.ifBlank { dataObj?.optString("role", "").orEmpty() }
+                        val createdFromJson = dataObj?.optJSONObject("time")?.optLong("created", 0L) ?: 0L
+                        val jsonMs = if (createdFromJson in 1L..10_000_000_000L) createdFromJson * 1000L else createdFromJson
+                        if (tsMs == 0L && jsonMs > 0L && jsonMs < dayStartMs) continue
+                        if (tsMs == 0L && jsonMs == 0L && rawTime < dayStartSec) continue
+                        if (effectiveRole.equals("assistant", ignoreCase = true) || effectiveRole.isBlank()) {
+                            val tokObj = dataObj?.optJSONObject("tokens")
+                            if (tokObj != null) {
+                                val inp = tokObj.optLong("input", 0L).coerceAtLeast(0L)
+                                val out = tokObj.optLong("output", 0L).coerceAtLeast(0L)
+                                val reas = tokObj.optLong("reasoning", 0L).coerceAtLeast(0L)
+                                val total = tokObj.optLong("total", inp + out + reas).coerceAtLeast(inp + out + reas)
+                                toks += total
+                                if (total > 0L || effectiveRole.equals("assistant", ignoreCase = true)) reqs++
+                            } else if (effectiveRole.equals("assistant", ignoreCase = true)) {
+                                reqs++
+                            }
+                        }
+                    }
+                }
+                reqs to toks
+            }
+        }.getOrDefault(0 to 0L)
+    }
+
+    private fun buildLiveUsageStatus(
+        credId: String,
+        planLabel: String,
+        exportReq7d: Int = 0,
+        exportTok7d: Long = 0L
+    ): OpenCodeQuotaInfo {
+        val (recReq, recTok) = readRecordedLocalUsage(credId)
+        val isActiveOrFree = credId == "builtin_free" || credId == resolveActiveCredentialId()
+        val (dbReq, dbTok) = if (isActiveOrFree) readOpenCodeDbTodayUsage() else (0 to 0L)
+        val todayReq = maxOf(recReq, dbReq)
+        val todayTok = maxOf(recTok, dbTok)
+        val tierLabel = planLabel.ifBlank { "Free" }
+        val status = when {
+            todayReq > 0 || todayTok > 0L -> buildString {
+                append("$tierLabel · $todayReq req")
+                if (todayTok > 0L) append(" · ${formatCompactTokens(todayTok)} tok")
+                append(" today")
+                if (exportReq7d > 0) append(" (7d: $exportReq7d)")
+            }
+            exportReq7d > 0 || exportTok7d > 0L -> {
+                val tok7d = if (exportTok7d > 0L) " · ${formatCompactTokens(exportTok7d)} tok" else ""
+                "$tierLabel · 7d: $exportReq7d req$tok7d"
+            }
+            else -> "$tierLabel · 0 req today (Live tracking)"
+        }
+        val subtleUsed = if (todayReq > 0) (todayReq.toFloat() / 100f).coerceIn(0.03f, 0.88f) else null
+        return OpenCodeQuotaInfo(
+            remainingPercent = null,
+            usedPercent = subtleUsed,
+            isFreeTierReady = subtleUsed == null,
+            statusText = status,
+            plan = tierLabel,
+            requestsToday = todayReq,
+            tokensToday = todayTok
+        )
+    }
+
+    fun getCredentialQuotaInfo(credId: String): OpenCodeQuotaInfo {
+        val raw = quotaPrefs.getString("q_$credId", null)?.trim()
+        val (recReq, recTok) = readRecordedLocalUsage(credId)
+        val isActiveOrFree = credId == "builtin_free" || credId == resolveActiveCredentialId()
+        val (dbReq, dbTok) = if (isActiveOrFree) readOpenCodeDbTodayUsage() else (0 to 0L)
+        val todayReq = maxOf(recReq, dbReq)
+        val todayTok = maxOf(recTok, dbTok)
+
+        if (raw.isNullOrBlank()) {
+            return buildLiveUsageStatus(credId, if (credId == "builtin_free") "Free" else "")
+        }
+        val obj = runCatching { JSONObject(raw) }.getOrNull()
+            ?: return buildLiveUsageStatus(credId, if (credId == "builtin_free") "Free" else "")
+        val now = System.currentTimeMillis()
+        val cooldownUntil = obj.optLong("cooldownUntilMs", 0L)
+        val resetAt = obj.optLong("resetAtMs", 0L)
+        val isExhausted = obj.optBoolean("isExhausted", false) && (resetAt <= 0L || now < resetAt)
+        val isAuthError = obj.optBoolean("isAuthError", false)
+        val isRateLimited = obj.optBoolean("isRateLimited", false) && cooldownUntil > now
+        if (!isExhausted && !isAuthError && !isRateLimited && (obj.optBoolean("isRateLimited", false) || obj.optBoolean("isExhausted", false))) {
+            clearCredentialCooldown(credId)
+            return buildLiveUsageStatus(credId, obj.optString("plan", ""))
+        }
+        val remPct = if (obj.has("remainingPercent") && !obj.isNull("remainingPercent")) obj.optInt("remainingPercent") else null
+        val usedPct = if (obj.has("usedPercent") && !obj.isNull("usedPercent")) obj.optDouble("usedPercent").toFloat().coerceIn(0f, 1f) else null
+        val isFreeTierReady = obj.optBoolean("isFreeTierReady", false)
+        val plan = obj.optString("plan", "")
+        val baseStatus = obj.optString("statusText", "")
+        if (remPct == null && !isExhausted && !isAuthError && !isRateLimited && (todayReq > 0 || todayTok > 0L || baseStatus.isBlank() || baseStatus == "Free Tier · Ready")) {
+            return buildLiveUsageStatus(credId, plan)
+        }
+        val statusText = when {
+            isAuthError -> baseStatus.ifBlank { "Session expired" }
+            isExhausted -> if (resetAt > now) "Quota Exhausted · Resets in ${formatDurationShort(resetAt - now)}" else "Quota Exhausted"
+            isRateLimited -> "Cooldown · Resets in ${formatDurationShort(cooldownUntil - now)}"
+            remPct != null -> {
+                val resetNote = if (resetAt > now) " · Resets in ${formatDurationShort(resetAt - now)}" else ""
+                baseStatus.takeIf { it.contains("Remaining") && (resetAt <= now || it.contains("Resets in")) }
+                    ?: "$remPct% Remaining$resetNote"
+            }
+            isFreeTierReady -> baseStatus.ifBlank { buildLiveUsageStatus(credId, plan).statusText }
+            else -> baseStatus.ifBlank { buildLiveUsageStatus(credId, plan).statusText }
+        }
+        return OpenCodeQuotaInfo(
+            remainingPercent = remPct,
+            usedPercent = usedPct,
+            resetAtMs = resetAt,
+            cooldownUntilMs = cooldownUntil,
+            isExhausted = isExhausted,
+            isRateLimited = isRateLimited,
+            isAuthError = isAuthError,
+            isFreeTierReady = isFreeTierReady,
+            statusText = statusText,
+            plan = plan,
+            requestsToday = todayReq,
+            tokensToday = todayTok
+        )
+    }
+
+    private fun saveCredentialQuotaState(credId: String, info: OpenCodeQuotaInfo) {
+        val obj = JSONObject().apply {
+            info.remainingPercent?.let { put("remainingPercent", it) }
+            info.usedPercent?.let { put("usedPercent", it.toDouble()) }
+            put("resetAtMs", info.resetAtMs)
+            put("cooldownUntilMs", info.cooldownUntilMs)
+            put("isExhausted", info.isExhausted)
+            put("isRateLimited", info.isRateLimited)
+            put("isAuthError", info.isAuthError)
+            put("isFreeTierReady", info.isFreeTierReady)
+            put("statusText", info.statusText)
+            put("plan", info.plan)
+        }
+        quotaPrefs.edit().putString("q_$credId", obj.toString()).apply()
+    }
+
+    fun markCredentialRateLimited(credId: String, cooldownSeconds: Long = 60L, summary: String? = null, resetAtMs: Long = 0L) {
+        val now = System.currentTimeMillis()
+        val cdMs = now + (cooldownSeconds.coerceIn(15L, 3600L) * 1000L)
+        val existingPlan = getCredentialQuotaInfo(credId).plan
+        saveCredentialQuotaState(
+            credId,
+            OpenCodeQuotaInfo(
+                remainingPercent = null,
+                usedPercent = null,
+                resetAtMs = if (resetAtMs > now) resetAtMs else cdMs,
+                cooldownUntilMs = cdMs,
+                isExhausted = false,
+                isRateLimited = true,
+                statusText = summary ?: "Cooldown · Resets in ${formatDurationShort(cdMs - now)}",
+                plan = existingPlan
+            )
+        )
+    }
+
+    fun onRateLimitHeadersCaptured(
+        token: String,
+        telemetry: com.tom.rv2ide.artificial.transport.UnifiedTransportClient.RateLimitHeaderTelemetry
+    ) {
+        if (token.isBlank()) return
+        val creds = getCachedCredentials().filter { it.integrationId.equals("opencode", ignoreCase = true) }
+        val matchingCred = creds.firstOrNull { cred ->
+            readOpenCodeAuthTokenFromDisk(cred.id) == token
+        } ?: return
+        val remPct = telemetry.computeRemainingPercent()
+        val resetAtMs = parseResetTimestampMs(
+            telemetry.resetRequestsRaw ?: telemetry.resetTokensRaw,
+            telemetry.retryAfterSeconds
+        ) ?: 0L
+        val now = System.currentTimeMillis()
+        val existing = getCredentialQuotaInfo(matchingCred.id)
+        val isRateLimited = (telemetry.remainingRequests == 0L || telemetry.remainingTokens == 0L || (telemetry.retryAfterSeconds ?: 0L) > 0L)
+        if (isRateLimited) {
+            val cdSec = telemetry.retryAfterSeconds ?: if (resetAtMs > now) ((resetAtMs - now) / 1000L).coerceAtLeast(15L) else 60L
+            markCredentialRateLimited(matchingCred.id, cdSec, resetAtMs = resetAtMs)
+            return
+        }
+        if (remPct != null) {
+            val usedPct = ((100 - remPct) / 100f).coerceIn(0f, 1f)
+            saveCredentialQuotaState(
+                matchingCred.id,
+                OpenCodeQuotaInfo(
+                    remainingPercent = remPct,
+                    usedPercent = usedPct,
+                    resetAtMs = resetAtMs,
+                    isExhausted = remPct == 0,
+                    statusText = "$remPct% Remaining" + if (resetAtMs > now) " · Resets in ${formatDurationShort(resetAtMs - now)}" else "",
+                    plan = existing.plan.ifBlank { matchingCred.plan }
+                )
+            )
+        }
+    }
+
+    fun markCredentialExhausted(credId: String, summary: String? = null, resetAtMs: Long = 0L) {
+        saveCredentialQuotaState(
+            credId,
+            OpenCodeQuotaInfo(
+                remainingPercent = 0,
+                usedPercent = 1f,
+                resetAtMs = resetAtMs,
+                isExhausted = true,
+                statusText = summary ?: "Quota Exhausted"
+            )
+        )
+    }
+
+    fun markCredentialAuthError(credId: String, summary: String? = null) {
+        saveCredentialQuotaState(
+            credId,
+            OpenCodeQuotaInfo(
+                isAuthError = true,
+                statusText = summary ?: "Session expired"
+            )
+        )
+    }
+
+    fun clearCredentialCooldown(credId: String) {
+        quotaPrefs.edit().remove("q_$credId").apply()
+    }
+
+    private fun parseResetTimestampMs(rawReset: String?, retryAfterSeconds: Long?): Long? {
+        val now = System.currentTimeMillis()
+        if (retryAfterSeconds != null && retryAfterSeconds > 0L) {
+            return now + retryAfterSeconds * 1000L
+        }
+        val trimmed = rawReset?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        val num = trimmed.toLongOrNull()
+        if (num != null) {
+            return when {
+                num > 1_000_000_000_000L -> num
+                num > 1_000_000_000L -> num * 1000L
+                else -> now + num * 1000L
+            }
+        }
+        runCatching {
+            return java.time.Instant.parse(trimmed).toEpochMilli()
+        }
+        runCatching {
+            return java.time.OffsetDateTime.parse(trimmed).toInstant().toEpochMilli()
+        }
+        val patterns = listOf(
+            "yyyy-MM-dd'T'HH:mm:ss.SSS'Z'",
+            "yyyy-MM-dd'T'HH:mm:ss'Z'",
+            "yyyy-MM-dd'T'HH:mm:ssXXX"
+        )
+        for (pat in patterns) {
+            val parsed = runCatching {
+                val sdf = java.text.SimpleDateFormat(pat, java.util.Locale.US)
+                if (pat.endsWith("'Z'")) sdf.timeZone = java.util.TimeZone.getTimeZone("UTC")
+                sdf.parse(trimmed)?.time
+            }.getOrNull()
+            if (parsed != null) return parsed
+        }
+        return null
+    }
+
+    private fun readOpenCodeAuthTokenFromDisk(credId: String? = null): String? {
+        if (!credId.isNullOrBlank()) {
+            com.tom.rv2ide.artificial.secrets.SecureKeyStore
+                .getEncryptedSecret("opencode_cred_access_$credId", appContext)
+                ?.takeIf { it.isNotBlank() }
+                ?.let { return it }
+        }
+        val authFile = java.io.File(engineMgr.getEngineRootDir(), "xdg/data/opencode/auth.json")
+        if (!authFile.exists() || !authFile.isFile) return null
+        return runCatching {
+            val root = JSONObject(authFile.readText(Charsets.UTF_8))
+            val oc = root.optJSONObject("opencode") ?: return@runCatching null
+            oc.optString("access").ifBlank { oc.optString("key") }.takeIf { it.isNotBlank() }
+        }.getOrNull()
+    }
+
+    private data class ParsedWindowQuota(
+        val usedPercentDouble: Double,
+        val resetAtMs: Long,
+        val windowLabel: String
+    )
+
+    private fun parseOpenCodeUsagePayload(
+        obj: JSONObject,
+        credPlan: String
+    ): OpenCodeQuotaInfo? {
+        val data = obj.optJSONObject("data") ?: obj
+        val goObj = data.optJSONObject("go") ?: obj.optJSONObject("go")
+        val usageRoot = data.optJSONObject("usage") ?: data.optJSONObject("quota") ?: goObj ?: data
+
+        val detectedPlan = sequenceOf(
+            data.optString("plan", ""),
+            data.optString("tier", ""),
+            data.optString("subscription_tier", ""),
+            data.optString("go_tier", ""),
+            data.optString("plan_type", ""),
+            data.optJSONObject("subscription")?.optString("plan", "").orEmpty(),
+            data.optJSONObject("subscription")?.optString("tier", "").orEmpty(),
+            data.optJSONObject("workspace")?.optString("plan", "").orEmpty(),
+            data.optJSONObject("user")?.optString("plan", "").orEmpty(),
+            usageRoot.optString("plan", ""),
+            usageRoot.optString("tier", ""),
+            if (goObj != null && (goObj.optJSONObject("rolling") != null || goObj.optJSONObject("weekly") != null || goObj.optJSONObject("monthly") != null)) "Go" else "",
+            credPlan
+        ).firstOrNull { it.isNotBlank() && !it.equals("null", ignoreCase = true) }.orEmpty()
+
+        fun extractResetMsFromObj(wObj: JSONObject): Long {
+            val sec = sequenceOf(
+                wObj.optLong("reset_after_seconds", -1L),
+                wObj.optLong("resetAfterSeconds", -1L),
+                wObj.optLong("reset_in_seconds", -1L),
+                wObj.optLong("retry_after", -1L)
+            ).firstOrNull { it > 0L }
+            val rawAt = sequenceOf(
+                wObj.optString("resetsAt", ""),
+                wObj.optString("resets_at", ""),
+                wObj.optString("resetAt", ""),
+                wObj.optString("reset_at", "")
+            ).firstOrNull { it.isNotBlank() && !it.equals("null", ignoreCase = true) }
+            return parseResetTimestampMs(rawAt, sec) ?: 0L
+        }
+
+        fun extractWindow(wObj: JSONObject?, label: String): ParsedWindowQuota? {
+            if (wObj == null) return null
+            val limitedFlag = wObj.optBoolean("limited", false) ||
+                wObj.optBoolean("limit_reached", false) ||
+                wObj.optBoolean("exhausted", false)
+            val usedPctDirect = listOf("percent", "used_percent", "usedPercent", "usage_percent", "percent_used", "usagePercent")
+                .firstNotNullOfOrNull { k ->
+                    if (wObj.has(k) && !wObj.isNull(k)) wObj.optDouble(k, Double.NaN).takeIf { !it.isNaN() } else null
+                }
+            val remPctDirect = listOf("remaining_percent", "remainingPercent", "percent_remaining")
+                .firstNotNullOfOrNull { k ->
+                    if (wObj.has(k) && !wObj.isNull(k)) wObj.optDouble(k, Double.NaN).takeIf { !it.isNaN() } else null
+                }
+            val limit = listOf("limit", "quota", "max", "allowance")
+                .firstNotNullOfOrNull { k ->
+                    if (wObj.has(k) && !wObj.isNull(k)) wObj.optDouble(k, Double.NaN).takeIf { !it.isNaN() && it > 0.0 } else null
+                }
+            val used = listOf("used", "usage", "consumed", "current")
+                .firstNotNullOfOrNull { k ->
+                    if (wObj.has(k) && !wObj.isNull(k)) wObj.optDouble(k, Double.NaN).takeIf { !it.isNaN() && it >= 0.0 } else null
+                }
+            val remaining = listOf("remaining", "left", "available")
+                .firstNotNullOfOrNull { k ->
+                    if (wObj.has(k) && !wObj.isNull(k)) wObj.optDouble(k, Double.NaN).takeIf { !it.isNaN() && it >= 0.0 } else null
+                }
+
+            val computedUsedPct = when {
+                limitedFlag -> 100.0
+                usedPctDirect != null -> {
+                    val v = if (usedPctDirect in 0.0..1.0 && usedPctDirect > 0.0 && wObj.has("fraction")) usedPctDirect * 100.0 else usedPctDirect
+                    v.coerceIn(0.0, 100.0)
+                }
+                remPctDirect != null -> (100.0 - remPctDirect).coerceIn(0.0, 100.0)
+                limit != null && used != null -> ((used / limit) * 100.0).coerceIn(0.0, 100.0)
+                limit != null && remaining != null -> (((limit - remaining) / limit) * 100.0).coerceIn(0.0, 100.0)
+                else -> null
+            } ?: return null
+
+            return ParsedWindowQuota(
+                usedPercentDouble = computedUsedPct,
+                resetAtMs = extractResetMsFromObj(wObj),
+                windowLabel = label
+            )
+        }
+
+        val windowsContainer = goObj ?: usageRoot.optJSONObject("windows") ?: usageRoot.optJSONObject("rate_limit") ?: usageRoot
+        val windowCandidates = listOfNotNull(
+            extractWindow(windowsContainer.optJSONObject("rolling")
+                ?: windowsContainer.optJSONObject("5h")
+                ?: windowsContainer.optJSONObject("five_hour")
+                ?: windowsContainer.optJSONObject("fiveHour")
+                ?: windowsContainer.optJSONObject("hourly")
+                ?: windowsContainer.optJSONObject("primary_window"), "5h"),
+            extractWindow(windowsContainer.optJSONObject("weekly")
+                ?: windowsContainer.optJSONObject("7d")
+                ?: windowsContainer.optJSONObject("seven_day")
+                ?: windowsContainer.optJSONObject("sevenDay")
+                ?: windowsContainer.optJSONObject("secondary_window"), "Weekly"),
+            extractWindow(windowsContainer.optJSONObject("monthly")
+                ?: windowsContainer.optJSONObject("30d")
+                ?: windowsContainer.optJSONObject("thirty_day")
+                ?: windowsContainer.optJSONObject("thirtyDay"), "Monthly")
+        )
+
+        val primaryWindow = windowCandidates.maxByOrNull { it.usedPercentDouble }
+            ?: extractWindow(usageRoot, "")
+            ?: extractWindow(data, "")
+
+        val limitReached = usageRoot.optBoolean("limit_reached", false) ||
+            usageRoot.optBoolean("limited", false) ||
+            usageRoot.optBoolean("exhausted", false) ||
+            usageRoot.optBoolean("is_exhausted", false) ||
+            (usageRoot.has("allowed") && !usageRoot.optBoolean("allowed", true))
+
+        if (primaryWindow != null || limitReached) {
+            val usedDouble = if (limitReached) 100.0 else (primaryWindow?.usedPercentDouble ?: 0.0)
+            val remPct = (100.0 - usedDouble).toInt().coerceIn(0, 100)
+            val usedFrac = (usedDouble / 100.0).toFloat().coerceIn(0f, 1f)
+            val resetAt = primaryWindow?.resetAtMs?.takeIf { it > 0L } ?: extractResetMsFromObj(usageRoot)
+            val now = System.currentTimeMillis()
+            val resetSuffix = if (resetAt > now) " · Resets in ${formatDurationShort(resetAt - now)}" else ""
+            val winTag = primaryWindow?.windowLabel?.takeIf { it.isNotBlank() }?.let { "$it · " }.orEmpty()
+            val isExh = limitReached || remPct == 0
+            val statusStr = if (isExh) {
+                "0% Remaining$resetSuffix"
+            } else {
+                "$remPct% Remaining ($winTag${detectedPlan.ifBlank { "Go" }})$resetSuffix"
+            }
+            return OpenCodeQuotaInfo(
+                remainingPercent = remPct,
+                usedPercent = usedFrac,
+                resetAtMs = resetAt,
+                isExhausted = isExh,
+                statusText = statusStr,
+                plan = detectedPlan
+            )
+        }
+        return null
+    }
+
+    private fun parseUsageExportSummary(raw: String): Pair<Int, Long>? {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return null
+        if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
+            return runCatching {
+                val arr = if (trimmed.startsWith("[")) JSONArray(trimmed)
+                else {
+                    val obj = JSONObject(trimmed)
+                    obj.optJSONArray("data") ?: obj.optJSONArray("rows") ?: obj.optJSONArray("usage") ?: obj.optJSONArray("items")
+                }
+                if (arr != null) {
+                    var reqs = 0
+                    var toks = 0L
+                    for (i in 0 until arr.length()) {
+                        val row = arr.optJSONObject(i) ?: continue
+                        val r = row.optInt("requests", row.optInt("count", 1)).coerceAtLeast(0)
+                        val t = row.optLong("total_tokens", row.optLong("tokens", row.optLong("input_tokens", 0L) + row.optLong("output_tokens", 0L))).coerceAtLeast(0L)
+                        reqs += r
+                        toks += t
+                    }
+                    if (reqs > 0 || toks > 0L) reqs to toks else null
+                } else {
+                    val obj = JSONObject(trimmed)
+                    val d = obj.optJSONObject("data") ?: obj
+                    val r = d.optInt("requests", d.optInt("total_requests", 0)).coerceAtLeast(0)
+                    val t = d.optLong("total_tokens", d.optLong("tokens", 0L)).coerceAtLeast(0L)
+                    if (r > 0 || t > 0L) r to t else null
+                }
+            }.getOrNull()
+        }
+        // CSV fallback (header + rows)
+        val lines = trimmed.lineSequence().map { it.trim() }.filter { it.isNotEmpty() }.toList()
+        if (lines.size < 2 || !lines[0].contains(',')) return null
+        val headers = lines[0].split(',').map { it.trim().lowercase() }
+        val reqIdx = headers.indexOfFirst { it.contains("request") || it == "count" }
+        val tokIdx = headers.indexOfFirst { it == "total_tokens" || it == "tokens" }
+        val inIdx = headers.indexOfFirst { it.contains("input") && it.contains("token") }
+        val outIdx = headers.indexOfFirst { it.contains("output") && it.contains("token") }
+        var reqs = 0
+        var toks = 0L
+        for (i in 1 until lines.size) {
+            val cols = lines[i].split(',')
+            reqs += if (reqIdx in cols.indices) cols[reqIdx].trim().toIntOrNull() ?: 1 else 1
+            toks += when {
+                tokIdx in cols.indices -> cols[tokIdx].trim().toLongOrNull() ?: 0L
+                inIdx in cols.indices || outIdx in cols.indices -> {
+                    (cols.getOrNull(inIdx)?.trim()?.toLongOrNull() ?: 0L) +
+                        (cols.getOrNull(outIdx)?.trim()?.toLongOrNull() ?: 0L)
+                }
+                else -> 0L
+            }
+        }
+        return if (reqs > 0 || toks > 0L) reqs to toks else null
+    }
+
+    suspend fun fetchLiveQuotaForCredential(cred: SavedCredential): OpenCodeQuotaInfo = withContext(Dispatchers.IO) {
+        val localInfo = getCredentialQuotaInfo(cred.id)
+        val token = readOpenCodeAuthTokenFromDisk(cred.id)
+        val now = System.currentTimeMillis()
+
+        var saw429 = false
+        var saw401 = false
+        var saw403Or404 = false
+        var retryAfter429Sec: Long? = null
+        var resetAt429Ms = 0L
+        var detectedPlan = cred.plan
+        var exportSummary7d: Pair<Int, Long>? = null
+
+        val shortHttp = http.newBuilder().connectTimeout(4, TimeUnit.SECONDS).readTimeout(5, TimeUnit.SECONDS).build()
+
+        // 1. Probe local running OpenCode V2 server `/api/experimental/usage/limits` (returns go.rolling/weekly/monthly)
+        val runningInfo = engineMgr.getRunningServerIfAlive()
+        if (runningInfo != null) {
+            val localLimitsParsed = runCatching {
+                val auth = Credentials.basic("opencode", runningInfo.password)
+                val req = Request.Builder()
+                    .url("${runningInfo.baseUrl}/api/experimental/usage/limits")
+                    .header("Authorization", auth)
+                    .header("Accept", "application/json")
+                    .get()
+                    .build()
+                shortHttp.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) return@use null
+                    val body = resp.body?.string().orEmpty().trim()
+                    if (!body.startsWith("{")) return@use null
+                    parseOpenCodeUsagePayload(JSONObject(body), detectedPlan)
+                }
+            }.getOrNull()
+            if (localLimitsParsed != null) {
+                saveCredentialQuotaState(cred.id, localLimitsParsed)
+                return@withContext localLimitsParsed
+            }
+        }
+
+        if (!token.isNullOrBlank()) {
+            val usageEndpoints = listOf(
+                "https://opencode.ai/inference/go/v1/usage",
+                "https://opencode.ai/zen/go/v1/usage",
+                "https://opencode.ai/console/api/go/status",
+                "https://opencode.ai/console/api/v2/me",
+                "https://opencode.ai/console/api/v2/usage/export?range=7d"
+            )
+            for (url in usageEndpoints) {
+                val parsed = runCatching {
+                    val req = Request.Builder()
+                        .url(url)
+                        .header("Authorization", "Bearer $token")
+                        .header("Accept", "application/json")
+                        .get()
+                        .build()
+                    shortHttp.newCall(req).execute().use { resp ->
+                        com.tom.rv2ide.artificial.transport.UnifiedTransportClient.captureRateLimitHeaders("opencode", resp, token, appContext)
+                        when (resp.code) {
+                            429 -> {
+                                saw429 = true
+                                val ra = resp.header("retry-after")?.trim()?.toLongOrNull()
+                                if (ra != null && ra > 0L) retryAfter429Sec = ra
+                                val rawReset = resp.header("x-ratelimit-reset-requests")
+                                    ?: resp.header("x-ratelimit-reset")
+                                parseResetTimestampMs(rawReset, ra)?.let { resetAt429Ms = it }
+                                return@use null
+                            }
+                            401 -> {
+                                saw401 = true
+                                return@use null
+                            }
+                            403, 404 -> {
+                                saw403Or404 = true
+                                return@use null
+                            }
+                        }
+                        if (!resp.isSuccessful) return@use null
+                        val body = resp.body?.string().orEmpty().trim()
+                        if (url.contains("usage/export")) {
+                            exportSummary7d = parseUsageExportSummary(body)
+                            return@use null
+                        }
+                        if (!body.startsWith("{")) return@use null
+                        val obj = JSONObject(body)
+                        val dataObj = obj.optJSONObject("data") ?: obj
+                        val metaPlan = sequenceOf(
+                            dataObj.optString("plan", ""),
+                            dataObj.optString("tier", ""),
+                            dataObj.optString("plan_type", ""),
+                            dataObj.optJSONObject("subscription")?.optString("plan", "").orEmpty(),
+                            dataObj.optJSONObject("user")?.optString("plan", "").orEmpty()
+                        ).firstOrNull { it.isNotBlank() && !it.equals("null", ignoreCase = true) }
+                        if (!metaPlan.isNullOrBlank()) detectedPlan = metaPlan
+                        parseOpenCodeUsagePayload(obj, detectedPlan)
+                    }
+                }.getOrNull()
+                if (parsed != null) {
+                    saveCredentialQuotaState(cred.id, parsed)
+                    return@withContext parsed
+                }
+            }
+        }
+
+        if (saw429) {
+            val cdSec = retryAfter429Sec ?: if (resetAt429Ms > now) ((resetAt429Ms - now) / 1000L).coerceAtLeast(15L) else 60L
+            markCredentialRateLimited(cred.id, cdSec, resetAtMs = resetAt429Ms)
+            return@withContext getCredentialQuotaInfo(cred.id)
+        }
+        if (saw401 && !saw403Or404) {
+            markCredentialAuthError(cred.id, "Session expired")
+            return@withContext getCredentialQuotaInfo(cred.id)
+        }
+
+        // Preserve any active local cooldown/exhaustion or live captured rate-limit headers
+        if (localInfo.isRateLimited || localInfo.isExhausted || localInfo.isAuthError) {
+            return@withContext localInfo
+        }
+        val telemetry = com.tom.rv2ide.artificial.transport.UnifiedTransportClient.getRateLimitTelemetry("opencode", token)
+        if (telemetry != null && (now - telemetry.capturedAtMs) < 30 * 60_000L) {
+            val remPct = telemetry.computeRemainingPercent()
+            if (remPct != null) {
+                val usedPct = ((100 - remPct) / 100f).coerceIn(0f, 1f)
+                val resetAtMs = parseResetTimestampMs(
+                    telemetry.resetRequestsRaw ?: telemetry.resetTokensRaw,
+                    telemetry.retryAfterSeconds
+                ) ?: 0L
+                val reqPart = if (telemetry.remainingRequests != null && telemetry.limitRequests != null) {
+                    " · ${telemetry.remainingRequests}/${telemetry.limitRequests} req"
+                } else ""
+                val info = OpenCodeQuotaInfo(
+                    remainingPercent = remPct,
+                    usedPercent = usedPct,
+                    resetAtMs = resetAtMs,
+                    isExhausted = remPct == 0,
+                    statusText = "$remPct% Remaining$reqPart" + if (resetAtMs > now) " · Resets in ${formatDurationShort(resetAtMs - now)}" else "",
+                    plan = detectedPlan
+                )
+                saveCredentialQuotaState(cred.id, info)
+                return@withContext info
+            }
+        }
+
+        val effectivePlan = detectedPlan.ifBlank { if (saw403Or404) "Free" else cred.plan }
+        val liveFreeInfo = buildLiveUsageStatus(
+            credId = cred.id,
+            planLabel = effectivePlan,
+            exportReq7d = exportSummary7d?.first ?: 0,
+            exportTok7d = exportSummary7d?.second ?: 0L
+        )
+        saveCredentialQuotaState(cred.id, liveFreeInfo)
+        return@withContext liveFreeInfo
+    }
+
+    suspend fun fetchBuiltinFreeQuota(): OpenCodeQuotaInfo = withContext(Dispatchers.IO) {
+        val existing = getCredentialQuotaInfo("builtin_free")
+        if (existing.isRateLimited || existing.isExhausted) return@withContext existing
+        val runningInfo = engineMgr.getRunningServerIfAlive()
+        if (runningInfo != null) {
+            val shortHttp = http.newBuilder().connectTimeout(4, TimeUnit.SECONDS).readTimeout(5, TimeUnit.SECONDS).build()
+            val limitsInfo = runCatching {
+                val auth = Credentials.basic("opencode", runningInfo.password)
+                val req = Request.Builder()
+                    .url("${runningInfo.baseUrl}/api/experimental/usage/limits")
+                    .header("Authorization", auth)
+                    .header("Accept", "application/json")
+                    .get()
+                    .build()
+                shortHttp.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) null
+                    else {
+                        val body = resp.body?.string().orEmpty().trim()
+                        if (body.startsWith("{")) parseOpenCodeUsagePayload(JSONObject(body), "Free") else null
+                    }
+                }
+            }.getOrNull()
+            if (limitsInfo != null) {
+                saveCredentialQuotaState("builtin_free", limitsInfo)
+                return@withContext limitsInfo
+            }
+        }
+        val live = buildLiveUsageStatus("builtin_free", "Free")
+        saveCredentialQuotaState("builtin_free", live)
+        live
+    }
+
+    suspend fun rotateToNextHealthyCredential(
+        failingCredId: String? = null,
+        isExhausted: Boolean = false,
+        isAuthError: Boolean = false,
+        cooldownSeconds: Long = 60L,
+        summary: String? = null,
+        resetAtMs: Long = 0L,
+        excludedIds: Set<String> = emptySet()
+    ): Pair<SavedCredential?, SavedCredential?> = withContext(Dispatchers.IO) {
+        val allCreds = (fetchCredentials().getOrNull() ?: getCachedCredentials())
+            .filter { it.integrationId.equals("opencode", ignoreCase = true) }
+        if (allCreds.isEmpty()) return@withContext null to null
+
+        val failing = if (!failingCredId.isNullOrBlank()) {
+            allCreds.firstOrNull { it.id == failingCredId }
+        } else {
+            allCreds.firstOrNull { it.active } ?: allCreds.firstOrNull()
+        }
+        if (failing != null) {
+            when {
+                isAuthError -> markCredentialAuthError(failing.id, summary)
+                isExhausted -> markCredentialExhausted(failing.id, summary, resetAtMs)
+                else -> markCredentialRateLimited(failing.id, cooldownSeconds, summary, resetAtMs)
+            }
+        }
+
+        val failIdx = failing?.let { f -> allCreds.indexOfFirst { it.id == f.id } } ?: -1
+        val ordered = if (failIdx >= 0) {
+            allCreds.drop(failIdx + 1) + allCreds.take(failIdx)
+        } else {
+            allCreds
+        }
+
+        val nextHealthy = ordered.firstOrNull { cand ->
+            if (cand.id == failing?.id || cand.id in excludedIds) return@firstOrNull false
+            val info = getCredentialQuotaInfo(cand.id)
+            !info.isExhausted && !info.isRateLimited && !info.isAuthError
+        }
+        if (nextHealthy != null) {
+            val activated = activateCredential(nextHealthy.id).isSuccess
+            if (activated) {
+                com.tom.rv2ide.artificial.auth.OAuthAccountRegistry.getInstance(appContext)
+                    .setGlobalActiveTarget("opencode", "oauth:${nextHealthy.id}")
+                return@withContext failing to nextHealthy.copy(active = true)
+            }
+        }
+        return@withContext failing to null
     }
 
     suspend fun fetchCredentials(): Result<List<SavedCredential>> = withContext(Dispatchers.IO) {
@@ -288,6 +1175,12 @@ class OpenCodeAuthClient private constructor(context: Context) {
                 val metaObj = valObj?.optJSONObject("metadata")
                 val credType = valObj?.optString("type").orEmpty().ifBlank { c.optString("type") }.ifBlank { "oauth" }
                 val credEmail = metaObj?.optString("email").orEmpty().trim()
+                val credPlan = metaObj?.optString("plan").orEmpty().ifBlank { metaObj?.optString("tier").orEmpty() }.trim()
+                val token = valObj?.optString("access").orEmpty().ifBlank { valObj?.optString("key").orEmpty() }.trim()
+                if (token.isNotBlank()) {
+                    com.tom.rv2ide.artificial.secrets.SecureKeyStore
+                        .putEncryptedSecret("opencode_cred_access_$id", token, appContext)
+                }
                 out.add(
                     SavedCredential(
                         id = id,
@@ -295,19 +1188,155 @@ class OpenCodeAuthClient private constructor(context: Context) {
                         label = c.optString("label").ifBlank { "Account" },
                         active = c.optBoolean("active", false),
                         type = credType,
-                        email = credEmail
+                        email = credEmail,
+                        plan = credPlan
                     )
                 )
             }
+            saveCachedCredentials(out)
             out
         }
     }
 
     suspend fun activateCredential(id: String): Result<Unit> =
-        requestJson("POST", "/credential/${encodePath(id)}/activate").map { }
+        requestJson("POST", "/credential/${encodePath(id)}/activate").map {
+            val cached = getCachedCredentials()
+            if (cached.isNotEmpty()) {
+                saveCachedCredentials(cached.map { it.copy(active = it.id == id) })
+            }
+        }
 
     suspend fun removeCredential(id: String): Result<Unit> =
-        requestJson("DELETE", "/credential/${encodePath(id)}").map { }
+        requestJson("DELETE", "/credential/${encodePath(id)}").map {
+            val cached = getCachedCredentials()
+            if (cached.isNotEmpty()) {
+                saveCachedCredentials(cached.filterNot { it.id == id })
+            }
+            clearCredentialCooldown(id)
+            com.tom.rv2ide.artificial.secrets.SecureKeyStore
+                .removeEncryptedSecret("opencode_cred_access_$id", appContext)
+        }
+
+    private suspend fun requestAnyJson(paths: List<String>): JSONObject? = withContext(Dispatchers.IO) {
+        for (p in paths) {
+            val res = runCatching {
+                val (srv, auth) = serverAuth()
+                val req = Request.Builder()
+                    .url("${srv.baseUrl}$p")
+                    .header("Authorization", auth)
+                    .header("Accept", "application/json")
+                    .get()
+                    .build()
+                http.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) null
+                    else {
+                        val raw = resp.body?.string().orEmpty().trim()
+                        when {
+                            raw.startsWith("{") -> JSONObject(raw)
+                            raw.startsWith("[") -> JSONObject().put("data", JSONArray(raw))
+                            else -> null
+                        }
+                    }
+                }
+            }.getOrNull()
+            if (res != null) return@withContext res
+        }
+        null
+    }
+
+    private fun extractOpenCodeModalities(obj: JSONObject?): List<String>? {
+        if (obj == null) return null
+        val capsObj = obj.optJSONObject("capabilities")
+        val modObj = obj.optJSONObject("modalities")
+
+        fun parseModalityContainer(raw: Any?): List<String>? {
+            return when (raw) {
+                is JSONArray -> {
+                    val list = (0 until raw.length())
+                        .mapNotNull { idx -> raw.optString(idx).trim().lowercase().takeIf { it.isNotBlank() } }
+                    list.ifEmpty { listOf("text") }
+                }
+                is JSONObject -> {
+                    val enabled = mutableListOf<String>()
+                    val keys = raw.keys()
+                    while (keys.hasNext()) {
+                        val k = keys.next()
+                        if (raw.optBoolean(k, false)) {
+                            enabled.add(k.trim().lowercase())
+                        }
+                    }
+                    if (enabled.isNotEmpty()) enabled else listOf("text")
+                }
+                else -> null
+            }
+        }
+
+        val parsedModalities = parseModalityContainer(modObj?.opt("input"))
+            ?: parseModalityContainer(capsObj?.opt("input"))
+            ?: parseModalityContainer(obj.opt("input_modalities"))
+            ?: parseModalityContainer(capsObj?.opt("input_modalities"))
+            ?: parseModalityContainer(obj.opt("modalities"))
+        if (parsedModalities != null) {
+            return parsedModalities
+        }
+
+        // Never treat `attachment == true` alone as vision support (text-only models often accept file attachments).
+        val explicitVision = when {
+            capsObj?.has("vision") == true -> capsObj.optBoolean("vision", false)
+            capsObj?.has("image") == true -> capsObj.optBoolean("image", false)
+            obj.has("supports_vision") -> obj.optBoolean("supports_vision", false)
+            obj.has("vision") -> obj.optBoolean("vision", false)
+            else -> null
+        }
+        return when (explicitVision) {
+            true -> listOf("text", "image")
+            false -> listOf("text")
+            null -> null
+        }
+    }
+
+    private fun collectProviderMetadata(root: JSONObject?, metaByModelKey: MutableMap<String, JSONObject>) {
+        if (root == null) return
+        val containers = listOfNotNull(
+            root.optJSONArray("all"),
+            root.optJSONArray("providers"),
+            root.optJSONArray("data"),
+            root.optJSONObject("data")?.optJSONArray("all"),
+            root.optJSONObject("data")?.optJSONArray("providers")
+        )
+        fun ingestProviderObj(provObj: JSONObject, fallbackProvId: String = "") {
+            val pId = provObj.optString("id").ifBlank { provObj.optString("providerID") }.ifBlank { fallbackProvId }.trim().lowercase()
+            if (pId.isNotBlank() && pId != "opencode") return
+            val modelsObj = provObj.optJSONObject("models")
+            if (modelsObj != null) {
+                val keys = modelsObj.keys()
+                while (keys.hasNext()) {
+                    val mKey = keys.next()
+                    val mObj = modelsObj.optJSONObject(mKey) ?: continue
+                    val cleanKey = mKey.trim().lowercase().removePrefix("opencode/")
+                    metaByModelKey[cleanKey] = mObj
+                    val mId = mObj.optString("id").trim().lowercase().removePrefix("opencode/")
+                    if (mId.isNotBlank()) metaByModelKey[mId] = mObj
+                }
+            }
+            val modelsArr = provObj.optJSONArray("models")
+            if (modelsArr != null) {
+                for (i in 0 until modelsArr.length()) {
+                    val mObj = modelsArr.optJSONObject(i) ?: continue
+                    val mId = mObj.optString("id").ifBlank { mObj.optString("modelID") }.trim().lowercase().removePrefix("opencode/")
+                    if (mId.isNotBlank()) metaByModelKey[mId] = mObj
+                }
+            }
+        }
+        for (arr in containers) {
+            for (i in 0 until arr.length()) {
+                val pObj = arr.optJSONObject(i) ?: continue
+                ingestProviderObj(pObj)
+            }
+        }
+        root.optJSONObject("opencode")?.let { ingestProviderObj(it, "opencode") }
+        root.optJSONObject("data")?.optJSONObject("opencode")?.let { ingestProviderObj(it, "opencode") }
+    }
 
     suspend fun fetchLiveModels(): Result<List<DiscoveredModel>> = withContext(Dispatchers.IO) {
         runCatching {
@@ -321,6 +1350,12 @@ class OpenCodeAuthClient private constructor(context: Context) {
                 }
                 if (attempt < 13) delay(500)
             }
+            val providerMetaByModel = HashMap<String, JSONObject>()
+            val provRoot = requestAnyJson(listOf("/api/provider", "/provider"))
+            collectProviderMetadata(provRoot, providerMetaByModel)
+            val cfgProvRoot = requestAnyJson(listOf("/api/config/providers", "/config/providers"))
+            collectProviderMetadata(cfgProvRoot, providerMetaByModel)
+
             val nowMs = System.currentTimeMillis()
             val catalog = runCatching { ModelCatalogManager.getInstance(appContext) }.getOrNull()
             val out = mutableListOf<DiscoveredModel>()
@@ -331,39 +1366,46 @@ class OpenCodeAuthClient private constructor(context: Context) {
                 val rawModelId = m.optString("modelID").ifBlank { m.optString("id") }.trim()
                 if (rawModelId.isEmpty()) continue
 
-                // Keep built-in opencode models clean as bare IDs (or provider/model for 3rd-party integrations)
+                // Normalize built-in opencode models consistently without redundant `opencode/` prefix
                 val fullId = if (provId.isBlank() || provId.equals("opencode", ignoreCase = true)) {
-                    rawModelId
+                    rawModelId.removePrefix("opencode/").removePrefix("OPENCODE/")
                 } else {
                     "$provId/$rawModelId"
                 }
-                val name = m.optString("name").ifBlank { rawModelId }
-                val capsObj = m.optJSONObject("capabilities")
-                val limitObj = m.optJSONObject("limit")
+                val normLookup = fullId.lowercase()
+                val provMeta = providerMetaByModel[normLookup]
+                val name = m.optString("name").ifBlank { provMeta?.optString("name").orEmpty() }.ifBlank { fullId }
+                val capsObj = m.optJSONObject("capabilities") ?: provMeta?.optJSONObject("capabilities")
+                val limitObj = m.optJSONObject("limit") ?: provMeta?.optJSONObject("limit")
                 val costArr = m.optJSONArray("cost")
-                val firstCost = costArr?.optJSONObject(0)
+                val firstCost = costArr?.optJSONObject(0) ?: provMeta?.optJSONObject("cost")
                 val inputCost = firstCost?.optDouble("input", -1.0)
                 val outputCost = firstCost?.optDouble("output", -1.0)
                 val isFree = (inputCost != null && inputCost == 0.0 && outputCost != null && outputCost == 0.0) ||
-                    rawModelId.endsWith("-free", ignoreCase = true) ||
-                    rawModelId == "big-pickle" ||
-                    rawModelId == "gpt-5-nano"
+                    fullId.endsWith("-free", ignoreCase = true) ||
+                    fullId == "big-pickle" ||
+                    fullId == "gpt-5-nano"
                 val ctxLen = limitObj?.optInt("context", 0)?.takeIf { it > 0 }
                 val maxOut = limitObj?.optInt("output", 0)?.takeIf { it > 0 }
-                val inArr = capsObj?.optJSONArray("input")
-                val inMods = if (inArr != null) {
-                    (0 until inArr.length()).mapNotNull { idx -> inArr.optString(idx).takeIf { it.isNotBlank() } }
-                } else null
-                val supportsTools = capsObj?.optBoolean("tools", true) ?: true
+
+                // Prefer real provider/config modality metadata over local /api/model fallback
+                val inMods = extractOpenCodeModalities(provMeta) ?: extractOpenCodeModalities(m)
+                val supportsTools = capsObj?.optBoolean("tools", capsObj.optBoolean("toolcall", true)) ?: true
+                val supportsReasoning = capsObj?.optBoolean("reasoning", false) ?: provMeta?.optBoolean("reasoning", false)
 
                 val baseCaps = catalog?.inferCapabilities("opencode", fullId)
+                val explicitVision = inMods?.any { it.equals("image", ignoreCase = true) || it.equals("vision", ignoreCase = true) }
+                val effectiveInMods = inMods ?: baseCaps?.inputModalities
                 val finalCaps = ModelCapabilities(
                     contextLength = ctxLen ?: baseCaps?.contextLength,
                     maxOutputTokens = maxOut ?: baseCaps?.maxOutputTokens,
-                    inputModalities = inMods ?: baseCaps?.inputModalities,
+                    inputModalities = effectiveInMods,
                     supportsStreaming = TriStateCapability.SUPPORTED,
                     supportsToolCalling = if (supportsTools) TriStateCapability.SUPPORTED else TriStateCapability.UNSUPPORTED,
-                    supportsThinking = baseCaps?.supportsThinking ?: TriStateCapability.UNKNOWN,
+                    supportsThinking = when {
+                        supportsReasoning == true -> TriStateCapability.SUPPORTED
+                        else -> baseCaps?.supportsThinking ?: TriStateCapability.UNKNOWN
+                    },
                     pricingPromptPerToken = if (isFree) "0" else baseCaps?.pricingPromptPerToken,
                     pricingCompletionPerToken = if (isFree) "0" else baseCaps?.pricingCompletionPerToken
                 )
@@ -371,7 +1413,8 @@ class OpenCodeAuthClient private constructor(context: Context) {
                     providerId = "opencode",
                     modelId = fullId,
                     displayName = if (provId.isNotBlank() && !provId.equals("opencode", ignoreCase = true)) "$name ($provId)" else name,
-                    supportsVision = inMods?.any { it.contains("image", ignoreCase = true) } ?: false,
+                    supportsVision = explicitVision,
+                    supportsReasoning = supportsReasoning == true,
                     supportsTools = supportsTools,
                     contextLength = ctxLen ?: baseCaps?.contextLength ?: 128000,
                     maxOutputTokens = maxOut ?: baseCaps?.maxOutputTokens ?: 32000

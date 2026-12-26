@@ -2,10 +2,11 @@
 <TextView xmlns:android="http://schemas.android.com/apk/res/android"
     android:layout_width="match_parent"
     android:layout_height="wrap_content"
-    android:background="#1D212A"
+    android:background="?attr/dsSurfaceRaised"
     android:ellipsize="end"
+    android:fontFamily="@font/figtree_medium"
     android:maxLines="1"
     android:paddingHorizontal="14dp"
     android:paddingVertical="12dp"
-    android:textColor="#F1F3F5"
+    android:textColor="?attr/dsTextPrimary"
     android:textSize="13sp" />

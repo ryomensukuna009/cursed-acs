@@ -1,6 +1,6 @@
 /*
  * This file is part of AndroidIDE (CURSED-ACS).
- * Human coding experience toolbar symbols, brackets, tokens, line operations, and navigation.
+ * Pro symbol accessory bar: Tab, Undo/Redo, delimiters, operators, cursor nudges, and line actions.
  */
 package com.tom.rv2ide.utils
 
@@ -35,73 +35,62 @@ object Symbols {
 
       "json" -> jsonSymbols
 
+      "js",
+      "jsx",
+      "mjs",
+      "ts",
+      "tsx" -> jsTsSymbols
+
       else -> plainTextSymbols
     }
   }
 
-  private fun createCoreActionSymbols(): List<Symbol> {
+  private fun createProCoreSymbols(): List<Symbol> {
     return listOf(
+        Symbol("⇥", "\t"),
         ActionSymbol("↶") { if (it.canUndo()) it.undo() },
         ActionSymbol("↷") { if (it.canRedo()) it.redo() },
-        ActionSymbol("⇥") { it.indentOrCommitTab() },
-        ActionSymbol("⇤") { outdent(it) },
-        ActionSymbol("//") {
-            try {
-                val transformer = TextTransformers(it)
-                val file = (it as? IDEEditor)?.file
-                transformer.setFileName(file?.name)
-                transformer.commentLine()
-            } catch (_: Throwable) {
-                try { it.commitText("//") } catch (_: Throwable) {}
-            }
-        },
-        ActionSymbol("/*") {
-            try {
-                val file = (it as? IDEEditor)?.file
-                val isXml = file?.name?.let { name -> name.endsWith(".xml", ignoreCase = true) || name.endsWith(".html", ignoreCase = true) } ?: false
-                val prefix = if (isXml) "<!-- " else "/* "
-                val suffix = if (isXml) " -->" else " */"
-                val emptyComment = if (isXml) "<!--  -->" else "/*  */"
-                val cursor = it.cursor
-                if (cursor != null && cursor.isSelected) {
-                    val startLine = cursor.leftLine
-                    val startCol = cursor.leftColumn
-                    val endLine = cursor.rightLine
-                    val endCol = cursor.rightColumn
-                    val sel = it.text.subContent(startLine, startCol, endLine, endCol).toString()
-                    it.text.replace(startLine, startCol, endLine, endCol, "$prefix$sel$suffix")
-                    it.notifyIMEExternalCursorChange()
-                    val addedEndCol = if (startLine == endLine) endCol + prefix.length else endCol
-                    val safeStartLine = startLine.coerceIn(0, (it.text.lineCount - 1).coerceAtLeast(0))
-                    val safeEndLine = endLine.coerceIn(0, (it.text.lineCount - 1).coerceAtLeast(0))
-                    val maxStartCol = it.text.getColumnCount(safeStartLine)
-                    val maxEndCol = it.text.getColumnCount(safeEndLine)
-                    it.setSelectionRegion(
-                        safeStartLine, (startCol + prefix.length).coerceIn(0, maxStartCol),
-                        safeEndLine, addedEndCol.coerceIn(0, maxEndCol)
-                    )
-                } else if (cursor != null) {
-                    val line = cursor.leftLine
-                    val col = cursor.leftColumn
-                    it.commitText(emptyComment)
-                    val safeLine = line.coerceIn(0, (it.text.lineCount - 1).coerceAtLeast(0))
-                    val maxCol = it.text.getColumnCount(safeLine)
-                    it.setSelection(safeLine, (col + prefix.length).coerceIn(0, maxCol))
-                } else {
-                    it.commitText(emptyComment)
-                }
-            } catch (_: Throwable) {
-                try { it.commitText("/*  */") } catch (_: Throwable) {}
-            }
-        },
-        ActionSymbol("⎘") { TextTransformers(it).duplicateLine() },
-        ActionSymbol("⌫L") { TextTransformers(it).deleteLine() },
-        ActionSymbol("▲L") { TextTransformers(it).moveLineUp() },
-        ActionSymbol("▼L") { TextTransformers(it).moveLineDown() },
-        ActionSymbol("⌕#") { GoToLineDialog.show(it) },
-        ActionSymbol("✂") { SnippetPickerDialog.show(it) },
         ActionSymbol("←") { moveLeft(it) },
         ActionSymbol("→") { moveRight(it) },
+        Symbol("{", "{}"),
+        Symbol("}"),
+        Symbol("(", "()"),
+        Symbol(")"),
+        Symbol("[", "[]"),
+        Symbol("]"),
+        Symbol(";"),
+        Symbol(":"),
+        Symbol("="),
+        Symbol("\"", "\"\""),
+        Symbol("'", "''"),
+        Symbol("<", "<>"),
+        Symbol(">"),
+        Symbol("/"),
+        Symbol("_"),
+    )
+  }
+
+  private fun createTrailingActionSymbols(): List<Symbol> {
+    return listOf(
+        ActionSymbol("⇤") { outdent(it) },
+        ActionSymbol("//") {
+          try {
+            val transformer = TextTransformers(it)
+            val file = (it as? IDEEditor)?.file
+            transformer.setFileName(file?.name)
+            transformer.commentLine()
+          } catch (_: Throwable) {
+            try {
+              it.commitText("//")
+            } catch (_: Throwable) {}
+          }
+        },
+        ActionSymbol("Dup") { TextTransformers(it).duplicateLine() },
+        ActionSymbol("DelLn") { TextTransformers(it).deleteLine() },
+        ActionSymbol("Ln↑") { TextTransformers(it).moveLineUp() },
+        ActionSymbol("Ln↓") { TextTransformers(it).moveLineDown() },
+        ActionSymbol("GoTo") { GoToLineDialog.show(it) },
+        ActionSymbol("Snip") { SnippetPickerDialog.show(it) },
         ActionSymbol("↑") { moveUp(it) },
         ActionSymbol("↓") { moveDown(it) },
     )
@@ -109,57 +98,30 @@ object Symbols {
 
   private val cppSymbols by lazy {
     buildList {
-      addAll(createCoreActionSymbols())
-      add(Symbol("{", "{}"))
-      add(Symbol("}"))
-      add(Symbol("(", "()"))
-      add(Symbol(")"))
-      add(Symbol("[", "[]"))
-      add(Symbol("]"))
-      add(Symbol("<", "<>"))
-      add(Symbol(">"))
-      add(Symbol("\"", "\"\""))
-      add(Symbol("'", "''"))
-      add(Symbol(";"))
-      add(Symbol("::"))
+      addAll(createProCoreSymbols())
       add(Symbol("->"))
-      add(Symbol("=="))
-      add(Symbol("!="))
-      add(Symbol("<="))
-      add(Symbol(">="))
-      add(Symbol("&&"))
-      add(Symbol("||"))
-      add(Symbol("+="))
-      add(Symbol("-="))
-      add(Symbol("="))
-      add(Symbol("+"))
-      add(Symbol("-"))
-      add(Symbol("*"))
-      add(Symbol("/"))
+      add(Symbol("=>"))
+      add(Symbol("::"))
       add(Symbol("#"))
       add(Symbol("&"))
-      add(Symbol("!"))
-      add(Symbol("|"))
-      add(Symbol(":"))
+      add(Symbol("*"))
       add(Symbol("."))
       add(Symbol(","))
-      add(Symbol("_"))
+      add(Symbol("!"))
+      add(Symbol("+"))
+      add(Symbol("-"))
+      add(Symbol("|"))
+      addAll(createTrailingActionSymbols())
     }
   }
 
   private val jsonSymbols by lazy {
     buildList {
+      add(Symbol("⇥", "\t"))
       add(ActionSymbol("↶") { if (it.canUndo()) it.undo() })
       add(ActionSymbol("↷") { if (it.canRedo()) it.redo() })
-      add(ActionSymbol("⇥") { it.indentOrCommitTab() })
-      add(ActionSymbol("⇤") { outdent(it) })
-      add(ActionSymbol("⎘") { TextTransformers(it).duplicateLine() })
-      add(ActionSymbol("⌫L") { TextTransformers(it).deleteLine() })
-      add(ActionSymbol("⌕#") { GoToLineDialog.show(it) })
       add(ActionSymbol("←") { moveLeft(it) })
       add(ActionSymbol("→") { moveRight(it) })
-      add(ActionSymbol("↑") { moveUp(it) })
-      add(ActionSymbol("↓") { moveDown(it) })
       add(Symbol("{", "{}"))
       add(Symbol("}"))
       add(Symbol("[", "[]"))
@@ -170,54 +132,54 @@ object Symbols {
       add(Symbol("true"))
       add(Symbol("false"))
       add(Symbol("null"))
+      add(ActionSymbol("Dup") { TextTransformers(it).duplicateLine() })
+      add(ActionSymbol("GoTo") { GoToLineDialog.show(it) })
     }
   }
 
   private val javaSymbols by lazy {
     buildList {
-      addAll(createCoreActionSymbols())
-      add(Symbol("{", "{}"))
-      add(Symbol("}"))
-      add(Symbol("(", "()"))
-      add(Symbol(")"))
-      add(Symbol("[", "[]"))
-      add(Symbol("]"))
-      add(Symbol("<", "<>"))
-      add(Symbol(">"))
-      add(Symbol("\"", "\"\""))
-      add(Symbol("'", "''"))
-      add(Symbol(";"))
-      add(Symbol("=="))
-      add(Symbol("!="))
+      addAll(createProCoreSymbols())
       add(Symbol("->"))
       add(Symbol("=>"))
-      add(Symbol("&&"))
-      add(Symbol("||"))
-      add(Symbol("<="))
-      add(Symbol(">="))
-      add(Symbol("+="))
-      add(Symbol("-="))
-      add(Symbol("="))
-      add(Symbol("+"))
-      add(Symbol("-"))
-      add(Symbol("*"))
-      add(Symbol("/"))
-      add(Symbol("%"))
-      add(Symbol("!"))
-      add(Symbol("?"))
-      add(Symbol(":"))
       add(Symbol("."))
       add(Symbol(","))
       add(Symbol("@"))
+      add(Symbol("?"))
+      add(Symbol("!"))
       add(Symbol("&"))
       add(Symbol("|"))
-      add(Symbol("_"))
+      add(Symbol("+"))
+      add(Symbol("-"))
+      add(Symbol("*"))
+      addAll(createTrailingActionSymbols())
+    }
+  }
+
+  private val jsTsSymbols by lazy {
+    buildList {
+      addAll(createProCoreSymbols())
+      add(Symbol("=>"))
+      add(Symbol("->"))
+      add(Symbol("`", "``"))
+      add(Symbol("."))
+      add(Symbol(","))
+      add(Symbol("?"))
+      add(Symbol("!"))
+      add(Symbol("&"))
+      add(Symbol("|"))
+      add(Symbol("$"))
+      addAll(createTrailingActionSymbols())
     }
   }
 
   private val xmlSymbols by lazy {
     buildList {
-      addAll(createCoreActionSymbols())
+      add(Symbol("⇥", "\t"))
+      add(ActionSymbol("↶") { if (it.canUndo()) it.undo() })
+      add(ActionSymbol("↷") { if (it.canRedo()) it.redo() })
+      add(ActionSymbol("←") { moveLeft(it) })
+      add(ActionSymbol("→") { moveRight(it) })
       add(Symbol("<", "<>"))
       add(Symbol(">"))
       add(Symbol("</"))
@@ -228,55 +190,33 @@ object Symbols {
       add(Symbol(":"))
       add(Symbol("@"))
       add(Symbol("/"))
-      add(Symbol("?"))
+      add(Symbol("_"))
       add(Symbol("<!--", "<!--  -->", 5))
-      add(Symbol("(", "()"))
-      add(Symbol(")"))
-      add(Symbol(";"))
-      add(Symbol(","))
-      add(Symbol("."))
-      add(Symbol("|"))
-      add(Symbol("&"))
-      add(Symbol("[", "[]"))
-      add(Symbol("]"))
       add(Symbol("{", "{}"))
       add(Symbol("}"))
-      add(Symbol("_"))
-      add(Symbol("-"))
+      add(Symbol("(", "()"))
+      add(Symbol(")"))
+      add(Symbol("[", "[]"))
+      add(Symbol("]"))
+      add(Symbol(";"))
+      addAll(createTrailingActionSymbols())
     }
   }
 
   val plainTextSymbols by lazy {
     buildList {
-      addAll(createCoreActionSymbols())
-      add(Symbol("{", "{}"))
-      add(Symbol("}"))
-      add(Symbol("(", "()"))
-      add(Symbol(")"))
-      add(Symbol("[", "[]"))
-      add(Symbol("]"))
-      add(Symbol("<", "<>"))
-      add(Symbol(">"))
-      add(Symbol("\"", "\"\""))
-      add(Symbol("'", "''"))
+      addAll(createProCoreSymbols())
+      add(Symbol("->"))
+      add(Symbol("=>"))
       add(Symbol("`", "``"))
-      add(Symbol("=="))
-      add(Symbol("!="))
-      add(Symbol("="))
+      add(Symbol("."))
+      add(Symbol(","))
+      add(Symbol("?"))
+      add(Symbol("!"))
       add(Symbol("+"))
       add(Symbol("-"))
       add(Symbol("*"))
-      add(Symbol("/"))
-      add(Symbol("!"))
-      add(Symbol("?"))
-      add(Symbol(":"))
-      add(Symbol(";"))
-      add(Symbol("."))
-      add(Symbol(","))
-      add(Symbol("&"))
-      add(Symbol("|"))
-      add(Symbol("~"))
-      add(Symbol("_"))
+      addAll(createTrailingActionSymbols())
     }
   }
 

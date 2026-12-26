@@ -9,6 +9,7 @@ import android.os.Bundle
 import com.tom.rv2ide.editor.language.CompletionCancelChecker
 import com.tom.rv2ide.editor.language.CommonCompletionProvider
 import com.tom.rv2ide.editor.language.utils.CompletionHelper
+import com.tom.rv2ide.editor.language.utils.LanguageIntelliSenseBooster
 import com.tom.rv2ide.lsp.api.ILanguageServer
 import com.tom.rv2ide.lsp.models.CompletionItem
 import com.tom.rv2ide.lsp.models.CompletionItemKind
@@ -949,8 +950,13 @@ if (ImGui::Begin("ROXUM Mod Menu", nullptr, ImGuiWindowFlags_NoCollapse)) {
     val lineToCursor = currentLine.subSequence(0, position.column).toString()
 
     val filePath = extraArguments.getString("file", null)
-    val modderItems = NativeModderCompletionProvider.completeCpp(content, position, filePath)
     val seenLabels = HashSet<String>(128)
+    for (kwItem in LanguageIntelliSenseBooster.completeCpp(content, position)) {
+      if (seenLabels.add(kwItem.ideLabel)) {
+        publisher.addItem(kwItem)
+      }
+    }
+    val modderItems = NativeModderCompletionProvider.completeCpp(content, position, filePath)
     for (mItem in modderItems) {
       if (seenLabels.add(mItem.ideLabel)) {
         publisher.addItem(mItem)
@@ -1056,7 +1062,7 @@ if (ImGui::Begin("ROXUM Mod Menu", nullptr, ImGuiWindowFlags_NoCollapse)) {
             c.isLetterOrDigit() || c == '_' || c == ':' || c == '#' || c == '.' || c == '>'
           }
           for (lspItem in lspItems) {
-            if (seenLabels.add(lspItem.ideLabel)) {
+            if (seenLabels.add(lspItem.ideLabel.trim())) {
               lspItem.editHandler = CppEditHandler(lspItem.ideLabel, lspItem.insertText)
               publisher.addItem(lspItem)
             }

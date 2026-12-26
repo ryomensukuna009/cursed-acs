@@ -32,7 +32,7 @@ data class IdeCommand(
     val subtitle: String,
     val category: String,           // "Editor", "Search", "Project", "AI"
     val shortcut: String? = null,
-    val iconEmoji: String = "⚡",
+    val iconEmoji: String = "CMD",
     val action: (EditorHandlerActivity) -> Unit
 )
 
@@ -46,7 +46,7 @@ class CommandPaletteDialog(private val activity: EditorHandlerActivity) {
             subtitle = "Jump cursor directly to line number",
             category = "Editor",
             shortcut = "Ctrl+G",
-            iconEmoji = "⌕#",
+            iconEmoji = "GT",
             action = { act: EditorHandlerActivity -> act.getCurrentEditor()?.editor?.let { ed: IDEEditor -> GoToLineDialog.show(ed) } }
         ),
         IdeCommand(
@@ -55,7 +55,7 @@ class CommandPaletteDialog(private val activity: EditorHandlerActivity) {
             subtitle = "Format current buffer via LSP or indentation",
             category = "Editor",
             shortcut = "Ctrl+Shift+F",
-            iconEmoji = "📑",
+            iconEmoji = "FMT",
             action = { act: EditorHandlerActivity -> act.getCurrentEditor()?.editor?.formatCodeAsync() }
         ),
         IdeCommand(
@@ -64,7 +64,7 @@ class CommandPaletteDialog(private val activity: EditorHandlerActivity) {
             subtitle = "Duplicate the current line downward",
             category = "Editor",
             shortcut = "Ctrl+D",
-            iconEmoji = "⎘",
+            iconEmoji = "DUP",
             action = { act: EditorHandlerActivity -> act.getCurrentEditor()?.editor?.let { ed: IDEEditor -> TextTransformers.duplicateLine(ed) } }
         ),
         IdeCommand(
@@ -73,7 +73,7 @@ class CommandPaletteDialog(private val activity: EditorHandlerActivity) {
             subtitle = "Delete the current active line completely",
             category = "Editor",
             shortcut = "Ctrl+Y",
-            iconEmoji = "⌫L",
+            iconEmoji = "DEL",
             action = { act: EditorHandlerActivity -> act.getCurrentEditor()?.editor?.let { ed: IDEEditor -> TextTransformers.deleteLine(ed) } }
         ),
         IdeCommand(
@@ -82,7 +82,7 @@ class CommandPaletteDialog(private val activity: EditorHandlerActivity) {
             subtitle = "Shift current line or block upwards",
             category = "Editor",
             shortcut = "Alt+Up",
-            iconEmoji = "▲L",
+            iconEmoji = "UP",
             action = { act: EditorHandlerActivity -> act.getCurrentEditor()?.editor?.let { ed: IDEEditor -> TextTransformers.moveLineUp(ed) } }
         ),
         IdeCommand(
@@ -91,7 +91,7 @@ class CommandPaletteDialog(private val activity: EditorHandlerActivity) {
             subtitle = "Shift current line or block downwards",
             category = "Editor",
             shortcut = "Alt+Down",
-            iconEmoji = "▼L",
+            iconEmoji = "DN",
             action = { act: EditorHandlerActivity -> act.getCurrentEditor()?.editor?.let { ed: IDEEditor -> TextTransformers.moveLineDown(ed) } }
         ),
         IdeCommand(
@@ -109,7 +109,7 @@ class CommandPaletteDialog(private val activity: EditorHandlerActivity) {
             subtitle = "Expand selection to next matching occurrence",
             category = "Editor",
             shortcut = "Ctrl+Alt+N",
-            iconEmoji = "🔍",
+            iconEmoji = "SEL",
             action = { act: EditorHandlerActivity -> act.getCurrentEditor()?.editor?.let { ed: IDEEditor -> TextTransformers.selectNextOccurrence(ed) } }
         ),
         IdeCommand(
@@ -118,7 +118,7 @@ class CommandPaletteDialog(private val activity: EditorHandlerActivity) {
             subtitle = "Remove extra trailing spaces from lines",
             category = "Editor",
             shortcut = null,
-            iconEmoji = "␣",
+            iconEmoji = "WS",
             action = { act: EditorHandlerActivity -> act.getCurrentEditor()?.editor?.let { ed: IDEEditor -> TextTransformers(ed).trimTrailingWhitespace() } }
         ),
         IdeCommand(
@@ -127,7 +127,7 @@ class CommandPaletteDialog(private val activity: EditorHandlerActivity) {
             subtitle = "Transform selected text or line to uppercase",
             category = "Editor",
             shortcut = "Ctrl+Shift+U",
-            iconEmoji = "aA",
+            iconEmoji = "AA",
             action = { act: EditorHandlerActivity -> act.getCurrentEditor()?.editor?.let { ed: IDEEditor -> TextTransformers(ed).lineToUppercase() } }
         ),
         IdeCommand(
@@ -136,7 +136,7 @@ class CommandPaletteDialog(private val activity: EditorHandlerActivity) {
             subtitle = "Transform selected text or line to lowercase",
             category = "Editor",
             shortcut = "Ctrl+Shift+L",
-            iconEmoji = "Aa",
+            iconEmoji = "aa",
             action = { act: EditorHandlerActivity -> act.getCurrentEditor()?.editor?.let { ed: IDEEditor -> TextTransformers(ed).lineToLowercase() } }
         ),
         IdeCommand(
@@ -145,7 +145,7 @@ class CommandPaletteDialog(private val activity: EditorHandlerActivity) {
             subtitle = "Merge current line with the next line",
             category = "Editor",
             shortcut = "Ctrl+J",
-            iconEmoji = "⤶",
+            iconEmoji = "JN",
             action = { act: EditorHandlerActivity -> act.getCurrentEditor()?.editor?.let { ed: IDEEditor -> TextTransformers(ed).joinLines() } }
         ),
         IdeCommand(
@@ -154,7 +154,7 @@ class CommandPaletteDialog(private val activity: EditorHandlerActivity) {
             subtitle = "Insert a new blank line above cursor",
             category = "Editor",
             shortcut = "Ctrl+Alt+Enter",
-            iconEmoji = "⇧⏎",
+            iconEmoji = "LA",
             action = { act: EditorHandlerActivity -> act.getCurrentEditor()?.editor?.let { ed: IDEEditor -> TextTransformers(ed).insertLineAbove() } }
         ),
         IdeCommand(
@@ -163,7 +163,7 @@ class CommandPaletteDialog(private val activity: EditorHandlerActivity) {
             subtitle = "Insert a new blank line below cursor",
             category = "Editor",
             shortcut = "Shift+Enter",
-            iconEmoji = "⇩⏎",
+            iconEmoji = "LB",
             action = { act: EditorHandlerActivity -> act.getCurrentEditor()?.editor?.let { ed: IDEEditor -> TextTransformers(ed).insertLineBelow() } }
         ),
         IdeCommand(
@@ -172,7 +172,7 @@ class CommandPaletteDialog(private val activity: EditorHandlerActivity) {
             subtitle = "Enable or disable sticky enclosing scope header",
             category = "Editor",
             shortcut = null,
-            iconEmoji = "📌",
+            iconEmoji = "PIN",
             action = { act: EditorHandlerActivity ->
                 val coordinator = act.stickyScrollCoordinator
                 if (coordinator != null) {
@@ -187,7 +187,7 @@ class CommandPaletteDialog(private val activity: EditorHandlerActivity) {
             subtitle = "Add or remove bookmark on current line",
             category = "Editor",
             shortcut = "Ctrl+B",
-            iconEmoji = "🔖",
+            iconEmoji = "BM",
             action = { act: EditorHandlerActivity -> BookmarkManager.toggleBookmark(act) }
         ),
         IdeCommand(
@@ -196,7 +196,7 @@ class CommandPaletteDialog(private val activity: EditorHandlerActivity) {
             subtitle = "Navigate to next bookmark in project",
             category = "Editor",
             shortcut = "F2",
-            iconEmoji = "⏭",
+            iconEmoji = "NXT",
             action = { act: EditorHandlerActivity -> BookmarkManager.nextBookmark(act) }
         ),
         IdeCommand(
@@ -205,7 +205,7 @@ class CommandPaletteDialog(private val activity: EditorHandlerActivity) {
             subtitle = "Navigate to previous bookmark in project",
             category = "Editor",
             shortcut = "Shift+F2",
-            iconEmoji = "⏮",
+            iconEmoji = "PRV",
             action = { act: EditorHandlerActivity -> BookmarkManager.previousBookmark(act) }
         ),
         IdeCommand(
@@ -214,7 +214,7 @@ class CommandPaletteDialog(private val activity: EditorHandlerActivity) {
             subtitle = "View and jump to bookmarked lines",
             category = "Editor",
             shortcut = "Alt+B",
-            iconEmoji = "📋",
+            iconEmoji = "BKM",
             action = { act: EditorHandlerActivity -> BookmarkManager.showBookmarksDialog(act) }
         ),
 
@@ -225,7 +225,7 @@ class CommandPaletteDialog(private val activity: EditorHandlerActivity) {
             subtitle = "Open in-editor text search bar",
             category = "Search",
             shortcut = "Ctrl+F",
-            iconEmoji = "🔎",
+            iconEmoji = "FND",
             action = { act: EditorHandlerActivity -> act.getCurrentEditor()?.beginSearch() }
         ),
         IdeCommand(
@@ -234,7 +234,7 @@ class CommandPaletteDialog(private val activity: EditorHandlerActivity) {
             subtitle = "Search for text or regex across workspace files",
             category = "Search",
             shortcut = "Ctrl+Shift+F",
-            iconEmoji = "📁",
+            iconEmoji = "PRJ",
             action = { act: EditorHandlerActivity -> act.findInProjectDialog.show() }
         ),
         IdeCommand(
@@ -243,7 +243,7 @@ class CommandPaletteDialog(private val activity: EditorHandlerActivity) {
             subtitle = "Batch replace across project with rollback safeguards",
             category = "Search",
             shortcut = "Ctrl+Shift+R",
-            iconEmoji = "🔄",
+            iconEmoji = "RPL",
             action = { act: EditorHandlerActivity -> ProjectSearchReplaceDialog.show(act) }
         ),
 
@@ -254,7 +254,7 @@ class CommandPaletteDialog(private val activity: EditorHandlerActivity) {
             subtitle = "Assemble and launch debug APK on device",
             category = "Project",
             shortcut = "Ctrl+R",
-            iconEmoji = "▶",
+            iconEmoji = "RUN",
             action = { act: EditorHandlerActivity ->
                 val data = ActionData()
                 data.put(android.content.Context::class.java, act)
@@ -273,7 +273,7 @@ class CommandPaletteDialog(private val activity: EditorHandlerActivity) {
             subtitle = "Commit, branch, push, or clone repositories",
             category = "Project",
             shortcut = "Ctrl+K",
-            iconEmoji = "🌿",
+            iconEmoji = "GIT",
             action = { EditorSidebarActions.switchToSecondaryAction("ide.editor.sidebar.git") }
         ),
         IdeCommand(
@@ -282,7 +282,7 @@ class CommandPaletteDialog(private val activity: EditorHandlerActivity) {
             subtitle = "Select debug, release, or custom flavors",
             category = "Project",
             shortcut = "Ctrl+V",
-            iconEmoji = "🎛",
+            iconEmoji = "VAR",
             action = { EditorSidebarActions.switchToSecondaryAction("ide.editor.sidebar.buildVariants") }
         ),
         IdeCommand(
@@ -291,7 +291,7 @@ class CommandPaletteDialog(private val activity: EditorHandlerActivity) {
             subtitle = "Switch between Offline NDK builder and Gradle daemon",
             category = "Project",
             shortcut = null,
-            iconEmoji = "⚙",
+            iconEmoji = "BLD",
             action = {
                 val current = com.tom.rv2ide.preferences.internal.BuildPreferences.isOfflineNdkBuild
                 if (!current && !com.tom.rv2ide.ndk.NdkResolver.isOfflineNdkInstalled()) {
@@ -311,7 +311,7 @@ class CommandPaletteDialog(private val activity: EditorHandlerActivity) {
             subtitle = "Display dual editor panes side-by-side or stacked",
             category = "Editor",
             shortcut = "Ctrl+\\",
-            iconEmoji = "◫",
+            iconEmoji = "SPL",
             action = { SplitEditorCoordinator.toggleSplit(it) }
         ),
 
@@ -322,7 +322,7 @@ class CommandPaletteDialog(private val activity: EditorHandlerActivity) {
             subtitle = "Open Antigravity multi-agent coding chat",
             category = "AI",
             shortcut = "Ctrl+I",
-            iconEmoji = "🤖",
+            iconEmoji = "AI",
             action = { EditorSidebarActions.switchToSecondaryAction("ide.editor.sidebar.artificial") }
         ),
         IdeCommand(
@@ -331,7 +331,7 @@ class CommandPaletteDialog(private val activity: EditorHandlerActivity) {
             subtitle = "Inspect compiler errors, warnings, and linter issues",
             category = "AI",
             shortcut = "Alt+6",
-            iconEmoji = "⚠",
+            iconEmoji = "ERR",
             action = { EditorSidebarActions.switchToSecondaryAction("ide.editor.sidebar.problems") }
         ),
         IdeCommand(
@@ -340,7 +340,7 @@ class CommandPaletteDialog(private val activity: EditorHandlerActivity) {
             subtitle = "Adjust sidebar navigation width from 60% to 95%",
             category = "AI",
             shortcut = null,
-            iconEmoji = "↔",
+            iconEmoji = "WDT",
             action = { SidePanelWidthDialog.show(it) }
         ),
         IdeCommand(
@@ -349,7 +349,7 @@ class CommandPaletteDialog(private val activity: EditorHandlerActivity) {
             subtitle = "Configure fonts, colors, keybindings, and AI profiles",
             category = "AI",
             shortcut = "Ctrl+,",
-            iconEmoji = "⚙",
+            iconEmoji = "CFG",
             action = { it.startActivity(android.content.Intent(it, com.tom.rv2ide.activities.PreferencesActivity::class.java)) }
         )
     )
@@ -358,6 +358,7 @@ class CommandPaletteDialog(private val activity: EditorHandlerActivity) {
         val dialog = BottomSheetDialog(activity)
         val dialogView = LayoutInflater.from(activity).inflate(R.layout.dialog_command_palette, null)
         dialog.setContentView(dialogView)
+        com.tom.rv2ide.ui.design.CursedDialogHelper.styleBottomSheetDialog(dialog)
 
         val input = dialogView.findViewById<TextInputEditText>(R.id.paletteSearchInput)
         val chipGroup = dialogView.findViewById<ChipGroup>(R.id.paletteChipGroup)

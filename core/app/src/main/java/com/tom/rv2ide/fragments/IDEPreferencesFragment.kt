@@ -40,17 +40,19 @@ class IDEPreferencesFragment : BasePreferenceFragment() {
   override fun onCreate(savedInstanceState: Bundle?) {
     super.onCreate(savedInstanceState)
     
-    enterTransition = MaterialSharedAxis(MaterialSharedAxis.Z, true).apply {
-        duration = 600
-    }
-    returnTransition = MaterialSharedAxis(MaterialSharedAxis.Z, false).apply {
-        duration = 600
-    }
-    exitTransition = MaterialSharedAxis(MaterialSharedAxis.Z, true).apply {
-        duration = 600
-    }
-    reenterTransition = MaterialSharedAxis(MaterialSharedAxis.Z, false).apply {
-        duration = 600
+    if (!com.tom.rv2ide.ui.design.MotionHelper.isReduceMotionEnabled(requireContext())) {
+      enterTransition = MaterialSharedAxis(MaterialSharedAxis.Z, true).apply {
+        duration = 280
+      }
+      returnTransition = MaterialSharedAxis(MaterialSharedAxis.Z, false).apply {
+        duration = 240
+      }
+      exitTransition = MaterialSharedAxis(MaterialSharedAxis.Z, true).apply {
+        duration = 240
+      }
+      reenterTransition = MaterialSharedAxis(MaterialSharedAxis.Z, false).apply {
+        duration = 240
+      }
     }
   }
 

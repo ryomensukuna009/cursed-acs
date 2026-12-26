@@ -519,6 +519,9 @@ object SharedBuildOrchestrator {
 
                             override fun onStageCompleted(stage: OfflineBuildStage, result: OfflineStageResult) {
                                 val status = if (result.success) "SUCCESS" else "FAILED"
+                                if (!result.success && result.message.isNotBlank()) {
+                                    logLine(stage.name, "ERROR: ${result.message}")
+                                }
                                 logLine(stage.name, "=== [Stage Done: ${stage.title}] $status in ${result.durationMs}ms ===")
                                 listener?.onStageCompleted(stage.name, result.success, result.durationMs, result.message)
                             }

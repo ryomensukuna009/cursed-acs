@@ -14,7 +14,9 @@ object AIAgentPreferences {
     const val KEY_BACKUP_MODEL_ID = "ai_backup_failover_model_id"
     const val KEY_VISION_BRIDGE_PROVIDER_ID = "ai_vision_bridge_provider_id"
     const val KEY_VISION_BRIDGE_MODEL_ID = "ai_vision_bridge_model_id"
-    const val KEY_ALWAYS_VISION_BRIDGE_OPENCODE = "ai_always_vision_bridge_opencode"
+    const val KEY_VISION_BRIDGE_MASTER_ENABLED = "ai_vision_bridge_master_enabled"
+    const val KEY_AUTO_VISION_BRIDGE = "ai_auto_vision_bridge_enabled"
+    const val KEY_FORCE_VISION_BRIDGE_ON_VISION_MODELS = "ai_force_vision_bridge_on_vision_models"
 
     fun getActivityDisplayStyle(context: Context? = null): String {
         val ctx = context?.applicationContext
@@ -120,16 +122,42 @@ object AIAgentPreferences {
         }
     }
 
-    fun isAlwaysVisionBridgeInOpenCode(context: Context? = null): Boolean {
+    fun isAutoVisionBridgeEnabled(context: Context? = null): Boolean {
         val ctx = context?.applicationContext
             ?: try { com.tom.rv2ide.app.IDEApplication.instance.applicationContext } catch (_: Exception) { null }
         if (ctx == null) return true
         val pref = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        return pref.getBoolean(KEY_ALWAYS_VISION_BRIDGE_OPENCODE, true)
+        return pref.getBoolean(KEY_AUTO_VISION_BRIDGE, true)
     }
 
-    fun setAlwaysVisionBridgeInOpenCode(context: Context, enabled: Boolean) {
+    fun setAutoVisionBridgeEnabled(context: Context, enabled: Boolean) {
         val pref = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        pref.edit().putBoolean(KEY_ALWAYS_VISION_BRIDGE_OPENCODE, enabled).apply()
+        pref.edit().putBoolean(KEY_AUTO_VISION_BRIDGE, enabled).apply()
+    }
+
+    fun isVisionBridgeEnabled(context: Context? = null): Boolean {
+        val ctx = context?.applicationContext
+            ?: try { com.tom.rv2ide.app.IDEApplication.instance.applicationContext } catch (_: Exception) { null }
+        if (ctx == null) return true
+        val pref = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        return pref.getBoolean(KEY_VISION_BRIDGE_MASTER_ENABLED, true)
+    }
+
+    fun setVisionBridgeEnabled(context: Context, enabled: Boolean) {
+        val pref = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        pref.edit().putBoolean(KEY_VISION_BRIDGE_MASTER_ENABLED, enabled).apply()
+    }
+
+    fun isForceVisionBridgeOnVisionModels(context: Context? = null): Boolean {
+        val ctx = context?.applicationContext
+            ?: try { com.tom.rv2ide.app.IDEApplication.instance.applicationContext } catch (_: Exception) { null }
+        if (ctx == null) return false
+        val pref = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        return pref.getBoolean(KEY_FORCE_VISION_BRIDGE_ON_VISION_MODELS, false)
+    }
+
+    fun setForceVisionBridgeOnVisionModels(context: Context, enabled: Boolean) {
+        val pref = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        pref.edit().putBoolean(KEY_FORCE_VISION_BRIDGE_ON_VISION_MODELS, enabled).apply()
     }
 }

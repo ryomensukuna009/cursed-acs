@@ -28,6 +28,7 @@ import com.tom.rv2ide.R;
 import com.tom.rv2ide.databinding.LayoutSymbolItemBinding;
 import com.tom.rv2ide.editor.ui.IDEEditor;
 import com.tom.rv2ide.models.Symbol;
+import com.tom.rv2ide.ui.design.DesignTokens;
 import io.github.rosemoe.sora.widget.SelectionMovement;
 import java.util.ArrayList;
 import java.util.List;
@@ -94,8 +95,9 @@ public class SymbolInputAdapter extends RecyclerView.Adapter<SymbolInputAdapter.
   public void onBindViewHolder(@NonNull VH holder, int position) {
     final Symbol symbol = symbols.get(position);
     holder.binding.symbol.setText(symbol.getLabel());
-    holder.binding.symbol.setTextColor(
-        resolveAttr(holder.binding.symbol.getContext(), R.attr.colorOnSurface));
+    final var ctx = holder.binding.symbol.getContext();
+    holder.binding.symbol.setTextColor(DesignTokens.textPrimary(ctx));
+    holder.binding.symbol.setTypeface(DesignTokens.jetbrainsMonoMedium(ctx));
     if (symbol instanceof com.tom.rv2ide.models.ActionSymbol) {
       holder.binding.symbol.setOnClickListener(
           __ -> {
@@ -116,6 +118,10 @@ public class SymbolInputAdapter extends RecyclerView.Adapter<SymbolInputAdapter.
 
   void insertSymbol(String text, int selectionOffset) {
     if (selectionOffset < 0 || selectionOffset > text.length()) {
+      return;
+    }
+
+    if ("\t".equals(text) && editor.hasGhostText() && editor.acceptGhostText()) {
       return;
     }
 

@@ -436,7 +436,7 @@ object ActionPolicyGate {
                 .build()
 
             nm.notify(requestId, notification)
-            return deferred.await()
+            return kotlinx.coroutines.withTimeoutOrNull(60_000L) { deferred.await() } ?: UserApprovalResult.REFUSE
         } catch (t: Throwable) {
             log.warn("ActionPolicyGate: Background approval notification failed: {}", t.message)
             return UserApprovalResult.REFUSE
@@ -635,11 +635,11 @@ object ActionPolicyGate {
                         tvTitle?.text = "Outside-Project File Access"
                         tvEnginePill?.text = "$engineLabel · boundary"
                         tvRisk?.text = "OUT OF PROJECT"
-                        tvRisk?.backgroundTintList = android.content.res.ColorStateList.valueOf(Color.parseColor("#33171A"))
-                        tvRisk?.setTextColor(Color.parseColor("#F85149"))
-                        ivIcon?.setImageResource(com.tom.rv2ide.resources.R.drawable.ic_warning)
-                        ivIcon?.imageTintList = android.content.res.ColorStateList.valueOf(Color.parseColor("#F85149"))
-                        iconBox?.backgroundTintList = android.content.res.ColorStateList.valueOf(Color.parseColor("#33171A"))
+                        tvRisk?.backgroundTintList = android.content.res.ColorStateList.valueOf(com.tom.rv2ide.ui.design.DesignTokens.errorTint(activity))
+                        tvRisk?.setTextColor(com.tom.rv2ide.ui.design.DesignTokens.error(activity))
+                        ivIcon?.setImageResource(com.tom.rv2ide.resources.R.drawable.ic_lucide_alert_triangle)
+                        ivIcon?.imageTintList = android.content.res.ColorStateList.valueOf(com.tom.rv2ide.ui.design.DesignTokens.error(activity))
+                        iconBox?.backgroundTintList = android.content.res.ColorStateList.valueOf(com.tom.rv2ide.ui.design.DesignTokens.errorTint(activity))
 
                         tvAction?.text = "$actionLabel · ${targetCanon.name.ifBlank { targetCanon.path }}"
                         tvTarget?.text = targetCanon.path
@@ -660,23 +660,25 @@ object ActionPolicyGate {
                         dialog.setOnCancelListener {
                             if (continuation.isActive) continuation.resume(false)
                         }
+                        dialog.setOnDismissListener {
+                            if (continuation.isActive) continuation.resume(false)
+                        }
                         btnApprove?.setOnClickListener {
-                            dialog.dismiss()
                             if (continuation.isActive) continuation.resume(true)
+                            dialog.dismiss()
                         }
                         btnAlways?.setOnClickListener {
                             sessionAllowedExternalFolders.add("$rootKey::$folderCanon")
-                            dialog.dismiss()
                             if (continuation.isActive) continuation.resume(true)
+                            dialog.dismiss()
                         }
                         btnRefuse?.setOnClickListener {
-                            dialog.dismiss()
                             if (continuation.isActive) continuation.resume(false)
+                            dialog.dismiss()
                         }
 
                         dialog.show()
-                        val maxW = (activity.resources.displayMetrics.widthPixels * 0.92f).toInt()
-                        dialog.window?.setLayout(maxW, ViewGroup.LayoutParams.WRAP_CONTENT)
+                        com.tom.rv2ide.ui.design.CursedDialogHelper.applyDialogWindowEffects(dialog, 0.92f)
                     } catch (e: Exception) {
                         log.error("ActionPolicyGate: Exception showing outside-project guard dialog.", e)
                         if (continuation.isActive) continuation.resume(false)
@@ -812,25 +814,23 @@ object ActionPolicyGate {
                     } catch (_: Throwable) {}
                 }
 
-                val shell = com.tom.rv2ide.artificial.dialogs.ObsidianDialogHelper.createDialogShell(activity, 18)
-
-                val titleTv = TextView(activity).apply {
-                    text = "Build Project?"
-                    textSize = 16.5f
-                    typeface = android.graphics.Typeface.DEFAULT_BOLD
-                    setTextColor(Color.parseColor("#F1F3F5"))
-                }
-                shell.addView(titleTv)
-
+                val shell = com.tom.rv2ide.ui.design.CursedDialogHelper.createDialogShell(activity, 20)
                 val modLine = if (modifiedFilesCount > 0) {
                     "\n\nModified files in this turn: $modifiedFilesCount ${if (modifiedFilesCount == 1) "file" else "files"}."
                 } else ""
-
+                shell.addView(
+                    com.tom.rv2ide.ui.design.CursedDialogHelper.createHeader(
+                        activity,
+                        title = "Build Project?",
+                        subtitle = null
+                    )
+                )
                 val bodyTv = TextView(activity).apply {
                     text = "The agent wants to build $projectName using $buildModeLabel.$modLine"
-                    textSize = 13.5f
-                    setTextColor(Color.parseColor("#9AA3B2"))
-                    setLineSpacing(0f, 1.25f)
+                    textSize = 14f
+                    typeface = com.tom.rv2ide.ui.design.DesignTokens.figtreeRegular(activity)
+                    setTextColor(com.tom.rv2ide.ui.design.DesignTokens.textSecondary(activity))
+                    setLineSpacing(0f, 1.3f)
                     layoutParams = LinearLayout.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT,
                         ViewGroup.LayoutParams.WRAP_CONTENT
@@ -847,38 +847,32 @@ object ActionPolicyGate {
                     ).apply { topMargin = px(18) }
                 }
 
-                val skipBtn = com.google.android.material.button.MaterialButton(activity).apply {
-                    text = "Skip Build"
-                    isAllCaps = false
-                    textSize = 13f
-                    insetTop = 0
-                    insetBottom = 0
-                    setTextColor(Color.parseColor("#F1F3F5"))
-                    backgroundTintList = android.content.res.ColorStateList.valueOf(Color.parseColor("#1D212A"))
-                    strokeColor = android.content.res.ColorStateList.valueOf(Color.parseColor("#282E3A"))
-                    strokeWidth = px(1)
-                    cornerRadius = px(6)
-                    layoutParams = LinearLayout.LayoutParams(0, px(40), 1f).apply { marginEnd = px(8) }
-                    setOnClickListener {
-                        dialog?.dismiss()
-                        if (continuation.isActive) continuation.resume(BuildApprovalDecision.SKIP_BUILD)
+                val skipBtn = com.tom.rv2ide.ui.design.CursedDialogHelper.createPillButton(
+                    activity,
+                    "Skip Build",
+                    com.tom.rv2ide.ui.design.CursedDialogHelper.ButtonRole.OUTLINE
+                ) {
+                    dialog?.dismiss()
+                    if (continuation.isActive) continuation.resume(BuildApprovalDecision.SKIP_BUILD)
+                }.apply {
+                    (layoutParams as LinearLayout.LayoutParams).apply {
+                        width = 0
+                        weight = 1f
+                        marginEnd = px(8)
                     }
                 }
 
-                val buildBtn = com.google.android.material.button.MaterialButton(activity).apply {
-                    text = "Build & Fix Errors"
-                    isAllCaps = false
-                    textSize = 13f
-                    typeface = android.graphics.Typeface.DEFAULT_BOLD
-                    insetTop = 0
-                    insetBottom = 0
-                    setTextColor(Color.parseColor("#0D0F12"))
-                    backgroundTintList = android.content.res.ColorStateList.valueOf(Color.parseColor("#3FB950"))
-                    cornerRadius = px(6)
-                    layoutParams = LinearLayout.LayoutParams(0, px(40), 1.35f)
-                    setOnClickListener {
-                        dialog?.dismiss()
-                        if (continuation.isActive) continuation.resume(BuildApprovalDecision.BUILD_AND_FIX_ERRORS)
+                val buildBtn = com.tom.rv2ide.ui.design.CursedDialogHelper.createPillButton(
+                    activity,
+                    "Build & Fix Errors",
+                    com.tom.rv2ide.ui.design.CursedDialogHelper.ButtonRole.PRIMARY
+                ) {
+                    dialog?.dismiss()
+                    if (continuation.isActive) continuation.resume(BuildApprovalDecision.BUILD_AND_FIX_ERRORS)
+                }.apply {
+                    (layoutParams as LinearLayout.LayoutParams).apply {
+                        width = 0
+                        weight = 1.35f
                     }
                 }
 
@@ -886,17 +880,16 @@ object ActionPolicyGate {
                 btnRow.addView(buildBtn)
                 shell.addView(btnRow)
 
-                dialog = MaterialAlertDialogBuilder(activity)
+                dialog = MaterialAlertDialogBuilder(activity, com.tom.rv2ide.resources.R.style.ThemeOverlay_Cursed_MaterialAlertDialog)
                     .setView(shell)
                     .setCancelable(true)
                     .create()
                 dialog.setOnCancelListener {
                     if (continuation.isActive) continuation.resume(BuildApprovalDecision.SKIP_BUILD)
                 }
-                dialog.window?.setBackgroundDrawable(android.graphics.drawable.ColorDrawable(Color.TRANSPARENT))
                 dialog.show()
-                val maxW = (activity.resources.displayMetrics.widthPixels * 0.90f).toInt()
-                dialog.window?.setLayout(maxW, ViewGroup.LayoutParams.WRAP_CONTENT)
+                com.tom.rv2ide.ui.design.CursedDialogHelper.applyDialogWindowEffects(dialog, 0.90f)
+                com.tom.rv2ide.ui.design.MotionHelper.animateDialogIn(shell)
             } catch (t: Throwable) {
                 log.error("Failed to show pre-build confirmation dialog", t)
                 if (continuation.isActive) continuation.resume(BuildApprovalDecision.SKIP_BUILD)
@@ -1432,13 +1425,13 @@ object ActionPolicyGate {
 
                     tvTitle?.text = if (edit.isNewFile) "Review New File" else "Review File Edit"
                     tvEnginePill?.text = if (edit.isNewFile) "CURSED · create" else "CURSED · edit"
-                    ivIcon?.setImageResource(R.drawable.ic_code)
-                    ivIcon?.imageTintList = android.content.res.ColorStateList.valueOf(Color.parseColor("#6E8BFF"))
-                    iconBox?.backgroundTintList = android.content.res.ColorStateList.valueOf(Color.parseColor("#1A2238"))
+                    ivIcon?.setImageResource(com.tom.rv2ide.resources.R.drawable.ic_lucide_code_2)
+                    ivIcon?.imageTintList = android.content.res.ColorStateList.valueOf(com.tom.rv2ide.ui.design.DesignTokens.accent(activity))
+                    iconBox?.backgroundTintList = android.content.res.ColorStateList.valueOf(com.tom.rv2ide.ui.design.DesignTokens.accentTint(activity))
 
                     tvRisk?.text = if (edit.isNewFile) "NEW FILE" else "SAFE EDIT"
-                    tvRisk?.backgroundTintList = android.content.res.ColorStateList.valueOf(Color.parseColor("#163022"))
-                    tvRisk?.setTextColor(Color.parseColor("#3FB950"))
+                    tvRisk?.backgroundTintList = android.content.res.ColorStateList.valueOf(com.tom.rv2ide.ui.design.DesignTokens.successTint(activity))
+                    tvRisk?.setTextColor(com.tom.rv2ide.ui.design.DesignTokens.success(activity))
 
                     val relPath = formatRelativeProjectPath(edit.relativePath, projectRoot)
                     tvAction?.text = File(relPath).name.ifBlank { edit.relativePath }
@@ -1556,8 +1549,7 @@ object ActionPolicyGate {
 
 
                     dialog.show()
-                    val maxW = (activity.resources.displayMetrics.widthPixels * 0.92f).toInt()
-                    dialog.window?.setLayout(maxW, ViewGroup.LayoutParams.WRAP_CONTENT)
+                    com.tom.rv2ide.ui.design.CursedDialogHelper.applyDialogWindowEffects(dialog, 0.92f)
 
                 }
 
@@ -1740,41 +1732,53 @@ object ActionPolicyGate {
                         }
                         tvEnginePill?.text = engineLabel?.takeIf { it.isNotBlank() } ?: "CURSED · $defaultToolTag"
 
-                        val (riskLabel, riskBgHex, riskFgHex, iconTintHex, iconBgHex) = when (eval.riskLevel) {
+                        val (riskLabel, riskBgColor, riskFgColor, iconTintColor, iconBgColor) = when (eval.riskLevel) {
                             ActionRiskLevel.READ_ONLY,
                             ActionRiskLevel.SAFE_PROJECT_MUTATION -> arrayOf(
                                 if (actionType == ActionType.CREATE_FILE) "NEW FILE" else "SAFE EDIT",
-                                "#163022", "#3FB950", "#6E8BFF", "#1A2238"
+                                com.tom.rv2ide.ui.design.DesignTokens.successTint(activity),
+                                com.tom.rv2ide.ui.design.DesignTokens.success(activity),
+                                com.tom.rv2ide.ui.design.DesignTokens.accent(activity),
+                                com.tom.rv2ide.ui.design.DesignTokens.accentTint(activity)
                             )
                             ActionRiskLevel.BUILD_OR_TEST -> arrayOf(
                                 "BUILD",
-                                "#2B2212", "#D29922", "#D29922", "#2B2212"
+                                com.tom.rv2ide.ui.design.DesignTokens.warningTint(activity),
+                                com.tom.rv2ide.ui.design.DesignTokens.warning(activity),
+                                com.tom.rv2ide.ui.design.DesignTokens.warning(activity),
+                                com.tom.rv2ide.ui.design.DesignTokens.warningTint(activity)
                             )
                             ActionRiskLevel.COMMAND_NON_DESTRUCTIVE -> arrayOf(
                                 "COMMAND",
-                                "#1A2238", "#6E8BFF", "#6E8BFF", "#1A2238"
+                                com.tom.rv2ide.ui.design.DesignTokens.infoTint(activity),
+                                com.tom.rv2ide.ui.design.DesignTokens.info(activity),
+                                com.tom.rv2ide.ui.design.DesignTokens.info(activity),
+                                com.tom.rv2ide.ui.design.DesignTokens.infoTint(activity)
                             )
                             ActionRiskLevel.COMMAND_DESTRUCTIVE,
                             ActionRiskLevel.DESTRUCTIVE_FILE_OP,
                             ActionRiskLevel.SENSITIVE_OR_OUT_OF_WORKSPACE -> arrayOf(
                                 "HIGH RISK",
-                                "#33171A", "#F85149", "#F85149", "#33171A"
+                                com.tom.rv2ide.ui.design.DesignTokens.errorTint(activity),
+                                com.tom.rv2ide.ui.design.DesignTokens.error(activity),
+                                com.tom.rv2ide.ui.design.DesignTokens.error(activity),
+                                com.tom.rv2ide.ui.design.DesignTokens.errorTint(activity)
                             )
                         }
-                        tvRisk?.text = riskLabel
-                        tvRisk?.backgroundTintList = android.content.res.ColorStateList.valueOf(Color.parseColor(riskBgHex))
-                        tvRisk?.setTextColor(Color.parseColor(riskFgHex))
+                        tvRisk?.text = riskLabel as String
+                        tvRisk?.backgroundTintList = android.content.res.ColorStateList.valueOf(riskBgColor as Int)
+                        tvRisk?.setTextColor(riskFgColor as Int)
                         ivIcon?.setImageResource(
                             when {
-                                isFileAction && eval.riskLevel == ActionRiskLevel.SAFE_PROJECT_MUTATION -> R.drawable.ic_code
+                                isFileAction && eval.riskLevel == ActionRiskLevel.SAFE_PROJECT_MUTATION -> com.tom.rv2ide.resources.R.drawable.ic_lucide_code_2
                                 eval.riskLevel == ActionRiskLevel.COMMAND_DESTRUCTIVE ||
                                     eval.riskLevel == ActionRiskLevel.DESTRUCTIVE_FILE_OP ||
-                                    eval.riskLevel == ActionRiskLevel.SENSITIVE_OR_OUT_OF_WORKSPACE -> com.tom.rv2ide.resources.R.drawable.ic_warning
-                                else -> R.drawable.ic_check_circle
+                                    eval.riskLevel == ActionRiskLevel.SENSITIVE_OR_OUT_OF_WORKSPACE -> com.tom.rv2ide.resources.R.drawable.ic_lucide_alert_triangle
+                                else -> com.tom.rv2ide.resources.R.drawable.ic_lucide_check_circle_2
                             }
                         )
-                        ivIcon?.imageTintList = android.content.res.ColorStateList.valueOf(Color.parseColor(iconTintHex))
-                        iconBox?.backgroundTintList = android.content.res.ColorStateList.valueOf(Color.parseColor(iconBgHex))
+                        ivIcon?.imageTintList = android.content.res.ColorStateList.valueOf(iconTintColor as Int)
+                        iconBox?.backgroundTintList = android.content.res.ColorStateList.valueOf(iconBgColor as Int)
 
                         val scopeName = projectRoot?.name ?: "Active Workspace"
                         val buildModeLabel = if (com.tom.rv2ide.preferences.internal.BuildPreferences.isOfflineNdkBuild) "Offline NDK" else "Gradle"
@@ -1940,8 +1944,7 @@ object ActionPolicyGate {
 
 
                         dialog.show()
-                        val maxW2 = (activity.resources.displayMetrics.widthPixels * 0.92f).toInt()
-                        dialog.window?.setLayout(maxW2, ViewGroup.LayoutParams.WRAP_CONTENT)
+                        com.tom.rv2ide.ui.design.CursedDialogHelper.applyDialogWindowEffects(dialog, 0.92f)
 
                     }
 
@@ -1990,12 +1993,15 @@ object ActionPolicyGate {
     }
 
     private fun formatLineStatsSpannable(added: Int, removed: Int): CharSequence {
+        val ctx = BaseApplication.getCurrentActivity() ?: BaseApplication.getBaseInstance()
+        val addColor = ctx?.let { com.tom.rv2ide.ui.design.DesignTokens.success(it) } ?: Color.parseColor("#34D399")
+        val remColor = ctx?.let { com.tom.rv2ide.ui.design.DesignTokens.error(it) } ?: Color.parseColor("#FF5C6C")
         val sb = android.text.SpannableStringBuilder()
         val addStr = "+$added"
         val addStart = sb.length
         sb.append(addStr)
         sb.setSpan(
-            android.text.style.ForegroundColorSpan(Color.parseColor("#3FB950")),
+            android.text.style.ForegroundColorSpan(addColor),
             addStart,
             sb.length,
             android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
@@ -2004,7 +2010,7 @@ object ActionPolicyGate {
         val remStart = sb.length
         sb.append("-$removed")
         sb.setSpan(
-            android.text.style.ForegroundColorSpan(Color.parseColor("#F85149")),
+            android.text.style.ForegroundColorSpan(remColor),
             remStart,
             sb.length,
             android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
@@ -2016,12 +2022,13 @@ object ActionPolicyGate {
         val bounded = if (rawDiff.length > 6000) rawDiff.take(6000) + "\n... [diff truncated]" else rawDiff
         val sb = android.text.SpannableStringBuilder()
         val lines = bounded.lines()
-        val addBg = Color.parseColor("#1A3FB950")
-        val addFg = Color.parseColor("#56D364")
-        val remBg = Color.parseColor("#24F85149")
-        val remFg = Color.parseColor("#FF7B72")
-        val hunkFg = Color.parseColor("#79C0FF")
-        val ctxFg = Color.parseColor("#CBD5E1")
+        val ctx = BaseApplication.getCurrentActivity() ?: BaseApplication.getBaseInstance()
+        val addBg = ctx?.let { com.tom.rv2ide.ui.design.DesignTokens.successTint(it) } ?: Color.parseColor("#1A34D399")
+        val addFg = ctx?.let { com.tom.rv2ide.ui.design.DesignTokens.success(it) } ?: Color.parseColor("#34D399")
+        val remBg = ctx?.let { com.tom.rv2ide.ui.design.DesignTokens.errorTint(it) } ?: Color.parseColor("#24FF5C6C")
+        val remFg = ctx?.let { com.tom.rv2ide.ui.design.DesignTokens.error(it) } ?: Color.parseColor("#FF5C6C")
+        val hunkFg = ctx?.let { com.tom.rv2ide.ui.design.DesignTokens.info(it) } ?: Color.parseColor("#5AB0FF")
+        val ctxFg = ctx?.let { com.tom.rv2ide.ui.design.DesignTokens.textPrimary(it) } ?: Color.parseColor("#ECEEF2")
         val padLines = lines.filterNot { line ->
             line.startsWith("--- ") || line.startsWith("+++ ") || line == "---" || line == "+++" || line.startsWith("*** Begin Patch") || line.startsWith("*** End Patch")
         }

@@ -41,31 +41,28 @@ class FileChangeAdapter(
         holder.fileName.text = file.name
         holder.filePath.text = modification.filePath
 
+        val ctx = holder.itemView.context
         if (modification.isNewFile) {
-            holder.fileStatus.text = "🆕 New File"
-            holder.fileStatus.setTextColor(
-                ContextCompat.getColor(holder.itemView.context, android.R.color.holo_green_dark)
-            )
-            holder.fileIcon.setImageResource(android.R.drawable.ic_menu_add)
+            holder.fileStatus.text = "New File"
+            holder.fileStatus.setTextColor(com.tom.rv2ide.ui.design.DesignTokens.success(ctx))
+            holder.fileIcon.setImageResource(com.tom.rv2ide.resources.R.drawable.ic_lucide_file_plus)
+            holder.fileIcon.imageTintList = android.content.res.ColorStateList.valueOf(com.tom.rv2ide.ui.design.DesignTokens.success(ctx))
         } else {
-            holder.fileStatus.text = "✏️ Modified"
-            holder.fileStatus.setTextColor(
-                ContextCompat.getColor(holder.itemView.context, android.R.color.holo_orange_dark)
-            )
-            holder.fileIcon.setImageResource(android.R.drawable.ic_menu_edit)
+            holder.fileStatus.text = "Modified"
+            holder.fileStatus.setTextColor(com.tom.rv2ide.ui.design.DesignTokens.warning(ctx))
+            holder.fileIcon.setImageResource(com.tom.rv2ide.resources.R.drawable.ic_lucide_pencil)
+            holder.fileIcon.imageTintList = android.content.res.ColorStateList.valueOf(com.tom.rv2ide.ui.design.DesignTokens.warning(ctx))
         }
 
         if (position == selectedPosition) {
-            holder.card.setCardBackgroundColor(
-                ContextCompat.getColor(holder.itemView.context, android.R.color.white)
-            )
-            holder.fileName.setTypeface(null, Typeface.BOLD)
+            holder.card.setCardBackgroundColor(com.tom.rv2ide.ui.design.DesignTokens.accentTint(ctx))
+            holder.fileName.typeface = com.tom.rv2ide.ui.design.DesignTokens.figtreeSemibold(ctx)
         } else {
-            holder.card.setCardBackgroundColor(
-                ContextCompat.getColor(holder.itemView.context, android.R.color.white)
-            )
-            holder.fileName.setTypeface(null, Typeface.NORMAL)
+            holder.card.setCardBackgroundColor(com.tom.rv2ide.ui.design.DesignTokens.surface(ctx))
+            holder.fileName.typeface = com.tom.rv2ide.ui.design.DesignTokens.figtreeRegular(ctx)
         }
+        holder.fileName.setTextColor(com.tom.rv2ide.ui.design.DesignTokens.textPrimary(ctx))
+        holder.filePath.setTextColor(com.tom.rv2ide.ui.design.DesignTokens.textSecondary(ctx))
 
         holder.card.setOnClickListener {
             val previousPosition = selectedPosition

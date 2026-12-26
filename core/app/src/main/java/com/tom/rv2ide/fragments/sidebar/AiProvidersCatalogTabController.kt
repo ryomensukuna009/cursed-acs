@@ -197,7 +197,10 @@ internal class AiProvidersCatalogTabController(
                 val isConfigured = existing != null && (registryManager.hasValidCredentials(existing) || existing.authStyle == AuthStyle.NONE)
 
                 star.text = if (isFav) "★" else "☆"
-                star.setTextColor(if (isFav) Color.parseColor("#FBBF24") else helper.TEXT_MUTED)
+                star.setTextColor(
+                    if (isFav) com.tom.rv2ide.ui.design.DesignTokens.accentSecondary(row.context)
+                    else com.tom.rv2ide.ui.design.DesignTokens.textSecondary(row.context)
+                )
                 title.text = entry.name
                 sub.text = entry.baseUrl
 
@@ -209,16 +212,18 @@ internal class AiProvidersCatalogTabController(
                 }
                 badge.setTextColor(
                     when {
-                        isConfigured -> helper.STATUS_SUCCESS
-                        entry.freeTier -> Color.parseColor("#38BDF8")
-                        else -> helper.TEXT_SECONDARY
+                        isConfigured -> com.tom.rv2ide.ui.design.DesignTokens.success(row.context)
+                        entry.freeTier -> com.tom.rv2ide.ui.design.DesignTokens.info(row.context)
+                        else -> com.tom.rv2ide.ui.design.DesignTokens.textSecondary(row.context)
                     }
                 )
-                badge.background = helper.roundedSurface(
+                badge.background = com.tom.rv2ide.ui.design.DesignTokens.pillDrawable(
                     row.context,
-                    Color.parseColor(if (isConfigured) "#112419" else "#1D212A"),
-                    Color.parseColor(if (isConfigured) "#1F4A2E" else "#282E3A"),
-                    4
+                    if (isConfigured) com.tom.rv2ide.ui.design.DesignTokens.successTint(row.context)
+                    else com.tom.rv2ide.ui.design.DesignTokens.surfaceRaised(row.context),
+                    if (isConfigured) com.tom.rv2ide.ui.design.DesignTokens.success(row.context)
+                    else com.tom.rv2ide.ui.design.DesignTokens.border(row.context),
+                    1
                 )
 
                 star.setOnClickListener {

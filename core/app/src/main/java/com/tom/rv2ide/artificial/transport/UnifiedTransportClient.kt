@@ -309,6 +309,10 @@ open class UnifiedTransportClient(
                 throw e
             } catch (e: ProviderRequestException) {
                 lastException = e
+                // Never retry deterministic HTTP 400 / invalid-schema errors
+                if (e.statusCode == 400 || isDeterministicInvalidSchemaError(e)) {
+                    throw e
+                }
                 if (attempt < maxRetries && e.statusCode in listOf(502, 503, 504)) {
                     delay(500L * (attempt + 1))
                     attempt++
@@ -830,6 +834,18 @@ open class UnifiedTransportClient(
                 errorType = errInfo.type
             )
         }
+    }
+
+    private fun isDeterministicInvalidSchemaError(e: ProviderRequestException): Boolean {
+        val msg = e.message.orEmpty()
+        val errType = e.errorType.orEmpty()
+        val errCode = e.errorCode.orEmpty()
+        return e.statusCode == 400 ||
+            errType.equals("invalid_request_error", ignoreCase = true) ||
+            errCode.equals("invalid_value", ignoreCase = true) ||
+            errCode.equals("unsupported_value", ignoreCase = true) ||
+            msg.contains("Invalid value:", ignoreCase = true) ||
+            msg.contains("Supported values are:", ignoreCase = true)
     }
 
     private fun parseResetHeaderToSeconds(raw: String?): Long? {

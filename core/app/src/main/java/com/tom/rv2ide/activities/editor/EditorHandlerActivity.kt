@@ -110,7 +110,8 @@ open class EditorHandlerActivity : ProjectHandlerActivity(), IEditorHandler {
 
     try {
       val bContainer = binding.content.layoutBreadcrumbs.breadcrumbContainer
-      breadcrumbCoordinator = com.tom.rv2ide.ui.breadcrumbs.BreadcrumbCoordinator(this, bContainer)
+      val bCursor = binding.content.layoutBreadcrumbs.breadcrumbCursorPos
+      breadcrumbCoordinator = com.tom.rv2ide.ui.breadcrumbs.BreadcrumbCoordinator(this, bContainer, bCursor)
 
       val sContainer = binding.content.layoutStickyScroll.stickyScrollContainer
       val sText = binding.content.layoutStickyScroll.stickyScopeText
@@ -128,7 +129,12 @@ open class EditorHandlerActivity : ProjectHandlerActivity(), IEditorHandler {
     }
     editorViewModel._startDrawerOpened.observe(this) { opened ->
       this.binding.editorDrawerLayout.apply {
-        if (opened) openDrawer(GravityCompat.START) else closeDrawer(GravityCompat.START)
+        val currentlyOpen = isDrawerOpen(GravityCompat.START)
+        if (opened && !currentlyOpen) {
+          openDrawer(GravityCompat.START)
+        } else if (!opened && currentlyOpen) {
+          closeDrawer(GravityCompat.START)
+        }
       }
     }
 
@@ -215,8 +221,10 @@ open class EditorHandlerActivity : ProjectHandlerActivity(), IEditorHandler {
 
   private fun onReadOpenedFilesCache(cache: OpenedFilesCache?) {
     cache ?: return
-    cache.allFiles.forEach { file -> openFile(File(file.filePath), file.selection) }
-    openFile(File(cache.selectedFile))
+    cache.allFiles.forEach { file ->
+      openFileInternal(File(file.filePath), file.selection, closeDrawer = false)
+    }
+    openFileInternal(File(cache.selectedFile), null, closeDrawer = false)
   }
 
   override fun onPrepareOptionsMenu(menu: Menu): Boolean {
@@ -315,6 +323,14 @@ open class EditorHandlerActivity : ProjectHandlerActivity(), IEditorHandler {
   }
 
   override fun openFile(file: File, selection: Range?): CodeEditorView? {
+    return openFileInternal(file, selection, closeDrawer = true)
+  }
+
+  private fun openFileInternal(
+      file: File,
+      selection: Range?,
+      closeDrawer: Boolean,
+  ): CodeEditorView? {
     val range = selection ?: Range.NONE
     if (ImageUtils.isImage(file)) {
       openImage(this, file)
@@ -327,7 +343,9 @@ open class EditorHandlerActivity : ProjectHandlerActivity(), IEditorHandler {
       tab.select()
     }
 
-    editorViewModel.startDrawerOpened = false
+    if (closeDrawer) {
+      editorViewModel.startDrawerOpened = false
+    }
     editorViewModel.displayedFileIndex = index
 
     return try {
@@ -530,9 +548,9 @@ open class EditorHandlerActivity : ProjectHandlerActivity(), IEditorHandler {
 
       // set tab as unmodified
       val tab = content.tabs.getTabAt(index) ?: return@withContext
-      val cur = tab.text?.toString()
-      if (cur != null && cur.startsWith('*')) {
-        tab.text = cur.trimStart('*')
+      val file = frag.file
+      if (file != null) {
+        updateSingleTabCustomView(tab, file, isModified = false, isSelected = tab.isSelected)
       }
     }
 
@@ -732,12 +750,8 @@ open class EditorHandlerActivity : ProjectHandlerActivity(), IEditorHandler {
     editorViewModel.areFilesModified = true
 
     val tab = content.tabs.getTabAt(index) ?: return
-    if (tab.text?.startsWith('*') == true) {
-      return
-    }
-
-    // mark as modified
-    tab.text = "*${tab.text}"
+    val file = editorView?.file ?: return
+    updateSingleTabCustomView(tab, file, isModified = true, isSelected = tab.isSelected)
   }
 
   fun refreshTabModifiedState(file: File) {
@@ -748,12 +762,7 @@ open class EditorHandlerActivity : ProjectHandlerActivity(), IEditorHandler {
       if (index < 0 || index >= content.tabs.tabCount) return@Runnable
       val tab = content.tabs.getTabAt(index) ?: return@Runnable
       val isMod = getEditorAtIndex(index)?.isModified == true
-      val curText = tab.text?.toString() ?: return@Runnable
-      if (!isMod && curText.startsWith("*")) {
-        tab.text = curText.trimStart('*')
-      } else if (isMod && !curText.startsWith("*")) {
-        tab.text = "*$curText"
-      }
+      updateSingleTabCustomView(tab, file, isModified = isMod, isSelected = tab.isSelected)
       editorViewModel.areFilesModified =
           (0 until editorViewModel.getOpenedFileCount()).any { i ->
             getEditorAtIndex(i)?.isModified == true
@@ -766,11 +775,64 @@ open class EditorHandlerActivity : ProjectHandlerActivity(), IEditorHandler {
     }
   }
 
+  private fun updateSingleTabCustomView(
+      tab: com.google.android.material.tabs.TabLayout.Tab,
+      file: File,
+      isModified: Boolean,
+      isSelected: Boolean,
+      displayName: String? = null,
+  ) {
+    val root =
+        tab.customView
+            ?: android.view.LayoutInflater.from(this)
+                .inflate(com.tom.rv2ide.R.layout.layout_editor_tab_item, null, false)
+                .also { tab.customView = it }
+
+    val iconView = root.findViewById<android.widget.ImageView>(com.tom.rv2ide.R.id.tab_icon)
+    val titleView = root.findViewById<android.widget.TextView>(com.tom.rv2ide.R.id.tab_title)
+    val dotView = root.findViewById<android.widget.TextView>(com.tom.rv2ide.R.id.tab_modified_dot)
+    val closeBtn = root.findViewById<android.widget.ImageButton>(com.tom.rv2ide.R.id.tab_close)
+
+    val spec = com.tom.rv2ide.utils.FileIconManager.getIconSpec(file, false)
+    iconView.setImageResource(spec.iconRes)
+    iconView.imageTintList = android.content.res.ColorStateList.valueOf(spec.tintColor)
+
+    if (displayName != null) {
+      titleView.text = displayName
+    } else if (titleView.text.isNullOrBlank()) {
+      titleView.text = file.name
+    }
+
+    titleView.setTextColor(
+        if (isSelected) com.tom.rv2ide.ui.design.DesignTokens.textPrimary(this)
+        else com.tom.rv2ide.ui.design.DesignTokens.textSecondary(this)
+    )
+    titleView.typeface =
+        if (isSelected) com.tom.rv2ide.ui.design.DesignTokens.figtreeSemibold(this)
+        else com.tom.rv2ide.ui.design.DesignTokens.figtreeRegular(this)
+
+    closeBtn.imageTintList =
+        android.content.res.ColorStateList.valueOf(
+            com.tom.rv2ide.ui.design.DesignTokens.textSecondary(this)
+        )
+    dotView.setTextColor(com.tom.rv2ide.ui.design.DesignTokens.accentSecondary(this))
+
+    dotView.visibility =
+        if (isModified) android.view.View.VISIBLE else android.view.View.GONE
+
+    closeBtn.setOnClickListener {
+      val idx = findIndexOfEditorByFile(file)
+      if (idx >= 0) {
+        closeFile(idx)
+      }
+    }
+  }
+
   private fun updateTabs() {
     editorActivityScope.launch {
       val files = editorViewModel.getOpenedFiles()
       val dupliCount = mutableMapOf<String, Int>()
-      val names = MutableIntObjectMap<Pair<String, Int>>()
+      val names = MutableIntObjectMap<Triple<File, String, Boolean>>()
 
       val nameBuilder = UniqueNameBuilder<File>("", File.separator)
 
@@ -783,21 +845,17 @@ open class EditorHandlerActivity : ProjectHandlerActivity(), IEditorHandler {
       for (index in 0 until content.tabs.tabCount) {
         val file = files.getOrNull(index) ?: continue
         val count = dupliCount[file.name] ?: 0
-
         val isModified = getEditorAtIndex(index)?.isModified ?: false
-        var name = if (count > 1) nameBuilder.getShortPath(file) else file.name
-        if (isModified) {
-          name = "*${name}"
-        }
-
-        names[index] = name to FileExtension.Factory.forFile(file).icon
+        val name = if (count > 1) nameBuilder.getShortPath(file) else file.name
+        names[index] = Triple(file, name, isModified)
       }
 
       withContext(Dispatchers.Main) {
-        names.forEach { index, (name, iconId) ->
+        names.forEach { index, (file, name, isModified) ->
           val tab = content.tabs.getTabAt(index) ?: return@forEach
-          tab.icon = ResourcesCompat.getDrawable(resources, iconId, theme)
-          tab.text = name
+          tab.icon = null
+          tab.text = null
+          updateSingleTabCustomView(tab, file, isModified, tab.isSelected, name)
         }
       }
     }

@@ -50,6 +50,40 @@ class IDEColorScheme(internal val file: File, val key: String) : DynamicColorSch
 
   internal fun load() {
     SchemeParser { name -> File(this.file.parentFile, name) }.load(this)
+    if (isDarkScheme && (key == "default" || key == "default-dark")) {
+      applyModernDarkContrastPolish()
+    }
+  }
+
+  private fun applyModernDarkContrastPolish() {
+    val bg = android.graphics.Color.parseColor("#0F1218")
+    val currentLine = android.graphics.Color.parseColor("#181E29")
+    val guideLine = android.graphics.Color.parseColor("#232B3A")
+    val activeGuide = android.graphics.Color.parseColor("#4C6191")
+    val accent = android.graphics.Color.parseColor("#6E8BFF")
+    editorScheme[WHOLE_BACKGROUND] = bg
+    editorScheme[LINE_NUMBER_BACKGROUND] = bg
+    editorScheme[LINE_DIVIDER] = android.graphics.Color.parseColor("#1C222E")
+    editorScheme[LINE_NUMBER] = android.graphics.Color.parseColor("#556075")
+    editorScheme[LINE_NUMBER_CURRENT] = android.graphics.Color.parseColor("#D4DCEB")
+    editorScheme[LINE_NUMBER_PANEL] = android.graphics.Color.parseColor("#171C26")
+    editorScheme[LINE_NUMBER_PANEL_TEXT] = android.graphics.Color.parseColor("#E6EDF3")
+    editorScheme[CURRENT_LINE] = currentLine
+    editorScheme[TEXT_NORMAL] = android.graphics.Color.parseColor("#E6EDF3")
+    editorScheme[SELECTED_TEXT_BACKGROUND] = android.graphics.Color.parseColor("#243A61")
+    editorScheme[MATCHED_TEXT_BACKGROUND] = android.graphics.Color.parseColor("#594017")
+    editorScheme[SELECTION_INSERT] = accent
+    editorScheme[SELECTION_HANDLE] = accent
+    editorScheme[BLOCK_LINE] = guideLine
+    editorScheme[BLOCK_LINE_CURRENT] = activeGuide
+    editorScheme[SIDE_BLOCK_LINE] = android.graphics.Color.parseColor("#354569")
+    editorScheme[HIGHLIGHTED_DELIMITERS_BACKGROUND] = android.graphics.Color.parseColor("#25344E")
+    editorScheme[HIGHLIGHTED_DELIMITERS_UNDERLINE] = accent
+    editorScheme[HIGHLIGHTED_DELIMITERS_FOREGROUND] = android.graphics.Color.WHITE
+    editorScheme[SCROLL_BAR_THUMB] = android.graphics.Color.parseColor("#2E3748")
+    editorScheme[SCROLL_BAR_THUMB_PRESSED] = accent
+    editorScheme[SCROLL_BAR_TRACK] = android.graphics.Color.TRANSPARENT
+    editorScheme[NON_PRINTABLE_CHAR] = android.graphics.Color.parseColor("#3A4458")
   }
 
   fun getLanguageScheme(type: String): LanguageScheme? {

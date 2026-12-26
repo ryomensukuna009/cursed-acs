@@ -197,13 +197,19 @@ class AcpAgentClient(private val appContext: Context) {
             throw IllegalStateException("Hermes Agent is not installed. Open Packages Configurations → Agent Engines to download.")
         }
 
+        val resolvedProjectRoot = projectRoot?.takeIf { it.isDirectory }
+            ?: runCatching { com.tom.rv2ide.projects.IProjectManager.getInstance().projectDir?.takeIf { it.isDirectory } }.getOrNull()
+            ?: runCatching { ProjectProblemRegistry.getInstance().getProjectRoot()?.takeIf { it.isDirectory } }.getOrNull()
+            ?: runCatching { SharedBuildOrchestrator.getActiveProjectDir()?.takeIf { it.isDirectory } }.getOrNull()
+            ?: runCatching { com.tom.rv2ide.utils.ProjectHelper.getProjectRoot()?.takeIf { it.isDirectory } }.getOrNull()
+
         // Ensure proxy is running & activeTurnRoute has a valid fallback if caller didn't pre-set it
         val proxy = LocalAgentLlmProxy.getInstance(appContext)
-        proxy.activeProjectRoot = projectRoot
+        proxy.activeProjectRoot = resolvedProjectRoot
         proxy.ensureStarted()
 
         // Expand /skill-name trigger if used in composer
-        val skillRes = SkillManager.getInstance(appContext).resolveSlashSkillInvocation(userPrompt, projectRoot)
+        val skillRes = SkillManager.getInstance(appContext).resolveSlashSkillInvocation(userPrompt, resolvedProjectRoot)
         val effectiveUserPrompt = skillRes?.cleanedUserPrompt ?: userPrompt
 
         val activePaths = Regex("""[A-Za-z0-9_./-]+\.[A-Za-z0-9]{1,8}""")
@@ -216,23 +222,23 @@ class AcpAgentClient(private val appContext: Context) {
             callback.onProcessing("Enabling Hermes MCP SDK (one-time)...")
             runCatching { hermesMgr.ensureMcpSdkInstalled() }
         }
-        hermesMgr.syncContextToHermesHome(projectRoot, activePaths)
+        hermesMgr.syncContextToHermesHome(resolvedProjectRoot, activePaths)
 
-        val workspacePath = projectRoot?.absolutePath ?: hermesMgr.getHomeDir().absolutePath
-        val mcpSig = hermesMgr.getMcpConfigSignature(projectRoot)
+        val workspacePath = resolvedProjectRoot?.absolutePath ?: hermesMgr.getHomeDir().absolutePath
+        val mcpSig = hermesMgr.getMcpConfigSignature(resolvedProjectRoot)
         val commandKey = if (hermesMgr.isCustomCommandEnabled()) {
-            "custom:v32:${hermesMgr.getCustomAcpCommand()}:$mcpSig"
+            "custom:v41:${hermesMgr.getCustomAcpCommand()}:$mcpSig"
         } else {
-            "proot:v32:$mcpSig"
+            "proot:v41:$mcpSig"
         }
 
         // Snapshot existing workspace files so EditorSync + Rollback work cleanly for Hermes edits
         val rollbackSessionId = "hermes_${chatSessionId}_${System.currentTimeMillis()}"
-        if (projectRoot != null && projectRoot.isDirectory) {
-            runCatching { AutonomousRollbackManager.startSession(rollbackSessionId, projectRoot) }
+        if (resolvedProjectRoot != null && resolvedProjectRoot.isDirectory) {
+            runCatching { AutonomousRollbackManager.startSession(rollbackSessionId, resolvedProjectRoot) }
         }
-        val preTurnSnapshots = captureLightweightWorkspaceSnapshot(projectRoot).toMutableMap()
-        val ideContextBlock = buildHermesIdeContextBlock(projectRoot, effectiveUserPrompt, attachmentContext)
+        val preTurnSnapshots = captureLightweightWorkspaceSnapshot(resolvedProjectRoot).toMutableMap()
+        val ideContextBlock = buildHermesIdeContextBlock(resolvedProjectRoot, effectiveUserPrompt, attachmentContext)
 
         val composedPrompt = buildString {
             if (!skillRes?.systemDirective.isNullOrBlank()) {
@@ -256,7 +262,7 @@ class AcpAgentClient(private val appContext: Context) {
             if (cancelled.get()) throw CancellationException("Hermes request cancelled")
             val (daemon, wasReused) = acquireOrSpawnDaemon(
                 hermesMgr = hermesMgr,
-                projectRoot = projectRoot,
+                projectRoot = resolvedProjectRoot,
                 workspacePath = workspacePath,
                 chatSessionId = chatSessionId,
                 commandKey = commandKey,
@@ -264,7 +270,7 @@ class AcpAgentClient(private val appContext: Context) {
             )
             boundDaemon = daemon
             val turn = ActiveTurnState(
-                projectRoot = projectRoot,
+                projectRoot = resolvedProjectRoot,
                 rollbackSessionId = rollbackSessionId,
                 callback = callback,
                 preSnapshots = preTurnSnapshots
@@ -350,12 +356,12 @@ class AcpAgentClient(private val appContext: Context) {
 
                         // Run enabled Plugin ON_POST_EDIT hooks on genuinely modified files
                         val hookWarnings = mutableListOf<String>()
-                        if (modifications.isNotEmpty() && projectRoot != null) {
+                        if (modifications.isNotEmpty() && resolvedProjectRoot != null) {
                             val pluginMgr = runCatching { PluginManager.getInstance(appContext) }.getOrNull()
                             if (pluginMgr != null) {
                                 for (mod in modifications) {
                                     val warnings = runCatching {
-                                        pluginMgr.runHooksForEvent(PluginHookEvent.ON_POST_EDIT, projectRoot, File(mod.filePath))
+                                        pluginMgr.runHooksForEvent(PluginHookEvent.ON_POST_EDIT, resolvedProjectRoot, File(mod.filePath))
                                     }.getOrDefault(emptyList())
                                     hookWarnings.addAll(warnings)
                                 }
@@ -1078,17 +1084,18 @@ class AcpAgentClient(private val appContext: Context) {
     private fun captureLightweightWorkspaceSnapshot(projectRoot: File?): Map<String, Pair<Long, String>> {
         if (projectRoot == null || !projectRoot.isDirectory) return emptyMap()
         val map = HashMap<String, Pair<Long, String>>()
-        val ignored = setOf(".git", "build", ".gradle", "node_modules", ".acs")
         var count = 0
         fun walk(dir: File, depth: Int) {
             if (depth > 5 || count >= 350) return
             val files = dir.listFiles() ?: return
             for (f in files) {
                 if (count >= 350) return
-                if (f.name in ignored) continue
                 if (f.isDirectory) {
+                    if (com.tom.rv2ide.artificial.rollback.ShadowGitCheckpointManager.isIgnoredArtifactDirName(f.name)) continue
                     walk(f, depth + 1)
-                } else if (f.isFile && f.length() <= 128_000L) {
+                } else if (f.isFile && f.length() <= 128_000L &&
+                    !com.tom.rv2ide.artificial.rollback.ShadowGitCheckpointManager.isIgnoredBuildArtifact(f.absolutePath)
+                ) {
                     val content = runCatching { f.readText(Charsets.UTF_8) }.getOrNull() ?: continue
                     map[f.absolutePath] = f.lastModified() to content
                     count++
@@ -1111,6 +1118,7 @@ class AcpAgentClient(private val appContext: Context) {
 
         fun checkFile(file: File) {
             if (!file.exists() || !file.isFile) return
+            if (com.tom.rv2ide.artificial.rollback.ShadowGitCheckpointManager.isIgnoredBuildArtifact(file.absolutePath)) return
             val abs = file.absolutePath
             if (!checked.add(abs)) return
             val prev = preSnapshots[abs]
@@ -1379,12 +1387,13 @@ class AcpAgentClient(private val appContext: Context) {
                 "read_file", "search_files", "list_files", "list_dir", "skill_view", "skills_list",
                 "todo", "session_search", "fs_list_directory", "fs_read_file", "fs_search_files",
                 "android_project_summary", "android_adb_devices", "android_logcat_tail",
-                "get_ide_diagnostics", "mcp_cursed_acs_mcp_get_ide_diagnostics",
+                "read_device_logcat", "mcp_cursed_acs_mcp_read_device_logcat", "cursed_acs_mcp_read_device_logcat",
+                "get_ide_diagnostics", "mcp_cursed_acs_mcp_get_ide_diagnostics", "cursed_acs_mcp_get_ide_diagnostics",
                 "web_fetch_status", "web_fetch_url", "sqlite_find_databases", "sqlite_inspect_schema",
                 "sqlite_query_readonly", "memory_list_entries", "memory_search",
                 "git_status", "git_diff", "git_log", "apk_inspect", "apk_manifest", "dex_search",
                 "elf_header", "elf_symbols", "elf_strings", "il2cpp_search", "arm_patch_calc"
-            )
+            ) || toolName.endsWith("read_device_logcat") || toolName.endsWith("get_ide_diagnostics")
         ) return true
         if (kind == "execute" && cmdText.isNotBlank()) {
             val trimmed = cmdText.trim()
@@ -1498,6 +1507,10 @@ class AcpAgentClient(private val appContext: Context) {
             }
             appendLine("[CURSED ACS IDE Context]")
             appendLine("workspace_root: ${projectRoot?.absolutePath ?: "none"}")
+            if (projectRoot != null && projectRoot.absolutePath.any { it == ' ' || it == '[' || it == ']' }) {
+                val sq = "'" + projectRoot.absolutePath.replace("'", "'\"'\"'") + "'"
+                appendLine("bracket_path_note: Workspace path contains spaces/brackets — always single-quote paths in shell commands ($sq) and avoid unquoted glob patterns.")
+            }
             appendLine("active_open_file: $activeFileDisplay")
             appendLine("build_mode: ${buildMode.name}")
             if (buildMode == BuildMode.OFFLINE_NDK) {
@@ -1505,7 +1518,8 @@ class AcpAgentClient(private val appContext: Context) {
             } else {
                 appendLine("toolchain_rule: GRADLE active (online_ndk=${activeNdk?.absolutePath ?: "\$ANDROID_HOME/ndk"}). Use ./gradlew and Online SDK/NDK only; NEVER mix with \$HOME/offline-ndk.")
             }
-            appendLine("host_build_tool: Android NDK/Gradle binaries use Android Bionic and CANNOT run inside PRoot terminal (causes exit code 127). Only build when asked or after substantive code changes, using `android_host_build` (via cursed_acs_mcp, default `mode=\"auto\"`) — it triggers the exact IDE Build button pipeline (full Offline NDK .so + APK packaging OR full Gradle APK build automatically) and streams logs to the Build Output tab. Use `mode=\"ndk_only\"` only for .so-only compile. Use `get_ide_diagnostics` (via cursed_acs_mcp) to inspect live Error Tab/LSP/build diagnostics.")
+            appendLine("execution_policy: ${com.tom.rv2ide.artificial.mcp.BuiltInMcpServerBridge.ANDROID_EXECUTION_PERSISTENCE_POLICY}")
+            appendLine("host_build_tool: Android NDK/Gradle binaries use Android Bionic and CANNOT run inside PRoot terminal (causes exit code 127). Use `run_host_shell` for host commands, `launch_android_app` to open apps, `read_device_logcat` for logs, `ide_build_apk`/`android_host_build` for builds, and `get_ide_diagnostics` for IDE diagnostics (all via cursed_acs_mcp).")
             appendLine("verification_rule: For comment-only, formatting, or single-line text edits, verify by reading back edited lines with read_file only (do NOT run compilers, ndk-build, or /tmp/hermes-verify-* scripts). Give one concise final summary.")
             if (rulesLayers.isNotEmpty()) {
                 appendLine("active_rules: ${rulesLayers.joinToString(", ")}")

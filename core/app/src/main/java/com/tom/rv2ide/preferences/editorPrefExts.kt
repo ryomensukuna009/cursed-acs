@@ -115,17 +115,14 @@ private class TextSize(
 
   override fun onConfigureDialog(preference: Preference, dialog: MaterialAlertDialogBuilder) {
     val binding = LayoutTextSizeSliderBinding.inflate(LayoutInflater.from(preference.context))
-    var size = EditorPreferences.fontSize
-    if (size < 6 || size > 32) {
-      size = 14f
-    }
+    val size = EditorPreferences.fontSize.coerceIn(12f, 18f)
     changeTextSize(binding, size)
-    binding.slider.setLabelFormatter { it.toString() }
+    binding.slider.setLabelFormatter { "${it.toInt()}sp" }
 
     dialog.setView(binding.root)
     dialog.setPositiveButton(android.R.string.ok) { iface, _ ->
       iface.dismiss()
-      changeTextSize(binding, binding.slider.value)
+      changeTextSize(binding, binding.slider.value.coerceIn(12f, 18f))
     }
     dialog.setNegativeButton(android.R.string.cancel, null)
     dialog.setNeutralButton(string.reset) { iface, _ ->
@@ -135,8 +132,9 @@ private class TextSize(
   }
 
   private fun changeTextSize(binding: LayoutTextSizeSliderBinding, size: Float) {
-    EditorPreferences.fontSize = size
-    binding.slider.value = size
+    val clamped = size.coerceIn(12f, 18f)
+    EditorPreferences.fontSize = clamped
+    binding.slider.value = clamped
   }
 }
 
@@ -419,11 +417,11 @@ private class UseCustomFont(
       }
       null -> {
         EditorPreferences.selectedCustomFont = null
-        Toast.makeText(preference.context, "Using default font", Toast.LENGTH_SHORT).show()
+        com.tom.rv2ide.ui.design.CursedToast.info(preference.context, "Using JetBrains Mono")
       }
       else -> {
         EditorPreferences.selectedCustomFont = entry.data as String
-        Toast.makeText(preference.context, "Font selected: ${entry.label}", Toast.LENGTH_SHORT).show()
+        com.tom.rv2ide.ui.design.CursedToast.success(preference.context, "Font selected: ${entry.label}")
       }
     }
   }

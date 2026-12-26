@@ -184,6 +184,7 @@ object BookmarkManager {
         }
 
         dialog.show()
+        com.tom.rv2ide.ui.design.CursedDialogHelper.applyDialogWindowEffects(dialog, 0.92f)
     }
 
     private fun navigateToBookmark(activity: EditorHandlerActivity, bookmark: IdeBookmark) {
@@ -263,7 +264,7 @@ object BookmarkManager {
             val fileName = File(item.filePath).name
             holder.title.text = "$fileName : ${item.line + 1}"
             holder.subtitle.text = item.previewText
-            holder.icon.text = "🔖"
+            holder.icon.text = "BKM"
             holder.shortcut.visibility = View.VISIBLE
             holder.shortcut.text = "Line ${item.line + 1}"
             holder.itemView.setOnClickListener { onClick(item) }

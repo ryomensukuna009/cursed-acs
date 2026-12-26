@@ -22,6 +22,7 @@ import android.view.ViewGroup
 import androidx.recyclerview.widget.RecyclerView
 import com.tom.rv2ide.databinding.LayoutMainActionItemBinding
 import com.tom.rv2ide.models.MainScreenAction
+import com.tom.rv2ide.ui.design.MotionHelper
 
 /**
  * Adapter for the actions available on the main screen.
@@ -48,6 +49,7 @@ constructor(val actions: List<MainScreenAction> = emptyList()) :
     binding.actionButton.apply {
       setText(action.text)
       setIconResource(action.icon)
+      MotionHelper.attachPressSpring(this)
       setOnClickListener { action.onClick?.invoke(action, it) }
       action.onLongClick?.let { onLongClick -> setOnLongClickListener { onLongClick(action, it) } }
     }

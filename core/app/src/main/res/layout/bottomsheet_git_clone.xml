@@ -3,40 +3,70 @@
     xmlns:app="http://schemas.android.com/apk/res-auto"
     android:layout_width="match_parent"
     android:layout_height="wrap_content"
+    android:minHeight="240dp"
+    android:background="@drawable/bg_cursed_sheet"
+    android:clickable="true"
+    android:focusable="true"
     android:orientation="vertical"
-    android:padding="16dp">
+    android:paddingHorizontal="20dp"
+    android:paddingTop="8dp"
+    android:paddingBottom="24dp">
+
+    <View
+        android:layout_width="36dp"
+        android:layout_height="4dp"
+        android:layout_gravity="center_horizontal"
+        android:layout_marginBottom="12dp"
+        android:background="@drawable/bg_bottom_sheet_drag_handle" />
 
     <TextView
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:text="@string/git_clone_repo"
-        android:textAppearance="@style/TextAppearance.Material3.HeadlineSmall"
+        android:textAppearance="@style/TextAppearance.Cursed.SectionTitle"
+        android:textColor="?attr/dsTextPrimary"
         android:paddingBottom="16dp" />
 
     <com.google.android.material.textfield.TextInputLayout
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:hint="@string/git_clone_repo_url"
+        app:boxBackgroundColor="?attr/dsSurfaceRaised"
+        app:boxStrokeColor="?attr/dsBorder"
+        app:boxCornerRadiusTopStart="10dp"
+        app:boxCornerRadiusTopEnd="10dp"
+        app:boxCornerRadiusBottomStart="10dp"
+        app:boxCornerRadiusBottomEnd="10dp"
         style="@style/Widget.Material3.TextInputLayout.OutlinedBox">
 
         <com.google.android.material.textfield.TextInputEditText
             android:id="@+id/et_repo_url"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
+            android:fontFamily="@font/figtree_regular"
+            android:textColor="?attr/dsTextPrimary"
             android:inputType="textUri" />
     </com.google.android.material.textfield.TextInputLayout>
 
     <com.google.android.material.textfield.TextInputLayout
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:layout_marginTop="8dp"
+        android:layout_marginTop="12dp"
         android:hint="@string/git_clone_branch"
+        app:boxBackgroundColor="?attr/dsSurfaceRaised"
+        app:boxStrokeColor="?attr/dsBorder"
+        app:boxCornerRadiusTopStart="10dp"
+        app:boxCornerRadiusTopEnd="10dp"
+        app:boxCornerRadiusBottomStart="10dp"
+        app:boxCornerRadiusBottomEnd="10dp"
         style="@style/Widget.Material3.TextInputLayout.OutlinedBox">
 
         <com.google.android.material.textfield.TextInputEditText
             android:id="@+id/et_branch"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
+            android:fontFamily="@font/figtree_regular"
+            android:textColor="?attr/dsTextPrimary"
             android:inputType="text" />
     </com.google.android.material.textfield.TextInputLayout>
 
@@ -44,15 +74,15 @@
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:text="@string/git_clone_options"
-        android:textAppearance="@style/TextAppearance.Material3.TitleMedium"
+        android:textAppearance="@style/TextAppearance.Cursed.CardTitle"
+        android:textColor="?attr/dsTextPrimary"
         android:paddingTop="16dp"
         android:paddingBottom="8dp" />
 
     <HorizontalScrollView
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:scrollbars="none"
-        >
+        android:scrollbars="none">
 
         <com.google.android.material.chip.ChipGroup
             android:id="@+id/chip_group"
@@ -62,12 +92,11 @@
             app:selectionRequired="false" />
     </HorizontalScrollView>
 
-    <!-- TODO -->
     <com.google.android.material.textfield.TextInputLayout
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:layout_marginTop="8dp"
-        android:visibility="gone" 
+        android:visibility="gone"
         android:hint="@string/git_clone_custom_options"
         style="@style/Widget.Material3.TextInputLayout.OutlinedBox">
 
@@ -83,21 +112,33 @@
         android:layout_height="wrap_content"
         android:orientation="horizontal"
         android:gravity="end"
-        android:paddingTop="16dp">
+        android:paddingTop="20dp">
 
         <com.google.android.material.button.MaterialButton
             android:id="@+id/btn_cancel"
+            style="@style/Widget.Cursed.Button.Outline"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
-            android:text="@android:string/cancel"
-            style="@style/Widget.Material3.Button.TextButton" />
+            android:minHeight="40dp"
+            android:insetTop="0dp"
+            android:insetBottom="0dp"
+            android:gravity="center"
+            android:includeFontPadding="false"
+            android:text="@android:string/cancel" />
 
         <com.google.android.material.button.MaterialButton
             android:id="@+id/btn_clone"
+            style="@style/Widget.Cursed.Button.Primary"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
+            android:minHeight="40dp"
+            android:insetTop="0dp"
+            android:insetBottom="0dp"
+            android:gravity="center"
+            android:includeFontPadding="false"
             android:text="@string/git_clone"
-            android:layout_marginStart="8dp" />
+            android:layout_marginStart="8dp"
+            app:icon="@drawable/ic_lucide_git_branch" />
     </LinearLayout>
 
 </LinearLayout>

@@ -1,97 +1,111 @@
 <?xml version="1.0" encoding="utf-8"?>
-
-<!--
-  ~  This file is part of AndroidIDE.
-  ~
-  ~  AndroidIDE is free software: you can redistribute it and/or modify
-  ~  it under the terms of the GNU General Public License as published by
-  ~  the Free Software Foundation, either version 3 of the License, or
-  ~  (at your option) any later version.
-  ~
-  ~  AndroidIDE is distributed in the hope that it will be useful,
-  ~  but WITHOUT ANY WARRANTY; without even the implied warranty of
-  ~  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-  ~  GNU General Public License for more details.
-  ~
-  ~  You should have received a copy of the GNU General Public License
-  ~   along with AndroidIDE.  If not, see <https://www.gnu.org/licenses/>.
-  -->
-
-<androidx.constraintlayout.widget.ConstraintLayout
+<LinearLayout
   xmlns:android="http://schemas.android.com/apk/res/android"
   xmlns:app="http://schemas.android.com/apk/res-auto"
   xmlns:tools="http://schemas.android.com/tools"
   android:id="@+id/coordinator"
   android:layout_width="match_parent"
   android:layout_height="match_parent"
-  app:layout_behavior="com.google.android.material.appbar.AppBarLayout$ScrollingViewBehavior">
+  android:background="?attr/dsBg"
+  android:orientation="horizontal"
+  android:paddingHorizontal="@dimen/ds_screen_margin"
+  android:paddingVertical="16dp">
 
-  <androidx.constraintlayout.widget.ConstraintLayout
-    android:id="@+id/greeting"
-    android:layout_width="wrap_content"
-    android:layout_height="wrap_content"
-    app:layout_constraintStart_toStartOf="parent"
-    app:layout_constraintEnd_toStartOf="@id/actions"
-    app:layout_constraintTop_toTopOf="parent"
-    app:layout_constraintBottom_toBottomOf="parent">
+  <!-- Left Pane: Hero Brand Card -->
+  <androidx.core.widget.NestedScrollView
+    android:layout_width="0dp"
+    android:layout_height="match_parent"
+    android:layout_weight="0.44"
+    android:layout_marginEnd="16dp"
+    android:fillViewport="true">
 
-    <com.google.android.material.imageview.ShapeableImageView
-      android:id="@+id/main_image"
-      android:layout_width="90dp"
-      android:layout_height="90dp"
-      android:layout_margin="16dp"
-      android:src="@drawable/logo_dual_aura"
-      app:layout_constraintBottom_toBottomOf="parent"
-      app:layout_constraintEnd_toEndOf="parent"
-      app:layout_constraintStart_toStartOf="parent"
-      app:layout_constraintTop_toTopOf="parent"
-      app:layout_constraintVertical_bias="0.15"
-      app:shapeAppearance="@style/AppTheme.ShapeAppearance.MainFragment.Logo" />
-
-    <TextView
-      android:id="@+id/getStarted"
-      android:layout_width="wrap_content"
+    <LinearLayout
+      android:layout_width="match_parent"
       android:layout_height="wrap_content"
-      android:layout_marginStart="4dp"
-      android:layout_marginTop="8dp"
-      android:layout_marginEnd="4dp"
-      android:layout_marginBottom="4dp"
-      android:text="CURSED ACS"
-      android:textColor="?attr/colorPrimary"
-      android:letterSpacing="0.05"
-      android:textAppearance="@style/TextAppearance.Material3.TitleLarge"
-      android:textStyle="bold"
-      android:textSize="28sp"
-      app:layout_constraintEnd_toEndOf="parent"
-      app:layout_constraintStart_toStartOf="parent"
-      app:layout_constraintTop_toBottomOf="@id/main_image" />
+      android:orientation="vertical">
 
-    <TextView
-      android:id="@+id/greetingText"
-      android:layout_width="wrap_content"
+      <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:background="@drawable/bg_cursed_card"
+        android:gravity="center_vertical"
+        android:orientation="horizontal"
+        android:padding="16dp">
+
+        <com.google.android.material.imageview.ShapeableImageView
+          android:id="@+id/main_image"
+          android:layout_width="52dp"
+          android:layout_height="52dp"
+          android:src="@drawable/logo_dual_aura"
+          app:shapeAppearance="@style/AppTheme.ShapeAppearance.MainFragment.Logo" />
+
+        <LinearLayout
+          android:layout_width="0dp"
+          android:layout_height="wrap_content"
+          android:layout_marginStart="14dp"
+          android:layout_weight="1"
+          android:orientation="vertical">
+
+          <TextView
+            android:id="@+id/getStarted"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:text="CURSED ACS"
+            android:textAppearance="@style/TextAppearance.Cursed.CardTitle"
+            android:textColor="?attr/dsTextPrimary" />
+
+          <TextView
+            android:id="@+id/greetingText"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="2dp"
+            android:text="On-device Android &amp; AI Studio"
+            android:textAppearance="@style/TextAppearance.Cursed.Caption"
+            android:textColor="?attr/dsTextSecondary" />
+        </LinearLayout>
+
+        <com.google.android.material.button.MaterialButton
+          android:id="@+id/btnHeroAbout"
+          style="@style/Widget.Cursed.Button.Primary"
+          android:layout_width="wrap_content"
+          android:layout_height="wrap_content"
+          android:text="About"
+          app:icon="@drawable/ic_lucide_info" />
+      </LinearLayout>
+
+    </LinearLayout>
+  </androidx.core.widget.NestedScrollView>
+
+  <!-- Right Pane: Workspace Actions -->
+  <androidx.core.widget.NestedScrollView
+    android:layout_width="0dp"
+    android:layout_height="match_parent"
+    android:layout_weight="0.56"
+    android:fillViewport="true">
+
+    <LinearLayout
+      android:layout_width="match_parent"
       android:layout_height="wrap_content"
-      android:layout_marginBottom="16dp"
-      android:textSize="14sp"
-      android:textStyle="bold"
-      android:letterSpacing="0.08"
-      android:text="UNLEASH THE CURSED CODE"
-      android:textColor="?attr/colorOnSurfaceVariant"
-      android:textAppearance="@style/TextAppearance.Material3.BodyMedium"
-      app:layout_constraintEnd_toEndOf="parent"
-      app:layout_constraintStart_toStartOf="parent"
-      app:layout_constraintTop_toBottomOf="@id/getStarted" />
+      android:orientation="vertical">
 
-  </androidx.constraintlayout.widget.ConstraintLayout>
+      <TextView
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_marginBottom="10dp"
+        android:text="Workspace Actions"
+        android:textAppearance="@style/TextAppearance.Cursed.SectionTitle"
+        android:textSize="18sp"
+        android:textColor="?attr/dsTextPrimary" />
 
-  <androidx.recyclerview.widget.RecyclerView
-    android:id="@+id/actions"
-    android:layout_width="wrap_content"
-    android:layout_height="wrap_content"
-    app:layout_constraintStart_toEndOf="@id/greeting"
-    app:layout_constraintEnd_toEndOf="parent"
-    app:layout_constraintTop_toTopOf="parent"
-    app:layout_constraintBottom_toBottomOf="parent"
-    app:layoutManager="androidx.recyclerview.widget.LinearLayoutManager"
-    tools:listitem="@layout/layout_main_action_item" />
+      <androidx.recyclerview.widget.RecyclerView
+        android:id="@+id/actions"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:nestedScrollingEnabled="false"
+        app:layoutManager="androidx.recyclerview.widget.LinearLayoutManager"
+        tools:listitem="@layout/layout_main_action_item" />
 
-</androidx.constraintlayout.widget.ConstraintLayout>
+    </LinearLayout>
+  </androidx.core.widget.NestedScrollView>
+
+</LinearLayout>

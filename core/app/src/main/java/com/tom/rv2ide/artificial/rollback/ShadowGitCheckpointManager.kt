@@ -65,20 +65,92 @@ object ShadowGitCheckpointManager {
 
     private val SHADOW_EXCLUDES = listOf(
         "build/",
-        "*/build/",
-        ".gradle/",
-        ".cxx/",
+        "**/build/",
+        "app/bin/",
+        "**/app/bin/",
+        "bin/",
+        "**/bin/",
         "obj/",
+        "**/obj/",
+        "libs/",
+        "**/libs/",
+        ".gradle/",
+        "**/.gradle/",
+        ".cxx/",
+        "**/.cxx/",
+        "offline_build_*/",
+        "**/offline_build_*/",
         "*.apk",
+        "*.aab",
+        "*.dex",
         "*.so",
         "*.o",
         "*.a",
+        "*.class",
+        "*.jar",
+        "*.aar",
+        "*.zip",
+        "*.png",
+        "*.jpg",
+        "*.webp",
+        "*.ttf",
+        "*.otf",
         ".git/",
         "node_modules/",
         ".idea/",
         "captures/",
         ".externalNativeBuild/"
     )
+
+    private val IGNORED_ARTIFACT_EXTENSIONS = setOf(
+        "apk", "aab", "dex", "so", "o", "a", "class", "jar", "aar", "zip",
+        "png", "jpg", "webp", "ttf", "otf"
+    )
+
+    private val IGNORED_ARTIFACT_DIRS = setOf(
+        "build", "bin", "obj", "libs", ".gradle", ".cxx"
+    )
+
+    /**
+     * Returns true if [filePath] is a compiled/binary build artifact or inside a build output directory
+     * that must never appear in "X files changed" diff summaries or Review/Revert cards.
+     */
+    fun isIgnoredBuildArtifact(filePath: String?): Boolean {
+        if (filePath.isNullOrBlank()) return false
+        val norm = filePath.replace('\\', '/').trim().lowercase(java.util.Locale.ROOT)
+        if (norm.isEmpty()) return false
+        val segments = norm.split('/').filter { it.isNotEmpty() }
+        if (segments.isEmpty()) return false
+        // Check directory segments (all segments except the final file name)
+        for (i in 0 until segments.lastIndex) {
+            val seg = segments[i]
+            if (seg in IGNORED_ARTIFACT_DIRS || seg.startsWith("offline_build_")) {
+                return true
+            }
+        }
+        val fileName = segments.last()
+        val dot = fileName.lastIndexOf('.')
+        if (dot in 1 until fileName.length - 1) {
+            val ext = fileName.substring(dot + 1)
+            if (ext in IGNORED_ARTIFACT_EXTENSIONS) {
+                return true
+            }
+        }
+        return false
+    }
+
+    fun isIgnoredArtifactDirName(dirName: String?): Boolean {
+        if (dirName.isNullOrBlank()) return false
+        val low = dirName.trim().lowercase(java.util.Locale.ROOT)
+        return low in IGNORED_ARTIFACT_DIRS ||
+            low.startsWith("offline_build_") ||
+            low == ".git" ||
+            low == "node_modules" ||
+            low == ".acs" ||
+            low == ".idea" ||
+            low == "captures" ||
+            low == ".externalnativebuild"
+    }
 
     private fun lockFor(workspaceRoot: File): ReentrantLock {
         val key = runCatching { workspaceRoot.canonicalPath }.getOrDefault(workspaceRoot.absolutePath)

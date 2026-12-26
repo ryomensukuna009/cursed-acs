@@ -18,12 +18,20 @@
 package com.tom.rv2ide.editor.language.treesitter
 
 import android.content.Context
+import android.os.Bundle
+import com.tom.rv2ide.editor.api.IEditor
 import com.tom.rv2ide.editor.language.treesitter.TreeSitterLanguage.Factory
+import com.tom.rv2ide.editor.language.utils.LanguageIntelliSenseBooster
+import com.tom.rv2ide.editor.ui.IDECompletionPublisher
 import com.tom.rv2ide.lsp.api.ILanguageServer
 import com.tom.rv2ide.lsp.api.ILanguageServerRegistry
 import com.tom.rv2ide.lsp.xml.XMLLanguageServer
 import com.tom.rv2ide.treesitter.xml.TSLanguageXml
 import io.github.rosemoe.sora.lang.Language.INTERRUPTION_LEVEL_STRONG
+import io.github.rosemoe.sora.lang.completion.CompletionCancelledException
+import io.github.rosemoe.sora.lang.completion.CompletionPublisher
+import io.github.rosemoe.sora.text.CharPosition
+import io.github.rosemoe.sora.text.ContentReference
 import io.github.rosemoe.sora.util.MyCharacter
 
 /**
@@ -44,8 +52,23 @@ class XMLLanguage(context: Context) :
     @JvmField val FACTORY = Factory { XMLLanguage(it) }
   }
 
+  @Throws(CompletionCancelledException::class)
+  override fun requireAutoComplete(
+      content: ContentReference,
+      position: CharPosition,
+      publisher: CompletionPublisher,
+      extraArguments: Bundle,
+  ) {
+    super.requireAutoComplete(content, position, publisher, extraArguments)
+    val filePath = extraArguments.getString(IEditor.KEY_FILE, null)
+    val boosted = LanguageIntelliSenseBooster.completeXml(content, position, filePath)
+    if (boosted.isNotEmpty()) {
+      (publisher as? IDECompletionPublisher)?.addLSPItems(boosted) ?: publisher.addItems(boosted)
+    }
+  }
+
   override fun checkIsCompletionChar(c: Char): Boolean {
-    return MyCharacter.isJavaIdentifierPart(c) || c == '<' || c == '/'
+    return MyCharacter.isJavaIdentifierPart(c) || c == '<' || c == '/' || c == ':' || c == '@'
   }
 
   override fun getInterruptionLevel(): Int {

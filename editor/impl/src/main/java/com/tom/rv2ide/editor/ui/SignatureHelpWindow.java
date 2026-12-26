@@ -28,6 +28,8 @@ import com.tom.rv2ide.lsp.models.SignatureInformation;
 import com.tom.rv2ide.utils.ResourceUtilsKt;
 import io.github.rosemoe.sora.event.SelectionChangeEvent;
 import io.github.rosemoe.sora.widget.base.EditorPopupWindow;
+import java.util.ArrayList;
+import java.util.List;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -58,7 +60,9 @@ public class SignatureHelpWindow extends BaseEditorWindow {
   }
 
   public void setupAndDisplay(SignatureHelp signature) {
-    if (signature == null || signature.getSignatures().isEmpty()) {
+    if (signature == null
+        || signature.getSignatures() == null
+        || signature.getSignatures().isEmpty()) {
       if (isShowing()) {
         dismiss();
       }
@@ -68,7 +72,10 @@ public class SignatureHelpWindow extends BaseEditorWindow {
 
     final var signatureText = createSignatureText(signature);
 
-    if (signatureText == null) {
+    if (signatureText == null || signatureText.length() == 0) {
+      if (isShowing()) {
+        dismiss();
+      }
       return;
     }
 
@@ -78,9 +85,13 @@ public class SignatureHelpWindow extends BaseEditorWindow {
 
   @Nullable
   private CharSequence createSignatureText(@NonNull SignatureHelp signature) {
-    final var signatures = signature.getSignatures();
-    final var activeSignature = signature.getActiveSignature();
-    final var activeParameter = signature.getActiveParameter();
+    final List<SignatureInformation> incoming = signature.getSignatures();
+    if (incoming == null || incoming.isEmpty()) {
+      return null;
+    }
+
+    final int activeSignature = signature.getActiveSignature();
+    final int activeParameter = signature.getActiveParameter();
     final SpannableStringBuilder sb = new SpannableStringBuilder();
 
     if (activeSignature < 0 || activeParameter < 0) {
@@ -88,26 +99,40 @@ public class SignatureHelpWindow extends BaseEditorWindow {
       return null;
     }
 
+    final List<SignatureInformation> signatures = new ArrayList<>(incoming.size());
+    for (final var info : incoming) {
+      if (info != null) {
+        signatures.add(info);
+      }
+    }
+
     var count = signatures.size();
-    if (activeSignature >= count) {
-      LOG.debug("Active signature is invalid. Size is {}", count);
+    if (count == 0 || activeSignature >= count) {
+      LOG.debug("Active signature is invalid. Active: {}, Size: {}", activeSignature, count);
       return null;
     }
 
-    // remove all with non-applicable signatures
-    signatures.removeIf(
-        info -> {
-          final var remove = activeParameter >= info.getParameters().size();
-          if (remove) {
-            LOG.debug("Removing {} params={} active={}", info, info.getParameters().size(),
-                activeParameter);
-          }
-          return remove;
-        });
+    // Filter applicable signatures into a fresh list without mutating incoming lists
+    final List<SignatureInformation> applicable = new ArrayList<>(count);
+    for (final var info : signatures) {
+      final var rawParams = info.getParameters();
+      final int paramCount = rawParams == null ? 0 : rawParams.size();
+      final boolean matches =
+          (paramCount == 0 && activeParameter == 0) || activeParameter < paramCount;
+      if (matches) {
+        applicable.add(info);
+      } else {
+        LOG.debug("Skipping {} params={} active={}", info, paramCount, activeParameter);
+      }
+    }
 
-    count = signatures.size();
+    count = applicable.size();
+    if (count == 0) {
+      return null;
+    }
+
     for (var i = 0; i < count; i++) {
-      final var info = signatures.get(i);
+      final var info = applicable.get(i);
       formatSignature(info, activeParameter, sb);
       if (i != count - 1) {
         sb.append('\n');
@@ -129,8 +154,12 @@ public class SignatureHelpWindow extends BaseEditorWindow {
       int paramIndex,
       SpannableStringBuilder result) {
 
-    String name = signature.getLabel();
-    name = name.substring(0, name.indexOf("("));
+    String rawLabel = signature.getLabel();
+    if (rawLabel == null || rawLabel.isEmpty()) {
+      return;
+    }
+    int parenIdx = rawLabel.indexOf('(');
+    String name = parenIdx >= 0 ? rawLabel.substring(0, parenIdx) : rawLabel;
 
     final var foreground = ResourceUtilsKt.resolveAttr(getEditor().getContext(),
         attr.colorOnSecondaryContainer);
@@ -142,18 +171,26 @@ public class SignatureHelpWindow extends BaseEditorWindow {
     result.append(
         "(", new ForegroundColorSpan(operators), SpannableStringBuilder.SPAN_EXCLUSIVE_EXCLUSIVE);
 
-    var params = signature.getParameters();
+    final var rawParams = signature.getParameters();
+    final var params =
+        rawParams == null ? new ArrayList<com.tom.rv2ide.lsp.models.ParameterInformation>() : new ArrayList<>(rawParams);
     for (int i = 0; i < params.size(); i++) {
-      int color = i == paramIndex ? paramSelected : foreground;
       final var info = params.get(i);
+      if (info == null) {
+        continue;
+      }
+      final var paramLabel = info.getLabel() == null ? "" : info.getLabel();
+      int color = (paramIndex >= 0 && paramIndex < params.size() && i == paramIndex)
+          ? paramSelected
+          : foreground;
       if (i == params.size() - 1) {
         result.append(
-            info.getLabel(),
+            paramLabel,
             new ForegroundColorSpan(color),
             SpannableStringBuilder.SPAN_EXCLUSIVE_EXCLUSIVE);
       } else {
         result.append(
-            info.getLabel(),
+            paramLabel,
             new ForegroundColorSpan(color),
             SpannableStringBuilder.SPAN_EXCLUSIVE_EXCLUSIVE);
         result.append(

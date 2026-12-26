@@ -53,27 +53,53 @@ constructor(
     fun all(): List<MainScreenAction> {
       return mutableListOf<MainScreenAction>().apply {
         val createProject =
-            MainScreenAction(ACTION_CREATE_PROJECT, R.string.create_project, R.drawable.ic_add)
+            MainScreenAction(
+                ACTION_CREATE_PROJECT,
+                R.string.create_project,
+                R.drawable.ic_lucide_plus,
+            )
 
         val openProject =
             MainScreenAction(
                 ACTION_OPEN_PROJECT,
                 R.string.msg_open_existing_project,
-                R.drawable.ic_folder,
+                R.drawable.ic_lucide_folder_open,
             )
 
         val cloneGitRepository =
-            MainScreenAction(ACTION_CLONE_REPO, R.string.git_clone_repo, R.drawable.ic_git)
+            MainScreenAction(
+                ACTION_CLONE_REPO,
+                R.string.git_clone_repo,
+                R.drawable.ic_lucide_git_branch,
+            )
 
         val openTerminal =
-            MainScreenAction(ACTION_OPEN_TERMINAL, R.string.title_terminal, R.drawable.ic_terminal)
+            MainScreenAction(
+                ACTION_OPEN_TERMINAL,
+                R.string.title_terminal,
+                R.drawable.ic_lucide_terminal,
+            )
 
         val preferences =
-            MainScreenAction(ACTION_PREFERENCES, R.string.msg_preferences, R.drawable.ic_settings)
+            MainScreenAction(
+                ACTION_PREFERENCES,
+                R.string.msg_preferences,
+                R.drawable.ic_lucide_settings,
+            )
 
-        val donate = MainScreenAction(ACTION_DONATE, R.string.btn_idecfg, R.drawable.ic_cfg_main)
+        val donate =
+            MainScreenAction(
+                ACTION_DONATE,
+                R.string.btn_idecfg,
+                R.drawable.ic_lucide_sliders_horizontal,
+            )
 
-        val docs = MainScreenAction(ACTION_DOCS, R.string.btn_docs, R.drawable.ic_docs)
+        val docs =
+            MainScreenAction(
+                ACTION_DOCS,
+                R.string.btn_docs,
+                R.drawable.ic_lucide_external_link,
+            )
 
         Collections.addAll(
             this,

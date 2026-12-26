@@ -115,8 +115,23 @@ data class OAuthAccount(
 class OAuthAccountRegistry private constructor(private val appContext: Context) {
 
     private val accountsFile = File(appContext.filesDir, "oauth_accounts.json")
+    private val globalActivePrefs = appContext.getSharedPreferences("cursed_global_active_account_v1", Context.MODE_PRIVATE)
     private val accounts = mutableListOf<OAuthAccount>()
     private var lastDiskCheck = 0L
+
+    fun setGlobalActiveTarget(providerId: String, targetKey: String) {
+        val canonical = canonicalProvider(providerId)
+        globalActivePrefs.edit()
+            .putString("global_active_provider", canonical)
+            .putString("global_active_target_key", targetKey)
+            .apply()
+    }
+
+    fun getGlobalActiveProvider(): String =
+        globalActivePrefs.getString("global_active_provider", "")?.trim().orEmpty()
+
+    fun getGlobalActiveTargetKey(): String =
+        globalActivePrefs.getString("global_active_target_key", "")?.trim().orEmpty()
 
     init {
         SecureKeyStore.init(appContext)
@@ -298,11 +313,13 @@ class OAuthAccountRegistry private constructor(private val appContext: Context) 
     }
 
     @Synchronized
-    fun setActiveAccount(provider: String, accountId: String) {
+    @JvmOverloads
+    fun setActiveAccount(provider: String, accountId: String, clearOtherProviders: Boolean = false) {
         val target = canonicalProvider(provider)
         for (i in accounts.indices) {
             val acc = accounts[i]
-            if (canonicalProvider(acc.provider) == target) {
+            val sameProvider = canonicalProvider(acc.provider) == target
+            if (sameProvider) {
                 val selected = (acc.id == accountId)
                 accounts[i] = if (target == "antigravity" && selected) {
                     acc.copy(
@@ -318,11 +335,16 @@ class OAuthAccountRegistry private constructor(private val appContext: Context) 
                 } else {
                     acc.copy(isActive = selected)
                 }
+            } else if (clearOtherProviders && acc.isActive) {
+                accounts[i] = acc.copy(isActive = false)
             }
         }
         val active = accounts.firstOrNull { it.id == accountId }
         if (active != null) {
             syncActiveAccountWithKeyStore(active)
+        }
+        if (clearOtherProviders) {
+            setGlobalActiveTarget(target, accountId)
         }
         saveToDisk()
     }

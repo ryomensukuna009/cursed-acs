@@ -21,6 +21,7 @@ import com.blankj.utilcode.util.StringUtils;
 import com.tom.rv2ide.lsp.models.CompletionItem;
 import com.tom.rv2ide.lsp.models.CompletionItemKind;
 import com.tom.rv2ide.lsp.models.InsertTextFormat;
+import com.tom.rv2ide.lsp.models.MatchLevel;
 import io.github.rosemoe.sora.lang.completion.CompletionHelper;
 import io.github.rosemoe.sora.lang.completion.CompletionPublisher;
 import io.github.rosemoe.sora.text.CharPosition;
@@ -339,6 +340,16 @@ public class GroovyAutoComplete {
     others.add("classpath");
     others.add("allprojects");
     others.add("subprojects");
+    others.add("namespace");
+    others.add("compileSdk");
+    others.add("minSdk");
+    others.add("targetSdk");
+    others.add("jvmTarget");
+    others.add("kotlinOptions");
+    others.add("viewBinding");
+    others.add("composeOptions");
+    others.add("kotlinCompilerExtensionVersion");
+    others.add("implementation(platform(");
     return others;
   }
 
@@ -355,41 +366,44 @@ public class GroovyAutoComplete {
       return;
     }
     for (String artifact : ANDROIDX_ARTIFACTS) {
-      if (!artifact.toLowerCase(Locale.ROOT).startsWith(prefix.toLowerCase(Locale.ROOT))) {
+      final var match = CompletionItem.matchLevel(artifact, prefix);
+      if (match == MatchLevel.NO_MATCH) {
         continue;
       }
-      final var completionItem = createCompletionItem(artifact);
-      completionItem.setMatchLevel(CompletionItem.matchLevel(artifact, prefix));
+      final var completionItem = createCompletionItem(artifact, CompletionItemKind.MODULE, "artifact");
+      completionItem.setMatchLevel(match);
       publisher.addItem(completionItem);
     }
 
     for (String config : CONFIGURATIONS) {
-      if (!config.toLowerCase(Locale.ROOT).startsWith(prefix.toLowerCase(Locale.ROOT))) {
+      final var match = CompletionItem.matchLevel(config, prefix);
+      if (match == MatchLevel.NO_MATCH) {
         continue;
       }
-      final var completionItem = createCompletionItem(config);
-      completionItem.setMatchLevel(CompletionItem.matchLevel(config, prefix));
+      final var completionItem = createCompletionItem(config, CompletionItemKind.FUNCTION, "dependency");
+      completionItem.setMatchLevel(match);
       publisher.addItem(completionItem);
     }
 
     for (String other : OTHERS) {
-      if (!other.toLowerCase(Locale.ROOT).startsWith(prefix.toLowerCase(Locale.ROOT))) {
+      final var match = CompletionItem.matchLevel(other, prefix);
+      if (match == MatchLevel.NO_MATCH) {
         continue;
       }
-      final var completionItem = createCompletionItem(other);
-      completionItem.setMatchLevel(CompletionItem.matchLevel(other, prefix));
+      final var completionItem = createCompletionItem(other, CompletionItemKind.PROPERTY, "gradle");
+      completionItem.setMatchLevel(match);
       publisher.addItem(completionItem);
     }
   }
 
-  private CompletionItem createCompletionItem(String itemLabel) {
+  private CompletionItem createCompletionItem(String itemLabel, CompletionItemKind kind, String detailText) {
     CompletionItem item = new CompletionItem();
     item.setIdeLabel(itemLabel);
-    item.setDetail("");
+    item.setDetail(detailText);
     item.setInsertText(itemLabel);
     item.setIdeSortText("0" + itemLabel);
     item.setInsertTextFormat(InsertTextFormat.PLAIN_TEXT);
-    item.setCompletionKind(CompletionItemKind.NONE);
+    item.setCompletionKind(kind);
     return item;
   }
 }

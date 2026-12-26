@@ -67,71 +67,33 @@ class SidebarNavigationAdapter(
     private val button: MaterialButton = itemView.findViewById(R.id.navigation_button)
 
     fun bind(item: SidebarNavigationItem) {
+      val ctx = itemView.context
       button.apply {
         contentDescription = item.title
         isSelected = item.isSelected
         isChecked = item.isSelected
 
         val density = context.resources.displayMetrics.density
-        iconSize = (28 * density).toInt()
+        iconSize = (22 * density).toInt()
+        cornerRadius = (10 * density).toInt()
 
-        val surfaceColor = MaterialColors.getColor(
-            button,
-            com.google.android.material.R.attr.colorSurface,
-            android.graphics.Color.BLACK
-        )
-        val isDarkTheme = androidx.core.graphics.ColorUtils.calculateLuminance(surfaceColor) < 0.45
-
-        if (isDarkTheme) {
-          cornerRadius = (8 * density).toInt()
-          if (item.isSelected) {
-            backgroundTintList = ColorStateList.valueOf(android.graphics.Color.parseColor("#1D212A"))
-            strokeColor = ColorStateList.valueOf(android.graphics.Color.parseColor("#282E3A"))
-            strokeWidth = (1 * density).toInt().coerceAtLeast(1)
-          } else {
-            backgroundTintList = ColorStateList.valueOf(android.graphics.Color.TRANSPARENT)
-            strokeWidth = 0
-          }
+        if (item.isSelected) {
+          backgroundTintList = ColorStateList.valueOf(com.tom.rv2ide.ui.design.DesignTokens.accentTint(ctx))
+          strokeWidth = 0
         } else {
-          cornerRadius = (16 * density).toInt()
-          val baseColorInt = if (item.isSelected) {
-            MaterialColors.getColor(button, com.google.android.material.R.attr.colorPrimaryContainer, 0xFF2A080E.toInt())
-          } else {
-            MaterialColors.getColor(button, com.google.android.material.R.attr.colorSurfaceContainerLow, 0xFF000000.toInt())
-          }
-          backgroundTintList = ColorStateList.valueOf(baseColorInt)
+          backgroundTintList = ColorStateList.valueOf(android.graphics.Color.TRANSPARENT)
           strokeWidth = 0
         }
 
-        if (item.id == com.tom.rv2ide.actions.sidebar.AIAgentSidebarAction.ID) {
-          // AI Agent Sukuna Icon: Pristine multi-color full-spectrum rendering without color tinting
-          iconTint = null
-          item.icon?.let { drawable ->
-            val d = drawable.constantState?.newDrawable(context.resources)?.mutate() ?: drawable.mutate()
-            d.clearColorFilter()
-            androidx.core.graphics.drawable.DrawableCompat.setTintList(d, null)
-            icon = d
-          }
-        } else {
-          val iconColorInt = if (isDarkTheme) {
-            if (item.isSelected) {
-              android.graphics.Color.parseColor("#6E8BFF")
-            } else {
-              android.graphics.Color.parseColor("#6B7280")
-            }
-          } else {
-            if (item.isSelected) {
-              MaterialColors.getColor(button, android.R.attr.colorPrimary, 0xFFFF2A55.toInt())
-            } else {
-              MaterialColors.getColor(button, com.google.android.material.R.attr.colorOnSurfaceVariant, 0xFFA8989B.toInt())
-            }
-          }
-          iconTint = ColorStateList.valueOf(iconColorInt)
-          item.icon?.let { drawable ->
-            icon = drawable.constantState?.newDrawable(context.resources)?.mutate() ?: drawable.mutate()
-          }
+        val iconColorInt =
+            if (item.isSelected) com.tom.rv2ide.ui.design.DesignTokens.accent(ctx)
+            else com.tom.rv2ide.ui.design.DesignTokens.textSecondary(ctx)
+        iconTint = ColorStateList.valueOf(iconColorInt)
+        item.icon?.let { drawable ->
+          icon = drawable.constantState?.newDrawable(context.resources)?.mutate() ?: drawable.mutate()
         }
 
+        com.tom.rv2ide.ui.design.MotionHelper.attachPressSpring(this)
         setOnClickListener { onItemClick(item) }
 
         onItemLongClick?.let { longClickHandler ->

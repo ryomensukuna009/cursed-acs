@@ -38,6 +38,7 @@ object EditorPreferences {
   const val AUTO_SAVE = "idepref_editor_autoSave"
   const val KEYBOARD_SUGGESTIONS = "idepref_editor_show_keyboard_suggestions"
   const val AUTO_SAVE_TWO = "auto_save_enabled"
+  private const val AUTO_SAVE_DEFAULT_MIGRATED = "auto_save_default_off_v47b_migrated"
   const val KEY_STRING_EXT_HELPER = "editor_stringExtHelper"
   const val FONT_LIGATURES = "idepref_editor_fontLigatures"
   const val FLAG_PASSWORD = "idepref_editor_flagPassword"
@@ -52,6 +53,7 @@ object EditorPreferences {
   const val DELETE_TABS_ON_BACKSPACE = "idepref_editor_deleteTab"
   const val STICKY_SCROLL_ENABLED = "idepref_editor_stickyScrollEnabled"
   const val PIN_LINE_NUMBERS = "idepref_editor_pinLineNumbers"
+  const val SHOW_LINE_NUMBERS = "idepref_editor_showLineNumbers"
 
   const val COLOR_SCHEME = "idepref_editor_colorScheme"
   const val SYNTAX_ENGINE = "idepref_editor_syntaxEngine"
@@ -119,9 +121,21 @@ object EditorPreferences {
       prefManager.putInt(TAB_SIZE, value)
     }
 
+  private fun ensureAutoSaveDefaultOffMigrated() {
+    if (!prefManager.getBoolean(AUTO_SAVE_DEFAULT_MIGRATED, false)) {
+      prefManager.putBoolean(AUTO_SAVE, false)
+      prefManager.putBoolean(AUTO_SAVE_TWO, false)
+      prefManager.putBoolean(AUTO_SAVE_DEFAULT_MIGRATED, true)
+    }
+  }
+
   var autoSave: Boolean
-    get() = prefManager.getBoolean(AUTO_SAVE, false)
+    get() {
+      ensureAutoSaveDefaultOffMigrated()
+      return prefManager.getBoolean(AUTO_SAVE, false)
+    }
     set(value) {
+      prefManager.putBoolean(AUTO_SAVE_DEFAULT_MIGRATED, true)
       prefManager.putBoolean(AUTO_SAVE, value)
     }
 
@@ -132,8 +146,12 @@ object EditorPreferences {
     }
 
   var autoSave_two: Boolean
-    get() = prefManager.getBoolean(AUTO_SAVE_TWO, true)
+    get() {
+      ensureAutoSaveDefaultOffMigrated()
+      return prefManager.getBoolean(AUTO_SAVE_TWO, false)
+    }
     set(value) {
+      prefManager.putBoolean(AUTO_SAVE_DEFAULT_MIGRATED, true)
       prefManager.putBoolean(AUTO_SAVE_TWO, value)
     }
 
@@ -218,4 +236,8 @@ object EditorPreferences {
   var pinLineNumbers: Boolean
     get() = prefManager.getBoolean(PIN_LINE_NUMBERS, true)
     set(value) = prefManager.putBoolean(PIN_LINE_NUMBERS, value)
+
+  var showLineNumbers: Boolean
+    get() = prefManager.getBoolean(SHOW_LINE_NUMBERS, true)
+    set(value) = prefManager.putBoolean(SHOW_LINE_NUMBERS, value)
 }

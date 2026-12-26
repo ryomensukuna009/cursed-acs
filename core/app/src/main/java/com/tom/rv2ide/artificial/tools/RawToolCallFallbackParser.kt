@@ -263,9 +263,14 @@ object RawToolCallFallbackParser {
      * Strips any raw DSML / XML tool-call markup from text before showing it to the user.
      */
     fun stripRawToolMarkupForDisplay(text: String): String {
-        if (!text.contains('<')) return text
-        if (!hasPotentialMarkup(text)) return text
-        val parsed = parse(text)
+        var workingText = if (text.contains("updated]", ignoreCase = true)) {
+            text.replace(Regex("""\[(?:MAHI|MAIN)[_-]UPDATED\]""", RegexOption.IGNORE_CASE), "")
+        } else {
+            text
+        }
+        if (!workingText.contains('<')) return workingText.trim()
+        if (!hasPotentialMarkup(workingText)) return workingText.trim()
+        val parsed = parse(workingText)
         var cleaned = parsed.cleanedText
         if (STRAY_INVOKE_PARAM_REGEX.containsMatchIn(cleaned) && parsed.hadRawMarkup) {
             cleaned = STRAY_INVOKE_PARAM_REGEX.replace(cleaned, "")

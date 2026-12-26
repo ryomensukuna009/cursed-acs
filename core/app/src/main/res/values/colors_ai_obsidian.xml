@@ -1,54 +1,49 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <!-- Obsidian Rounded-Square AI Chat & Settings Design System -->
-    <color name="ai_canvas_bg">#0D0F12</color>
-    <color name="ai_surface_elevated">#16191F</color>
-    <color name="ai_surface_code">#13161C</color>
-    <color name="ai_surface_code_header">#1A1E26</color>
-    <color name="ai_surface_timeline_compact">#141820</color>
-    <color name="ai_surface_chip">#1D212A</color>
-    <color name="ai_surface_chip_active">#252B37</color>
-    <color name="ai_user_msg_bg">#1B202A</color>
-    <color name="ai_user_msg_stroke">#2A3140</color>
+    <!-- Dual-Theme Semantic Aliases (Light mode defaults) -->
+    <color name="ai_canvas_bg">@color/ds_bg</color>
+    <color name="ai_surface_elevated">@color/ds_surface</color>
+    <color name="ai_surface_code">@color/ds_surface_raised</color>
+    <color name="ai_surface_code_header">@color/ds_surface</color>
+    <color name="ai_surface_timeline_compact">@color/ds_surface</color>
+    <color name="ai_surface_chip">@color/ds_surface_raised</color>
+    <color name="ai_surface_chip_active">@color/ds_border</color>
+    <color name="ai_user_msg_bg">@color/ds_surface_raised</color>
+    <color name="ai_user_msg_stroke">@color/ds_border</color>
 
-    <!-- Crisp 1dp Hairlines & Borders -->
-    <color name="ai_stroke_hairline">#282E3A</color>
-    <color name="ai_stroke_focused">#3E485C</color>
-    <color name="ai_stroke_code">#252B37</color>
-    <color name="ai_stroke_compact">#242A36</color>
-    <color name="ai_divider_topbar">#1E232D</color>
-    <color name="ai_guide_rail">#2A3242</color>
+    <color name="ai_stroke_hairline">@color/ds_border</color>
+    <color name="ai_stroke_focused">@color/ds_accent</color>
+    <color name="ai_stroke_code">@color/ds_border</color>
+    <color name="ai_stroke_compact">@color/ds_border</color>
+    <color name="ai_divider_topbar">@color/ds_border</color>
+    <color name="ai_guide_rail">@color/ds_border</color>
 
-    <!-- Typography -->
-    <color name="ai_text_primary">#F1F3F5</color>
-    <color name="ai_text_assistant">#EEF1F6</color>
-    <color name="ai_text_chip">#E2E8F0</color>
-    <color name="ai_text_mono_target">#CBD5E1</color>
-    <color name="ai_text_secondary">#9AA3B2</color>
-    <color name="ai_text_thinking">#8B949E</color>
-    <color name="ai_text_muted">#6B7280</color>
+    <color name="ai_text_primary">@color/ds_text_primary</color>
+    <color name="ai_text_assistant">@color/ds_text_primary</color>
+    <color name="ai_text_chip">@color/ds_text_primary</color>
+    <color name="ai_text_mono_target">@color/ds_text_primary</color>
+    <color name="ai_text_secondary">@color/ds_text_secondary</color>
+    <color name="ai_text_thinking">@color/ds_text_secondary</color>
+    <color name="ai_text_muted">@color/ds_text_secondary</color>
 
-    <!-- Primary Send Button -->
-    <color name="ai_send_btn_bg">#F1F3F5</color>
-    <color name="ai_send_btn_icon">#0D0F12</color>
-    <color name="ai_send_btn_disabled_bg">#2A303C</color>
-    <color name="ai_send_btn_disabled_icon">#5A6270</color>
+    <color name="ai_send_btn_bg">@color/ds_accent</color>
+    <color name="ai_send_btn_icon">@color/ds_on_accent</color>
+    <color name="ai_send_btn_disabled_bg">@color/ds_surface_raised</color>
+    <color name="ai_send_btn_disabled_icon">@color/ds_text_secondary</color>
 
-    <!-- Refined Slate-Indigo Feature Accent -->
-    <color name="ai_accent_indigo">#6E8BFF</color>
-    <color name="ai_accent_indigo_fill">#1A2238</color>
-    <color name="ai_accent_indigo_stroke">#3A4D8F</color>
+    <color name="ai_accent_indigo">@color/ds_accent</color>
+    <color name="ai_accent_indigo_fill">@color/ds_accent_tint</color>
+    <color name="ai_accent_indigo_stroke">@color/ds_accent</color>
 
-    <!-- Subtle Semantic Status Colors -->
-    <color name="ai_status_success">#3FB950</color>
-    <color name="ai_status_success_bg">#112419</color>
-    <color name="ai_status_success_stroke">#1F4A2E</color>
+    <color name="ai_status_success">@color/ds_success</color>
+    <color name="ai_status_success_bg">@color/ds_success_tint</color>
+    <color name="ai_status_success_stroke">@color/ds_success</color>
 
-    <color name="ai_status_warning">#D29922</color>
-    <color name="ai_status_warning_bg">#261E0F</color>
-    <color name="ai_status_warning_stroke">#4D3B18</color>
+    <color name="ai_status_warning">@color/ds_warning</color>
+    <color name="ai_status_warning_bg">@color/ds_warning_tint</color>
+    <color name="ai_status_warning_stroke">@color/ds_warning</color>
 
-    <color name="ai_status_error">#F85149</color>
-    <color name="ai_status_error_bg">#261316</color>
-    <color name="ai_status_error_stroke">#522328</color>
+    <color name="ai_status_error">@color/ds_error</color>
+    <color name="ai_status_error_bg">@color/ds_error_tint</color>
+    <color name="ai_status_error_stroke">@color/ds_error</color>
 </resources>

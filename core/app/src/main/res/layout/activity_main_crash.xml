@@ -5,7 +5,7 @@
     android:id="@+id/root_layout"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
-    android:background="#0D0F12"
+    android:background="?attr/dsBg"
     android:fitsSystemWindows="true"
     android:orientation="vertical"
     tools:context="com.tom.rv2ide.activities.IDEConfigurations">
@@ -14,39 +14,39 @@
         android:id="@+id/appbar"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:background="#0D0F12"
+        android:background="?attr/dsBg"
         app:elevation="0dp">
 
         <com.google.android.material.appbar.MaterialToolbar
             android:id="@+id/toolbar"
             android:layout_width="match_parent"
             android:layout_height="?attr/actionBarSize"
-            app:navigationIcon="@drawable/ic_arrow_back"
-            app:navigationIconTint="#F1F3F5"
+            app:navigationIcon="@drawable/ic_lucide_arrow_left"
+            app:navigationIconTint="?attr/dsTextPrimary"
             app:subtitle="Multi-Version Toolchain &amp; SDK Manager"
             app:subtitleCentered="false"
-            app:subtitleTextAppearance="@style/TextAppearance.Material3.BodySmall"
-            app:subtitleTextColor="#9AA3B2"
+            app:subtitleTextAppearance="@style/TextAppearance.Cursed.Caption"
+            app:subtitleTextColor="?attr/dsTextSecondary"
             app:title="Packages Configurations"
             app:titleCentered="false"
-            app:titleTextAppearance="@style/TextAppearance.AndroidIDE.TitleLarge.Bold"
-            app:titleTextColor="#F1F3F5" />
+            app:titleTextAppearance="@style/TextAppearance.Cursed.ToolbarTitle"
+            app:titleTextColor="?attr/dsTextPrimary" />
 
         <com.google.android.material.tabs.TabLayout
             android:id="@+id/packagesTabLayout"
             android:layout_width="match_parent"
             android:layout_height="44dp"
-            android:background="#16191F"
+            android:background="?attr/dsSurface"
             app:tabGravity="fill"
-            app:tabIndicatorColor="#6E8BFF"
+            app:tabIndicatorColor="?attr/dsAccent"
             app:tabIndicatorFullWidth="true"
             app:tabIndicatorHeight="2dp"
             app:tabMode="fixed"
             app:tabPaddingEnd="4dp"
             app:tabPaddingStart="4dp"
-            app:tabRippleColor="#1A6E8BFF"
-            app:tabSelectedTextColor="#F1F3F5"
-            app:tabTextColor="#9AA3B2">
+            app:tabRippleColor="@color/ds_ripple"
+            app:tabSelectedTextColor="?attr/dsAccent"
+            app:tabTextColor="?attr/dsTextSecondary">
 
             <com.google.android.material.tabs.TabItem
                 android:layout_width="wrap_content"
@@ -73,7 +73,7 @@
         <View
             android:layout_width="match_parent"
             android:layout_height="1dp"
-            android:background="#282E3A" />
+            android:background="?attr/dsBorder" />
 
     </com.google.android.material.appbar.AppBarLayout>
 
@@ -104,10 +104,10 @@
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:layout_marginBottom="12dp"
-                    app:cardBackgroundColor="#16191F"
-                    app:cardCornerRadius="8dp"
+                    app:cardBackgroundColor="?attr/dsSurface"
+                    app:cardCornerRadius="@dimen/ds_radius_card"
                     app:cardElevation="0dp"
-                    app:strokeColor="#282E3A"
+                    app:strokeColor="?attr/dsBorder"
                     app:strokeWidth="1dp">
 
                     <LinearLayout
@@ -133,7 +133,7 @@
                                     android:layout_width="match_parent"
                                     android:layout_height="wrap_content"
                                     android:text="Project Version Policy"
-                                    android:textColor="#F1F3F5"
+                                    android:textColor="?attr/dsTextPrimary"
                                     android:textSize="14.5sp"
                                     android:textStyle="bold" />
 
@@ -143,7 +143,7 @@
                                     android:layout_height="wrap_content"
                                     android:layout_marginTop="2dp"
                                     android:text="Auto-match installed project-required Gradle, JDK &amp; Online NDK without overwriting global active defaults."
-                                    android:textColor="#9AA3B2"
+                                    android:textColor="?attr/dsTextSecondary"
                                     android:textSize="12sp" />
 
                             </LinearLayout>
@@ -166,14 +166,14 @@
                             android:insetBottom="0dp"
                             android:text="Run Toolchain Doctor"
                             android:textAllCaps="false"
-                            android:textColor="#F1F3F5"
+                            android:textColor="?attr/dsTextPrimary"
                             android:textSize="12.5sp"
-                            app:backgroundTint="#1D212A"
-                            app:cornerRadius="6dp"
-                            app:icon="@drawable/ic_check_circle"
+                            app:backgroundTint="?attr/dsSurfaceRaised"
+                            app:cornerRadius="@dimen/ds_radius_input"
+                            app:icon="@drawable/ic_lucide_check_circle_2"
                             app:iconSize="16dp"
-                            app:iconTint="#6E8BFF"
-                            app:strokeColor="#282E3A"
+                            app:iconTint="?attr/dsAccent"
+                            app:strokeColor="?attr/dsBorder"
                             app:strokeWidth="1dp" />
 
                         <com.google.android.material.button.MaterialButton
@@ -186,11 +186,11 @@
                             android:insetBottom="0dp"
                             android:text="Repair Package Database (APT/DPKG)"
                             android:textAllCaps="false"
-                            android:textColor="#F1F3F5"
+                            android:textColor="?attr/dsTextPrimary"
                             android:textSize="12.5sp"
-                            app:backgroundTint="#1D212A"
-                            app:cornerRadius="6dp"
-                            app:strokeColor="#282E3A"
+                            app:backgroundTint="?attr/dsSurfaceRaised"
+                            app:cornerRadius="@dimen/ds_radius_input"
+                            app:strokeColor="?attr/dsBorder"
                             app:strokeWidth="1dp" />
 
                     </LinearLayout>
@@ -214,10 +214,10 @@
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:layout_marginBottom="12dp"
-                    app:cardBackgroundColor="#16191F"
-                    app:cardCornerRadius="8dp"
+                    app:cardBackgroundColor="?attr/dsSurface"
+                    app:cardCornerRadius="@dimen/ds_radius_card"
                     app:cardElevation="0dp"
-                    app:strokeColor="#282E3A"
+                    app:strokeColor="?attr/dsBorder"
                     app:strokeWidth="1dp">
 
                     <LinearLayout
@@ -230,7 +230,7 @@
                             android:layout_width="wrap_content"
                             android:layout_height="wrap_content"
                             android:text="Terminal Utilities"
-                            android:textColor="#F1F3F5"
+                            android:textColor="?attr/dsTextPrimary"
                             android:textSize="15sp"
                             android:textStyle="bold" />
 
@@ -240,7 +240,7 @@
                             android:layout_marginTop="2dp"
                             android:layout_marginBottom="12dp"
                             android:text="Core CLI tools installed inside $PREFIX/bin."
-                            android:textColor="#9AA3B2"
+                            android:textColor="?attr/dsTextSecondary"
                             android:textSize="12sp" />
 
                         <LinearLayout
@@ -262,7 +262,7 @@
                                     android:layout_width="wrap_content"
                                     android:layout_height="wrap_content"
                                     android:text="Git Version Control"
-                                    android:textColor="#F1F3F5"
+                                    android:textColor="?attr/dsTextPrimary"
                                     android:textSize="13sp"
                                     android:textStyle="bold" />
 
@@ -271,7 +271,7 @@
                                     android:layout_width="wrap_content"
                                     android:layout_height="wrap_content"
                                     android:text="Checking..."
-                                    android:textColor="#9AA3B2"
+                                    android:textColor="?attr/dsTextSecondary"
                                     android:textSize="11.5sp" />
 
                             </LinearLayout>
@@ -287,11 +287,11 @@
                                 android:paddingHorizontal="12dp"
                                 android:text="Install"
                                 android:textAllCaps="false"
-                                android:textColor="#F1F3F5"
+                                android:textColor="?attr/dsTextPrimary"
                                 android:textSize="12sp"
-                                app:backgroundTint="#16191F"
-                                app:cornerRadius="6dp"
-                                app:strokeColor="#282E3A"
+                                app:backgroundTint="?attr/dsSurfaceRaised"
+                                app:cornerRadius="@dimen/ds_radius_input"
+                                app:strokeColor="?attr/dsBorder"
                                 app:strokeWidth="1dp" />
 
                         </LinearLayout>
@@ -316,7 +316,7 @@
                                     android:layout_width="wrap_content"
                                     android:layout_height="wrap_content"
                                     android:text="OpenSSH Client"
-                                    android:textColor="#F1F3F5"
+                                    android:textColor="?attr/dsTextPrimary"
                                     android:textSize="13sp"
                                     android:textStyle="bold" />
 
@@ -325,7 +325,7 @@
                                     android:layout_width="wrap_content"
                                     android:layout_height="wrap_content"
                                     android:text="Checking..."
-                                    android:textColor="#9AA3B2"
+                                    android:textColor="?attr/dsTextSecondary"
                                     android:textSize="11.5sp" />
 
                             </LinearLayout>
@@ -341,11 +341,11 @@
                                 android:paddingHorizontal="12dp"
                                 android:text="Install"
                                 android:textAllCaps="false"
-                                android:textColor="#F1F3F5"
+                                android:textColor="?attr/dsTextPrimary"
                                 android:textSize="12sp"
-                                app:backgroundTint="#16191F"
-                                app:cornerRadius="6dp"
-                                app:strokeColor="#282E3A"
+                                app:backgroundTint="?attr/dsSurfaceRaised"
+                                app:cornerRadius="@dimen/ds_radius_input"
+                                app:strokeColor="?attr/dsBorder"
                                 app:strokeWidth="1dp" />
 
                         </LinearLayout>
@@ -396,10 +396,10 @@
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:layout_marginBottom="12dp"
-                    app:cardBackgroundColor="#16191F"
-                    app:cardCornerRadius="8dp"
+                    app:cardBackgroundColor="?attr/dsSurface"
+                    app:cardCornerRadius="@dimen/ds_radius_card"
                     app:cardElevation="0dp"
-                    app:strokeColor="#282E3A"
+                    app:strokeColor="?attr/dsBorder"
                     app:strokeWidth="1dp">
 
                     <LinearLayout
@@ -412,7 +412,7 @@
                             android:layout_width="wrap_content"
                             android:layout_height="wrap_content"
                             android:text="Offline NDK Archive Import"
-                            android:textColor="#F1F3F5"
+                            android:textColor="?attr/dsTextPrimary"
                             android:textSize="15sp"
                             android:textStyle="bold" />
 
@@ -422,7 +422,7 @@
                             android:layout_marginTop="4dp"
                             android:layout_marginBottom="12dp"
                             android:text="Install standalone Offline NDK (e.g. aide_ndk_arm64) into $HOME/offline-ndk from .zip, .tar.gz, or .tar.xz."
-                            android:textColor="#9AA3B2"
+                            android:textColor="?attr/dsTextSecondary"
                             android:textSize="12sp" />
 
                         <com.google.android.material.textfield.TextInputLayout
@@ -432,20 +432,20 @@
                             android:layout_height="wrap_content"
                             android:layout_marginBottom="10dp"
                             android:hint="NDK Archive Path (.zip or .tar.gz)"
-                            app:boxBackgroundColor="#1D212A"
-                            app:boxCornerRadiusBottomEnd="6dp"
-                            app:boxCornerRadiusBottomStart="6dp"
-                            app:boxCornerRadiusTopEnd="6dp"
-                            app:boxCornerRadiusTopStart="6dp"
-                            app:boxStrokeColor="#282E3A"
-                            app:hintTextColor="#9AA3B2">
+                            app:boxBackgroundColor="?attr/dsSurfaceRaised"
+                            app:boxCornerRadiusBottomEnd="@dimen/ds_radius_input"
+                            app:boxCornerRadiusBottomStart="@dimen/ds_radius_input"
+                            app:boxCornerRadiusTopEnd="@dimen/ds_radius_input"
+                            app:boxCornerRadiusTopStart="@dimen/ds_radius_input"
+                            app:boxStrokeColor="?attr/dsBorder"
+                            app:hintTextColor="?attr/dsTextSecondary">
 
                             <com.google.android.material.textfield.TextInputEditText
                                 android:id="@+id/etOfflineNdkPath"
                                 android:layout_width="match_parent"
                                 android:layout_height="wrap_content"
                                 android:inputType="textUri|textNoSuggestions"
-                                android:textColor="#F1F3F5"
+                                android:textColor="?attr/dsTextPrimary"
                                 android:textSize="13sp" />
 
                         </com.google.android.material.textfield.TextInputLayout>
@@ -466,14 +466,14 @@
                                 android:insetBottom="0dp"
                                 android:text="Browse File"
                                 android:textAllCaps="false"
-                                android:textColor="#F1F3F5"
+                                android:textColor="?attr/dsTextPrimary"
                                 android:textSize="12.5sp"
-                                app:backgroundTint="#1D212A"
-                                app:cornerRadius="6dp"
-                                app:icon="@drawable/ic_folder"
+                                app:backgroundTint="?attr/dsSurfaceRaised"
+                                app:cornerRadius="@dimen/ds_radius_input"
+                                app:icon="@drawable/ic_lucide_folder"
                                 app:iconSize="16dp"
-                                app:iconTint="#9AA3B2"
-                                app:strokeColor="#282E3A"
+                                app:iconTint="?attr/dsTextSecondary"
+                                app:strokeColor="?attr/dsBorder"
                                 app:strokeWidth="1dp" />
 
                             <com.google.android.material.button.MaterialButton
@@ -487,14 +487,14 @@
                                 android:insetBottom="0dp"
                                 android:text="Import Offline NDK"
                                 android:textAllCaps="false"
-                                android:textColor="#0D0F12"
+                                android:textColor="?attr/dsOnAccent"
                                 android:textSize="12.5sp"
                                 android:textStyle="bold"
-                                app:backgroundTint="#6E8BFF"
-                                app:cornerRadius="6dp"
-                                app:icon="@drawable/ic_add"
+                                app:backgroundTint="?attr/dsAccent"
+                                app:cornerRadius="@dimen/ds_radius_input"
+                                app:icon="@drawable/ic_lucide_plus"
                                 app:iconSize="16dp"
-                                app:iconTint="#0D0F12" />
+                                app:iconTint="?attr/dsOnAccent" />
 
                         </LinearLayout>
 
@@ -505,15 +505,15 @@
                             android:layout_marginTop="10dp"
                             android:indeterminate="true"
                             android:visibility="gone"
-                            app:indicatorColor="#6E8BFF"
-                            app:trackColor="#282E3A" />
+                            app:indicatorColor="?attr/dsAccent"
+                            app:trackColor="?attr/dsBorder" />
 
                         <TextView
                             android:id="@+id/tvNdkExtractStatus"
                             android:layout_width="wrap_content"
                             android:layout_height="wrap_content"
                             android:layout_marginTop="6dp"
-                            android:textColor="#6E8BFF"
+                            android:textColor="?attr/dsAccent"
                             android:textSize="12sp"
                             android:visibility="gone" />
 
@@ -527,10 +527,10 @@
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:layout_marginBottom="12dp"
-                    app:cardBackgroundColor="#16191F"
-                    app:cardCornerRadius="8dp"
+                    app:cardBackgroundColor="?attr/dsSurface"
+                    app:cardCornerRadius="@dimen/ds_radius_card"
                     app:cardElevation="0dp"
-                    app:strokeColor="#282E3A"
+                    app:strokeColor="?attr/dsBorder"
                     app:strokeWidth="1dp">
 
                     <LinearLayout
@@ -556,7 +556,7 @@
                                     android:layout_width="match_parent"
                                     android:layout_height="wrap_content"
                                     android:text="Offline NDK Toolchains"
-                                    android:textColor="#F1F3F5"
+                                    android:textColor="?attr/dsTextPrimary"
                                     android:textSize="15sp"
                                     android:textStyle="bold" />
 
@@ -566,7 +566,7 @@
                                     android:layout_height="wrap_content"
                                     android:layout_marginTop="1dp"
                                     android:text="$HOME/offline-ndk (OFFLINE_NDK mode only)"
-                                    android:textColor="#9AA3B2"
+                                    android:textColor="?attr/dsTextSecondary"
                                     android:textSize="11.5sp" />
 
                             </LinearLayout>
@@ -579,7 +579,7 @@
                                 android:gravity="center"
                                 android:paddingHorizontal="8dp"
                                 android:text="0 installed"
-                                android:textColor="#9AA3B2"
+                                android:textColor="?attr/dsTextSecondary"
                                 android:textSize="11sp" />
 
                         </LinearLayout>
@@ -606,7 +606,7 @@
                                 android:layout_width="match_parent"
                                 android:layout_height="wrap_content"
                                 android:text="Checking Offline NDK..."
-                                android:textColor="#F1F3F5"
+                                android:textColor="?attr/dsTextPrimary"
                                 android:textSize="12.5sp" />
 
                         </LinearLayout>
@@ -615,7 +615,7 @@
                             android:layout_width="match_parent"
                             android:layout_height="1dp"
                             android:layout_marginTop="12dp"
-                            android:background="#222733" />
+                            android:background="?attr/dsBorder" />
 
                         <TextView
                             android:layout_width="match_parent"
@@ -623,7 +623,7 @@
                             android:layout_marginTop="10dp"
                             android:layout_marginBottom="4dp"
                             android:text="INSTALLED OFFLINE NDKS"
-                            android:textColor="#9AA3B2"
+                            android:textColor="?attr/dsTextSecondary"
                             android:textSize="10.5sp"
                             android:textStyle="bold" />
 
@@ -639,7 +639,7 @@
                             android:layout_height="wrap_content"
                             android:paddingVertical="8dp"
                             android:text="No Offline NDK installed in $HOME/offline-ndk."
-                            android:textColor="#6B7280"
+                            android:textColor="?attr/dsTextSecondary"
                             android:textSize="12sp"
                             android:visibility="gone" />
 
@@ -660,14 +660,14 @@
                                 android:insetBottom="0dp"
                                 android:text="Smoke Test"
                                 android:textAllCaps="false"
-                                android:textColor="#F1F3F5"
+                                android:textColor="?attr/dsTextPrimary"
                                 android:textSize="12sp"
-                                app:backgroundTint="#1D212A"
-                                app:cornerRadius="6dp"
-                                app:icon="@drawable/ic_code"
+                                app:backgroundTint="?attr/dsSurfaceRaised"
+                                app:cornerRadius="@dimen/ds_radius_input"
+                                app:icon="@drawable/ic_lucide_code_2"
                                 app:iconSize="16dp"
-                                app:iconTint="#6E8BFF"
-                                app:strokeColor="#282E3A"
+                                app:iconTint="?attr/dsAccent"
+                                app:strokeColor="?attr/dsBorder"
                                 app:strokeWidth="1dp" />
 
                             <com.google.android.material.button.MaterialButton
@@ -681,14 +681,14 @@
                                 android:insetBottom="0dp"
                                 android:text="Toolchain Doctor"
                                 android:textAllCaps="false"
-                                android:textColor="#F1F3F5"
+                                android:textColor="?attr/dsTextPrimary"
                                 android:textSize="12sp"
-                                app:backgroundTint="#1D212A"
-                                app:cornerRadius="6dp"
-                                app:icon="@drawable/ic_check_circle"
+                                app:backgroundTint="?attr/dsSurfaceRaised"
+                                app:cornerRadius="@dimen/ds_radius_input"
+                                app:icon="@drawable/ic_lucide_check_circle_2"
                                 app:iconSize="16dp"
-                                app:iconTint="#3FB950"
-                                app:strokeColor="#282E3A"
+                                app:iconTint="?attr/dsSuccess"
+                                app:strokeColor="?attr/dsBorder"
                                 app:strokeWidth="1dp" />
 
                         </LinearLayout>
@@ -715,10 +715,10 @@
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:layout_marginBottom="12dp"
-                    app:cardBackgroundColor="#16191F"
-                    app:cardCornerRadius="8dp"
+                    app:cardBackgroundColor="?attr/dsSurface"
+                    app:cardCornerRadius="@dimen/ds_radius_card"
                     app:cardElevation="0dp"
-                    app:strokeColor="#282E3A"
+                    app:strokeColor="?attr/dsBorder"
                     app:strokeWidth="1dp">
 
                     <LinearLayout
@@ -731,7 +731,7 @@
                             android:layout_width="wrap_content"
                             android:layout_height="wrap_content"
                             android:text="Kotlin Language Server"
-                            android:textColor="#F1F3F5"
+                            android:textColor="?attr/dsTextPrimary"
                             android:textSize="15sp"
                             android:textStyle="bold" />
 
@@ -742,7 +742,7 @@
                             android:layout_marginTop="4dp"
                             android:layout_marginBottom="6dp"
                             android:text="Checking status..."
-                            android:textColor="#9AA3B2"
+                            android:textColor="?attr/dsTextSecondary"
                             android:textSize="12sp" />
 
                         <TextView
@@ -750,7 +750,7 @@
                             android:layout_height="wrap_content"
                             android:layout_marginBottom="12dp"
                             android:text="Provides Kotlin code completion, diagnostics, and symbol navigation."
-                            android:textColor="#9AA3B2"
+                            android:textColor="?attr/dsTextSecondary"
                             android:textSize="12sp" />
 
                         <LinearLayout
@@ -769,14 +769,14 @@
                                 android:insetBottom="0dp"
                                 android:text="Download"
                                 android:textAllCaps="false"
-                                android:textColor="#0D0F12"
+                                android:textColor="?attr/dsOnAccent"
                                 android:textSize="12.5sp"
                                 android:textStyle="bold"
-                                app:backgroundTint="#6E8BFF"
-                                app:cornerRadius="6dp"
-                                app:icon="@drawable/download"
+                                app:backgroundTint="?attr/dsAccent"
+                                app:cornerRadius="@dimen/ds_radius_input"
+                                app:icon="@drawable/ic_lucide_download"
                                 app:iconSize="16dp"
-                                app:iconTint="#0D0F12" />
+                                app:iconTint="?attr/dsOnAccent" />
 
                             <com.google.android.material.button.MaterialButton
                                 android:id="@+id/btnDeleteKotlinLsp"
@@ -789,14 +789,14 @@
                                 android:insetBottom="0dp"
                                 android:text="Delete"
                                 android:textAllCaps="false"
-                                android:textColor="#F85149"
+                                android:textColor="?attr/dsError"
                                 android:textSize="12.5sp"
-                                app:backgroundTint="#261316"
-                                app:cornerRadius="6dp"
-                                app:icon="@drawable/ic_delete"
+                                app:backgroundTint="?attr/dsErrorTint"
+                                app:cornerRadius="@dimen/ds_radius_input"
+                                app:icon="@drawable/ic_lucide_trash_2"
                                 app:iconSize="16dp"
-                                app:iconTint="#F85149"
-                                app:strokeColor="#522328"
+                                app:iconTint="?attr/dsError"
+                                app:strokeColor="?attr/dsError"
                                 app:strokeWidth="1dp" />
 
                         </LinearLayout>
@@ -811,10 +811,10 @@
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:layout_marginBottom="12dp"
-                    app:cardBackgroundColor="#16191F"
-                    app:cardCornerRadius="8dp"
+                    app:cardBackgroundColor="?attr/dsSurface"
+                    app:cardCornerRadius="@dimen/ds_radius_card"
                     app:cardElevation="0dp"
-                    app:strokeColor="#282E3A"
+                    app:strokeColor="?attr/dsBorder"
                     app:strokeWidth="1dp">
 
                     <LinearLayout
@@ -827,7 +827,7 @@
                             android:layout_width="wrap_content"
                             android:layout_height="wrap_content"
                             android:text="Clang Language Server (C/C++)"
-                            android:textColor="#F1F3F5"
+                            android:textColor="?attr/dsTextPrimary"
                             android:textSize="15sp"
                             android:textStyle="bold" />
 
@@ -838,7 +838,7 @@
                             android:layout_marginTop="4dp"
                             android:layout_marginBottom="6dp"
                             android:text="Checking status..."
-                            android:textColor="#9AA3B2"
+                            android:textColor="?attr/dsTextSecondary"
                             android:textSize="12sp" />
 
                         <TextView
@@ -846,7 +846,7 @@
                             android:layout_height="wrap_content"
                             android:layout_marginBottom="12dp"
                             android:text="Clang &amp; Clangd completion, semantic diagnostics, and header navigation."
-                            android:textColor="#9AA3B2"
+                            android:textColor="?attr/dsTextSecondary"
                             android:textSize="12sp" />
 
                         <LinearLayout
@@ -865,14 +865,14 @@
                                 android:insetBottom="0dp"
                                 android:text="Download"
                                 android:textAllCaps="false"
-                                android:textColor="#0D0F12"
+                                android:textColor="?attr/dsOnAccent"
                                 android:textSize="12.5sp"
                                 android:textStyle="bold"
-                                app:backgroundTint="#6E8BFF"
-                                app:cornerRadius="6dp"
-                                app:icon="@drawable/download"
+                                app:backgroundTint="?attr/dsAccent"
+                                app:cornerRadius="@dimen/ds_radius_input"
+                                app:icon="@drawable/ic_lucide_download"
                                 app:iconSize="16dp"
-                                app:iconTint="#0D0F12" />
+                                app:iconTint="?attr/dsOnAccent" />
 
                             <com.google.android.material.button.MaterialButton
                                 android:id="@+id/btnDeleteClangdLsp"
@@ -885,14 +885,14 @@
                                 android:insetBottom="0dp"
                                 android:text="Delete"
                                 android:textAllCaps="false"
-                                android:textColor="#F85149"
+                                android:textColor="?attr/dsError"
                                 android:textSize="12.5sp"
-                                app:backgroundTint="#261316"
-                                app:cornerRadius="6dp"
-                                app:icon="@drawable/ic_delete"
+                                app:backgroundTint="?attr/dsErrorTint"
+                                app:cornerRadius="@dimen/ds_radius_input"
+                                app:icon="@drawable/ic_lucide_trash_2"
                                 app:iconSize="16dp"
-                                app:iconTint="#F85149"
-                                app:strokeColor="#522328"
+                                app:iconTint="?attr/dsError"
+                                app:strokeColor="?attr/dsError"
                                 app:strokeWidth="1dp" />
 
                         </LinearLayout>
@@ -907,10 +907,10 @@
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:layout_marginBottom="12dp"
-                    app:cardBackgroundColor="#16191F"
-                    app:cardCornerRadius="8dp"
+                    app:cardBackgroundColor="?attr/dsSurface"
+                    app:cardCornerRadius="@dimen/ds_radius_card"
                     app:cardElevation="0dp"
-                    app:strokeColor="#282E3A"
+                    app:strokeColor="?attr/dsBorder"
                     app:strokeWidth="1dp">
 
                     <LinearLayout
@@ -923,7 +923,7 @@
                             android:layout_width="wrap_content"
                             android:layout_height="wrap_content"
                             android:text="Eclipse JDT Java Language Server"
-                            android:textColor="#F1F3F5"
+                            android:textColor="?attr/dsTextPrimary"
                             android:textSize="15sp"
                             android:textStyle="bold" />
 
@@ -934,7 +934,7 @@
                             android:layout_marginTop="4dp"
                             android:layout_marginBottom="6dp"
                             android:text="Checking status..."
-                            android:textColor="#9AA3B2"
+                            android:textColor="?attr/dsTextSecondary"
                             android:textSize="12sp" />
 
                         <TextView
@@ -942,7 +942,7 @@
                             android:layout_height="wrap_content"
                             android:layout_marginBottom="12dp"
                             android:text="In-process compiler service providing Java auto-completion, quick fixes, and AST analysis."
-                            android:textColor="#9AA3B2"
+                            android:textColor="?attr/dsTextSecondary"
                             android:textSize="12sp" />
 
                         <LinearLayout
@@ -961,14 +961,14 @@
                                 android:insetBottom="0dp"
                                 android:text="Download"
                                 android:textAllCaps="false"
-                                android:textColor="#0D0F12"
+                                android:textColor="?attr/dsOnAccent"
                                 android:textSize="12.5sp"
                                 android:textStyle="bold"
-                                app:backgroundTint="#6E8BFF"
-                                app:cornerRadius="6dp"
-                                app:icon="@drawable/download"
+                                app:backgroundTint="?attr/dsAccent"
+                                app:cornerRadius="@dimen/ds_radius_input"
+                                app:icon="@drawable/ic_lucide_download"
                                 app:iconSize="16dp"
-                                app:iconTint="#0D0F12" />
+                                app:iconTint="?attr/dsOnAccent" />
 
                             <com.google.android.material.button.MaterialButton
                                 android:id="@+id/btnDeleteJavaLsp"
@@ -981,14 +981,14 @@
                                 android:insetBottom="0dp"
                                 android:text="Delete"
                                 android:textAllCaps="false"
-                                android:textColor="#F85149"
+                                android:textColor="?attr/dsError"
                                 android:textSize="12.5sp"
-                                app:backgroundTint="#261316"
-                                app:cornerRadius="6dp"
-                                app:icon="@drawable/ic_delete"
+                                app:backgroundTint="?attr/dsErrorTint"
+                                app:cornerRadius="@dimen/ds_radius_input"
+                                app:icon="@drawable/ic_lucide_trash_2"
                                 app:iconSize="16dp"
-                                app:iconTint="#F85149"
-                                app:strokeColor="#522328"
+                                app:iconTint="?attr/dsError"
+                                app:strokeColor="?attr/dsError"
                                 app:strokeWidth="1dp" />
 
                         </LinearLayout>
@@ -1003,10 +1003,10 @@
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:layout_marginBottom="12dp"
-                    app:cardBackgroundColor="#16191F"
-                    app:cardCornerRadius="8dp"
+                    app:cardBackgroundColor="?attr/dsSurface"
+                    app:cardCornerRadius="@dimen/ds_radius_card"
                     app:cardElevation="0dp"
-                    app:strokeColor="#282E3A"
+                    app:strokeColor="?attr/dsBorder"
                     app:strokeWidth="1dp">
 
                     <LinearLayout
@@ -1019,7 +1019,7 @@
                             android:layout_width="wrap_content"
                             android:layout_height="wrap_content"
                             android:text="AI Skills &amp; REA Toolchain"
-                            android:textColor="#F1F3F5"
+                            android:textColor="?attr/dsTextPrimary"
                             android:textSize="15sp"
                             android:textStyle="bold" />
 
@@ -1030,7 +1030,7 @@
                             android:layout_marginTop="4dp"
                             android:layout_marginBottom="6dp"
                             android:text="Checking installed skill packages..."
-                            android:textColor="#9AA3B2"
+                            android:textColor="?attr/dsTextSecondary"
                             android:textSize="12sp" />
 
                         <TextView
@@ -1038,7 +1038,7 @@
                             android:layout_height="wrap_content"
                             android:layout_marginBottom="12dp"
                             android:text="CLI tools for Reverse Engineering (REA) and AI Agent skills."
-                            android:textColor="#9AA3B2"
+                            android:textColor="?attr/dsTextSecondary"
                             android:textSize="12sp" />
 
                         <LinearLayout
@@ -1058,14 +1058,14 @@
                                 android:insetBottom="0dp"
                                 android:text="Install All"
                                 android:textAllCaps="false"
-                                android:textColor="#0D0F12"
+                                android:textColor="?attr/dsOnAccent"
                                 android:textSize="12.5sp"
                                 android:textStyle="bold"
-                                app:backgroundTint="#6E8BFF"
-                                app:cornerRadius="6dp"
-                                app:icon="@drawable/download"
+                                app:backgroundTint="?attr/dsAccent"
+                                app:cornerRadius="@dimen/ds_radius_input"
+                                app:icon="@drawable/ic_lucide_download"
                                 app:iconSize="16dp"
-                                app:iconTint="#0D0F12" />
+                                app:iconTint="?attr/dsOnAccent" />
 
                             <com.google.android.material.button.MaterialButton
                                 android:id="@+id/btnCheckSkillsPackages"
@@ -1078,11 +1078,11 @@
                                 android:insetBottom="0dp"
                                 android:text="Refresh"
                                 android:textAllCaps="false"
-                                android:textColor="#F1F3F5"
+                                android:textColor="?attr/dsTextPrimary"
                                 android:textSize="12.5sp"
-                                app:backgroundTint="#1D212A"
-                                app:cornerRadius="6dp"
-                                app:strokeColor="#282E3A"
+                                app:backgroundTint="?attr/dsSurfaceRaised"
+                                app:cornerRadius="@dimen/ds_radius_input"
+                                app:strokeColor="?attr/dsBorder"
                                 app:strokeWidth="1dp" />
 
                         </LinearLayout>
@@ -1104,11 +1104,11 @@
                                 android:insetBottom="0dp"
                                 android:text="jadx"
                                 android:textAllCaps="false"
-                                android:textColor="#F1F3F5"
+                                android:textColor="?attr/dsTextPrimary"
                                 android:textSize="12sp"
-                                app:backgroundTint="#1D212A"
-                                app:cornerRadius="6dp"
-                                app:strokeColor="#282E3A"
+                                app:backgroundTint="?attr/dsSurfaceRaised"
+                                app:cornerRadius="@dimen/ds_radius_input"
+                                app:strokeColor="?attr/dsBorder"
                                 app:strokeWidth="1dp" />
 
                             <com.google.android.material.button.MaterialButton
@@ -1122,11 +1122,11 @@
                                 android:insetBottom="0dp"
                                 android:text="apktool"
                                 android:textAllCaps="false"
-                                android:textColor="#F1F3F5"
+                                android:textColor="?attr/dsTextPrimary"
                                 android:textSize="12sp"
-                                app:backgroundTint="#1D212A"
-                                app:cornerRadius="6dp"
-                                app:strokeColor="#282E3A"
+                                app:backgroundTint="?attr/dsSurfaceRaised"
+                                app:cornerRadius="@dimen/ds_radius_input"
+                                app:strokeColor="?attr/dsBorder"
                                 app:strokeWidth="1dp" />
 
                         </LinearLayout>
@@ -1148,11 +1148,11 @@
                                 android:insetBottom="0dp"
                                 android:text="python"
                                 android:textAllCaps="false"
-                                android:textColor="#F1F3F5"
+                                android:textColor="?attr/dsTextPrimary"
                                 android:textSize="12sp"
-                                app:backgroundTint="#1D212A"
-                                app:cornerRadius="6dp"
-                                app:strokeColor="#282E3A"
+                                app:backgroundTint="?attr/dsSurfaceRaised"
+                                app:cornerRadius="@dimen/ds_radius_input"
+                                app:strokeColor="?attr/dsBorder"
                                 app:strokeWidth="1dp" />
 
                             <com.google.android.material.button.MaterialButton
@@ -1166,11 +1166,11 @@
                                 android:insetBottom="0dp"
                                 android:text="nodejs-lts"
                                 android:textAllCaps="false"
-                                android:textColor="#F1F3F5"
+                                android:textColor="?attr/dsTextPrimary"
                                 android:textSize="12sp"
-                                app:backgroundTint="#1D212A"
-                                app:cornerRadius="6dp"
-                                app:strokeColor="#282E3A"
+                                app:backgroundTint="?attr/dsSurfaceRaised"
+                                app:cornerRadius="@dimen/ds_radius_input"
+                                app:strokeColor="?attr/dsBorder"
                                 app:strokeWidth="1dp" />
 
                         </LinearLayout>
@@ -1192,11 +1192,11 @@
                                 android:insetBottom="0dp"
                                 android:text="ripgrep"
                                 android:textAllCaps="false"
-                                android:textColor="#F1F3F5"
+                                android:textColor="?attr/dsTextPrimary"
                                 android:textSize="12sp"
-                                app:backgroundTint="#1D212A"
-                                app:cornerRadius="6dp"
-                                app:strokeColor="#282E3A"
+                                app:backgroundTint="?attr/dsSurfaceRaised"
+                                app:cornerRadius="@dimen/ds_radius_input"
+                                app:strokeColor="?attr/dsBorder"
                                 app:strokeWidth="1dp" />
 
                             <com.google.android.material.button.MaterialButton
@@ -1210,11 +1210,11 @@
                                 android:insetBottom="0dp"
                                 android:text="openjdk-21"
                                 android:textAllCaps="false"
-                                android:textColor="#F1F3F5"
+                                android:textColor="?attr/dsTextPrimary"
                                 android:textSize="12sp"
-                                app:backgroundTint="#1D212A"
-                                app:cornerRadius="6dp"
-                                app:strokeColor="#282E3A"
+                                app:backgroundTint="?attr/dsSurfaceRaised"
+                                app:cornerRadius="@dimen/ds_radius_input"
+                                app:strokeColor="?attr/dsBorder"
                                 app:strokeWidth="1dp" />
 
                         </LinearLayout>
@@ -1235,11 +1235,11 @@
                                 android:insetBottom="0dp"
                                 android:text="proot-distro"
                                 android:textAllCaps="false"
-                                android:textColor="#F1F3F5"
+                                android:textColor="?attr/dsTextPrimary"
                                 android:textSize="12sp"
-                                app:backgroundTint="#1D212A"
-                                app:cornerRadius="6dp"
-                                app:strokeColor="#282E3A"
+                                app:backgroundTint="?attr/dsSurfaceRaised"
+                                app:cornerRadius="@dimen/ds_radius_input"
+                                app:strokeColor="?attr/dsBorder"
                                 app:strokeWidth="1dp" />
 
                             <com.google.android.material.button.MaterialButton
@@ -1253,11 +1253,11 @@
                                 android:insetBottom="0dp"
                                 android:text="android-tools"
                                 android:textAllCaps="false"
-                                android:textColor="#F1F3F5"
+                                android:textColor="?attr/dsTextPrimary"
                                 android:textSize="12sp"
-                                app:backgroundTint="#1D212A"
-                                app:cornerRadius="6dp"
-                                app:strokeColor="#282E3A"
+                                app:backgroundTint="?attr/dsSurfaceRaised"
+                                app:cornerRadius="@dimen/ds_radius_input"
+                                app:strokeColor="?attr/dsBorder"
                                 app:strokeWidth="1dp" />
 
                         </LinearLayout>
@@ -1272,10 +1272,10 @@
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:layout_marginBottom="12dp"
-                    app:cardBackgroundColor="#16191F"
-                    app:cardCornerRadius="8dp"
+                    app:cardBackgroundColor="?attr/dsSurface"
+                    app:cardCornerRadius="@dimen/ds_radius_card"
                     app:cardElevation="0dp"
-                    app:strokeColor="#282E3A"
+                    app:strokeColor="?attr/dsBorder"
                     app:strokeWidth="1dp">
 
                     <LinearLayout
@@ -1288,7 +1288,7 @@
                             android:layout_width="wrap_content"
                             android:layout_height="wrap_content"
                             android:text="Package Database Maintenance"
-                            android:textColor="#F1F3F5"
+                            android:textColor="?attr/dsTextPrimary"
                             android:textSize="15sp"
                             android:textStyle="bold" />
 
@@ -1298,7 +1298,7 @@
                             android:layout_marginTop="4dp"
                             android:layout_marginBottom="12dp"
                             android:text="Automatically clears stale dpkg locks, purges orphan openjdk-*-x stubs, repairs ndk-sysroot/clang conflicts, and runs apt-get --fix-broken install."
-                            android:textColor="#9AA3B2"
+                            android:textColor="?attr/dsTextSecondary"
                             android:textSize="12sp" />
 
                         <com.google.android.material.button.MaterialButton
@@ -1310,11 +1310,11 @@
                             android:insetBottom="0dp"
                             android:text="Repair Package Database (APT/DPKG)"
                             android:textAllCaps="false"
-                            android:textColor="#F1F3F5"
+                            android:textColor="?attr/dsTextPrimary"
                             android:textSize="12.5sp"
-                            app:backgroundTint="#1D212A"
-                            app:cornerRadius="6dp"
-                            app:strokeColor="#282E3A"
+                            app:backgroundTint="?attr/dsSurfaceRaised"
+                            app:cornerRadius="@dimen/ds_radius_input"
+                            app:strokeColor="?attr/dsBorder"
                             app:strokeWidth="1dp" />
 
                     </LinearLayout>

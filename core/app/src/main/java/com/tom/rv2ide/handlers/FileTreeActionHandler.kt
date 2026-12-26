@@ -21,7 +21,6 @@ import android.content.Context
 import androidx.core.view.GravityCompat
 import com.tom.rv2ide.actions.ActionData
 import com.tom.rv2ide.actions.ActionItem.Location.EDITOR_FILE_TREE
-import com.tom.rv2ide.actions.ActionMenu
 import com.tom.rv2ide.actions.ActionsRegistry
 import com.tom.rv2ide.actions.internal.DefaultActionsRegistry
 import com.tom.rv2ide.activities.editor.EditorHandlerActivity
@@ -30,8 +29,7 @@ import com.tom.rv2ide.eventbus.events.filetree.FileLongClickEvent
 import com.tom.rv2ide.events.ExpandTreeNodeRequestEvent
 import com.tom.rv2ide.events.FileContextMenuItemClickEvent
 import com.tom.rv2ide.events.ListProjectFilesRequestEvent
-import com.tom.rv2ide.fragments.sheets.OptionsListFragment
-import com.tom.rv2ide.models.SheetOption
+import com.tom.rv2ide.fragments.sheets.FileContextBottomSheet
 import com.tom.rv2ide.utils.ApkInstaller
 import com.tom.rv2ide.utils.InstallationResultHandler
 import com.tom.rv2ide.utils.flashError
@@ -102,39 +100,11 @@ class FileTreeActionHandler : BaseEventHandler() {
 
     this.lastHeld = event[TreeNode::class.java]
     val context = event[Context::class.java]!! as EditorHandlerActivity
-    createFileOptionsFragment(context, event.file)
-        .show(context.supportFragmentManager, TAG_FILE_OPTIONS_FRAGMENT)
-  }
-
-  private fun createFileOptionsFragment(
-      context: EditorHandlerActivity,
-      file: File,
-  ): OptionsListFragment {
-    val fragment = OptionsListFragment()
-    val registry = ActionsRegistry.getInstance()
-    val actions = registry.getActions(EDITOR_FILE_TREE)
-    val data = ActionData()
-    data.apply {
-      put(Context::class.java, context)
-      put(File::class.java, file)
-      put(TreeNode::class.java, lastHeld)
+    val sheet = FileContextBottomSheet()
+    sheet.configure(event.file, lastHeld) { node, file ->
+      context.getFileTreeFragment()?.onClick(node, file)
     }
-
-    for (action in actions.values) {
-
-      check(action !is ActionMenu) { "File tree actions do not support action menus" }
-
-      action.prepare(data)
-      if (!action.enabled || !action.visible) {
-        continue
-      }
-
-      fragment.addOption(
-          SheetOption(action.id, action.icon, action.label, file).apply { this.extra = data }
-      )
-    }
-
-    return fragment
+    sheet.show(context.supportFragmentManager, TAG_FILE_OPTIONS_FRAGMENT)
   }
 
   @Subscribe(threadMode = MAIN)

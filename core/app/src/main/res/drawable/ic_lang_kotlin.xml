@@ -1,14 +1,21 @@
 <?xml version="1.0" encoding="utf-8"?>
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
-    android:width="14dp"
-    android:height="14dp"
+    android:width="16dp"
+    android:height="16dp"
     android:viewportWidth="24"
     android:viewportHeight="24">
-    <!-- Purple Kotlin K emblem -->
+    <!-- Crisp Antigravity purple rounded-square Kotlin K badge -->
     <path
-        android:fillColor="#8F5BFF"
-        android:pathData="M3,3H21L12,12L21,21H3Z" />
+        android:fillColor="#2D1656"
+        android:strokeColor="#A855F7"
+        android:strokeWidth="1.75"
+        android:pathData="M4.2,2.2H19.8A2,2 0,0 1,21.8 4.2V19.8A2,2 0,0 1,19.8 21.8H4.2A2,2 0,0 1,2.2 19.8V4.2A2,2 0,0 1,4.2 2.2Z" />
+    <!-- Vertical stem of Kotlin K -->
     <path
-        android:fillColor="#A97BFF"
-        android:pathData="M3,3H12.5L3,12.5Z" />
+        android:fillColor="#C084FC"
+        android:pathData="M7.2,6.2H9.6V17.8H7.2V6.2Z" />
+    <!-- Crisp Kotlin K chevron arms -->
+    <path
+        android:fillColor="#A855F7"
+        android:pathData="M9.6,12.0L14.4,6.2H17.4L12.1,12.0L17.6,17.8H14.5L9.6,12.0Z" />
 </vector>

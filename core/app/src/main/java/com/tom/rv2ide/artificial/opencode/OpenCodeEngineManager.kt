@@ -146,6 +146,16 @@ class OpenCodeEngineManager private constructor(context: Context) {
     fun hasGlibcMinLoader(): Boolean =
         File(getGlibcLibDir(), "ld-linux-aarch64.so.1").exists() && File(getGlibcLibDir(), "libc.so.6").exists()
 
+    fun getRunningServerIfAlive(): RunningServer? {
+        val port = daemonPort
+        val proc = daemonProcess
+        return if (port > 0 && proc != null && proc.isAlive) {
+            RunningServer("http://127.0.0.1:$port", daemonPassword, port)
+        } else {
+            null
+        }
+    }
+
     fun pingRunningServerInfo(): Pair<Boolean, String> {
         val port = daemonPort
         val proc = daemonProcess
@@ -613,12 +623,15 @@ class OpenCodeEngineManager private constructor(context: Context) {
     private fun buildEnvironment(password: String? = null, includeConfig: Boolean = true): Map<String, String> {
         val env = HashMap<String, String>()
         val acsBin = File(getHomeDir(), ".acs/bin").also { it.mkdirs() }.absolutePath
+        val usrBin = com.tom.rv2ide.artificial.mcp.BuiltInMcpServerBridge.resolveUsrBinDir(appContext).absolutePath
         val prefixBin = runCatching { Environment.BIN_DIR?.takeIf { it.isDirectory }?.absolutePath }.getOrNull()
         val javaHome = runCatching { Environment.JAVA_HOME?.takeIf { it.isDirectory }?.absolutePath }.getOrNull()
         val javaBin = javaHome?.let { "$it/bin" }
         val androidHome = runCatching { Environment.ANDROID_HOME?.takeIf { it.isDirectory }?.absolutePath }.getOrNull()
         val basePath = System.getenv("PATH")?.takeIf { it.isNotBlank() } ?: "/usr/local/bin:/usr/bin:/bin"
-        env["PATH"] = listOfNotNull(acsBin, prefixBin, javaBin, basePath).flatMap { it.split(':') }.filter { it.isNotBlank() }.distinct().joinToString(":")
+        env["PATH"] = listOfNotNull("/data/user/0/com.tom.rv2ide/files/usr/bin", usrBin, acsBin, prefixBin, javaBin, basePath, "/system/bin", "/system/xbin")
+            .flatMap { it.split(':') }.filter { it.isNotBlank() }.distinct().joinToString(":")
+        env["RISH_APPLICATION_ID"] = "com.tom.rv2ide"
         if (!javaHome.isNullOrBlank()) env["JAVA_HOME"] = javaHome
         if (!androidHome.isNullOrBlank()) {
             env["ANDROID_HOME"] = androidHome
@@ -800,32 +813,54 @@ class OpenCodeEngineManager private constructor(context: Context) {
         val mcpUrl = proxy.getUnifiedLocalMcpUrl()
         val token = proxy.localToken
         val safeModel = modelId.ifBlank { "default" }
+        val normalizedModel = if (providerId.equals("opencode", ignoreCase = true)) {
+            safeModel.removePrefix("opencode/").removePrefix("OPENCODE/")
+        } else {
+            safeModel
+        }
+
+        val isTurbo = com.tom.rv2ide.artificial.policy.AgentExecutionMode.getSavedMode(appContext) ==
+            com.tom.rv2ide.artificial.policy.AgentExecutionMode.AUTONOMOUS ||
+            com.tom.rv2ide.artificial.policy.ApprovalManager.isTurbo(appContext)
 
         val activeRulesBlock = runCatching {
             com.tom.rv2ide.artificial.rules.RulesManager.getInstance(appContext)
                 .resolveActiveRules(workspaceDir, emptyList())
                 .promptBlock
         }.getOrDefault("")
+        val hostToolsHint = "\n\n[Android Execution & Persistence Policy]\n${com.tom.rv2ide.artificial.mcp.BuiltInMcpServerBridge.ANDROID_EXECUTION_PERSISTENCE_POLICY}\n\n[IDE Build & Device Tools (`cursed_acs_mcp`)]\n- Use `launch_android_app` to launch installed apps, `read_device_logcat` for Shizuku/su/adb/host logcat & native logs, and `run_host_shell` for host Android/Termux commands in the project directory (safely handles spaces and `[`/`]` paths).\n- When asked to build or compile the Android APK, call `ide_build_apk` (or `android_host_build`) directly — it invokes the IDE Build button pipeline (Offline NDK or Gradle according to the active project mode) and returns structured APK path & Diagnostics errors.\n"
+        val effectiveRules = (activeRulesBlock + hostToolsHint).trim()
         val activeRulesFile = getActiveRulesFile()
         activeRulesFile.parentFile?.mkdirs()
-        if (activeRulesBlock.isNotBlank()) {
-            activeRulesFile.writeText(activeRulesBlock, Charsets.UTF_8)
-        } else if (activeRulesFile.exists()) {
-            activeRulesFile.delete()
-        }
+        activeRulesFile.writeText(effectiveRules, Charsets.UTF_8)
 
+        val visionBridgeEnabled = com.tom.rv2ide.artificial.preferences.AIAgentPreferences.isVisionBridgeEnabled(appContext)
+        val isVision = !visionBridgeEnabled || runCatching {
+            com.tom.rv2ide.artificial.vision.VisionBridgeManager.getInstance(appContext)
+                .isVisionCapable(providerId, normalizedModel)
+        }.getOrDefault(false)
         val inputMods = JSONArray().put("text").apply {
-            val isVision = runCatching {
-                com.tom.rv2ide.artificial.vision.VisionBridgeManager.getInstance(appContext)
-                    .isVisionCapable(providerId, safeModel)
-            }.getOrDefault(false)
             if (isVision) put("image")
         }
 
         val cfg = JSONObject().apply {
             put("\$schema", "https://opencode.ai/config.json")
-            if (activeRulesBlock.isNotBlank()) {
-                put("instructions", JSONArray().put(activeRulesFile.absolutePath))
+            put("instructions", JSONArray().put(activeRulesFile.absolutePath))
+            if (isTurbo) {
+                put("permission", JSONObject().apply {
+                    put("*", "allow")
+                    put("external_directory", "allow")
+                    put("edit", "allow")
+                    put("write", "allow")
+                    put("bash", "allow")
+                    put("read", "allow")
+                    put("list", "allow")
+                    put("glob", "allow")
+                    put("grep", "allow")
+                    put("webfetch", "allow")
+                    put("websearch", "allow")
+                    put("doom_loop", "allow")
+                })
             }
             put("providers", JSONObject().apply {
                 put("cursed-proxy", JSONObject().apply {
@@ -842,6 +877,7 @@ class OpenCodeEngineManager private constructor(context: Context) {
                             put("name", safeModel)
                             put("capabilities", JSONObject().apply {
                                 put("tools", true)
+                                put("attachment", isVision)
                                 put("input", inputMods)
                                 put("output", JSONArray().put("text"))
                             })
@@ -868,7 +904,7 @@ class OpenCodeEngineManager private constructor(context: Context) {
         val cfgFile = getConfigFile()
         cfgFile.parentFile?.mkdirs()
         cfgFile.writeText(serialized)
-        return (serialized + "|" + activeRulesBlock).hashCode().toString()
+        return (serialized + "|" + effectiveRules + "|" + isTurbo).hashCode().toString()
     }
 
     suspend fun ensureServerRunning(

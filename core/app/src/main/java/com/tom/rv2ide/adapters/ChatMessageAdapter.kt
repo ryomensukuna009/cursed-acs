@@ -22,10 +22,10 @@ import android.content.Intent
 
 
 
+import android.graphics.Canvas
 import android.graphics.Color
-
-
-
+import android.graphics.Paint
+import android.graphics.RectF
 import android.graphics.Typeface
 
 
@@ -44,7 +44,12 @@ import android.text.Spannable
 import android.text.SpannableString
 import android.text.SpannedString
 import android.text.method.ArrowKeyMovementMethod
+import android.text.SpannableStringBuilder
+import android.text.Spanned
 import android.text.style.ClickableSpan
+import android.text.style.ForegroundColorSpan
+import android.text.style.ReplacementSpan
+import android.text.style.StyleSpan
 import android.view.ViewConfiguration
 
 
@@ -231,6 +236,10 @@ class ChatMessageAdapter(
         return if (idx >= 0) idx + headerOffset() else -1
     }
 
+    fun isLastDisplayedMessage(messageId: String): Boolean = items.lastOrNull()?.id == messageId
+
+    fun hasMoreEarlierMessages(): Boolean = hasLoadEarlierHeader
+
 
 
     private val timeFormatter = SimpleDateFormat("HH:mm", Locale.getDefault())
@@ -257,7 +266,8 @@ class ChatMessageAdapter(
     private val userExpandedEarlierStepsGroupIds = mutableSetOf<String>()
     private val userExpandedInterleavedGroupIds = mutableSetOf<String>()
     private val userCollapsedInterleavedGroupIds = mutableSetOf<String>()
-    private val renderedFileSpannableCache = LruCache<String, SpannedString>(256)
+    private val userMasterCollapsedMessageIds = mutableSetOf<String>()
+    private val renderedFileSpannableCache = LruCache<String, CharSequence>(384)
     private val revertibleUserMessageIds = HashSet<String>()
 
     private fun recomputeRevertibleUserMessages() {
@@ -267,11 +277,17 @@ class ChatMessageAdapter(
             val m = items[i]
             if (m.role == ChatRole.ASSISTANT) {
                 val rep = m.completionReport
-                if (rep != null && !rep.isRolledBack && !rep.rollbackSessionId.isNullOrBlank() && rep.filesModified.isNotEmpty()) {
+                val hasVisibleFiles = rep?.filesModified.orEmpty().any {
+                    !com.tom.rv2ide.artificial.rollback.ShadowGitCheckpointManager.isIgnoredBuildArtifact(it)
+                }
+                if (rep != null && !rep.isRolledBack && !rep.rollbackSessionId.isNullOrBlank() && hasVisibleFiles) {
                     hasLaterCheckpoint = true
                 }
             } else if (m.role == ChatRole.USER) {
-                if (!m.isCheckpointReverted && !m.checkpointSessionId.isNullOrBlank() && m.checkpointFiles.isNotEmpty()) {
+                val hasVisibleCpFiles = m.checkpointFiles.any {
+                    !com.tom.rv2ide.artificial.rollback.ShadowGitCheckpointManager.isIgnoredBuildArtifact(it)
+                }
+                if (!m.isCheckpointReverted && !m.checkpointSessionId.isNullOrBlank() && hasVisibleCpFiles) {
                     hasLaterCheckpoint = true
                 }
                 if (hasLaterCheckpoint) {
@@ -281,12 +297,21 @@ class ChatMessageAdapter(
         }
     }
 
+    private fun buildMarkdownSpanCacheKey(
+        ctx: Context,
+        textContent: String,
+        messageId: String? = null
+    ): String {
+        val isDark = com.tom.rv2ide.ui.design.DesignTokens.isDarkTheme(ctx)
+        return "${messageId.orEmpty()}_${textContent.hashCode()}_${textContent.length}_$isDark"
+    }
+
     private fun getCachedRenderedSpannable(
         ctx: Context,
         textContent: String,
         messageId: String? = null
     ): CharSequence {
-        val key = "${messageId.orEmpty()}_${textContent.length}_${textContent.hashCode()}"
+        val key = buildMarkdownSpanCacheKey(ctx, textContent, messageId)
         renderedFileSpannableCache.get(key)?.let { return SpannableString.valueOf(it) }
         val rendered = ChatMarkdownRenderer.renderTextSpannable(
             rawText = textContent,
@@ -331,30 +356,35 @@ class ChatMessageAdapter(
 
 
     private fun extractThoughtContent(content: String): ExtractedThoughts {
-        val hasBracketThought = content.contains("[thought", ignoreCase = true) ||
-            content.contains("[think", ignoreCase = true) ||
-            content.contains("[reasoning", ignoreCase = true) ||
-            content.contains("[analysis", ignoreCase = true) ||
-            content.contains("[reflection", ignoreCase = true)
-        val hasTagThought = content.contains("<thought", ignoreCase = true) ||
-            content.contains("<think", ignoreCase = true) ||
-            content.contains("<reasoning", ignoreCase = true) ||
-            content.contains("<analysis", ignoreCase = true) ||
-            content.contains("<reflection", ignoreCase = true) ||
-            content.contains("<antThinking", ignoreCase = true)
-        val hasDetailsTag = content.contains("<details", ignoreCase = true)
+        val sanitizedContent = if (containsUpdatedTag(content)) {
+            MAIN_UPDATED_REGEX.replace(content, "")
+        } else {
+            content
+        }
+        val hasBracketThought = sanitizedContent.contains("[thought", ignoreCase = true) ||
+            sanitizedContent.contains("[think", ignoreCase = true) ||
+            sanitizedContent.contains("[reasoning", ignoreCase = true) ||
+            sanitizedContent.contains("[analysis", ignoreCase = true) ||
+            sanitizedContent.contains("[reflection", ignoreCase = true)
+        val hasTagThought = sanitizedContent.contains("<thought", ignoreCase = true) ||
+            sanitizedContent.contains("<think", ignoreCase = true) ||
+            sanitizedContent.contains("<reasoning", ignoreCase = true) ||
+            sanitizedContent.contains("<analysis", ignoreCase = true) ||
+            sanitizedContent.contains("<reflection", ignoreCase = true) ||
+            sanitizedContent.contains("<antThinking", ignoreCase = true)
+        val hasDetailsTag = sanitizedContent.contains("<details", ignoreCase = true)
 
         if (!hasBracketThought && !hasTagThought && !hasDetailsTag) {
-            return ExtractedThoughts(null, content)
+            return ExtractedThoughts(null, sanitizedContent.trim())
         }
 
-        val cacheKey = "${content.length}_${content.hashCode()}"
+        val cacheKey = "${sanitizedContent.length}_${sanitizedContent.hashCode()}"
         extractedThoughtsCache.get(cacheKey)?.let { cached ->
-            if (cached.first == content) return cached.second
+            if (cached.first == sanitizedContent) return cached.second
         }
 
         val thoughtParts = mutableListOf<String>()
-        var clean = content
+        var clean = sanitizedContent
 
         if (hasBracketThought) {
             val bracketMatches = THOUGHT_BRACKET_REGEX.findAll(clean).toList()
@@ -391,7 +421,7 @@ class ChatMessageAdapter(
 
         val thoughtText = thoughtParts.joinToString("\n\n").trim().ifEmpty { null }
         val result = ExtractedThoughts(thoughtText, clean.trim())
-        extractedThoughtsCache.put(cacheKey, content to result)
+        extractedThoughtsCache.put(cacheKey, sanitizedContent to result)
         return result
     }
 
@@ -407,8 +437,12 @@ class ChatMessageAdapter(
         private const val PAYLOAD_STREAM_UPDATE = "stream_update"
         private const val PAYLOAD_STREAM_DELTA = "stream_delta"
         private const val PAYLOAD_TELEMETRY_TICK = "telemetry_tick"
+        private const val STREAM_COALESCE_MS = 65L
         private const val MAX_INLINE_VISIBLE_STEPS = 8
 
+        private val MAIN_UPDATED_REGEX = Regex("""\[(?:MAHI|MAIN)[_-]UPDATED\]""", RegexOption.IGNORE_CASE)
+        private fun containsUpdatedTag(text: String): Boolean =
+            text.contains("[MAHI", ignoreCase = true) || text.contains("[MAIN", ignoreCase = true)
         private val THOUGHT_TAG_REGEX = Regex("""(?s)<(thought|think|reasoning|analysis|reflection|antThinking)>(.*?)(?:</\1>|$)""")
         private val THOUGHT_BRACKET_REGEX = Regex("""(?s)\[(thought|think|reasoning|analysis|reflection)\](.*?)\[/\1\]""")
         private val DETAILS_TAG_REGEX = Regex("""(?s)<details>\s*<summary>(.*?)</summary>(.*?)</details>""")
@@ -457,13 +491,17 @@ class ChatMessageAdapter(
         }
 
         private fun decodeDownsampledBitmap(base64: String, reqWidth: Int, reqHeight: Int): Bitmap? {
+            if (base64.isBlank()) return null
             val bytes = Base64.decode(base64, Base64.DEFAULT)
+            if (bytes.isEmpty()) return null
             val boundsOpts = BitmapFactory.Options().apply {
                 inJustDecodeBounds = true
             }
             BitmapFactory.decodeByteArray(bytes, 0, bytes.size, boundsOpts)
+            if (boundsOpts.outWidth <= 0 || boundsOpts.outHeight <= 0) return null
             val decodeOpts = BitmapFactory.Options().apply {
                 inSampleSize = calculateInSampleSize(boundsOpts, reqWidth, reqHeight)
+                inPreferredConfig = Bitmap.Config.ARGB_8888
             }
             return BitmapFactory.decodeByteArray(bytes, 0, bytes.size, decodeOpts)
         }
@@ -606,7 +644,7 @@ class ChatMessageAdapter(
             val blocks = getCachedMarkdownBlocks(markdownText)
             for (b in blocks) {
                 if (b is MarkdownBlock.TextBlock && b.text.isNotBlank() && b.text.length <= 16_000) {
-                    val key = "${msgId}_${b.text.length}_${b.text.hashCode()}"
+                    val key = buildMarkdownSpanCacheKey(ctx, b.text, msgId)
                     if (renderedFileSpannableCache.get(key) == null) {
                         val rendered = runCatching {
                             ChatMarkdownRenderer.renderTextSpannable(
@@ -622,7 +660,7 @@ class ChatMessageAdapter(
                     }
                 } else if (b is MarkdownBlock.TableBlock) {
                     for (h in b.headers) {
-                        val k = "_${h.length}_${h.hashCode()}"
+                        val k = buildMarkdownSpanCacheKey(ctx, h, null)
                         if (h.isNotBlank() && renderedFileSpannableCache.get(k) == null) {
                             runCatching {
                                 ChatMarkdownRenderer.renderTextSpannable(h, context = ctx, onFileClick = onOpenFile, isKnownProjectFile = isKnownProjectFile)
@@ -631,7 +669,7 @@ class ChatMessageAdapter(
                     }
                     for (row in b.rows) {
                         for (cell in row) {
-                            val k = "_${cell.length}_${cell.hashCode()}"
+                            val k = buildMarkdownSpanCacheKey(ctx, cell, null)
                             if (cell.isNotBlank() && renderedFileSpannableCache.get(k) == null) {
                                 runCatching {
                                     ChatMarkdownRenderer.renderTextSpannable(cell, context = ctx, onFileClick = onOpenFile, isKnownProjectFile = isKnownProjectFile)
@@ -833,10 +871,15 @@ class ChatMessageAdapter(
                     lastStreamNotifyMs = now
                     notifyItemChanged(idx + offset, PAYLOAD_STREAM_UPDATE)
                 } else if (prev.content != updated.content) {
-                    lastStreamNotifyMs = now
-                    notifyItemChanged(idx + offset, PAYLOAD_STREAM_DELTA)
+                    if (now - lastStreamNotifyMs >= STREAM_COALESCE_MS) {
+                        lastStreamNotifyMs = now
+                        notifyItemChanged(idx + offset, PAYLOAD_STREAM_DELTA)
+                    }
                 } else if (prev.outputTokens != updated.outputTokens || prev.tokensPerSecond != updated.tokensPerSecond) {
-                    notifyItemChanged(idx + offset, PAYLOAD_TELEMETRY_TICK)
+                    if (now - lastStreamNotifyMs >= STREAM_COALESCE_MS) {
+                        lastStreamNotifyMs = now
+                        notifyItemChanged(idx + offset, PAYLOAD_TELEMETRY_TICK)
+                    }
                 }
             } else {
                 lastStreamNotifyMs = 0L
@@ -924,14 +967,16 @@ class ChatMessageAdapter(
                     setMargins(dp(context, 16), dp(context, 8), dp(context, 16), dp(context, 4))
                 }
                 gravity = android.view.Gravity.CENTER
-                setPadding(dp(context, 12), dp(context, 8), dp(context, 12), dp(context, 8))
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-                setTextColor(Color.parseColor("#93C5FD"))
-                background = android.graphics.drawable.GradientDrawable().apply {
-                    cornerRadius = dp(context, 8).toFloat()
-                    setColor(Color.parseColor("#111622"))
-                    setStroke(dp(context, 1), Color.parseColor("#253047"))
-                }
+                setPadding(dp(context, 14), dp(context, 8), dp(context, 14), dp(context, 8))
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+                typeface = com.tom.rv2ide.ui.design.DesignTokens.figtreeMedium(context)
+                setTextColor(com.tom.rv2ide.ui.design.DesignTokens.accent(context))
+                background = com.tom.rv2ide.ui.design.DesignTokens.pillDrawable(
+                    context,
+                    fillColor = com.tom.rv2ide.ui.design.DesignTokens.accentTint(context),
+                    strokeColor = com.tom.rv2ide.ui.design.DesignTokens.accent(context),
+                    strokeDp = 1
+                )
                 setOnClickListener { onLoadEarlierMessages?.invoke() }
             }
             return LoadEarlierViewHolder(tv)
@@ -1032,7 +1077,7 @@ class ChatMessageAdapter(
 
     private fun createChevronIconView(
         ctx: Context,
-        tintColor: Int = Color.parseColor("#8B949E"),
+        tintColor: Int = com.tom.rv2ide.ui.design.DesignTokens.textSecondary(ctx),
         sizeDp: Int = 14
     ): ImageView {
         val sz = dp(ctx, sizeDp)
@@ -1040,7 +1085,7 @@ class ChatMessageAdapter(
             layoutParams = LinearLayout.LayoutParams(sz, sz).apply {
                 gravity = Gravity.CENTER_VERTICAL
             }
-            setImageResource(R.drawable.ic_chevron_right)
+            setImageResource(com.tom.rv2ide.resources.R.drawable.ic_lucide_chevron_right)
             imageTintList = android.content.res.ColorStateList.valueOf(tintColor)
             scaleType = ImageView.ScaleType.FIT_CENTER
         }
@@ -1049,8 +1094,8 @@ class ChatMessageAdapter(
     private fun setChevronExpanded(iv: ImageView?, expanded: Boolean, animate: Boolean = false) {
         iv ?: return
         val target = if (expanded) 90f else 0f
-        if (animate) {
-            iv.animate().rotation(target).setDuration(120L).start()
+        if (animate && !com.tom.rv2ide.ui.design.MotionHelper.isReduceMotionEnabled(iv.context)) {
+            iv.animate().rotation(target).setDuration(150L).start()
         } else {
             iv.animate().cancel()
             iv.rotation = target
@@ -1254,21 +1299,31 @@ class ChatMessageAdapter(
         val codeBg: Int
     )
 
+    private val expandedLongMessageIds = mutableSetOf<String>()
+
+    private tailrec fun findBaseEditorActivity(ctx: Context): com.tom.rv2ide.activities.editor.BaseEditorActivity? =
+        when (ctx) {
+            is com.tom.rv2ide.activities.editor.BaseEditorActivity -> ctx
+            is android.content.ContextWrapper -> findBaseEditorActivity(ctx.baseContext)
+            else -> null
+        }
+
     private fun resolveTimelineTheme(ctx: Context): TimelineTheme {
+        val isDark = com.tom.rv2ide.ui.design.DesignTokens.isDarkTheme(ctx)
         return TimelineTheme(
-            isDark = true,
-            cardBg = Color.parseColor("#141820"),
-            cardStroke = Color.parseColor("#242A36"),
-            subCardBg = Color.parseColor("#1D212A"),
-            subCardStroke = Color.parseColor("#282E3A"),
-            primaryText = Color.parseColor("#EEF1F6"),
-            secondaryText = Color.parseColor("#9AA3B2"),
-            dividerColor = Color.parseColor("#282E3A"),
-            accentColor = Color.parseColor("#6E8BFF"),
-            runningColor = Color.parseColor("#6E8BFF"),
-            successColor = Color.parseColor("#3FB950"),
-            errorColor = Color.parseColor("#F85149"),
-            codeBg = Color.parseColor("#13161C")
+            isDark = isDark,
+            cardBg = com.tom.rv2ide.ui.design.DesignTokens.surface(ctx),
+            cardStroke = com.tom.rv2ide.ui.design.DesignTokens.border(ctx),
+            subCardBg = com.tom.rv2ide.ui.design.DesignTokens.surfaceRaised(ctx),
+            subCardStroke = com.tom.rv2ide.ui.design.DesignTokens.border(ctx),
+            primaryText = com.tom.rv2ide.ui.design.DesignTokens.textPrimary(ctx),
+            secondaryText = com.tom.rv2ide.ui.design.DesignTokens.textSecondary(ctx),
+            dividerColor = com.tom.rv2ide.ui.design.DesignTokens.border(ctx),
+            accentColor = com.tom.rv2ide.ui.design.DesignTokens.accent(ctx),
+            runningColor = com.tom.rv2ide.ui.design.DesignTokens.accent(ctx),
+            successColor = com.tom.rv2ide.ui.design.DesignTokens.success(ctx),
+            errorColor = com.tom.rv2ide.ui.design.DesignTokens.error(ctx),
+            codeBg = com.tom.rv2ide.ui.design.DesignTokens.surfaceRaised(ctx)
         )
     }
 
@@ -1355,6 +1410,9 @@ class ChatMessageAdapter(
         private var liveStatusLabel: TextView? = null
         private var liveDotAnimator: android.animation.ObjectAnimator? = null
         private var activeThinkingTitleTv: TextView? = null
+        private var masterHeaderTitleGroup: LinearLayout? = null
+        private var masterHeaderChevronView: ImageView? = null
+        private val masterPreReplyViews = mutableListOf<View>()
         private var boundIsStreaming: Boolean = false
         private var boundStartMs: Long = 0L
         private var currentBoundItem: ChatMessageItem? = null
@@ -1406,7 +1464,12 @@ class ChatMessageAdapter(
             if (!boundIsStreaming) return
             val needsTick = liveStatusRow?.visibility == View.VISIBLE || activeThinkingTitleTv != null
             if (!needsTick) return
-            if (liveDotAnimator == null && liveStatusDot != null && liveStatusRow?.visibility == View.VISIBLE) {
+            if (liveDotAnimator == null &&
+                liveStatusDot != null &&
+                liveStatusDot !is com.tom.rv2ide.ui.design.TypingDotsView &&
+                liveStatusRow?.visibility == View.VISIBLE &&
+                !com.tom.rv2ide.ui.design.MotionHelper.isReduceMotionEnabled(root.context)
+            ) {
                 liveDotAnimator = android.animation.ObjectAnimator.ofFloat(liveStatusDot, View.ALPHA, 1f, 0.30f).apply {
                     duration = 700L
                     repeatMode = android.animation.ValueAnimator.REVERSE
@@ -1458,6 +1521,9 @@ class ChatMessageAdapter(
             liveStatusDot = null
             liveStatusLabel = null
             activeThinkingTitleTv = null
+            masterHeaderTitleGroup = null
+            masterHeaderChevronView = null
+            masterPreReplyViews.clear()
             thinkingContentViewsById.clear()
             thinkingWrappersById.clear()
             root.setTag(R.id.tag_activity_event_id, null)
@@ -1491,7 +1557,7 @@ class ChatMessageAdapter(
                 (!hasProseStreaming && !hasVisibleThinkingBlock && !hasVisibleRunningGroup)
 
             if (shouldShowLiveRow) {
-                val dotColor = if (activeTool != null) tlTheme.runningColor else Color.parseColor("#6E8BFF")
+                val dotColor = if (activeTool != null) tlTheme.runningColor else com.tom.rv2ide.ui.design.DesignTokens.accent(ctx)
                 (liveStatusDot?.background as? GradientDrawable)?.setColor(dotColor)
                 val elapsedMs = (System.currentTimeMillis() - boundStartMs).coerceAtLeast(0L)
                 val secStr = String.format(Locale.US, "%.1fs", elapsedMs / 1000.0)
@@ -1693,6 +1759,23 @@ class ChatMessageAdapter(
             }
             card.visibility = View.VISIBLE
             card.removeAllViews()
+
+            val doneCount = steps.count { it.isDone }
+            val progressBar = com.google.android.material.progressindicator.LinearProgressIndicator(ctx).apply {
+                isIndeterminate = false
+                max = steps.size.coerceAtLeast(1)
+                progress = doneCount
+                setIndicatorColor(com.tom.rv2ide.ui.design.DesignTokens.accent(ctx))
+                trackColor = com.tom.rv2ide.ui.design.DesignTokens.border(ctx)
+                trackThickness = dp(ctx, 4)
+                trackCornerRadius = dp(ctx, 4)
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { bottomMargin = dp(ctx, 8) }
+            }
+            card.addView(progressBar)
+
             for ((idx, step) in steps.withIndex()) {
                 val row = LinearLayout(ctx).apply {
                     orientation = LinearLayout.HORIZONTAL
@@ -1701,46 +1784,42 @@ class ChatMessageAdapter(
                         ViewGroup.LayoutParams.MATCH_PARENT,
                         ViewGroup.LayoutParams.WRAP_CONTENT
                     ).apply {
-                        if (idx > 0) topMargin = dp(ctx, 4)
+                        if (idx > 0) topMargin = dp(ctx, 5)
                     }
                 }
-                val glyphTv = TextView(ctx).apply {
-                    text = when {
-                        step.isDone -> "✓"
-                        step.isActive -> "●"
-                        else -> "○"
+                val iconView = ImageView(ctx).apply {
+                    val res = when {
+                        step.isDone -> com.tom.rv2ide.resources.R.drawable.ic_lucide_check_circle_2
+                        step.isActive -> com.tom.rv2ide.resources.R.drawable.ic_lucide_sparkles
+                        else -> com.tom.rv2ide.resources.R.drawable.ic_lucide_square
                     }
-                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
-                    setTextColor(
-                        Color.parseColor(
-                            when {
-                                step.isDone -> "#3FB950"
-                                step.isActive -> "#6E8BFF"
-                                else -> "#6B7280"
-                            }
-                        )
-                    )
-                    layoutParams = LinearLayout.LayoutParams(dp(ctx, 16), ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                        marginEnd = dp(ctx, 6)
+                    setImageResource(res)
+                    val c = when {
+                        step.isDone -> com.tom.rv2ide.ui.design.DesignTokens.success(ctx)
+                        step.isActive -> com.tom.rv2ide.ui.design.DesignTokens.accent(ctx)
+                        else -> com.tom.rv2ide.ui.design.DesignTokens.textSecondary(ctx)
+                    }
+                    imageTintList = android.content.res.ColorStateList.valueOf(c)
+                    layoutParams = LinearLayout.LayoutParams(dp(ctx, 14), dp(ctx, 14)).apply {
+                        marginEnd = dp(ctx, 8)
                     }
                 }
                 val labelTv = TextView(ctx).apply {
                     text = step.label
-                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+                    typeface = if (step.isActive) com.tom.rv2ide.ui.design.DesignTokens.figtreeMedium(ctx)
+                    else com.tom.rv2ide.ui.design.DesignTokens.figtreeRegular(ctx)
                     setTextColor(
-                        Color.parseColor(
-                            when {
-                                step.isDone -> "#CBD5E1"
-                                step.isActive -> "#F1F3F5"
-                                else -> "#8B949E"
-                            }
-                        )
+                        when {
+                            step.isDone || step.isActive -> com.tom.rv2ide.ui.design.DesignTokens.textPrimary(ctx)
+                            else -> com.tom.rv2ide.ui.design.DesignTokens.textSecondary(ctx)
+                        }
                     )
                     maxLines = 2
                     ellipsize = android.text.TextUtils.TruncateAt.END
                     layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
                 }
-                row.addView(glyphTv)
+                row.addView(iconView)
                 row.addView(labelTv)
                 card.addView(row)
             }
@@ -1937,8 +2016,11 @@ class ChatMessageAdapter(
                         ?: event.title.removePrefix("Web ").ifBlank { "web" }
                 }
                 event.eventType == ActivityEventType.FILE_READ -> {
+                    val isRunningNow = event.status == ActivityEventStatus.RUNNING && boundIsStreaming
                     verb = when {
-                        event.status == ActivityEventStatus.RUNNING -> if (event.title.startsWith("Outline ")) "Outlining" else "Reading"
+                        event.status == ActivityEventStatus.FAILED -> if (event.title.startsWith("Outline ")) "Outline failed" else "Read failed"
+                        event.status == ActivityEventStatus.CANCELLED -> if (event.title.startsWith("Outline ")) "Outline cancelled" else "Read cancelled"
+                        isRunningNow -> if (event.title.startsWith("Outline ")) "Outlining" else "Reading"
                         event.title.startsWith("Outline ") -> "Outlined"
                         else -> "Read"
                     }
@@ -1946,11 +2028,12 @@ class ChatMessageAdapter(
                     target = baseName.substringBefore(':')
                 }
                 event.eventType == ActivityEventType.FILE_WRITE -> {
+                    val isRunningNow = event.status == ActivityEventStatus.RUNNING && boundIsStreaming
                     val isDenied = (event.title + " " + event.subtitle.orEmpty() + " " + event.output.orEmpty())
                         .let { it.contains("denied", ignoreCase = true) || it.contains("rejected", ignoreCase = true) || it.contains("plan mode", ignoreCase = true) }
                     verb = when {
                         event.status == ActivityEventStatus.FAILED -> if (isDenied) "Edit denied" else "Edit failed"
-                        event.status == ActivityEventStatus.RUNNING -> when {
+                        isRunningNow -> when {
                             canonical == "delete_file" || canonical == "remove_file" || event.title.startsWith("Delete", ignoreCase = true) -> "Deleting"
                             event.isNewFile -> "Creating"
                             event.title.contains("patch", ignoreCase = true) -> "Patching"
@@ -1970,7 +2053,7 @@ class ChatMessageAdapter(
                         .ifBlank { "file" }
                 }
                 event.eventType == ActivityEventType.TERMINAL_COMMAND -> {
-                    verb = if (event.status == ActivityEventStatus.RUNNING) "Running command" else "Ran command"
+                    verb = if (event.status == ActivityEventStatus.RUNNING && boundIsStreaming) "Running command" else "Ran command"
                     val statusWords = setOf("completed", "in_progress", "pending", "running", "done", "success", "failed", "error", "tool")
                     val candidateCmd = sequenceOf(event.command, event.subtitle, event.title)
                         .mapNotNull { it?.removePrefix("Run ")?.removePrefix("Ran ")?.removePrefix("Running ")?.trim() }
@@ -1978,7 +2061,7 @@ class ChatMessageAdapter(
                     target = candidateCmd?.take(48).orEmpty()
                 }
                 event.eventType == ActivityEventType.SEARCH -> {
-                    verb = if (event.status == ActivityEventStatus.RUNNING) "Searching" else "Searched"
+                    verb = if (event.status == ActivityEventStatus.RUNNING && boundIsStreaming) "Searching" else "Searched"
                     val statusWords = setOf("completed", "in_progress", "pending", "running", "done", "success", "failed", "error", "tool")
                     val q = sequenceOf(
                         event.input,
@@ -2218,29 +2301,30 @@ class ChatMessageAdapter(
                 orientation = LinearLayout.HORIZONTAL
                 background = GradientDrawable().apply {
                     shape = GradientDrawable.RECTANGLE
-                    cornerRadius = dp(ctx, 6).toFloat()
-                    setColor(Color.parseColor("#12151B"))
+                    cornerRadius = dp(ctx, com.tom.rv2ide.ui.design.DesignTokens.RADIUS_INPUT_DP).toFloat()
+                    setColor(com.tom.rv2ide.ui.design.DesignTokens.surfaceRaised(ctx))
                 }
                 layoutParams = LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT
                 ).apply {
-                    topMargin = dp(ctx, 2)
-                    bottomMargin = dp(ctx, 4)
+                    topMargin = dp(ctx, 4)
+                    bottomMargin = dp(ctx, 6)
                 }
             }
             val leftAccent = View(ctx).apply {
                 layoutParams = LinearLayout.LayoutParams(dp(ctx, 2), ViewGroup.LayoutParams.MATCH_PARENT).apply {
                     marginEnd = dp(ctx, 8)
                 }
-                setBackgroundColor(Color.parseColor("#3A4660"))
+                setBackgroundColor(com.tom.rv2ide.ui.design.DesignTokens.border(ctx))
             }
             val scrollView = BoundedNestedScrollView(ctx, dp(ctx, 130)).apply {
                 layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
             }
             val contentTv = TextView(ctx).apply {
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
-                setTextColor(Color.parseColor("#8B949E"))
+                typeface = com.tom.rv2ide.ui.design.DesignTokens.figtreeRegular(ctx)
+                setTextColor(com.tom.rv2ide.ui.design.DesignTokens.textSecondary(ctx))
                 setLineSpacing(0f, 1.26f)
                 setText("", TextView.BufferType.EDITABLE)
                 setPadding(0, dp(ctx, 6), dp(ctx, 8), dp(ctx, 6))
@@ -2292,7 +2376,8 @@ class ChatMessageAdapter(
             }
             val titleTv = TextView(ctx).apply {
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-                setTextColor(Color.parseColor("#9AA3B2"))
+                typeface = com.tom.rv2ide.ui.design.DesignTokens.figtreeMedium(ctx)
+                setTextColor(com.tom.rv2ide.ui.design.DesignTokens.textSecondary(ctx))
                 includeFontPadding = false
                 maxLines = 1
                 ellipsize = android.text.TextUtils.TruncateAt.END
@@ -2301,7 +2386,7 @@ class ChatMessageAdapter(
                     gravity = Gravity.CENTER_VERTICAL
                 }
             }
-            val chevronIv = createChevronIconView(ctx, Color.parseColor("#6B7280"), 14)
+            val chevronIv = createChevronIconView(ctx, com.tom.rv2ide.ui.design.DesignTokens.textSecondary(ctx), 14)
             headerRow.addView(iconTv)
             headerRow.addView(titleTv)
             headerRow.addView(chevronIv)
@@ -2353,7 +2438,10 @@ class ChatMessageAdapter(
             val chevronIv = headerRow.getChildAt(2) as ImageView
 
             val isRunning = ev.status == ActivityEventStatus.RUNNING && isMessageStreaming
-            iconTv.setTextColor(Color.parseColor(if (isRunning) "#6E8BFF" else "#8B949E"))
+            iconTv.setTextColor(
+                if (isRunning) com.tom.rv2ide.ui.design.DesignTokens.accent(ctx)
+                else com.tom.rv2ide.ui.design.DesignTokens.textSecondary(ctx)
+            )
 
             val durStr = formatDurationIfSignificant(ev.durationMs)
             val displayTitle = when {
@@ -2482,27 +2570,43 @@ class ChatMessageAdapter(
                 }
             }
             val langIconIv = ImageView(ctx).apply {
-                val sz = dp(ctx, 14)
+                val sz = dp(ctx, 16)
                 layoutParams = LinearLayout.LayoutParams(sz, sz).apply {
-                    marginEnd = dp(ctx, 5)
+                    marginEnd = dp(ctx, 6)
                 }
                 scaleType = ImageView.ScaleType.FIT_CENTER
                 visibility = View.GONE
             }
             val targetTv = TextView(ctx).apply {
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-                typeface = Typeface.MONOSPACE
-                setTextColor(Color.parseColor("#CBD5E1"))
+                typeface = com.tom.rv2ide.ui.design.DesignTokens.jetbrainsMonoRegular(ctx)
+                setTextColor(com.tom.rv2ide.ui.design.DesignTokens.textPrimary(ctx))
                 maxLines = 1
                 ellipsize = android.text.TextUtils.TruncateAt.MIDDLE
-                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply {
+                    marginEnd = dp(ctx, 4)
+                }
+            }
+            val rangeTv = TextView(ctx).apply {
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+                typeface = com.tom.rv2ide.ui.design.DesignTokens.jetbrainsMonoRegular(ctx)
+                setTextColor(com.tom.rv2ide.ui.design.DesignTokens.textPrimary(ctx))
+                maxLines = 1
+                visibility = View.GONE
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply {
                     marginEnd = dp(ctx, 6)
                 }
             }
             val addedTv = TextView(ctx).apply {
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
-                typeface = Typeface.MONOSPACE
-                setTextColor(Color.parseColor("#3FB950"))
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+                typeface = com.tom.rv2ide.ui.design.DesignTokens.jetbrainsMonoMedium(ctx)
+                setTextColor(com.tom.rv2ide.ui.design.DesignTokens.success(ctx))
                 maxLines = 1
                 visibility = View.GONE
                 layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
@@ -2510,30 +2614,35 @@ class ChatMessageAdapter(
                 }
             }
             val removedTv = TextView(ctx).apply {
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
-                typeface = Typeface.MONOSPACE
-                setTextColor(Color.parseColor("#F85149"))
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+                typeface = com.tom.rv2ide.ui.design.DesignTokens.jetbrainsMonoMedium(ctx)
+                setTextColor(com.tom.rv2ide.ui.design.DesignTokens.error(ctx))
                 maxLines = 1
                 visibility = View.GONE
                 layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                     marginEnd = dp(ctx, 5)
                 }
             }
+            val spacerView = View(ctx).apply {
+                layoutParams = LinearLayout.LayoutParams(0, 0, 1f)
+            }
             val statusTv = TextView(ctx).apply {
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
-                typeface = Typeface.MONOSPACE
+                typeface = com.tom.rv2ide.ui.design.DesignTokens.jetbrainsMonoRegular(ctx)
                 maxLines = 1
                 layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                     marginEnd = dp(ctx, 4)
                 }
             }
-            val chevronIv = createChevronIconView(ctx, Color.parseColor("#6B7280"), 14)
+            val chevronIv = createChevronIconView(ctx, com.tom.rv2ide.ui.design.DesignTokens.textSecondary(ctx), 14)
             row.addView(iconTv)
             row.addView(verbTv)
             row.addView(langIconIv)
             row.addView(targetTv)
+            row.addView(rangeTv)
             row.addView(addedTv)
             row.addView(removedTv)
+            row.addView(spacerView)
             row.addView(statusTv)
             row.addView(chevronIv)
             wrapper.addView(row)
@@ -2572,24 +2681,30 @@ class ChatMessageAdapter(
             val verbTv = row.getChildAt(1) as TextView
             val langIconIv = row.getChildAt(2) as ImageView
             val targetTv = row.getChildAt(3) as TextView
-            val addedTv = row.getChildAt(4) as TextView
-            val removedTv = row.getChildAt(5) as TextView
-            val statusTv = row.getChildAt(6) as TextView
-            val chevronIv = row.getChildAt(7) as ImageView
+            val rangeTv = row.getChildAt(4) as TextView
+            val addedTv = row.getChildAt(5) as TextView
+            val removedTv = row.getChildAt(6) as TextView
+            val spacerView = row.getChildAt(7)
+            val statusTv = row.getChildAt(8) as TextView
+            val chevronIv = row.getChildAt(9) as ImageView
 
             val canonical = ev.metadata["canonicalTool"].orEmpty()
             val fp = ev.filePath?.takeIf { it.isNotBlank() }
-            val isFileRow = fp != null &&
+            val isDirTarget = fp != null && File(fp).isDirectory
+            val isFileRow = fp != null && !isDirTarget &&
+                canonical != "list_directory" && canonical != "list_dir" &&
+                canonical != "list_files" && canonical != "list_project_files" &&
                 (ev.eventType == ActivityEventType.FILE_READ ||
                     ev.eventType == ActivityEventType.FILE_WRITE ||
                     canonical == "get_file_outline" ||
                     canonical == "inspect_file_info")
 
+            val isRunningNow = ev.status == ActivityEventStatus.RUNNING && boundIsStreaming
             if (isFileRow && fp != null) {
-                if (ev.status == ActivityEventStatus.RUNNING || ev.status == ActivityEventStatus.FAILED) {
+                if (isRunningNow || ev.status == ActivityEventStatus.FAILED) {
                     iconTv.visibility = View.VISIBLE
-                    iconTv.text = if (ev.status == ActivityEventStatus.RUNNING) "◦" else "✕"
-                    iconTv.setTextColor(if (ev.status == ActivityEventStatus.RUNNING) tlTheme.runningColor else tlTheme.errorColor)
+                    iconTv.text = if (isRunningNow) "◦" else "✕"
+                    iconTv.setTextColor(if (isRunningNow) tlTheme.runningColor else tlTheme.errorColor)
                 } else {
                     iconTv.visibility = View.GONE
                 }
@@ -2598,19 +2713,19 @@ class ChatMessageAdapter(
                 val isBuildSkipped = ev.metadata["buildSkipped"] == "true" ||
                     ev.title.contains("skipped", ignoreCase = true)
                 val glyph = when {
-                    ev.status == ActivityEventStatus.RUNNING -> "◦"
+                    isRunningNow -> "◦"
                     ev.status == ActivityEventStatus.FAILED -> "✕"
                     isBuildSkipped -> "○"
                     canonical == "list_directory" || canonical == "list_project_files" || canonical == "get_file_outline" -> "≡"
-                    ev.eventType == ActivityEventType.TERMINAL_COMMAND -> ">"
+                    ev.eventType == ActivityEventType.TERMINAL_COMMAND -> "•"
                     ev.eventType == ActivityEventType.SEARCH -> "?"
                     ev.eventType == ActivityEventType.VERIFICATION -> "✓"
                     else -> "•"
                 }
                 val glyphColor = when {
-                    ev.status == ActivityEventStatus.RUNNING -> tlTheme.runningColor
+                    isRunningNow -> tlTheme.runningColor
                     ev.status == ActivityEventStatus.FAILED -> tlTheme.errorColor
-                    isBuildSkipped -> Color.parseColor("#6B7280")
+                    isBuildSkipped -> com.tom.rv2ide.ui.design.DesignTokens.textSecondary(ctx)
                     ev.eventType == ActivityEventType.VERIFICATION -> tlTheme.successColor
                     else -> tlTheme.secondaryText
                 }
@@ -2624,10 +2739,31 @@ class ChatMessageAdapter(
             if (isFileRow && fp != null) {
                 langIconIv.visibility = View.VISIBLE
                 FileTypeIconHelper.bindIconView(langIconIv, fp)
+                targetTv.maxWidth = dp(ctx, 185)
+                (targetTv.layoutParams as? LinearLayout.LayoutParams)?.let { lp ->
+                    if (lp.width != ViewGroup.LayoutParams.WRAP_CONTENT || lp.weight != 0f) {
+                        lp.width = ViewGroup.LayoutParams.WRAP_CONTENT
+                        lp.weight = 0f
+                        targetTv.layoutParams = lp
+                    }
+                }
+                spacerView.visibility = View.VISIBLE
                 val parsed = FileTypeIconHelper.parseFileReference(fp)
                 val rangeMeta = ev.metadata["range"]?.takeIf { it.isNotBlank() }
+                val normalizedRangeMeta = rangeMeta?.let { raw ->
+                    val cleaned = raw.trim().removePrefix("#")
+                    val parts = cleaned.split('-', limit = 2)
+                    if (parts.size == 2) {
+                        val s = parts[0].trim().removePrefix("L").removePrefix("l")
+                        val e = parts[1].trim().removePrefix("L").removePrefix("l")
+                        if (s.isNotEmpty() && e.isNotEmpty()) "#L$s-$e" else "#L$cleaned"
+                    } else {
+                        val s = cleaned.removePrefix("L").removePrefix("l")
+                        "#L$s"
+                    }
+                }
                 val rangeDisplay = when {
-                    rangeMeta != null -> if (rangeMeta.startsWith("#")) rangeMeta else "#L$rangeMeta"
+                    normalizedRangeMeta != null -> normalizedRangeMeta
                     parsed.lineSuffix != null -> parsed.lineSuffix
                     else -> null
                 }
@@ -2637,26 +2773,17 @@ class ChatMessageAdapter(
                     parsed.openTarget
                 }
 
-                val ssb = android.text.SpannableStringBuilder()
-                ssb.append(parsed.fileName)
-                ssb.setSpan(
-                    android.text.style.ForegroundColorSpan(Color.parseColor("#79C0FF")),
-                    0,
-                    parsed.fileName.length,
-                    android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
-                )
+                targetTv.setTextColor(com.tom.rv2ide.ui.design.DesignTokens.info(ctx))
+                if (targetTv.text?.toString() != parsed.fileName) targetTv.text = parsed.fileName
                 if (!rangeDisplay.isNullOrBlank()) {
-                    ssb.append(' ')
-                    val rStart = ssb.length
-                    ssb.append(rangeDisplay)
-                    ssb.setSpan(
-                        android.text.style.ForegroundColorSpan(Color.parseColor("#8B949E")),
-                        rStart,
-                        ssb.length,
-                        android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
-                    )
+                    rangeTv.setTextColor(com.tom.rv2ide.ui.design.DesignTokens.textPrimary(ctx))
+                    if (rangeTv.text?.toString() != rangeDisplay) rangeTv.text = rangeDisplay
+                    rangeTv.visibility = View.VISIBLE
+                    rangeTv.setOnClickListener { onOpenFile(openRef) }
+                } else {
+                    rangeTv.visibility = View.GONE
+                    rangeTv.setOnClickListener(null)
                 }
-                targetTv.text = ssb
                 targetTv.isClickable = true
                 targetTv.isFocusable = true
                 targetTv.setOnClickListener { onOpenFile(openRef) }
@@ -2664,7 +2791,18 @@ class ChatMessageAdapter(
             } else {
                 langIconIv.visibility = View.GONE
                 langIconIv.setOnClickListener(null)
-                targetTv.setTextColor(Color.parseColor("#CBD5E1"))
+                rangeTv.visibility = View.GONE
+                rangeTv.setOnClickListener(null)
+                targetTv.maxWidth = Int.MAX_VALUE
+                (targetTv.layoutParams as? LinearLayout.LayoutParams)?.let { lp ->
+                    if (lp.width != 0 || lp.weight != 1f) {
+                        lp.width = 0
+                        lp.weight = 1f
+                        targetTv.layoutParams = lp
+                    }
+                }
+                spacerView.visibility = View.GONE
+                targetTv.setTextColor(com.tom.rv2ide.ui.design.DesignTokens.textPrimary(ctx))
                 if (targetTv.text?.toString() != target) targetTv.text = target
                 targetTv.setOnClickListener(null)
                 targetTv.isClickable = false
@@ -2692,7 +2830,7 @@ class ChatMessageAdapter(
                     ev.status == ActivityEventStatus.RUNNING -> tlTheme.runningColor
                     ev.status == ActivityEventStatus.FAILED -> tlTheme.errorColor
                     ev.eventType == ActivityEventType.VERIFICATION && rightStatus == "Passed" -> tlTheme.successColor
-                    else -> Color.parseColor("#6B7280")
+                    else -> com.tom.rv2ide.ui.design.DesignTokens.textSecondary(ctx)
                 }
                 if (statusTv.currentTextColor != rightColor) statusTv.setTextColor(rightColor)
             } else {
@@ -2739,8 +2877,8 @@ class ChatMessageAdapter(
                     ?: ev.title
                 text = inputVal
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
-                typeface = Typeface.MONOSPACE
-                setTextColor(Color.parseColor("#9AA3B2"))
+                typeface = com.tom.rv2ide.ui.design.DesignTokens.jetbrainsMonoRegular(ctx)
+                setTextColor(com.tom.rv2ide.ui.design.DesignTokens.textSecondary(ctx))
                 maxLines = 2
                 ellipsize = android.text.TextUtils.TruncateAt.END
                 layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
@@ -2755,15 +2893,16 @@ class ChatMessageAdapter(
             if (rawCopyPayload.isNotBlank()) {
                 val copyBtn = TextView(ctx).apply {
                     text = "Copy"
-                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
-                    setTextColor(Color.parseColor("#CBD5E1"))
-                    setPadding(dp(ctx, 7), dp(ctx, 2), dp(ctx, 7), dp(ctx, 2))
-                    background = GradientDrawable().apply {
-                        shape = GradientDrawable.RECTANGLE
-                        cornerRadius = dp(ctx, 6).toFloat()
-                        setColor(Color.parseColor("#1D212A"))
-                        setStroke(dp(ctx, 1), Color.parseColor("#282E3A"))
-                    }
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+                    typeface = com.tom.rv2ide.ui.design.DesignTokens.figtreeMedium(ctx)
+                    setTextColor(com.tom.rv2ide.ui.design.DesignTokens.textPrimary(ctx))
+                    setPadding(dp(ctx, 10), dp(ctx, 3), dp(ctx, 10), dp(ctx, 3))
+                    background = com.tom.rv2ide.ui.design.DesignTokens.pillDrawable(
+                        ctx,
+                        fillColor = com.tom.rv2ide.ui.design.DesignTokens.surfaceRaised(ctx),
+                        strokeColor = com.tom.rv2ide.ui.design.DesignTokens.border(ctx),
+                        strokeDp = 1
+                    )
                     isClickable = true
                     isFocusable = true
                     layoutParams = LinearLayout.LayoutParams(
@@ -2783,16 +2922,16 @@ class ChatMessageAdapter(
             if (fp != null) {
                 val openBtn = TextView(ctx).apply {
                     text = "Open"
-                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
-                    setTextColor(Color.parseColor("#6E8BFF"))
-                    setTypeface(typeface, Typeface.BOLD)
-                    setPadding(dp(ctx, 7), dp(ctx, 2), dp(ctx, 7), dp(ctx, 2))
-                    background = GradientDrawable().apply {
-                        shape = GradientDrawable.RECTANGLE
-                        cornerRadius = dp(ctx, 6).toFloat()
-                        setColor(Color.parseColor("#1A2238"))
-                        setStroke(dp(ctx, 1), Color.parseColor("#3A4D8F"))
-                    }
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+                    setTextColor(com.tom.rv2ide.ui.design.DesignTokens.accent(ctx))
+                    typeface = com.tom.rv2ide.ui.design.DesignTokens.figtreeMedium(ctx)
+                    setPadding(dp(ctx, 10), dp(ctx, 3), dp(ctx, 10), dp(ctx, 3))
+                    background = com.tom.rv2ide.ui.design.DesignTokens.pillDrawable(
+                        ctx,
+                        fillColor = com.tom.rv2ide.ui.design.DesignTokens.accentTint(ctx),
+                        strokeColor = com.tom.rv2ide.ui.design.DesignTokens.accent(ctx),
+                        strokeDp = 1
+                    )
                     isClickable = true
                     isFocusable = true
                     setOnClickListener { onOpenFile(fp) }
@@ -2836,7 +2975,7 @@ class ChatMessageAdapter(
                 val emptyTv = TextView(ctx).apply {
                     text = if (ev.status == ActivityEventStatus.RUNNING) "Running..." else "No output"
                     setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
-                    setTextColor(Color.parseColor("#6B7280"))
+                    setTextColor(com.tom.rv2ide.ui.design.DesignTokens.textSecondary(ctx))
                 }
                 drawer.addView(emptyTv)
                 return
@@ -2871,10 +3010,10 @@ class ChatMessageAdapter(
                         typeface = Typeface.MONOSPACE
                         setPadding(0, dp(ctx, 1), 0, dp(ctx, 1))
                         val lineColor = when {
-                            line.contains("error", ignoreCase = true) || line.contains("FAILED") -> Color.parseColor("#F85149")
-                            line.contains("warn", ignoreCase = true) -> Color.parseColor("#D29922")
-                            line.contains("PASSED") || line.contains("succeeded", ignoreCase = true) -> Color.parseColor("#3FB950")
-                            else -> Color.parseColor("#CBD5E1")
+                            line.contains("error", ignoreCase = true) || line.contains("FAILED") -> com.tom.rv2ide.ui.design.DesignTokens.error(ctx)
+                            line.contains("warn", ignoreCase = true) -> com.tom.rv2ide.ui.design.DesignTokens.warning(ctx)
+                            line.contains("PASSED") || line.contains("succeeded", ignoreCase = true) -> com.tom.rv2ide.ui.design.DesignTokens.success(ctx)
+                            else -> com.tom.rv2ide.ui.design.DesignTokens.textPrimary(ctx)
                         }
                         setTextColor(lineColor)
                         val m = fileLineRegex.find(line)
@@ -2894,8 +3033,8 @@ class ChatMessageAdapter(
                 val outTv = TextView(ctx).apply {
                     text = capped
                     setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
-                    typeface = Typeface.MONOSPACE
-                    setTextColor(Color.parseColor("#CBD5E1"))
+                    typeface = com.tom.rv2ide.ui.design.DesignTokens.jetbrainsMonoRegular(ctx)
+                    setTextColor(com.tom.rv2ide.ui.design.DesignTokens.textPrimary(ctx))
                     setLineSpacing(0f, 1.24f)
                     setTextIsSelectable(true)
                 }
@@ -2953,7 +3092,7 @@ class ChatMessageAdapter(
                 if (lineNumPrefix.isNotEmpty()) {
                     fullSsb.append(lineNumPrefix)
                     fullSsb.setSpan(
-                        android.text.style.ForegroundColorSpan(Color.parseColor("#6B7280")),
+                        android.text.style.ForegroundColorSpan(com.tom.rv2ide.ui.design.DesignTokens.textSecondary(ctx)),
                         lineStart,
                         fullSsb.length,
                         android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
@@ -2962,11 +3101,11 @@ class ChatMessageAdapter(
                 val contentStart = fullSsb.length
                 fullSsb.append(line.ifEmpty { " " })
                 val contentColor = when {
-                    isAdd -> Color.parseColor("#3FB950")
-                    isDel -> Color.parseColor("#F85149")
-                    isHunk -> Color.parseColor("#6E8BFF")
-                    isHeader -> Color.parseColor("#9AA3B2")
-                    else -> Color.parseColor("#8B949E")
+                    isAdd -> com.tom.rv2ide.ui.design.DesignTokens.success(ctx)
+                    isDel -> com.tom.rv2ide.ui.design.DesignTokens.error(ctx)
+                    isHunk -> com.tom.rv2ide.ui.design.DesignTokens.info(ctx)
+                    isHeader -> com.tom.rv2ide.ui.design.DesignTokens.textSecondary(ctx)
+                    else -> com.tom.rv2ide.ui.design.DesignTokens.textPrimary(ctx)
                 }
                 fullSsb.setSpan(
                     android.text.style.ForegroundColorSpan(contentColor),
@@ -2975,9 +3114,9 @@ class ChatMessageAdapter(
                     android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
                 )
                 val bgHex = when {
-                    isAdd -> Color.parseColor("#112419")
-                    isDel -> Color.parseColor("#261316")
-                    isHunk -> Color.parseColor("#1A2238")
+                    isAdd -> com.tom.rv2ide.ui.design.DesignTokens.successTint(ctx)
+                    isDel -> com.tom.rv2ide.ui.design.DesignTokens.errorTint(ctx)
+                    isHunk -> com.tom.rv2ide.ui.design.DesignTokens.infoTint(ctx)
                     else -> 0
                 }
                 if (bgHex != 0) {
@@ -3061,10 +3200,15 @@ class ChatMessageAdapter(
             val telemTv = streamingTelemetryView ?: return
             if (item.outputTokens <= 0 || item.tokensPerSecond <= 0.0) return
             val now = System.currentTimeMillis()
-            if (telemTv.visibility == View.VISIBLE && (now - lastTelemetryUiUpdateMs) < 400L) return
+            if (telemTv.visibility == View.VISIBLE && (now - lastTelemetryUiUpdateMs) < 200L) return
             lastTelemetryUiUpdateMs = now
-            val formatted = String.format(Locale.US, "⚡ %.1f tok/s · %d tok", item.tokensPerSecond, item.outputTokens)
-            if (telemTv.text?.toString() != formatted) {
+            val formatted = buildStyledTelemetryText(
+                ctx = root.context,
+                tokensPerSecond = item.tokensPerSecond,
+                ttftSec = 0.0,
+                outputTokens = item.outputTokens
+            ) ?: return
+            if (telemTv.text?.toString() != formatted.toString()) {
                 telemTv.text = formatted
             }
             if (telemTv.visibility != View.VISIBLE) {
@@ -3098,7 +3242,32 @@ class ChatMessageAdapter(
                     val ctx = root.context
                     val tlTheme = currentBoundTheme ?: resolveTimelineTheme(ctx).also { currentBoundTheme = it }
                     val summaryTv = activityBarStatusView
-                    val summaryText = lastBlock.summaryLabel.ifBlank { "Working..." }
+                    val lastStep = lastBlock.steps.lastOrNull()
+                    val summaryText = if (lastStep != null && lastStep.status != ActivityEventStatus.RUNNING &&
+                        (lastBlock.summaryLabel.startsWith("Reading ", ignoreCase = true) ||
+                            lastBlock.summaryLabel.startsWith("Read ", ignoreCase = true) ||
+                            lastBlock.summaryLabel.startsWith("List ", ignoreCase = true))
+                    ) {
+                        val readOrSearchCount = lastBlock.steps.count {
+                            it.eventType == ActivityEventType.FILE_READ ||
+                                it.eventType == ActivityEventType.SEARCH ||
+                                it.metadata["canonicalTool"] in setOf(
+                                    "list_directory",
+                                    "list_dir",
+                                    "list_files",
+                                    "list_project_files",
+                                    "inspect_file_info",
+                                    "get_file_outline"
+                                )
+                        }
+                        if (readOrSearchCount == lastBlock.steps.size) {
+                            "Inspected $readOrSearchCount item${if (readOrSearchCount == 1) "" else "s"}"
+                        } else {
+                            conciseStepTitle(lastStep)
+                        }
+                    } else {
+                        lastBlock.summaryLabel.ifBlank { "Working..." }
+                    }
                     if (summaryTv != null && lastRenderedStatusText != summaryText) {
                         lastRenderedStatusText = summaryText
                         summaryTv.text = summaryText
@@ -3113,7 +3282,10 @@ class ChatMessageAdapter(
                     }
                 } else if (lastBlock is AssistantBlock.MarkdownSegment) {
                     val tv = streamingTextView
-                    val tail = lastBlock.text.trimStart('\n')
+                    val rawTail = lastBlock.text.trimStart('\n')
+                    val tail = if (containsUpdatedTag(rawTail)) {
+                        MAIN_UPDATED_REGEX.replace(rawTail, "")
+                    } else rawTail
                     if (tv != null && tail.isNotEmpty()) {
                         applyStreamTextDelta(tv, tail)
                     } else if (tail.isNotEmpty()) {
@@ -3146,8 +3318,10 @@ class ChatMessageAdapter(
                     }
                 }
                 val tailMd = (lastBlock as? AssistantBlock.MarkdownSegment)?.text?.trimStart('\n').orEmpty()
+                    .let { if (containsUpdatedTag(it)) MAIN_UPDATED_REGEX.replace(it, "") else it }
                 refreshLiveStatusRow(item, tailMd)
                 updateStreamingTelemetry(item)
+                syncMasterCollapseUi(item.id, animateChevron = false)
                 return
             }
 
@@ -3237,6 +3411,8 @@ class ChatMessageAdapter(
                     barContainer.visibility = View.GONE
                 }
             }
+
+            syncMasterCollapseUi(item.id, animateChevron = false)
 
             val tv = streamingTextView
             if (tv != null) {
@@ -3377,10 +3553,10 @@ class ChatMessageAdapter(
                 )
             }
 
-            val bubbleColor = Color.parseColor("#1B202A")
-            val bubbleStroke = Color.parseColor("#2A3140")
-            val primaryTextColor = Color.parseColor("#F1F3F5")
-            val mutedTextColor = Color.parseColor("#6B7280")
+            val bubbleColor = com.tom.rv2ide.ui.design.DesignTokens.accentTint(ctx)
+            val bubbleStroke = com.tom.rv2ide.ui.design.DesignTokens.border(ctx)
+            val primaryTextColor = com.tom.rv2ide.ui.design.DesignTokens.textPrimary(ctx)
+            val mutedTextColor = com.tom.rv2ide.ui.design.DesignTokens.textSecondary(ctx)
             val maxBubbleWidth = (ctx.resources.displayMetrics.widthPixels * 0.86f).toInt()
 
             val card = MaterialCardView(ctx).apply {
@@ -3390,7 +3566,7 @@ class ChatMessageAdapter(
                 ).apply {
                     gravity = Gravity.END or Gravity.RIGHT
                 }
-                radius = dp(ctx, 8).toFloat()
+                radius = dp(ctx, com.tom.rv2ide.ui.design.DesignTokens.RADIUS_CARD_DP).toFloat()
                 cardElevation = 0f
                 setCardBackgroundColor(bubbleColor)
                 strokeColor = bubbleStroke
@@ -3464,14 +3640,14 @@ class ChatMessageAdapter(
                     }
                 } else {
                     val job = getImageDecodeScope().launch {
-                        val decoded = withContext(Dispatchers.Default) {
+                        val decoded = withContext(Dispatchers.IO) {
                             try {
                                 decodeDownsampledBitmap(imgBase64, decodeBoundPx, decodeBoundPx)
                             } catch (_: Throwable) {
                                 null
                             }
                         }
-                        if (decoded != null) {
+                        if (decoded != null && !decoded.isRecycled) {
                             imageBitmapCache.put(cacheKey, decoded)
                             if (imgView.tag == requestTag && imgView.parent != null) {
                                 imgView.setImageBitmap(decoded)
@@ -3615,18 +3791,18 @@ class ChatMessageAdapter(
             actionRow.addView(timeTv)
             if (onRevertToBeforeMessage != null && revertibleUserMessageIds.contains(item.id)) {
                 actionRow.addView(
-                    createQuietIconButton(ctx, R.drawable.ic_undo_checkpoint, "Revert to before this message") {
+                    createQuietIconButton(ctx, com.tom.rv2ide.resources.R.drawable.ic_lucide_undo_2, "Revert to before this message") {
                         onRevertToBeforeMessage.invoke(item)
                     }
                 )
             }
             actionRow.addView(
-                createQuietIconButton(ctx, R.drawable.ic_edit, "Edit & resend prompt") {
+                createQuietIconButton(ctx, com.tom.rv2ide.resources.R.drawable.ic_lucide_pencil, "Edit & resend prompt") {
                     onEditMessage?.invoke(item)
                 }
             )
             actionRow.addView(
-                createQuietIconButton(ctx, R.drawable.ic_copy, "Copy prompt") {
+                createQuietIconButton(ctx, com.tom.rv2ide.resources.R.drawable.ic_lucide_copy, "Copy prompt") {
                     copyToClipboard(ctx, "User prompt", item.content)
                 }
             )
@@ -3668,13 +3844,36 @@ class ChatMessageAdapter(
 
 
 
+        private fun syncMasterCollapseUi(messageId: String, animateChevron: Boolean = false) {
+            val hasPreReply = masterPreReplyViews.isNotEmpty()
+            val isMasterCollapsed = hasPreReply && userMasterCollapsedMessageIds.contains(messageId)
+            masterHeaderChevronView?.let { chev ->
+                chev.visibility = if (hasPreReply) View.VISIBLE else View.GONE
+                if (hasPreReply) {
+                    setChevronExpanded(chev, expanded = !isMasterCollapsed, animate = animateChevron)
+                }
+            }
+            masterHeaderTitleGroup?.let { grp ->
+                grp.isClickable = hasPreReply
+                grp.isFocusable = hasPreReply
+            }
+            for (v in masterPreReplyViews) {
+                if (v === activityBarContainer) {
+                    val hasActivity = currentBoundEvents.isNotEmpty() || !currentBoundThoughtText.isNullOrBlank()
+                    v.visibility = if (!isMasterCollapsed && hasActivity) View.VISIBLE else View.GONE
+                } else {
+                    v.visibility = if (isMasterCollapsed) View.GONE else View.VISIBLE
+                }
+            }
+        }
+
         private fun bindAssistantMessage(ctx: Context, item: ChatMessageItem) {
             root.gravity = Gravity.START or Gravity.LEFT
             root.layoutDirection = View.LAYOUT_DIRECTION_LOCALE
 
             val tlTheme = resolveTimelineTheme(ctx)
-            val onSurfaceColor = Color.parseColor("#EEF1F6")
-            val mutedColor = Color.parseColor("#6B7280")
+            val onSurfaceColor = com.tom.rv2ide.ui.design.DesignTokens.textPrimary(ctx)
+            val mutedColor = com.tom.rv2ide.ui.design.DesignTokens.textSecondary(ctx)
 
             // Cardless editorial full-width flat layout directly on #0D0F12
             val inner = LinearLayout(ctx).apply {
@@ -3686,7 +3885,7 @@ class ChatMessageAdapter(
                 setPadding(0, dp(ctx, 2), 0, dp(ctx, 2))
             }
 
-            // 1. Quiet 11.5sp Header Row: Colorful Cached Logo + Model Name + Optional Streaming/Error Dot + Timestamp
+            // 1. Quiet 11.5sp Header Row: Colorful Cached Logo + Model Name + Subtle Master Collapse Chevron + Optional Streaming/Error Dot + Timestamp
             val headerRow = LinearLayout(ctx).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
@@ -3722,6 +3921,12 @@ class ChatMessageAdapter(
                 headerRow.addView(statusDot)
             }
 
+            val titleGroup = LinearLayout(ctx).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.START or Gravity.CENTER_VERTICAL
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            }
+
             val headerTitle = TextView(ctx).apply {
                 text = modelDisplay
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
@@ -3729,9 +3934,21 @@ class ChatMessageAdapter(
                 setTypeface(typeface, Typeface.BOLD)
                 maxLines = 1
                 ellipsize = android.text.TextUtils.TruncateAt.END
-                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                maxWidth = dp(ctx, 210)
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                )
             }
-            headerRow.addView(headerTitle)
+            titleGroup.addView(headerTitle)
+
+            val masterChevronIv = createChevronIconView(ctx, Color.parseColor("#8B949E"), 12).apply {
+                (layoutParams as LinearLayout.LayoutParams).marginStart = dp(ctx, 4)
+                alpha = 0.78f
+                visibility = View.GONE
+            }
+            titleGroup.addView(masterChevronIv)
+            headerRow.addView(titleGroup)
 
             val headerTime = TextView(ctx).apply {
                 text = timeFormatter.format(Date(item.timestamp))
@@ -3782,6 +3999,19 @@ class ChatMessageAdapter(
             liveStatusDot = null
             liveStatusLabel = null
             activeThinkingTitleTv = null
+            masterHeaderTitleGroup = titleGroup
+            masterHeaderChevronView = masterChevronIv
+            masterPreReplyViews.clear()
+
+            titleGroup.setOnClickListener {
+                if (masterPreReplyViews.isEmpty()) return@setOnClickListener
+                if (userMasterCollapsedMessageIds.contains(item.id)) {
+                    userMasterCollapsedMessageIds.remove(item.id)
+                } else {
+                    userMasterCollapsedMessageIds.add(item.id)
+                }
+                syncMasterCollapseUi(item.id, animateChevron = true)
+            }
 
             val contentBody = item.content.trim()
             val (thoughtText, cleanBody) = extractThoughtContent(contentBody)
@@ -3807,9 +4037,13 @@ class ChatMessageAdapter(
                 }
                 root.setTag(R.id.tag_activity_event_id, blockShapeSig)
                 val lastBlockIdx = item.blocks.lastIndex
+                val lastActivityBlockIdx = item.blocks.indexOfLast {
+                    it is AssistantBlock.ThinkingSegment || it is AssistantBlock.TimelineGroup
+                }
                 var renderedInterleavedChars = 0
                 item.blocks.forEachIndexed { bIdx, blk ->
                     val isLastBlock = bIdx == lastBlockIdx
+                    val isBeforeFinalReply = lastActivityBlockIdx >= 0 && bIdx <= lastActivityBlockIdx
                     when (blk) {
                         is AssistantBlock.ThinkingSegment -> {
                             val thinkEv = AgentActivityEvent(
@@ -3823,6 +4057,7 @@ class ChatMessageAdapter(
                                 durationMs = blk.durationMs
                             )
                             val wrap = createThinkingPhaseWrapper(ctx, thinkEv, isMessageStreaming = item.isStreaming && isLastBlock)
+                            if (isBeforeFinalReply) masterPreReplyViews.add(wrap)
                             inner.addView(wrap)
                         }
                         is AssistantBlock.TimelineGroup -> {
@@ -3883,16 +4118,43 @@ class ChatMessageAdapter(
                                 }
                             })
                             val rawGroupLabel = blk.summaryLabel.ifBlank { "${blk.steps.size} step(s)" }
+                            val lastGroupStep = blk.steps.lastOrNull()
+                            val sanitizedGroupLabel = if (
+                                (!isActiveGroup || (lastGroupStep != null && lastGroupStep.status != ActivityEventStatus.RUNNING)) &&
+                                (rawGroupLabel.startsWith("Reading ", ignoreCase = true) ||
+                                    rawGroupLabel.startsWith("Read ", ignoreCase = true) ||
+                                    rawGroupLabel.startsWith("List ", ignoreCase = true))
+                            ) {
+                                val readOrSearchCount = blk.steps.count {
+                                    it.eventType == ActivityEventType.FILE_READ ||
+                                        it.eventType == ActivityEventType.SEARCH ||
+                                        it.metadata["canonicalTool"] in setOf(
+                                            "list_directory",
+                                            "list_dir",
+                                            "list_files",
+                                            "list_project_files",
+                                            "inspect_file_info",
+                                            "get_file_outline"
+                                        )
+                                }
+                                if (readOrSearchCount == blk.steps.size) {
+                                    "Inspected $readOrSearchCount item${if (readOrSearchCount == 1) "" else "s"}"
+                                } else {
+                                    "${blk.steps.size} step${if (blk.steps.size == 1) "" else "s"}"
+                                }
+                            } else {
+                                rawGroupLabel
+                            }
                             val groupLabel = if (!isActiveGroup && failedWrites > 0 && okWrites == 0) {
                                 val wasDenied = blk.steps.any {
                                     val txt = "${it.title} ${it.subtitle.orEmpty()} ${it.output.orEmpty()}"
                                     txt.contains("denied", ignoreCase = true) || txt.contains("rejected", ignoreCase = true) || txt.contains("plan mode", ignoreCase = true)
                                 }
                                 if (wasDenied) "Edit denied" else "Edit failed"
-                            } else if (!isActiveGroup && failedWrites > 0 && rawGroupLabel.startsWith("Edited ")) {
+                            } else if (!isActiveGroup && failedWrites > 0 && sanitizedGroupLabel.startsWith("Edited ")) {
                                 "Edited $okWrites file${if (okWrites == 1) "" else "s"} ($failedWrites failed)"
                             } else {
-                                rawGroupLabel
+                                sanitizedGroupLabel
                             }
                             val labelTv = TextView(ctx).apply {
                                 text = groupLabel
@@ -3956,12 +4218,17 @@ class ChatMessageAdapter(
                                     setChevronExpanded(chevIv, false, animate = true)
                                 }
                             }
+                            if (isBeforeFinalReply) masterPreReplyViews.add(groupContainer)
                             inner.addView(groupContainer)
                         }
                         is AssistantBlock.MarkdownSegment -> {
-                            val segText = blk.text.trimStart('\n')
+                            val rawSeg = blk.text.trimStart('\n')
+                            val segText = if (containsUpdatedTag(rawSeg)) {
+                                MAIN_UPDATED_REGEX.replace(rawSeg, "").trimStart('\n')
+                            } else rawSeg
                             if (segText.isBlank()) return@forEachIndexed
                             renderedInterleavedChars += segText.length
+                            val childCountBefore = inner.childCount
                             if (item.isStreaming && isLastBlock) {
                                 val streamTv = TextView(ctx).apply {
                                     setText(segText, TextView.BufferType.EDITABLE)
@@ -3980,7 +4247,12 @@ class ChatMessageAdapter(
                                 streamTvRef = streamTv
                                 lastRenderedStreamText = segText
                             } else {
-                                renderMarkdownBodyInto(ctx, inner, segText.trim(), item.id, tlTheme, onSurfaceColor)
+                                renderCollapsibleMarkdownSection(ctx, inner, segText.trim(), "${item.id}_seg_$bIdx", tlTheme, onSurfaceColor)
+                            }
+                            if (isBeforeFinalReply) {
+                                for (cIdx in childCountBefore until inner.childCount) {
+                                    masterPreReplyViews.add(inner.getChildAt(cIdx))
+                                }
                             }
                         }
                     }
@@ -4209,6 +4481,7 @@ class ChatMessageAdapter(
                     if (hasActivityContent) {
                         chronologicalActivityView = inlineRoot
                     }
+                    masterPreReplyViews.add(inlineRoot)
                     inner.addView(inlineRoot)
                 } else {
                     // Compact Bar mode (6dp rounded-square summary strip, expands to full Level 2 + Level 3 tree)
@@ -4388,6 +4661,7 @@ class ChatMessageAdapter(
                     if (hasActivityContent) {
                         chronologicalActivityView = barShell
                     }
+                    masterPreReplyViews.add(barShell)
                     inner.addView(barShell)
                 }
             }
@@ -4400,31 +4674,28 @@ class ChatMessageAdapter(
                         ViewGroup.LayoutParams.MATCH_PARENT,
                         ViewGroup.LayoutParams.WRAP_CONTENT
                     ).apply {
-                        topMargin = dp(ctx, 6)
-                        bottomMargin = dp(ctx, 2)
+                        topMargin = dp(ctx, 8)
+                        bottomMargin = dp(ctx, 4)
                     }
                 }
-                val dotView = View(ctx).apply {
-                    val dotSz = dp(ctx, 6)
-                    layoutParams = LinearLayout.LayoutParams(dotSz, dotSz).apply {
-                        marginEnd = dp(ctx, 8)
-                    }
-                    background = GradientDrawable().apply {
-                        shape = GradientDrawable.OVAL
-                        setColor(Color.parseColor("#6E8BFF"))
-                    }
+                val typingDots = com.tom.rv2ide.ui.design.TypingDotsView(ctx).apply {
+                    layoutParams = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT
+                    ).apply { marginEnd = dp(ctx, 8) }
                 }
                 val statusLabelTv = TextView(ctx).apply {
                     setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
-                    setTextColor(Color.parseColor("#9AA3B2"))
+                    typeface = com.tom.rv2ide.ui.design.DesignTokens.figtreeMedium(ctx)
+                    setTextColor(com.tom.rv2ide.ui.design.DesignTokens.textSecondary(ctx))
                     maxLines = 1
                     ellipsize = android.text.TextUtils.TruncateAt.END
                 }
-                statusRow.addView(dotView)
+                statusRow.addView(typingDots)
                 statusRow.addView(statusLabelTv)
                 inner.addView(statusRow)
                 liveStatusRow = statusRow
-                liveStatusDot = dotView
+                liveStatusDot = typingDots
                 liveStatusLabel = statusLabelTv
 
                 val streamBodyInit = if (useInterleavedBlocks) {
@@ -4435,7 +4706,8 @@ class ChatMessageAdapter(
                 if (streamTvRef == null) {
                     val streamTv = TextView(ctx).apply {
                         setText(streamBodyInit, TextView.BufferType.EDITABLE)
-                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f)
+                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+                        typeface = com.tom.rv2ide.ui.design.DesignTokens.figtreeRegular(ctx)
                         setTextColor(onSurfaceColor)
                         setLineSpacing(0f, 1.32f)
                         setTextIsSelectable(false)
@@ -4456,16 +4728,19 @@ class ChatMessageAdapter(
 
                 val telemTv = TextView(ctx).apply {
                     setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
-                    typeface = Typeface.MONOSPACE
-                    setTextColor(Color.parseColor("#6B7280"))
+                    typeface = com.tom.rv2ide.ui.design.DesignTokens.jetbrainsMonoRegular(ctx)
+                    setTextColor(com.tom.rv2ide.ui.design.DesignTokens.textSecondary(ctx))
                     layoutParams = LinearLayout.LayoutParams(
                         ViewGroup.LayoutParams.WRAP_CONTENT,
                         ViewGroup.LayoutParams.WRAP_CONTENT
                     ).apply {
                         topMargin = dp(ctx, 4)
                     }
-                    if (item.outputTokens > 0 && item.tokensPerSecond > 0.0) {
-                        text = String.format(Locale.US, "⚡ %.1f tok/s · %d tok", item.tokensPerSecond, item.outputTokens)
+                    val styledTelem = if (item.outputTokens > 0 && item.tokensPerSecond > 0.0) {
+                        buildStyledTelemetryText(ctx, item.tokensPerSecond, 0.0, item.outputTokens)
+                    } else null
+                    if (styledTelem != null) {
+                        text = styledTelem
                         visibility = View.VISIBLE
                     } else {
                         visibility = View.GONE
@@ -4480,9 +4755,11 @@ class ChatMessageAdapter(
                 } else {
                     cleanBody
                 }
-                inner.addView(createSubtleErrorBanner(ctx, errorBannerBody, tlTheme, onSurfaceColor))
+                inner.addView(createSubtleErrorBanner(ctx, errorBannerBody, tlTheme, onSurfaceColor) {
+                    onRetryMessage(item)
+                })
             } else if (!useInterleavedBlocks && cleanBody.isNotEmpty()) {
-                renderMarkdownBodyInto(ctx, inner, cleanBody, item.id, tlTheme, onSurfaceColor)
+                renderCollapsibleMarkdownSection(ctx, inner, cleanBody, item.id, tlTheme, onSurfaceColor)
             }
 
             // 5. Sleek 8dp Inline Status Bar (Build passed / Build failed / Reverted)
@@ -4508,6 +4785,7 @@ class ChatMessageAdapter(
 
             // 7. Collapsible "Edited Files" Diff Summary Strip (Cursor Style) + Quiet Assistant Footer
             this.streamingTextView = streamTvRef
+            syncMasterCollapseUi(item.id, animateChevron = false)
             root.addView(inner)
             if (!item.isStreaming) {
                 val compReport = item.completionReport
@@ -4557,25 +4835,25 @@ class ChatMessageAdapter(
                 }
                 if (item.content.isNotBlank()) {
                     footerRow.addView(
-                        createQuietIconButton(ctx, R.drawable.ic_copy, "Copy response") {
+                        createQuietIconButton(ctx, com.tom.rv2ide.resources.R.drawable.ic_lucide_copy, "Copy response") {
                             copyToClipboard(ctx, "AI Response", item.content)
                         }
                     )
                 }
                 val retryLabel = if (item.isError || item.isCancelled) "Retry" else "Regenerate"
                 footerRow.addView(
-                    createQuietIconButton(ctx, R.drawable.ic_update, retryLabel) {
+                    createQuietIconButton(ctx, com.tom.rv2ide.resources.R.drawable.ic_lucide_rotate_ccw, retryLabel) {
                         onRetryMessage(item)
                     }
                 )
-                val finalTelemetryLabel = formatCompletedTurnTelemetry(item)
+                val finalTelemetryLabel = formatCompletedTurnTelemetry(ctx, item)
                 if (finalTelemetryLabel != null) {
                     footerRow.addView(
                         TextView(ctx).apply {
                             text = finalTelemetryLabel
                             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
-                            typeface = Typeface.MONOSPACE
-                            setTextColor(Color.parseColor("#6B7280"))
+                            typeface = com.tom.rv2ide.ui.design.DesignTokens.jetbrainsMonoRegular(ctx)
+                            setTextColor(com.tom.rv2ide.ui.design.DesignTokens.textSecondary(ctx))
                             maxLines = 1
                             ellipsize = android.text.TextUtils.TruncateAt.END
                             gravity = Gravity.END or Gravity.CENTER_VERTICAL
@@ -4587,6 +4865,84 @@ class ChatMessageAdapter(
                 }
                 root.addView(footerRow)
             }
+        }
+
+        private fun renderCollapsibleMarkdownSection(
+            ctx: Context,
+            container: LinearLayout,
+            cleanBody: String,
+            collapseKey: String,
+            tlTheme: TimelineTheme,
+            onSurfaceColor: Int
+        ) {
+            val isLongMsg = cleanBody.length > 900 || cleanBody.count { it == '\n' } >= 24
+            if (!isLongMsg) {
+                renderMarkdownBodyInto(ctx, container, cleanBody, collapseKey, tlTheme, onSurfaceColor)
+                return
+            }
+
+            fun bindPreviewOnly(box: LinearLayout) {
+                box.removeAllViews()
+                val previewSlice = cleanBody
+                    .lineSequence()
+                    .take(14)
+                    .joinToString("\n")
+                    .let { if (it.length > 620) it.take(620) + "…" else it }
+                box.addView(
+                    TextView(ctx).apply {
+                        text = previewSlice
+                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f)
+                        typeface = com.tom.rv2ide.ui.design.DesignTokens.figtreeRegular(ctx)
+                        setTextColor(onSurfaceColor)
+                        maxLines = 14
+                        ellipsize = android.text.TextUtils.TruncateAt.END
+                        setLineSpacing(0f, 1.30f)
+                        layoutParams = LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.WRAP_CONTENT
+                        ).apply { topMargin = dp(ctx, 6) }
+                    }
+                )
+            }
+
+            val isInitiallyExpanded = expandedLongMessageIds.contains(collapseKey)
+            val bodyWrap = LinearLayout(ctx).apply { orientation = LinearLayout.VERTICAL }
+            val scrollOrBox = BoundedNestedScrollView(ctx, if (isInitiallyExpanded) Int.MAX_VALUE else dp(ctx, 260))
+            val proseBox = LinearLayout(ctx).apply { orientation = LinearLayout.VERTICAL }
+            if (isInitiallyExpanded) {
+                renderMarkdownBodyInto(ctx, proseBox, cleanBody, collapseKey, tlTheme, onSurfaceColor)
+            } else {
+                bindPreviewOnly(proseBox)
+            }
+            scrollOrBox.addView(proseBox)
+            bodyWrap.addView(scrollOrBox)
+
+            lateinit var toggleBtn: com.google.android.material.button.MaterialButton
+            toggleBtn = com.tom.rv2ide.ui.design.CursedDialogHelper.createPillButton(
+                ctx,
+                if (isInitiallyExpanded) "Show less" else "Show more",
+                com.tom.rv2ide.ui.design.CursedDialogHelper.ButtonRole.SECONDARY,
+                heightDp = 36
+            ) {
+                val next = !expandedLongMessageIds.contains(collapseKey)
+                if (next) {
+                    expandedLongMessageIds.add(collapseKey)
+                    proseBox.removeAllViews()
+                    renderMarkdownBodyInto(ctx, proseBox, cleanBody, collapseKey, tlTheme, onSurfaceColor)
+                    scrollOrBox.maxHeightPx = Int.MAX_VALUE
+                } else {
+                    expandedLongMessageIds.remove(collapseKey)
+                    bindPreviewOnly(proseBox)
+                    scrollOrBox.maxHeightPx = dp(ctx, 260)
+                }
+                scrollOrBox.requestLayout()
+                toggleBtn.text = if (next) "Show less" else "Show more"
+            }
+            (toggleBtn.layoutParams as LinearLayout.LayoutParams).apply {
+                topMargin = dp(ctx, 6)
+            }
+            bodyWrap.addView(toggleBtn)
+            container.addView(bodyWrap)
         }
 
         private fun renderMarkdownBodyInto(
@@ -4659,24 +5015,59 @@ class ChatMessageAdapter(
             }
         }
 
-        private fun formatCompletedTurnTelemetry(item: ChatMessageItem): String? {
+        private fun buildStyledTelemetryText(
+            ctx: Context,
+            tokensPerSecond: Double,
+            ttftSec: Double,
+            outputTokens: Int
+        ): CharSequence? {
+            if (outputTokens <= 0 && tokensPerSecond <= 0.0) return null
+            val isDark = com.tom.rv2ide.ui.design.DesignTokens.isDarkTheme(ctx)
+            val accentColor = if (isDark) Color.parseColor("#A78BFA") else Color.parseColor("#7C3AED")
+            val bgFill = androidx.core.graphics.ColorUtils.setAlphaComponent(accentColor, if (isDark) 36 else 24)
+            val strokeColor = androidx.core.graphics.ColorUtils.setAlphaComponent(accentColor, if (isDark) 96 else 72)
+            val mutedColor = com.tom.rv2ide.ui.design.DesignTokens.textSecondary(ctx)
+
+            val ssb = SpannableStringBuilder()
+            if (tokensPerSecond > 0.0) {
+                val speedStr = String.format(Locale.US, "%.1f tok/s", tokensPerSecond)
+                val start = ssb.length
+                ssb.append(speedStr)
+                ssb.setSpan(
+                    SpeedBadgePillSpan(
+                        bgColor = bgFill,
+                        borderColor = strokeColor,
+                        textColor = accentColor,
+                        cornerPx = dp(ctx, 6).toFloat(),
+                        padHPx = dp(ctx, 6).toFloat(),
+                        strokePx = dp(ctx, 1).toFloat()
+                    ),
+                    start,
+                    ssb.length,
+                    Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
+                )
+            }
+            if (ttftSec > 0.05) {
+                val s = ssb.length
+                if (s > 0) ssb.append(" · ")
+                ssb.append(String.format(Locale.US, "TTFT %.1fs", ttftSec))
+                ssb.setSpan(ForegroundColorSpan(mutedColor), s, ssb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            }
+            if (outputTokens > 0) {
+                val s = ssb.length
+                if (s > 0) ssb.append(" · ")
+                ssb.append("$outputTokens tok")
+                ssb.setSpan(ForegroundColorSpan(mutedColor), s, ssb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            }
+            return ssb.takeIf { it.isNotBlank() }
+        }
+
+        private fun formatCompletedTurnTelemetry(ctx: Context, item: ChatMessageItem): CharSequence? {
             if (item.outputTokens <= 0 && item.tokensPerSecond <= 0.0) return null
             val ttftSec = if (item.requestStartMs > 0L && item.firstTokenMs > item.requestStartMs) {
                 (item.firstTokenMs - item.requestStartMs) / 1000.0
             } else 0.0
-            return buildString {
-                if (item.tokensPerSecond > 0.0) {
-                    append(String.format(Locale.US, "%.1f tok/s", item.tokensPerSecond))
-                }
-                if (ttftSec > 0.05) {
-                    if (isNotEmpty()) append(" · ")
-                    append(String.format(Locale.US, "TTFT %.1fs", ttftSec))
-                }
-                if (item.outputTokens > 0) {
-                    if (isNotEmpty()) append(" · ")
-                    append("${item.outputTokens} tok")
-                }
-            }.takeIf { it.isNotBlank() }
+            return buildStyledTelemetryText(ctx, item.tokensPerSecond, ttftSec, item.outputTokens)
         }
 
 
@@ -4751,9 +5142,9 @@ class ChatMessageAdapter(
                 )
                 background = GradientDrawable().apply {
                     shape = GradientDrawable.RECTANGLE
-                    cornerRadius = dp(ctx, 8).toFloat()
-                    setStroke(dp(ctx, 1), Color.parseColor("#252B37"))
-                    setColor(Color.parseColor("#13161C"))
+                    cornerRadius = dp(ctx, com.tom.rv2ide.ui.design.DesignTokens.RADIUS_CODE_DP).toFloat()
+                    setStroke(dp(ctx, 1), com.tom.rv2ide.ui.design.DesignTokens.border(ctx))
+                    setColor(com.tom.rv2ide.ui.design.DesignTokens.surface(ctx))
                 }
                 setPadding(dp(ctx, 1), dp(ctx, 1), dp(ctx, 1), dp(ctx, 1))
             }
@@ -4762,7 +5153,7 @@ class ChatMessageAdapter(
                 val headerRow = TableRow(ctx).apply {
                     background = GradientDrawable().apply {
                         shape = GradientDrawable.RECTANGLE
-                        setColor(Color.parseColor("#1A1E26"))
+                        setColor(com.tom.rv2ide.ui.design.DesignTokens.surfaceRaised(ctx))
                     }
                 }
                 for (header in block.headers) {
@@ -4873,7 +5264,7 @@ class ChatMessageAdapter(
                     ev.status == ActivityEventStatus.FAILED -> "✕"
                     ev.eventType == ActivityEventType.FILE_READ -> "↗"
                     ev.eventType == ActivityEventType.FILE_WRITE -> "✎"
-                    ev.eventType == ActivityEventType.TERMINAL_COMMAND -> ">"
+                    ev.eventType == ActivityEventType.TERMINAL_COMMAND -> "•"
                     ev.eventType == ActivityEventType.SEARCH -> "?"
                     ev.eventType == ActivityEventType.VERIFICATION -> "✓"
                     ev.eventType == ActivityEventType.THINKING -> "~"
@@ -4952,10 +5343,10 @@ class ChatMessageAdapter(
             block: MarkdownBlock.CodeBlock,
             tlTheme: TimelineTheme
         ): View {
-            val codeBg = Color.parseColor("#13161C")
-            val codeHeaderBg = Color.parseColor("#1A1E26")
-            val codeBorder = Color.parseColor("#252B37")
-            val radiusPx = dp(ctx, 8).toFloat()
+            val codeBg = com.tom.rv2ide.ui.design.DesignTokens.surfaceRaised(ctx)
+            val codeHeaderBg = com.tom.rv2ide.ui.design.DesignTokens.surface(ctx)
+            val codeBorder = com.tom.rv2ide.ui.design.DesignTokens.border(ctx)
+            val radiusPx = dp(ctx, com.tom.rv2ide.ui.design.DesignTokens.RADIUS_CODE_DP).toFloat()
 
             val container = LinearLayout(ctx).apply {
                 orientation = LinearLayout.VERTICAL
@@ -4963,21 +5354,21 @@ class ChatMessageAdapter(
                     shape = GradientDrawable.RECTANGLE
                     cornerRadius = radiusPx
                     setColor(codeBg)
-                    setStroke(dp(ctx, 1), codeBorder)
+                    setStroke(dp(ctx, 1).coerceAtLeast(1), codeBorder)
                 }
                 layoutParams = LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT
                 ).apply {
                     topMargin = dp(ctx, 8)
-                    bottomMargin = dp(ctx, 6)
+                    bottomMargin = dp(ctx, 8)
                 }
             }
 
             val header = LinearLayout(ctx).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
-                minimumHeight = dp(ctx, 32)
+                minimumHeight = dp(ctx, 36)
                 setPadding(dp(ctx, 12), dp(ctx, 4), dp(ctx, 8), dp(ctx, 4))
                 background = GradientDrawable().apply {
                     shape = GradientDrawable.RECTANGLE
@@ -4992,42 +5383,90 @@ class ChatMessageAdapter(
 
             val langLabel = TextView(ctx).apply {
                 text = block.language.ifBlank { "code" }
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
-                setTextColor(Color.parseColor("#9AA3B2"))
-                typeface = Typeface.MONOSPACE
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+                setTextColor(com.tom.rv2ide.ui.design.DesignTokens.textSecondary(ctx))
+                typeface = com.tom.rv2ide.ui.design.DesignTokens.jetbrainsMonoMedium(ctx)
                 layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
             }
             header.addView(langLabel)
 
+            // "Insert into Active File" pill button
+            val insertBtn = LinearLayout(ctx).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                minimumHeight = dp(ctx, 28)
+                setPadding(dp(ctx, 10), dp(ctx, 3), dp(ctx, 10), dp(ctx, 3))
+                background = com.tom.rv2ide.ui.design.DesignTokens.pillDrawable(
+                    ctx,
+                    fillColor = com.tom.rv2ide.ui.design.DesignTokens.accentTint(ctx),
+                    strokeColor = com.tom.rv2ide.ui.design.DesignTokens.accent(ctx),
+                    strokeDp = 1
+                )
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { marginEnd = dp(ctx, 6) }
+                isClickable = true
+                isFocusable = true
+                contentDescription = "Insert into Active File"
+                com.tom.rv2ide.ui.design.MotionHelper.attachPressSpring(this)
+                setOnClickListener {
+                    val inserted = findBaseEditorActivity(ctx)?.insertCodeAtCursor(block.code) == true
+                    if (!inserted) {
+                        com.tom.rv2ide.ui.design.CursedToast.info(ctx, "Open a file in the Editor to insert")
+                    }
+                }
+            }
+            insertBtn.addView(
+                ImageView(ctx).apply {
+                    setImageResource(com.tom.rv2ide.resources.R.drawable.ic_lucide_corner_down_right)
+                    imageTintList = android.content.res.ColorStateList.valueOf(com.tom.rv2ide.ui.design.DesignTokens.accent(ctx))
+                    layoutParams = LinearLayout.LayoutParams(dp(ctx, 13), dp(ctx, 13)).apply {
+                        marginEnd = dp(ctx, 4)
+                    }
+                }
+            )
+            insertBtn.addView(
+                TextView(ctx).apply {
+                    text = "Insert"
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+                    typeface = com.tom.rv2ide.ui.design.DesignTokens.figtreeMedium(ctx)
+                    setTextColor(com.tom.rv2ide.ui.design.DesignTokens.accent(ctx))
+                }
+            )
+            header.addView(insertBtn)
+
             val copyActionRow = LinearLayout(ctx).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
-                minimumHeight = dp(ctx, 24)
-                setPadding(dp(ctx, 8), dp(ctx, 2), dp(ctx, 8), dp(ctx, 2))
-                background = GradientDrawable().apply {
-                    shape = GradientDrawable.RECTANGLE
-                    cornerRadius = dp(ctx, 6).toFloat()
-                    setColor(Color.parseColor("#1D212A"))
-                    setStroke(dp(ctx, 1), Color.parseColor("#282E3A"))
-                }
+                minimumHeight = dp(ctx, 28)
+                setPadding(dp(ctx, 10), dp(ctx, 3), dp(ctx, 10), dp(ctx, 3))
+                background = com.tom.rv2ide.ui.design.DesignTokens.pillDrawable(
+                    ctx,
+                    fillColor = com.tom.rv2ide.ui.design.DesignTokens.surfaceRaised(ctx),
+                    strokeColor = codeBorder,
+                    strokeDp = 1
+                )
                 isClickable = true
                 isFocusable = true
                 contentDescription = "Copy code"
+                com.tom.rv2ide.ui.design.MotionHelper.attachPressSpring(this)
                 setOnClickListener {
                     copyToClipboard(ctx, "Code snippet", block.code)
                 }
             }
             val copyIcon = ImageView(ctx).apply {
-                setImageResource(R.drawable.ic_copy)
-                imageTintList = android.content.res.ColorStateList.valueOf(Color.parseColor("#9AA3B2"))
-                layoutParams = LinearLayout.LayoutParams(dp(ctx, 12), dp(ctx, 12)).apply {
+                setImageResource(com.tom.rv2ide.resources.R.drawable.ic_lucide_copy)
+                imageTintList = android.content.res.ColorStateList.valueOf(com.tom.rv2ide.ui.design.DesignTokens.textSecondary(ctx))
+                layoutParams = LinearLayout.LayoutParams(dp(ctx, 13), dp(ctx, 13)).apply {
                     marginEnd = dp(ctx, 4)
                 }
             }
             val copyLabel = TextView(ctx).apply {
                 text = "Copy"
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
-                setTextColor(Color.parseColor("#E2E8F0"))
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+                typeface = com.tom.rv2ide.ui.design.DesignTokens.figtreeMedium(ctx)
+                setTextColor(com.tom.rv2ide.ui.design.DesignTokens.textPrimary(ctx))
             }
             copyActionRow.addView(copyIcon)
             copyActionRow.addView(copyLabel)
@@ -5036,7 +5475,7 @@ class ChatMessageAdapter(
             container.addView(header)
 
             val headerDivider = View(ctx).apply {
-                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(ctx, 1))
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(ctx, 1).coerceAtLeast(1))
                 setBackgroundColor(codeBorder)
             }
             container.addView(headerDivider)
@@ -5051,9 +5490,9 @@ class ChatMessageAdapter(
 
             val codeTv = TextView(ctx).apply {
                 text = block.code
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
-                setTextColor(Color.parseColor("#EEF1F6"))
-                typeface = Typeface.MONOSPACE
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+                setTextColor(com.tom.rv2ide.ui.design.DesignTokens.textPrimary(ctx))
+                typeface = com.tom.rv2ide.ui.design.DesignTokens.jetbrainsMonoRegular(ctx)
                 setTextIsSelectable(true)
                 setPadding(dp(ctx, 12), dp(ctx, 10), dp(ctx, 12), dp(ctx, 10))
                 setLineSpacing(0f, 1.32f)
@@ -5135,26 +5574,27 @@ class ChatMessageAdapter(
             ctx: Context,
             errorBody: String,
             tlTheme: TimelineTheme,
-            onSurfaceColor: Int
+            onSurfaceColor: Int,
+            onRetry: (() -> Unit)? = null
         ): View {
-            val errorAccent = Color.parseColor("#F85149")
-            val tintBg = Color.parseColor("#261316")
-            val softStroke = Color.parseColor("#522328")
+            val errorAccent = com.tom.rv2ide.ui.design.DesignTokens.error(ctx)
+            val tintBg = com.tom.rv2ide.ui.design.DesignTokens.errorTint(ctx)
 
             val box = LinearLayout(ctx).apply {
                 orientation = LinearLayout.VERTICAL
-                setPadding(dp(ctx, 12), dp(ctx, 10), dp(ctx, 12), dp(ctx, 10))
-                background = GradientDrawable().apply {
-                    shape = GradientDrawable.RECTANGLE
-                    cornerRadius = dp(ctx, 8).toFloat()
-                    setColor(tintBg)
-                    setStroke(dp(ctx, 1), softStroke)
-                }
+                setPadding(dp(ctx, 14), dp(ctx, 12), dp(ctx, 14), dp(ctx, 12))
+                background = com.tom.rv2ide.ui.design.DesignTokens.roundedSurface(
+                    ctx,
+                    fillColor = tintBg,
+                    strokeColor = errorAccent,
+                    cornerDp = com.tom.rv2ide.ui.design.DesignTokens.RADIUS_CARD_DP,
+                    strokeDp = 1
+                )
                 layoutParams = LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT
                 ).apply {
-                    topMargin = dp(ctx, 6)
+                    topMargin = dp(ctx, 8)
                 }
             }
 
@@ -5163,34 +5603,47 @@ class ChatMessageAdapter(
                 gravity = Gravity.CENTER_VERTICAL
             }
             val iconView = ImageView(ctx).apply {
-                setImageResource(R.drawable.ic_clear)
+                setImageResource(com.tom.rv2ide.resources.R.drawable.ic_lucide_alert_circle)
                 imageTintList = android.content.res.ColorStateList.valueOf(errorAccent)
-                layoutParams = LinearLayout.LayoutParams(dp(ctx, 15), dp(ctx, 15)).apply {
+                layoutParams = LinearLayout.LayoutParams(dp(ctx, 18), dp(ctx, 18)).apply {
                     marginEnd = dp(ctx, 8)
                 }
             }
             val titleTv = TextView(ctx).apply {
                 text = "Request failed"
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+                typeface = com.tom.rv2ide.ui.design.DesignTokens.soraMedium(ctx)
                 setTextColor(errorAccent)
-                setTypeface(typeface, Typeface.BOLD)
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
             }
             topRow.addView(iconView)
             topRow.addView(titleTv)
+            if (onRetry != null) {
+                topRow.addView(
+                    com.tom.rv2ide.ui.design.CursedDialogHelper.createPillButton(
+                        ctx,
+                        "Retry",
+                        com.tom.rv2ide.ui.design.CursedDialogHelper.ButtonRole.DANGER,
+                        iconRes = com.tom.rv2ide.resources.R.drawable.ic_lucide_rotate_ccw,
+                        heightDp = 32
+                    ) { onRetry() }
+                )
+            }
             box.addView(topRow)
 
             if (errorBody.isNotBlank()) {
                 val msgTv = TextView(ctx).apply {
                     text = getCachedRenderedSpannable(ctx, errorBody)
                     setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+                    typeface = com.tom.rv2ide.ui.design.DesignTokens.figtreeRegular(ctx)
                     setTextColor(onSurfaceColor)
                     applySelectableText(this, handleLinks = true)
-                    setLineSpacing(0f, 1.28f)
+                    setLineSpacing(0f, 1.3f)
                     layoutParams = LinearLayout.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT,
                         ViewGroup.LayoutParams.WRAP_CONTENT
                     ).apply {
-                        topMargin = dp(ctx, 4)
+                        topMargin = dp(ctx, 6)
                     }
                 }
                 box.addView(msgTv)
@@ -5209,36 +5662,37 @@ class ChatMessageAdapter(
 
             val (accentColor, bgColor, borderColor) = when {
                 isRolledBack -> Triple(
-                    Color.parseColor("#9AA3B2"),
-                    Color.parseColor("#16191F"),
-                    Color.parseColor("#282E3A")
+                    com.tom.rv2ide.ui.design.DesignTokens.textSecondary(ctx),
+                    com.tom.rv2ide.ui.design.DesignTokens.surface(ctx),
+                    com.tom.rv2ide.ui.design.DesignTokens.border(ctx)
                 )
                 isVerifiedOk -> Triple(
-                    Color.parseColor("#3FB950"),
-                    Color.parseColor("#112419"),
-                    Color.parseColor("#1F4A2E")
+                    com.tom.rv2ide.ui.design.DesignTokens.success(ctx),
+                    com.tom.rv2ide.ui.design.DesignTokens.successTint(ctx),
+                    com.tom.rv2ide.ui.design.DesignTokens.success(ctx)
                 )
                 isFailed -> Triple(
-                    Color.parseColor("#F85149"),
-                    Color.parseColor("#261316"),
-                    Color.parseColor("#522328")
+                    com.tom.rv2ide.ui.design.DesignTokens.error(ctx),
+                    com.tom.rv2ide.ui.design.DesignTokens.errorTint(ctx),
+                    com.tom.rv2ide.ui.design.DesignTokens.error(ctx)
                 )
                 else -> Triple(
-                    Color.parseColor("#D29922"),
-                    Color.parseColor("#261E0F"),
-                    Color.parseColor("#4D3B18")
+                    com.tom.rv2ide.ui.design.DesignTokens.warning(ctx),
+                    com.tom.rv2ide.ui.design.DesignTokens.warningTint(ctx),
+                    com.tom.rv2ide.ui.design.DesignTokens.warning(ctx)
                 )
             }
 
             val box = LinearLayout(ctx).apply {
                 orientation = LinearLayout.VERTICAL
-                setPadding(dp(ctx, 12), dp(ctx, 8), dp(ctx, 10), dp(ctx, 8))
-                background = GradientDrawable().apply {
-                    shape = GradientDrawable.RECTANGLE
-                    cornerRadius = dp(ctx, 8).toFloat()
-                    setColor(bgColor)
-                    setStroke(dp(ctx, 1), borderColor)
-                }
+                setPadding(dp(ctx, 14), dp(ctx, 10), dp(ctx, 12), dp(ctx, 10))
+                background = com.tom.rv2ide.ui.design.DesignTokens.roundedSurface(
+                    ctx,
+                    fillColor = bgColor,
+                    strokeColor = borderColor,
+                    cornerDp = com.tom.rv2ide.ui.design.DesignTokens.RADIUS_CARD_DP,
+                    strokeDp = 1
+                )
                 layoutParams = LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT
@@ -5262,23 +5716,26 @@ class ChatMessageAdapter(
                 gravity = Gravity.CENTER_VERTICAL
             }
 
-            val dotView = View(ctx).apply {
-                val sz = dp(ctx, 6)
-                layoutParams = LinearLayout.LayoutParams(sz, sz).apply {
+            val statusIcon = ImageView(ctx).apply {
+                val res = when {
+                    isRolledBack -> com.tom.rv2ide.resources.R.drawable.ic_lucide_rotate_ccw
+                    isVerifiedOk -> com.tom.rv2ide.resources.R.drawable.ic_lucide_check_circle_2
+                    isFailed -> com.tom.rv2ide.resources.R.drawable.ic_lucide_alert_circle
+                    else -> com.tom.rv2ide.resources.R.drawable.ic_lucide_alert_triangle
+                }
+                setImageResource(res)
+                imageTintList = android.content.res.ColorStateList.valueOf(accentColor)
+                layoutParams = LinearLayout.LayoutParams(dp(ctx, 17), dp(ctx, 17)).apply {
                     marginEnd = dp(ctx, 8)
                 }
-                background = GradientDrawable().apply {
-                    shape = GradientDrawable.OVAL
-                    setColor(accentColor)
-                }
             }
-            headerRow.addView(dotView)
+            headerRow.addView(statusIcon)
 
             val titleTv = TextView(ctx).apply {
                 text = statusLabel
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
                 setTextColor(accentColor)
-                setTypeface(typeface, Typeface.BOLD)
+                typeface = com.tom.rv2ide.ui.design.DesignTokens.soraMedium(ctx)
                 maxLines = 1
                 ellipsize = android.text.TextUtils.TruncateAt.END
                 layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
@@ -5296,16 +5753,17 @@ class ChatMessageAdapter(
             if (hasReportDetails) {
                 val detailsBtn = TextView(ctx).apply {
                     text = "Details"
-                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
-                    setTextColor(Color.parseColor("#E2E8F0"))
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+                    typeface = com.tom.rv2ide.ui.design.DesignTokens.figtreeMedium(ctx)
+                    setTextColor(com.tom.rv2ide.ui.design.DesignTokens.textPrimary(ctx))
                     gravity = Gravity.CENTER
-                    setPadding(dp(ctx, 8), dp(ctx, 3), dp(ctx, 8), dp(ctx, 3))
-                    background = GradientDrawable().apply {
-                        shape = GradientDrawable.RECTANGLE
-                        cornerRadius = dp(ctx, 6).toFloat()
-                        setColor(Color.parseColor("#1D212A"))
-                        setStroke(dp(ctx, 1), Color.parseColor("#282E3A"))
-                    }
+                    setPadding(dp(ctx, 10), dp(ctx, 4), dp(ctx, 10), dp(ctx, 4))
+                    background = com.tom.rv2ide.ui.design.DesignTokens.pillDrawable(
+                        ctx,
+                        fillColor = com.tom.rv2ide.ui.design.DesignTokens.surfaceRaised(ctx),
+                        strokeColor = com.tom.rv2ide.ui.design.DesignTokens.border(ctx),
+                        strokeDp = 1
+                    )
                     isClickable = true
                     isFocusable = true
                     setOnClickListener {
@@ -5315,14 +5773,15 @@ class ChatMessageAdapter(
                             if (summary.isNotBlank()) {
                                 val tv = TextView(ctx).apply {
                                     text = summary
-                                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-                                    setTextColor(Color.parseColor("#CBD5E1"))
-                                    setLineSpacing(0f, 1.26f)
+                                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+                                    typeface = com.tom.rv2ide.ui.design.DesignTokens.figtreeRegular(ctx)
+                                    setTextColor(com.tom.rv2ide.ui.design.DesignTokens.textPrimary(ctx))
+                                    setLineSpacing(0f, 1.28f)
                                     layoutParams = LinearLayout.LayoutParams(
                                         ViewGroup.LayoutParams.MATCH_PARENT,
                                         ViewGroup.LayoutParams.WRAP_CONTENT
                                     ).apply {
-                                        topMargin = dp(ctx, 6)
+                                        topMargin = dp(ctx, 8)
                                     }
                                 }
                                 box.addView(tv)
@@ -5345,11 +5804,19 @@ class ChatMessageAdapter(
             events: List<AgentActivityEvent>
         ): List<ChatFileModification> {
             val writeEventsByName = events
-                .filter { it.eventType == ActivityEventType.FILE_WRITE && it.status == ActivityEventStatus.COMPLETED }
+                .filter {
+                    it.eventType == ActivityEventType.FILE_WRITE &&
+                        it.status == ActivityEventStatus.COMPLETED &&
+                        !com.tom.rv2ide.artificial.rollback.ShadowGitCheckpointManager.isIgnoredBuildArtifact(it.filePath ?: it.title)
+                }
                 .groupBy { File(it.filePath ?: it.title).name }
 
             if (item.fileModifications.isNotEmpty()) {
-                return item.fileModifications.filter { it.success }.map { mod ->
+                return item.fileModifications.filter {
+                    it.success && !com.tom.rv2ide.artificial.rollback.ShadowGitCheckpointManager.isIgnoredBuildArtifact(
+                        it.filePath.ifBlank { it.fileName }
+                    )
+                }.map { mod ->
                     if (mod.linesAdded == 0 && mod.linesRemoved == 0 && mod.unifiedDiff.isNullOrBlank()) {
                         val matching = writeEventsByName[mod.fileName].orEmpty()
                         val sumAdded = matching.sumOf { it.linesAdded }
@@ -5361,7 +5828,9 @@ class ChatMessageAdapter(
                     }
                 }
             }
-            val reportFiles = item.completionReport?.filesModified.orEmpty()
+            val reportFiles = item.completionReport?.filesModified.orEmpty().filterNot {
+                com.tom.rv2ide.artificial.rollback.ShadowGitCheckpointManager.isIgnoredBuildArtifact(it)
+            }
             if (reportFiles.isNotEmpty()) {
                 return reportFiles.map { path ->
                     val name = File(path).name
@@ -5390,12 +5859,13 @@ class ChatMessageAdapter(
         ): View {
             val container = LinearLayout(ctx).apply {
                 orientation = LinearLayout.VERTICAL
-                background = GradientDrawable().apply {
-                    shape = GradientDrawable.RECTANGLE
-                    cornerRadius = dp(ctx, 8).toFloat()
-                    setColor(Color.parseColor("#16191F"))
-                    setStroke(dp(ctx, 1), Color.parseColor("#282E3A"))
-                }
+                background = com.tom.rv2ide.ui.design.DesignTokens.roundedSurface(
+                    ctx,
+                    fillColor = com.tom.rv2ide.ui.design.DesignTokens.surface(ctx),
+                    strokeColor = com.tom.rv2ide.ui.design.DesignTokens.border(ctx),
+                    cornerDp = com.tom.rv2ide.ui.design.DesignTokens.RADIUS_CARD_DP,
+                    strokeDp = 1
+                )
                 layoutParams = LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT
@@ -5411,8 +5881,8 @@ class ChatMessageAdapter(
             val headerRow = LinearLayout(ctx).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
-                minimumHeight = dp(ctx, 42)
-                setPadding(dp(ctx, 12), dp(ctx, 8), dp(ctx, 10), dp(ctx, 8))
+                minimumHeight = dp(ctx, 44)
+                setPadding(dp(ctx, 14), dp(ctx, 8), dp(ctx, 12), dp(ctx, 8))
                 isClickable = true
                 isFocusable = true
                 setBackgroundResource(R.drawable.bg_ai_icon_flat_6dp)
@@ -5421,9 +5891,9 @@ class ChatMessageAdapter(
             val count = editedFiles.size
             val labelTv = TextView(ctx).apply {
                 text = "$count file${if (count == 1) "" else "s"} changed"
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-                setTextColor(Color.parseColor("#E6EDF3"))
-                setTypeface(typeface, Typeface.BOLD)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+                setTextColor(com.tom.rv2ide.ui.design.DesignTokens.textPrimary(ctx))
+                typeface = com.tom.rv2ide.ui.design.DesignTokens.figtreeSemibold(ctx)
                 includeFontPadding = false
                 maxLines = 1
                 layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
@@ -5438,8 +5908,8 @@ class ChatMessageAdapter(
                     val addTv = TextView(ctx).apply {
                         text = "+$totalAdded"
                         setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-                        typeface = Typeface.MONOSPACE
-                        setTextColor(Color.parseColor("#3FB950"))
+                        typeface = com.tom.rv2ide.ui.design.DesignTokens.jetbrainsMonoMedium(ctx)
+                        setTextColor(com.tom.rv2ide.ui.design.DesignTokens.success(ctx))
                         maxLines = 1
                         layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                             marginEnd = dp(ctx, 5)
@@ -5452,8 +5922,8 @@ class ChatMessageAdapter(
                     val remTv = TextView(ctx).apply {
                         text = "-$totalRemoved"
                         setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-                        typeface = Typeface.MONOSPACE
-                        setTextColor(Color.parseColor("#F85149"))
+                        typeface = com.tom.rv2ide.ui.design.DesignTokens.jetbrainsMonoMedium(ctx)
+                        setTextColor(com.tom.rv2ide.ui.design.DesignTokens.error(ctx))
                         maxLines = 1
                         layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                             marginEnd = dp(ctx, 6)
@@ -5464,7 +5934,7 @@ class ChatMessageAdapter(
                 }
             }
 
-            val chevronIv = createChevronIconView(ctx, Color.parseColor("#9AA3B2"), 14)
+            val chevronIv = createChevronIconView(ctx, com.tom.rv2ide.ui.design.DesignTokens.textSecondary(ctx), 14)
             setChevronExpanded(chevronIv, isExpanded)
             headerRow.addView(chevronIv)
 
@@ -5477,14 +5947,14 @@ class ChatMessageAdapter(
                 val reviewBtn = LinearLayout(ctx).apply {
                     orientation = LinearLayout.HORIZONTAL
                     gravity = Gravity.CENTER_VERTICAL
-                    minimumHeight = dp(ctx, 30)
-                    setPadding(dp(ctx, 10), dp(ctx, 5), dp(ctx, 10), dp(ctx, 5))
-                    background = GradientDrawable().apply {
-                        shape = GradientDrawable.RECTANGLE
-                        cornerRadius = dp(ctx, 6).toFloat()
-                        setColor(Color.parseColor("#1D212A"))
-                        setStroke(dp(ctx, 1), Color.parseColor("#2E3545"))
-                    }
+                    minimumHeight = dp(ctx, 32)
+                    setPadding(dp(ctx, 12), dp(ctx, 5), dp(ctx, 12), dp(ctx, 5))
+                    background = com.tom.rv2ide.ui.design.DesignTokens.pillDrawable(
+                        ctx,
+                        fillColor = com.tom.rv2ide.ui.design.DesignTokens.surfaceRaised(ctx),
+                        strokeColor = com.tom.rv2ide.ui.design.DesignTokens.border(ctx),
+                        strokeDp = 1
+                    )
                     layoutParams = LinearLayout.LayoutParams(
                         ViewGroup.LayoutParams.WRAP_CONTENT,
                         ViewGroup.LayoutParams.WRAP_CONTENT
@@ -5493,6 +5963,7 @@ class ChatMessageAdapter(
                     }
                     isClickable = true
                     isFocusable = true
+                    com.tom.rv2ide.ui.design.MotionHelper.attachPressSpring(this)
                     setOnClickListener { onReview() }
                 }
                 val reviewIcon = ImageView(ctx).apply {
@@ -5500,14 +5971,15 @@ class ChatMessageAdapter(
                     layoutParams = LinearLayout.LayoutParams(sz, sz).apply {
                         marginEnd = dp(ctx, 5)
                     }
-                    setImageResource(R.drawable.ic_diff_review)
+                    setImageResource(com.tom.rv2ide.resources.R.drawable.ic_lucide_git_branch)
+                    imageTintList = android.content.res.ColorStateList.valueOf(com.tom.rv2ide.ui.design.DesignTokens.textPrimary(ctx))
                     scaleType = ImageView.ScaleType.FIT_CENTER
                 }
                 val reviewLabel = TextView(ctx).apply {
                     text = "Review"
-                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
-                    setTextColor(Color.parseColor("#F1F3F5"))
-                    setTypeface(typeface, Typeface.BOLD)
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                    setTextColor(com.tom.rv2ide.ui.design.DesignTokens.textPrimary(ctx))
+                    typeface = com.tom.rv2ide.ui.design.DesignTokens.figtreeMedium(ctx)
                 }
                 reviewBtn.addView(reviewIcon)
                 reviewBtn.addView(reviewLabel)
@@ -5517,37 +5989,36 @@ class ChatMessageAdapter(
             if (isRolledBack) {
                 val revertedTag = TextView(ctx).apply {
                     text = "Reverted"
-                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
-                    setTextColor(Color.parseColor("#9AA3B2"))
-                    setPadding(dp(ctx, 8), dp(ctx, 4), dp(ctx, 8), dp(ctx, 4))
-                    background = GradientDrawable().apply {
-                        shape = GradientDrawable.RECTANGLE
-                        cornerRadius = dp(ctx, 6).toFloat()
-                        setColor(Color.parseColor("#1D212A"))
-                    }
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+                    typeface = com.tom.rv2ide.ui.design.DesignTokens.figtreeMedium(ctx)
+                    setTextColor(com.tom.rv2ide.ui.design.DesignTokens.textSecondary(ctx))
+                    setPadding(dp(ctx, 10), dp(ctx, 4), dp(ctx, 10), dp(ctx, 4))
+                    background = com.tom.rv2ide.ui.design.DesignTokens.pillDrawable(
+                        ctx,
+                        fillColor = com.tom.rv2ide.ui.design.DesignTokens.surfaceRaised(ctx),
+                        strokeColor = com.tom.rv2ide.ui.design.DesignTokens.border(ctx),
+                        strokeDp = 1
+                    )
                 }
                 headerRow.addView(revertedTag)
             } else if (onRevert != null) {
                 val revertBtn = TextView(ctx).apply {
-                    text = if (com.tom.rv2ide.artificial.rollback.ShadowGitCheckpointManager.isGitAvailable()) {
-                        "↺ Revert"
-                    } else {
-                        "Revert"
-                    }
-                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
-                    setTextColor(Color.parseColor("#F85149"))
-                    setTypeface(typeface, Typeface.BOLD)
+                    text = "Revert"
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                    setTextColor(com.tom.rv2ide.ui.design.DesignTokens.error(ctx))
+                    typeface = com.tom.rv2ide.ui.design.DesignTokens.figtreeMedium(ctx)
                     gravity = Gravity.CENTER
-                    minHeight = dp(ctx, 30)
-                    setPadding(dp(ctx, 10), dp(ctx, 5), dp(ctx, 10), dp(ctx, 5))
-                    background = GradientDrawable().apply {
-                        shape = GradientDrawable.RECTANGLE
-                        cornerRadius = dp(ctx, 6).toFloat()
-                        setColor(Color.parseColor("#261316"))
-                        setStroke(dp(ctx, 1), Color.parseColor("#522328"))
-                    }
+                    minHeight = dp(ctx, 32)
+                    setPadding(dp(ctx, 12), dp(ctx, 5), dp(ctx, 12), dp(ctx, 5))
+                    background = com.tom.rv2ide.ui.design.DesignTokens.pillDrawable(
+                        ctx,
+                        fillColor = com.tom.rv2ide.ui.design.DesignTokens.errorTint(ctx),
+                        strokeColor = com.tom.rv2ide.ui.design.DesignTokens.error(ctx),
+                        strokeDp = 1
+                    )
                     isClickable = true
                     isFocusable = true
+                    com.tom.rv2ide.ui.design.MotionHelper.attachPressSpring(this)
                     setOnClickListener { onRevert() }
                 }
                 headerRow.addView(revertBtn)
@@ -5557,7 +6028,7 @@ class ChatMessageAdapter(
 
             val listDivider = View(ctx).apply {
                 layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(ctx, 1))
-                setBackgroundColor(Color.parseColor("#222733"))
+                setBackgroundColor(com.tom.rv2ide.ui.design.DesignTokens.border(ctx))
                 visibility = if (isExpanded) View.VISIBLE else View.GONE
             }
             container.addView(listDivider)
@@ -5573,7 +6044,7 @@ class ChatMessageAdapter(
                     if (idx > 0) {
                         filesListCol.addView(View(ctx).apply {
                             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(ctx, 1))
-                            setBackgroundColor(Color.parseColor("#222733"))
+                            setBackgroundColor(com.tom.rv2ide.ui.design.DesignTokens.border(ctx))
                         })
                     }
 
@@ -5604,8 +6075,8 @@ class ChatMessageAdapter(
                     val nameTv = TextView(ctx).apply {
                         text = mod.fileName
                         setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
-                        setTextColor(Color.parseColor("#F1F3F5"))
-                        setTypeface(typeface, Typeface.BOLD)
+                        setTextColor(com.tom.rv2ide.ui.design.DesignTokens.textPrimary(ctx))
+                        typeface = com.tom.rv2ide.ui.design.DesignTokens.figtreeMedium(ctx)
                         maxLines = 1
                         layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                             marginEnd = dp(ctx, 6)
@@ -5618,7 +6089,7 @@ class ChatMessageAdapter(
                     val dirTv = TextView(ctx).apply {
                         text = if (parentDir.isNotBlank()) "...$parentDir" else ""
                         setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
-                        setTextColor(Color.parseColor("#6B7280"))
+                        setTextColor(com.tom.rv2ide.ui.design.DesignTokens.textSecondary(ctx))
                         maxLines = 1
                         ellipsize = android.text.TextUtils.TruncateAt.START
                         layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
@@ -5631,8 +6102,8 @@ class ChatMessageAdapter(
                         val aTv = TextView(ctx).apply {
                             text = "+${mod.linesAdded}"
                             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
-                            typeface = Typeface.MONOSPACE
-                            setTextColor(Color.parseColor("#3FB950"))
+                            typeface = com.tom.rv2ide.ui.design.DesignTokens.jetbrainsMonoMedium(ctx)
+                            setTextColor(com.tom.rv2ide.ui.design.DesignTokens.success(ctx))
                             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                                 marginEnd = dp(ctx, 5)
                             }
@@ -5643,8 +6114,8 @@ class ChatMessageAdapter(
                         val rTv = TextView(ctx).apply {
                             text = "-${mod.linesRemoved}"
                             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
-                            typeface = Typeface.MONOSPACE
-                            setTextColor(Color.parseColor("#F85149"))
+                            typeface = com.tom.rv2ide.ui.design.DesignTokens.jetbrainsMonoMedium(ctx)
+                            setTextColor(com.tom.rv2ide.ui.design.DesignTokens.error(ctx))
                             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                                 marginEnd = dp(ctx, 4)
                             }
@@ -5655,12 +6126,13 @@ class ChatMessageAdapter(
                     val diffHolder = LinearLayout(ctx).apply {
                         orientation = LinearLayout.VERTICAL
                         visibility = View.GONE
-                        background = GradientDrawable().apply {
-                            shape = GradientDrawable.RECTANGLE
-                            cornerRadius = dp(ctx, 6).toFloat()
-                            setColor(Color.parseColor("#0F1218"))
-                            setStroke(dp(ctx, 1), Color.parseColor("#222733"))
-                        }
+                        background = com.tom.rv2ide.ui.design.DesignTokens.roundedSurface(
+                            ctx,
+                            fillColor = com.tom.rv2ide.ui.design.DesignTokens.surfaceRaised(ctx),
+                            strokeColor = com.tom.rv2ide.ui.design.DesignTokens.border(ctx),
+                            cornerDp = com.tom.rv2ide.ui.design.DesignTokens.RADIUS_CODE_DP,
+                            strokeDp = 1
+                        )
                         setPadding(dp(ctx, 6), dp(ctx, 6), dp(ctx, 6), dp(ctx, 6))
                         layoutParams = LinearLayout.LayoutParams(
                             ViewGroup.LayoutParams.MATCH_PARENT,
@@ -5680,8 +6152,8 @@ class ChatMessageAdapter(
                         val pathHint = TextView(ctx).apply {
                             text = mod.filePath
                             setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
-                            typeface = Typeface.MONOSPACE
-                            setTextColor(Color.parseColor("#8B949E"))
+                            typeface = com.tom.rv2ide.ui.design.DesignTokens.jetbrainsMonoRegular(ctx)
+                            setTextColor(com.tom.rv2ide.ui.design.DesignTokens.textSecondary(ctx))
                             maxLines = 1
                             ellipsize = android.text.TextUtils.TruncateAt.START
                             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
@@ -5689,17 +6161,17 @@ class ChatMessageAdapter(
                             }
                         }
                         val openBtn = TextView(ctx).apply {
-                            text = "Open ↗"
+                            text = "Open"
                             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
-                            setTextColor(Color.parseColor("#79C0FF"))
-                            setTypeface(typeface, Typeface.BOLD)
-                            setPadding(dp(ctx, 7), dp(ctx, 2), dp(ctx, 7), dp(ctx, 2))
-                            background = GradientDrawable().apply {
-                                shape = GradientDrawable.RECTANGLE
-                                cornerRadius = dp(ctx, 6).toFloat()
-                                setColor(Color.parseColor("#162233"))
-                                setStroke(dp(ctx, 1), Color.parseColor("#2A4266"))
-                            }
+                            setTextColor(com.tom.rv2ide.ui.design.DesignTokens.accent(ctx))
+                            typeface = com.tom.rv2ide.ui.design.DesignTokens.figtreeMedium(ctx)
+                            setPadding(dp(ctx, 10), dp(ctx, 3), dp(ctx, 10), dp(ctx, 3))
+                            background = com.tom.rv2ide.ui.design.DesignTokens.pillDrawable(
+                                ctx,
+                                fillColor = com.tom.rv2ide.ui.design.DesignTokens.accentTint(ctx),
+                                strokeColor = com.tom.rv2ide.ui.design.DesignTokens.accent(ctx),
+                                strokeDp = 1
+                            )
                             isClickable = true
                             isFocusable = true
                             setOnClickListener { onOpenFile(mod.filePath) }
@@ -5768,13 +6240,14 @@ class ChatMessageAdapter(
             val strip = LinearLayout(ctx).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
-                setPadding(dp(ctx, 12), dp(ctx, 8), dp(ctx, 10), dp(ctx, 8))
-                background = GradientDrawable().apply {
-                    shape = GradientDrawable.RECTANGLE
-                    cornerRadius = dp(ctx, 8).toFloat()
-                    setColor(Color.parseColor("#16191F"))
-                    setStroke(dp(ctx, 1), Color.parseColor("#282E3A"))
-                }
+                setPadding(dp(ctx, 14), dp(ctx, 8), dp(ctx, 12), dp(ctx, 8))
+                background = com.tom.rv2ide.ui.design.DesignTokens.roundedSurface(
+                    ctx,
+                    fillColor = com.tom.rv2ide.ui.design.DesignTokens.surface(ctx),
+                    strokeColor = com.tom.rv2ide.ui.design.DesignTokens.border(ctx),
+                    cornerDp = com.tom.rv2ide.ui.design.DesignTokens.RADIUS_CARD_DP,
+                    strokeDp = 1
+                )
                 layoutParams = LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT
@@ -5785,26 +6258,27 @@ class ChatMessageAdapter(
 
             val labelTv = TextView(ctx).apply {
                 text = "$fileCount file${if (fileCount == 1) "" else "s"} edited"
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-                setTextColor(Color.parseColor("#9AA3B2"))
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+                typeface = com.tom.rv2ide.ui.design.DesignTokens.figtreeMedium(ctx)
+                setTextColor(com.tom.rv2ide.ui.design.DesignTokens.textSecondary(ctx))
                 layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
             }
             strip.addView(labelTv)
 
             val reviewBtn = TextView(ctx).apply {
                 text = "Review"
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
-                setTextColor(Color.parseColor("#F1F3F5"))
-                setTypeface(typeface, Typeface.BOLD)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                setTextColor(com.tom.rv2ide.ui.design.DesignTokens.textPrimary(ctx))
+                typeface = com.tom.rv2ide.ui.design.DesignTokens.figtreeMedium(ctx)
                 gravity = Gravity.CENTER
-                minHeight = dp(ctx, 28)
-                setPadding(dp(ctx, 10), dp(ctx, 4), dp(ctx, 10), dp(ctx, 4))
-                background = GradientDrawable().apply {
-                    shape = GradientDrawable.RECTANGLE
-                    cornerRadius = dp(ctx, 6).toFloat()
-                    setColor(Color.parseColor("#1D212A"))
-                    setStroke(dp(ctx, 1), Color.parseColor("#282E3A"))
-                }
+                minHeight = dp(ctx, 32)
+                setPadding(dp(ctx, 12), dp(ctx, 4), dp(ctx, 12), dp(ctx, 4))
+                background = com.tom.rv2ide.ui.design.DesignTokens.pillDrawable(
+                    ctx,
+                    fillColor = com.tom.rv2ide.ui.design.DesignTokens.surfaceRaised(ctx),
+                    strokeColor = com.tom.rv2ide.ui.design.DesignTokens.border(ctx),
+                    strokeDp = 1
+                )
                 layoutParams = LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.WRAP_CONTENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT
@@ -5813,26 +6287,28 @@ class ChatMessageAdapter(
                 }
                 isClickable = true
                 isFocusable = true
+                com.tom.rv2ide.ui.design.MotionHelper.attachPressSpring(this)
                 setOnClickListener { onReview() }
             }
             strip.addView(reviewBtn)
 
             val revertBtn = TextView(ctx).apply {
                 text = "Revert"
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
-                setTextColor(Color.parseColor("#F85149"))
-                setTypeface(typeface, Typeface.BOLD)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                setTextColor(com.tom.rv2ide.ui.design.DesignTokens.error(ctx))
+                typeface = com.tom.rv2ide.ui.design.DesignTokens.figtreeMedium(ctx)
                 gravity = Gravity.CENTER
-                minHeight = dp(ctx, 28)
-                setPadding(dp(ctx, 10), dp(ctx, 4), dp(ctx, 10), dp(ctx, 4))
-                background = GradientDrawable().apply {
-                    shape = GradientDrawable.RECTANGLE
-                    cornerRadius = dp(ctx, 6).toFloat()
-                    setColor(Color.parseColor("#261316"))
-                    setStroke(dp(ctx, 1), Color.parseColor("#522328"))
-                }
+                minHeight = dp(ctx, 32)
+                setPadding(dp(ctx, 12), dp(ctx, 4), dp(ctx, 12), dp(ctx, 4))
+                background = com.tom.rv2ide.ui.design.DesignTokens.pillDrawable(
+                    ctx,
+                    fillColor = com.tom.rv2ide.ui.design.DesignTokens.errorTint(ctx),
+                    strokeColor = com.tom.rv2ide.ui.design.DesignTokens.error(ctx),
+                    strokeDp = 1
+                )
                 isClickable = true
                 isFocusable = true
+                com.tom.rv2ide.ui.design.MotionHelper.attachPressSpring(this)
                 setOnClickListener { onRevert() }
             }
             strip.addView(revertBtn)
@@ -5853,12 +6329,13 @@ class ChatMessageAdapter(
             val box = LinearLayout(ctx).apply {
                 orientation = LinearLayout.VERTICAL
                 setPadding(dp(ctx, 12), dp(ctx, 8), dp(ctx, 12), dp(ctx, 8))
-                background = GradientDrawable().apply {
-                    shape = GradientDrawable.RECTANGLE
-                    cornerRadius = dp(ctx, 8).toFloat()
-                    setColor(Color.parseColor("#16191F"))
-                    setStroke(dp(ctx, 1), Color.parseColor("#282E3A"))
-                }
+                background = com.tom.rv2ide.ui.design.DesignTokens.roundedSurface(
+                    ctx,
+                    fillColor = com.tom.rv2ide.ui.design.DesignTokens.surface(ctx),
+                    strokeColor = com.tom.rv2ide.ui.design.DesignTokens.border(ctx),
+                    cornerDp = com.tom.rv2ide.ui.design.DesignTokens.RADIUS_CARD_DP,
+                    strokeDp = 1
+                )
                 layoutParams = LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT
@@ -5879,14 +6356,14 @@ class ChatMessageAdapter(
                 isClickable = true
                 isFocusable = true
             }
-            val chevronIv = createChevronIconView(ctx, Color.parseColor("#6E8BFF"), 14).apply {
+            val chevronIv = createChevronIconView(ctx, com.tom.rv2ide.ui.design.DesignTokens.accent(ctx), 14).apply {
                 (layoutParams as LinearLayout.LayoutParams).marginEnd = dp(ctx, 4)
             }
             val headerTitle = TextView(ctx).apply {
                 text = "Sources (${citations.size})"
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-                setTextColor(Color.parseColor("#6E8BFF"))
-                setTypeface(typeface, Typeface.BOLD)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+                setTextColor(com.tom.rv2ide.ui.design.DesignTokens.accent(ctx))
+                typeface = com.tom.rv2ide.ui.design.DesignTokens.figtreeMedium(ctx)
                 includeFontPadding = false
             }
             headerRow.addView(chevronIv)
@@ -5902,7 +6379,7 @@ class ChatMessageAdapter(
                             val itemTv = TextView(ctx).apply {
                                 text = "[${idx + 1}] ${citation.title}\n${citation.url}"
                                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
-                                setTextColor(Color.parseColor("#9AA3B2"))
+                                setTextColor(com.tom.rv2ide.ui.design.DesignTokens.textSecondary(ctx))
                                 gravity = Gravity.CENTER_VERTICAL
                                 setPadding(dp(ctx, 4), dp(ctx, 6), dp(ctx, 4), dp(ctx, 6))
                                 setOnClickListener {
@@ -5948,14 +6425,13 @@ class ChatMessageAdapter(
                 val iconPadding = dp(ctx, 7)
                 setPadding(iconPadding, iconPadding, iconPadding, iconPadding)
                 scaleType = ImageView.ScaleType.FIT_CENTER
-                imageTintList = android.content.res.ColorStateList.valueOf(Color.parseColor("#6B7280"))
+                imageTintList = android.content.res.ColorStateList.valueOf(com.tom.rv2ide.ui.design.DesignTokens.textSecondary(ctx))
                 contentDescription = tooltip
                 androidx.appcompat.widget.TooltipCompat.setTooltipText(this, tooltip)
 
-                val rippleColor = android.content.res.ColorStateList.valueOf(Color.parseColor("#252B37"))
+                val rippleColor = android.content.res.ColorStateList.valueOf(com.tom.rv2ide.ui.design.DesignTokens.accentTint(ctx))
                 val mask = GradientDrawable().apply {
-                    shape = GradientDrawable.RECTANGLE
-                    cornerRadius = dp(ctx, 6).toFloat()
+                    shape = GradientDrawable.OVAL
                     setColor(Color.WHITE)
                 }
                 background = android.graphics.drawable.RippleDrawable(rippleColor, null, mask)
@@ -6594,7 +7070,7 @@ class ChatMessageAdapter(
         }
         closeBtn.addView(ImageView(context).apply {
             layoutParams = FrameLayout.LayoutParams(dp(context, 18), dp(context, 18), Gravity.CENTER)
-            setImageResource(R.drawable.ic_clear)
+            setImageResource(com.tom.rv2ide.resources.R.drawable.ic_lucide_x)
             imageTintList = android.content.res.ColorStateList.valueOf(Color.parseColor("#F1F3F5"))
         })
         val hintTv = TextView(context).apply {
@@ -6623,7 +7099,7 @@ class ChatMessageAdapter(
         dialog.setContentView(rootFrame)
 
         val dm = context.resources.displayMetrics
-        val maxDim = maxOf(dm.widthPixels, dm.heightPixels).coerceAtLeast(1080)
+        val maxDim = maxOf(dm.widthPixels, dm.heightPixels).coerceIn(1080, 2048)
         val fullCacheKey = "full_${imageBase64.length}_${imageBase64.hashCode()}_$maxDim"
         val cachedFull = imageBitmapCache.get(fullCacheKey)
         if (cachedFull != null && !cachedFull.isRecycled) {
@@ -6631,10 +7107,10 @@ class ChatMessageAdapter(
             zoomView.setImageBitmap(cachedFull)
         } else {
             val decodeJob = getImageDecodeScope().launch {
-                val bmp = withContext(Dispatchers.Default) {
+                val bmp = withContext(Dispatchers.IO) {
                     runCatching { decodeDownsampledBitmap(imageBase64, maxDim, maxDim) }.getOrNull()
                 }
-                if (bmp != null) {
+                if (bmp != null && !bmp.isRecycled) {
                     imageBitmapCache.put(fullCacheKey, bmp)
                     if (dialog.isShowing) {
                         spinner.visibility = View.GONE
@@ -6674,6 +7150,80 @@ class ChatMessageAdapter(
 
 
 
+    }
+}
+
+private class SpeedBadgePillSpan(
+    private val bgColor: Int,
+    private val borderColor: Int,
+    private val textColor: Int,
+    private val cornerPx: Float,
+    private val padHPx: Float,
+    private val strokePx: Float
+) : ReplacementSpan() {
+    private val rect = RectF()
+
+    override fun getSize(
+        paint: Paint,
+        text: CharSequence,
+        start: Int,
+        end: Int,
+        fm: Paint.FontMetricsInt?
+    ): Int {
+        val prevFakeBold = paint.isFakeBoldText
+        paint.isFakeBoldText = true
+        val w = paint.measureText(text, start, end)
+        paint.isFakeBoldText = prevFakeBold
+        if (fm != null) {
+            val pfm = paint.fontMetricsInt
+            fm.ascent = pfm.ascent
+            fm.descent = pfm.descent
+            fm.top = pfm.top
+            fm.bottom = pfm.bottom
+        }
+        return (w + padHPx * 2f).toInt()
+    }
+
+    override fun draw(
+        canvas: Canvas,
+        text: CharSequence,
+        start: Int,
+        end: Int,
+        x: Float,
+        top: Int,
+        y: Int,
+        bottom: Int,
+        paint: Paint
+    ) {
+        val prevColor = paint.color
+        val prevStyle = paint.style
+        val prevStroke = paint.strokeWidth
+        val prevBold = paint.isFakeBoldText
+
+        paint.isFakeBoldText = true
+        val textW = paint.measureText(text, start, end)
+        val fm = paint.fontMetrics
+        val boxTop = (y + fm.ascent - 2f).coerceAtLeast(top.toFloat())
+        val boxBottom = (y + fm.descent + 2f).coerceAtMost(bottom.toFloat())
+        rect.set(x, boxTop, x + textW + padHPx * 2f, boxBottom)
+
+        paint.style = Paint.Style.FILL
+        paint.color = bgColor
+        canvas.drawRoundRect(rect, cornerPx, cornerPx, paint)
+
+        paint.style = Paint.Style.STROKE
+        paint.strokeWidth = strokePx
+        paint.color = borderColor
+        canvas.drawRoundRect(rect, cornerPx, cornerPx, paint)
+
+        paint.style = Paint.Style.FILL
+        paint.color = textColor
+        canvas.drawText(text, start, end, x + padHPx, y.toFloat(), paint)
+
+        paint.color = prevColor
+        paint.style = prevStyle
+        paint.strokeWidth = prevStroke
+        paint.isFakeBoldText = prevBold
     }
 }
 

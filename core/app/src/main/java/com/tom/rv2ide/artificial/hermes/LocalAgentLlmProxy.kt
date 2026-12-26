@@ -258,6 +258,9 @@ class LocalAgentLlmProxy private constructor(context: Context) {
                     req.method == "POST" && (path == "/v1/chat/completions" || path == "/chat/completions") -> {
                         handleChatCompletions(req.body, output)
                     }
+                    req.method == "POST" && (path == "/v1/responses" || path == "/responses") -> {
+                        handleResponsesProxyRequest(req.body, output)
+                    }
                     req.method == "POST" && (path == "/mcp" || path == "/mcp/") -> {
                         mcpBridge.handleUnifiedRpc(req.headers, req.body, output)
                     }
@@ -321,6 +324,95 @@ class LocalAgentLlmProxy private constructor(context: Context) {
         )
     }
 
+    private fun handleResponsesProxyRequest(bodyStr: String, output: OutputStream) {
+        val reqJson = try {
+            JSONObject(bodyStr)
+        } catch (_: Exception) {
+            ProxyMcpHttpBridge.writeJsonResponse(output, 400, JSONObject().put("error", JSONObject().put("message", "Invalid JSON body")))
+            return
+        }
+        // Normalize OpenAI Responses `input` items into Chat Completions `messages` before forwarding
+        if (!reqJson.has("messages") && reqJson.has("input")) {
+            val translated = JSONArray()
+            val instructions = reqJson.optString("instructions", "").trim()
+            if (instructions.isNotBlank()) {
+                translated.put(JSONObject().put("role", "system").put("content", instructions))
+            }
+            val inputArr = reqJson.optJSONArray("input")
+            if (inputArr != null) {
+                for (i in 0 until inputArr.length()) {
+                    val item = inputArr.optJSONObject(i) ?: continue
+                    val role = item.optString("role", "user").ifBlank { "user" }
+                    val rawContent = item.opt("content")
+                    if (rawContent is JSONArray) {
+                        val normParts = normalizeImagePartsArrayForResponses(rawContent)
+                        translated.put(JSONObject().put("role", role).put("content", normParts))
+                    } else if (rawContent != null) {
+                        translated.put(JSONObject().put("role", role).put("content", rawContent))
+                    }
+                }
+            } else {
+                val inputStr = reqJson.optString("input", "")
+                if (inputStr.isNotBlank()) {
+                    translated.put(JSONObject().put("role", "user").put("content", inputStr))
+                }
+            }
+            reqJson.put("messages", translated)
+        }
+        handleChatCompletions(reqJson.toString(), output)
+    }
+
+    private fun normalizeImagePartsArrayForResponses(parts: JSONArray): JSONArray {
+        val out = JSONArray()
+        for (i in 0 until parts.length()) {
+            val part = parts.opt(i)
+            if (part !is JSONObject) {
+                out.put(part)
+                continue
+            }
+            val pType = part.optString("type", "").lowercase(Locale.ROOT)
+            when (pType) {
+                "image_url", "input_image" -> {
+                    val urlStr = part.optJSONObject("image_url")?.optString("url", "")
+                        ?.ifBlank { part.optString("image_url", "") }
+                        ?.ifBlank { part.optString("url", "") }
+                        .orEmpty().trim()
+                    if (urlStr.isNotEmpty()) {
+                        out.put(JSONObject().apply {
+                            put("type", "input_image")
+                            put("image_url", urlStr)
+                        })
+                    } else {
+                        out.put(part)
+                    }
+                }
+                "text", "input_text" -> {
+                    out.put(JSONObject().apply {
+                        put("type", "input_text")
+                        put("text", part.optString("text", ""))
+                    })
+                }
+                else -> out.put(part)
+            }
+        }
+        return out
+    }
+
+    private fun translateIncomingMessagesForResponsesTarget(reqJson: JSONObject, profile: ProviderProfile) {
+        val isResponsesTarget = profile.id.equals("openai", ignoreCase = true) ||
+            profile.id.equals("chatgpt", ignoreCase = true) ||
+            profile.baseUrl.contains("chatgpt.com", ignoreCase = true) ||
+            profile.baseUrl.contains("openai.com", ignoreCase = true) ||
+            profile.chatEndpointPath.endsWith("/responses", ignoreCase = true)
+        if (!isResponsesTarget) return
+        val msgs = reqJson.optJSONArray("messages") ?: return
+        for (i in 0 until msgs.length()) {
+            val msgObj = msgs.optJSONObject(i) ?: continue
+            val contentArr = msgObj.optJSONArray("content") ?: continue
+            msgObj.put("content", normalizeImagePartsArrayForResponses(contentArr))
+        }
+    }
+
     private fun handleChatCompletions(bodyStr: String, output: OutputStream) {
         val reqJson = try {
             JSONObject(bodyStr)
@@ -335,6 +427,7 @@ class LocalAgentLlmProxy private constructor(context: Context) {
             ?: reg.getActiveProfile()
         val isAntigravity = isAntigravityProfile(rawProfile)
         val profile = if (isAntigravity) reg.getProfile("antigravity") ?: rawProfile else rawProfile
+        translateIncomingMessagesForResponsesTarget(reqJson, profile)
         val agents = Agents(appContext)
         val requestedModel = reqJson.optString("model", "").trim()
         val selectedModel = agents.getAgent().ifBlank { profile.selectedModelId }
@@ -371,7 +464,8 @@ class LocalAgentLlmProxy private constructor(context: Context) {
         )
         val rawChatMessages = parsedMessages.second
         val routeImgB64 = route?.imageBase64
-        val modelSupportsVision = com.tom.rv2ide.artificial.vision.VisionBridgeManager.getInstance(appContext)
+        val visionBridgeEnabled = com.tom.rv2ide.artificial.preferences.AIAgentPreferences.isVisionBridgeEnabled(appContext)
+        val modelSupportsVision = !visionBridgeEnabled || com.tom.rv2ide.artificial.vision.VisionBridgeManager.getInstance(appContext)
             .isVisionCapable(profile.id, modelId)
         val chatMessages = if (!routeImgB64.isNullOrBlank() &&
             rawChatMessages.none { !it.imageBase64.isNullOrBlank() } &&
@@ -389,6 +483,8 @@ class LocalAgentLlmProxy private constructor(context: Context) {
         } else {
             rawChatMessages
         }
+        val resolvedProjectRoot = activeProjectRoot?.takeIf { it.isDirectory }
+            ?: runCatching { com.tom.rv2ide.builder.SharedBuildOrchestrator.getActiveProjectDir()?.takeIf { it.isDirectory } }.getOrNull()
         val latestUserText = chatMessages.lastOrNull { it.role == ChatRole.USER }?.content.orEmpty()
         val hasToolHistory = chatMessages.any { it.role == ChatRole.TOOL || it.toolCalls.isNotEmpty() }
         val toolSelectionHint = buildString {
@@ -405,13 +501,29 @@ class LocalAgentLlmProxy private constructor(context: Context) {
                         it.content.contains("get_ide_diagnostics", ignoreCase = true)
                 }
             ) append(" get_ide_diagnostics error diagnostic")
+            if (hasToolHistory && chatMessages.any {
+                    it.content.contains("5037", ignoreCase = true) ||
+                        it.content.contains("adb", ignoreCase = true) ||
+                        it.content.contains("logcat", ignoreCase = true) ||
+                        it.content.contains("am start", ignoreCase = true) ||
+                        it.content.contains("rish", ignoreCase = true)
+                }
+            ) append(" launch_android_app read_device_logcat run_host_shell")
         }
         val isAntigravityFastChat = isAntigravity && !hasToolHistory && antigravityAdapter.isSimpleConversationalTurn(latestUserText)
 
+        val persistencePolicy = com.tom.rv2ide.artificial.mcp.BuiltInMcpServerBridge.ANDROID_EXECUTION_PERSISTENCE_POLICY
         val systemPrompt = when {
             isAntigravityFastChat -> antigravityAdapter.compactGreetingSystemPromptForAntigravity(parsedMessages.first)
-            isAntigravity -> antigravityAdapter.slimSystemPromptForAntigravity(parsedMessages.first, activeProjectRoot, maxChars = 6000)
-            else -> parsedMessages.first
+            isAntigravity -> antigravityAdapter.slimSystemPromptForAntigravity(parsedMessages.first, resolvedProjectRoot, maxChars = 6000)
+            else -> {
+                val baseSys = parsedMessages.first
+                when {
+                    baseSys.isNullOrBlank() -> persistencePolicy
+                    baseSys.contains("launch_android_app") && baseSys.contains("read_device_logcat") -> baseSys
+                    else -> "$persistencePolicy\n\n$baseSys"
+                }
+            }
         }
         val tools = if (isAntigravityFastChat) {
             emptyList()

@@ -54,6 +54,7 @@ import com.tom.rv2ide.stats.AndroidIDEStats
 import com.tom.rv2ide.stats.StatUploadWorker
 import com.tom.rv2ide.syntax.colorschemes.SchemeAndroidIDE
 import com.tom.rv2ide.treesitter.TreeSitter
+import com.tom.rv2ide.ui.design.ThemePreferenceManager
 import com.tom.rv2ide.ui.themes.IDETheme
 import com.tom.rv2ide.ui.themes.IThemeManager
 import com.tom.rv2ide.utils.ChartMemoryCleanupTask
@@ -146,7 +147,7 @@ class IDEApplication : TermuxApplication() {
 
     EventBus.getDefault().register(this)
 
-    AppCompatDelegate.setDefaultNightMode(GeneralPreferences.uiMode)
+    ThemePreferenceManager.applySavedNightMode(this)
 
     if (IThemeManager.getInstance().getCurrentTheme() == IDETheme.MATERIAL_YOU) {
       DynamicColors.applyToActivitiesIfAvailable(this)
@@ -236,7 +237,7 @@ class IDEApplication : TermuxApplication() {
         event.key == GeneralPreferences.UI_MODE &&
             GeneralPreferences.uiMode != AppCompatDelegate.getDefaultNightMode()
     ) {
-      AppCompatDelegate.setDefaultNightMode(GeneralPreferences.uiMode)
+      ThemePreferenceManager.applySavedNightMode(this)
     } else if (event.key == GeneralPreferences.SELECTED_LOCALE) {
 
       // Use empty locale list if the locale has been reset to 'System Default'

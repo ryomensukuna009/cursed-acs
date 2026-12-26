@@ -1,0 +1,210 @@
+<?xml version="1.0" encoding="utf-8"?>
+<com.tom.rv2ide.ui.ContentTranslatingDrawerLayout xmlns:android="http://schemas.android.com/apk/res/android"
+  xmlns:app="http://schemas.android.com/apk/res-auto"
+  xmlns:tools="http://schemas.android.com/tools"
+  android:id="@+id/editor_drawerLayout"
+  android:layout_width="match_parent"
+  android:layout_height="match_parent"
+  android:fitsSystemWindows="true"
+  android:background="?attr/dsBg"
+  tools:ignore="DuplicateIncludedIds">
+
+  <com.tom.rv2ide.ui.SwipeRevealLayout
+    android:id="@+id/swipe_reveal"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    app:dragHandle="@id/editor_toolbar">
+
+    <include
+      android:id="@+id/mem_usage_view"
+      layout="@layout/layout_mem_usage" />
+
+    <com.google.android.material.card.MaterialCardView
+      android:id="@+id/content_card"
+      android:fitsSystemWindows="true"
+      android:layout_width="match_parent"
+      android:layout_height="match_parent"
+      app:cardBackgroundColor="?attr/dsBg"
+      app:cardCornerRadius="@dimen/editor_container_corners"
+      app:cardElevation="0dp"
+      app:strokeWidth="0dp">
+
+      <!-- Landscape Multi-Pane Workspace: Left Navigation Rail + File Manager | Code Editor | Agent Panel -->
+      <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:orientation="horizontal">
+
+        <LinearLayout
+          android:id="@+id/workspaceNavRail"
+          android:layout_width="56dp"
+          android:layout_height="match_parent"
+          android:background="?attr/dsSurface"
+          android:gravity="center_horizontal"
+          android:orientation="vertical"
+          android:paddingVertical="8dp">
+
+          <ImageButton
+            android:id="@+id/railFilesBtn"
+            android:layout_width="48dp"
+            android:layout_height="44dp"
+            android:layout_marginBottom="4dp"
+            android:background="?attr/selectableItemBackgroundBorderless"
+            android:contentDescription="Toggle Files pane"
+            android:padding="10dp"
+            android:scaleType="centerInside"
+            android:src="@drawable/ic_lucide_folder"
+            app:tint="?attr/dsAccent" />
+
+          <ImageButton
+            android:id="@+id/railEditorBtn"
+            android:layout_width="48dp"
+            android:layout_height="44dp"
+            android:layout_marginBottom="4dp"
+            android:background="?attr/selectableItemBackgroundBorderless"
+            android:contentDescription="Focus Editor"
+            android:padding="10dp"
+            android:scaleType="centerInside"
+            android:src="@drawable/ic_lucide_code_2"
+            app:tint="?attr/dsTextPrimary" />
+
+          <ImageButton
+            android:id="@+id/railAgentBtn"
+            android:layout_width="48dp"
+            android:layout_height="44dp"
+            android:layout_marginBottom="4dp"
+            android:background="?attr/selectableItemBackgroundBorderless"
+            android:contentDescription="Toggle Agent pane"
+            android:padding="10dp"
+            android:scaleType="centerInside"
+            android:src="@drawable/ic_lucide_bot"
+            app:tint="?attr/dsAccent" />
+
+          <ImageButton
+            android:id="@+id/railProblemsBtn"
+            android:layout_width="48dp"
+            android:layout_height="44dp"
+            android:background="?attr/selectableItemBackgroundBorderless"
+            android:contentDescription="Problems and Output"
+            android:padding="10dp"
+            android:scaleType="centerInside"
+            android:src="@drawable/ic_lucide_alert_circle"
+            app:tint="?attr/dsTextSecondary" />
+
+          <View
+            android:layout_width="1dp"
+            android:layout_height="0dp"
+            android:layout_weight="1" />
+
+          <ImageButton
+            android:id="@+id/railThemeBtn"
+            android:layout_width="48dp"
+            android:layout_height="44dp"
+            android:layout_marginBottom="4dp"
+            android:background="?attr/selectableItemBackgroundBorderless"
+            android:contentDescription="Switch Dark or Light theme"
+            android:padding="10dp"
+            android:scaleType="centerInside"
+            android:src="@drawable/ic_lucide_sun"
+            app:tint="?attr/dsTextSecondary" />
+
+          <ImageButton
+            android:id="@+id/railSettingsBtn"
+            android:layout_width="48dp"
+            android:layout_height="44dp"
+            android:background="?attr/selectableItemBackgroundBorderless"
+            android:contentDescription="@string/msg_preferences"
+            android:padding="10dp"
+            android:scaleType="centerInside"
+            android:src="@drawable/ic_lucide_settings"
+            app:tint="?attr/dsTextSecondary" />
+        </LinearLayout>
+
+        <View
+          android:layout_width="1dp"
+          android:layout_height="match_parent"
+          android:background="?attr/dsBorder" />
+
+        <FrameLayout
+          android:id="@+id/splitFilesPane"
+          android:layout_width="196dp"
+          android:layout_height="match_parent"
+          android:background="?attr/dsSurface" />
+
+        <FrameLayout
+          android:id="@+id/dividerLeftPane"
+          android:layout_width="10dp"
+          android:layout_height="match_parent"
+          android:background="?attr/dsBg"
+          android:clickable="true"
+          android:focusable="true">
+
+          <View
+            android:layout_width="1dp"
+            android:layout_height="match_parent"
+            android:layout_gravity="center"
+            android:background="?attr/dsBorder" />
+
+          <View
+            android:layout_width="4dp"
+            android:layout_height="32dp"
+            android:layout_gravity="center"
+            android:background="@drawable/bg_bottom_sheet_drag_handle" />
+        </FrameLayout>
+
+        <include
+          android:id="@+id/content"
+          layout="@layout/content_editor"
+          android:layout_width="0dp"
+          android:layout_height="match_parent"
+          android:layout_weight="1" />
+
+        <FrameLayout
+          android:id="@+id/dividerRightPane"
+          android:layout_width="10dp"
+          android:layout_height="match_parent"
+          android:background="?attr/dsBg"
+          android:clickable="true"
+          android:focusable="true">
+
+          <View
+            android:layout_width="1dp"
+            android:layout_height="match_parent"
+            android:layout_gravity="center"
+            android:background="?attr/dsBorder" />
+
+          <View
+            android:layout_width="4dp"
+            android:layout_height="32dp"
+            android:layout_gravity="center"
+            android:background="@drawable/bg_bottom_sheet_drag_handle" />
+        </FrameLayout>
+
+        <FrameLayout
+          android:id="@+id/splitAgentPane"
+          android:layout_width="256dp"
+          android:layout_height="match_parent"
+          android:background="?attr/dsBg" />
+
+      </LinearLayout>
+
+    </com.google.android.material.card.MaterialCardView>
+
+  </com.tom.rv2ide.ui.SwipeRevealLayout>
+
+  <com.tom.rv2ide.ui.SidePanelNavView
+    android:id="@+id/startNav"
+    android:layout_width="wrap_content"
+    android:layout_height="match_parent"
+    android:layout_gravity="start"
+    app:elevation="0dp">
+
+    <androidx.fragment.app.FragmentContainerView
+      android:id="@+id/drawer_sidebar"
+      android:name="com.tom.rv2ide.fragments.sidebar.EditorSidebarFragment"
+      android:layout_width="match_parent"
+      android:layout_height="match_parent" />
+
+  </com.tom.rv2ide.ui.SidePanelNavView>
+
+</com.tom.rv2ide.ui.ContentTranslatingDrawerLayout>

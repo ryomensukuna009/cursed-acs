@@ -35,6 +35,7 @@ class ExtendedMenuToolbar : MaterialToolbar {
 
   private var cachedRequiredSpace: Float = 0f
   private var cachedItemWidth: Int = 0
+  var onOverflowMenuRequested: (() -> Boolean)? = null
 
   constructor(context: Context) : super(context)
 
@@ -110,6 +111,13 @@ class ExtendedMenuToolbar : MaterialToolbar {
         item.setShowAsAction(MenuItem.SHOW_AS_ACTION_IF_ROOM)
       }
     }
+  }
+
+  override fun showOverflowMenu(): Boolean {
+    if (onOverflowMenuRequested?.invoke() == true) {
+      return true
+    }
+    return super.showOverflowMenu()
   }
 
   // https://stackoverflow.com/a/48392871

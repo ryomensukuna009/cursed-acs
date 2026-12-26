@@ -18,16 +18,26 @@
 package com.tom.rv2ide.editor.ui
 
 import android.content.Context
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
 import android.graphics.Rect
+import android.graphics.RectF
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.util.AttributeSet
+import android.util.TypedValue
+import android.view.KeyEvent
+import android.view.MotionEvent
 import android.view.inputmethod.EditorInfo
 import androidx.annotation.StringRes
 import com.blankj.utilcode.util.FileUtils
 import com.blankj.utilcode.util.SizeUtils
 import com.tom.rv2ide.editor.R.string
+import com.tom.rv2ide.ui.design.DesignTokens
 import com.tom.rv2ide.editor.adapters.CompletionListAdapter
 import com.tom.rv2ide.editor.api.IEditor
 import com.tom.rv2ide.editor.api.ILspEditor
@@ -165,6 +175,63 @@ constructor(
   private var setupTsLanguageJob: Job? = null
   private var sigHelpCancelChecker: ICancelChecker? = null
 
+  /** Active inline AI prediction ghost text at the cursor. */
+  private var _ghostText: String? = null
+  private var _ghostAnchorLine: Int = -1
+  private var _ghostAnchorCol: Int = -1
+  private var _aiSuggestions: List<String> = emptyList()
+  var onGhostTextChanged: ((String?) -> Unit)? = null
+  var onRefreshAiPredictionsRequested: (() -> Unit)? = null
+  @Volatile
+  var isLargeFileFastMode: Boolean = false
+  @Volatile
+  var isAiPredictionInFlight: Boolean = false
+    private set
+  var onAiPredictionLoadingChanged: ((Boolean) -> Unit)? = null
+
+  /** Track folded block start lines for gutter markers & visual folding summary. */
+  private val foldedStartLines = HashSet<Int>()
+  private var lastTextSizePxSnapshot: Float = -1f
+  var onFontSizePinchChanged: ((Float) -> Unit)? = null
+
+  private var ghostTextPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+  private var ghostHintPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+  private var ghostBlockBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+  private var ghostBlockStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+    style = Paint.Style.STROKE
+    strokeWidth = SizeUtils.dp2px(1f).toFloat()
+  }
+  private var foldMarkerPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+    style = Paint.Style.FILL_AND_STROKE
+    strokeWidth = SizeUtils.dp2px(1.2f).toFloat()
+    strokeCap = Paint.Cap.ROUND
+    strokeJoin = Paint.Join.ROUND
+  }
+  private var foldPillBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+  private var foldPillTextPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+  private var foldLineScrimPaint = Paint().apply { style = Paint.Style.FILL }
+  private val tmpRectF = RectF()
+  private var lastPaintThemeDark: Boolean? = null
+
+  private fun refreshThemeOverlayPaints(force: Boolean = false) {
+    val dark = DesignTokens.isDarkTheme(context)
+    if (!force && lastPaintThemeDark == dark) return
+    lastPaintThemeDark = dark
+    val accent = DesignTokens.accent(context)
+    val surfaceRaised = DesignTokens.surfaceRaised(context)
+    val secondary = DesignTokens.textSecondary(context)
+    val bg = DesignTokens.bg(context)
+
+    ghostTextPaint.color = androidx.core.graphics.ColorUtils.setAlphaComponent(accent, if (dark) 225 else 210)
+    ghostHintPaint.color = accent
+    ghostBlockBgPaint.color = androidx.core.graphics.ColorUtils.setAlphaComponent(surfaceRaised, 240)
+    ghostBlockStrokePaint.color = androidx.core.graphics.ColorUtils.setAlphaComponent(accent, 145)
+    foldMarkerPaint.color = androidx.core.graphics.ColorUtils.setAlphaComponent(secondary, 195)
+    foldPillBgPaint.color = surfaceRaised
+    foldPillTextPaint.color = accent
+    foldLineScrimPaint.color = androidx.core.graphics.ColorUtils.setAlphaComponent(bg, if (dark) 140 else 175)
+  }
+
   /** Suppresses ContentChangeEvent side effects (markModified / LSP dispatch) during disk reloads. */
   @Volatile
   var isSuppressingContentEvents: Boolean = false
@@ -282,10 +349,28 @@ constructor(
     if (isReleased) {
       return
     }
-    val languageServer = this.languageServer ?: return
     val file = this.file ?: return
-
-    this.languageClient ?: return
+    val languageServer = this.languageServer
+    val client = this.languageClient
+    val pos = cursorLSPPosition
+    val cur = cursor
+    val cursorLine = cur?.leftLine ?: 0
+    val cursorCol = cur?.leftColumn ?: 0
+    val docText = text
+    if (docText != null &&
+        com.tom.rv2ide.editor.language.utils.LocalSignatureFallback.isFunctionDeclarationContext(
+            docText,
+            cursorLine,
+            cursorCol,
+            file.extension.lowercase(),
+        )) {
+      post {
+        if (!isReleased && _signatureHelpWindow?.isShowing == true) {
+          _signatureHelpWindow?.dismiss()
+        }
+      }
+      return
+    }
 
     sigHelpCancelChecker?.also { it.cancel() }
 
@@ -295,20 +380,35 @@ constructor(
         .launch(Dispatchers.Default) {
           cancelChecker.job = coroutineContext[Job]
 
-          val help =
-              safeGet("signature help request") {
-                // UPDATED: Pass content as third parameter, cancelChecker as fourth
-                val params =
-                    SignatureHelpParams(
-                        file = file.toPath(),
-                        position = cursorLSPPosition,
-                        content = text, // ADD THIS - pass editor content
-                        cancelChecker = cancelChecker,
-                    )
-                languageServer.signatureHelp(params)
+          val lspHelp =
+              if (languageServer != null && client != null) {
+                safeGet("signature help request") {
+                  val params =
+                      SignatureHelpParams(
+                          file = file.toPath(),
+                          position = pos,
+                          content = text,
+                          cancelChecker = cancelChecker,
+                      )
+                  languageServer.signatureHelp(params)
+                }
+              } else {
+                null
               }
 
-          withContext(Dispatchers.Main) { showSignatureHelp(help) }
+          val finalHelp =
+              if (lspHelp != null && lspHelp.signatures.isNotEmpty()) {
+                lspHelp
+              } else {
+                com.tom.rv2ide.editor.language.utils.LocalSignatureFallback.resolve(
+                    file,
+                    text,
+                    cursorLine,
+                    cursorCol,
+                )
+              }
+
+          withContext(Dispatchers.Main) { showSignatureHelp(finalHelp) }
         }
         .logError("signature help request")
   }
@@ -576,11 +676,37 @@ constructor(
    *
    * This applies a proper [Language] and the color scheme to the editor.
    */
+  open fun engageLargeFileFastMode() {
+    isLargeFileFastMode = true
+    setupTsLanguageJob?.cancel()
+    setupTsLanguageJob = null
+    isWordwrap = false
+    props.stickyScroll = false
+    isHighlightCurrentBlock = false
+    isBlockLineEnabled = false
+    isHighlightBracketPair = false
+    foldedStartLines.clear()
+    clearGhostText()
+    setEditorLanguage(EmptyLanguage())
+    setLanguageServer(null)
+    invalidate()
+  }
+
   open fun setupLanguage(file: File?) {
     if (isReleased) {
       return
     }
     if (file == null) {
+      return
+    }
+    if (isLargeFileFastMode) {
+      setupTsLanguageJob?.cancel()
+      setupTsLanguageJob = null
+      editorScope.launch(Dispatchers.Main.immediate) {
+        if (!isReleased) {
+          setEditorLanguage(EmptyLanguage())
+        }
+      }
       return
     }
 
@@ -708,6 +834,13 @@ constructor(
               ext == "mk" ||
               ext == "cmake" ->
               com.tom.rv2ide.editor.language.treesitter.NdkBuildLanguage(file.name)
+          ext == "js" ||
+              ext == "jsx" ||
+              ext == "mjs" ||
+              ext == "cjs" ||
+              ext == "ts" ||
+              ext == "tsx" ->
+              com.tom.rv2ide.editor.language.treesitter.JsTsLanguage()
           else -> EmptyLanguage()
         }
 
@@ -721,6 +854,13 @@ constructor(
 
     isHighlightCurrentBlock = true
     isHighlightCurrentLine = true
+    isBlockLineEnabled = true
+    blockLineWidth = SizeUtils.dp2px(1f).toFloat().coerceAtLeast(1f)
+    isHighlightBracketPair = true
+    isScalable = true
+    val minSizePx = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, 8f, resources.displayMetrics)
+    val maxSizePx = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, 30f, resources.displayMetrics)
+    setScaleTextSizes(minSizePx, maxSizePx)
     setPinLineNumber(EditorPreferences.pinLineNumbers)
     tabWidth = EditorPreferences.tabSize
     lineSpacingMultiplier = 1.15f
@@ -728,6 +868,12 @@ constructor(
     props.deleteEmptyLineFast = EditorPreferences.deleteEmptyLines
     props.stickyScroll = EditorPreferences.stickyScrollEnabled
     props.autoCompletionOnComposing = true
+    props.autoIndent = true
+    props.symbolPairAutoCompletion = true
+    props.boldMatchingDelimiters = true
+    props.drawSideBlockLine = true
+    props.fastScrollSensitivity = 1.6f
+    applyProScrollbars()
 
     _actionsMenu = EditorActionsMenu(this).also { it.init() }
 
@@ -750,23 +896,52 @@ constructor(
         return@subscribeEvent
       }
 
+      if (_ghostText != null) {
+        clearGhostText()
+      }
+
       checkForSmartDedent(event)
       markModified()
+      if (foldedStartLines.isNotEmpty() && event.action != ContentChangeEvent.ACTION_SET_NEW_TEXT) {
+        foldedStartLines.clear()
+      }
 
-      if (event.action == ContentChangeEvent.ACTION_INSERT &&
-          (editorLanguage is com.tom.rv2ide.editor.language.treesitter.CppLang ||
-           editorLanguage is com.tom.rv2ide.editor.language.treesitter.NdkBuildLanguage)
-      ) {
+      if (!isLargeFileFastMode && event.action == ContentChangeEvent.ACTION_INSERT) {
         val inserted = event.changedText?.toString().orEmpty()
-        if (inserted == "." || inserted == ">" || inserted == ":" || inserted == "#") {
+        if (inserted.length in 1..2 &&
+            (inserted == "." || inserted == ">" || inserted == ":" || inserted == "#" ||
+             inserted == "<" || inserted == "@" || inserted == "\"" || inserted == "\"\"")
+        ) {
           val lineNum = event.changeEnd.line
           val col = event.changeEnd.column
-          val linePrefix = text.getLine(lineNum).subSequence(0, col.coerceAtMost(text.getLine(lineNum).length)).toString()
-          if (linePrefix.endsWith(".") ||
-              linePrefix.endsWith("->") ||
-              linePrefix.endsWith("::") ||
-              linePrefix.trimStart().startsWith("#")
-          ) {
+          val lineText = text.getLine(lineNum)
+          val linePrefix = lineText.subSequence(0, col.coerceAtMost(lineText.length)).toString()
+          val lang = editorLanguage
+          val shouldTrigger =
+              when (lang) {
+                is com.tom.rv2ide.editor.language.treesitter.CppLang,
+                is com.tom.rv2ide.editor.language.treesitter.NdkBuildLanguage ->
+                    linePrefix.endsWith(".") ||
+                        linePrefix.endsWith("->") ||
+                        linePrefix.endsWith("::") ||
+                        linePrefix.trimStart().startsWith("#")
+                is com.tom.rv2ide.editor.language.treesitter.KotlinLanguage ->
+                    linePrefix.endsWith(".") || linePrefix.endsWith("::")
+                is com.tom.rv2ide.editor.language.treesitter.JavaLanguage,
+                is com.tom.rv2ide.editor.language.groovy.GroovyLanguage,
+                is com.tom.rv2ide.editor.language.treesitter.JsTsLanguage ->
+                    linePrefix.endsWith(".")
+                is com.tom.rv2ide.editor.language.treesitter.XMLLanguage ->
+                    linePrefix.endsWith("<") ||
+                        linePrefix.endsWith("@") ||
+                        linePrefix.endsWith("android:") ||
+                        linePrefix.endsWith("app:") ||
+                        linePrefix.endsWith("tools:")
+                is com.tom.rv2ide.editor.language.treesitter.JsonLanguage ->
+                    inserted.startsWith("\"")
+                else -> false
+              }
+          if (shouldTrigger) {
             post {
               if (!isReleased) {
                 getComponent(EditorAutoCompletion::class.java).requireCompletion()
@@ -791,6 +966,13 @@ constructor(
 
       if (_diagnosticWindow?.isShowing == true) {
         _diagnosticWindow?.dismiss()
+      }
+
+      if (_ghostText != null) {
+        val c = cursor
+        if (c == null || c.isSelected || c.leftLine != _ghostAnchorLine || c.leftColumn != _ghostAnchorCol) {
+          clearGhostText()
+        }
       }
 
       selectionChangeRunner?.also {
@@ -945,7 +1127,7 @@ constructor(
   }
 
   protected open fun dispatchDocumentChangeEvent(event: ContentChangeEvent) {
-    if (isReleased) {
+    if (isReleased || isLargeFileFastMode) {
       return
     }
 
@@ -1008,10 +1190,7 @@ constructor(
    * @param event The content change event.
    */
   private fun checkForSignatureHelp(event: ContentChangeEvent) {
-    if (isReleased) {
-      return
-    }
-    if (languageServer == null) {
+    if (isReleased || isLargeFileFastMode || file == null) {
       return
     }
     val changeLength = event.changedText.length
@@ -1035,7 +1214,7 @@ constructor(
    * Matches indentation level of the corresponding opening brace '{'.
    */
   private fun checkForSmartDedent(event: ContentChangeEvent) {
-    if (isReleased || isSmartDedenting) return
+    if (isReleased || isLargeFileFastMode || isSmartDedenting) return
     if (event.action != ContentChangeEvent.ACTION_INSERT) return
     val changed = event.changedText?.toString() ?: return
     if (changed != "}") return
@@ -1132,5 +1311,502 @@ constructor(
 
   override fun setSelectionAround(line: Int, column: Int) {
     editorFeatures.setSelectionAround(line, column)
+  }
+
+  // ==================== Inline Ghost-Text AI Completion ====================
+
+  fun setAiPredictionInFlight(inFlight: Boolean) {
+    if (isReleased) return
+    if (Looper.myLooper() != Looper.getMainLooper()) {
+      post { setAiPredictionInFlight(inFlight) }
+      return
+    }
+    if (isAiPredictionInFlight == inFlight) return
+    isAiPredictionInFlight = inFlight
+    onAiPredictionLoadingChanged?.invoke(inFlight)
+  }
+
+  fun hasGhostText(): Boolean = !_ghostText.isNullOrEmpty()
+
+  fun getGhostText(): String? = _ghostText
+
+  fun getAiSuggestions(): List<String> = _aiSuggestions
+
+  fun setAiSuggestions(suggestions: List<String>) {
+    if (Looper.myLooper() != Looper.getMainLooper()) {
+      post { setAiSuggestions(suggestions) }
+      return
+    }
+    _aiSuggestions = suggestions.filter { it.isNotBlank() }.distinct().take(10)
+    try {
+      (getComponent(EditorAutoCompletion::class.java) as? EditorCompletionWindow)
+          ?.takeIf { it.isShowing }
+          ?.refreshAiPredictionItem()
+    } catch (_: Throwable) {}
+  }
+
+  fun requestRefreshAiPredictions() {
+    onRefreshAiPredictionsRequested?.invoke()
+  }
+
+  fun isCursorAtGhostAnchor(): Boolean {
+    val cur = cursor ?: return false
+    return !_ghostText.isNullOrEmpty() &&
+        !cur.isSelected &&
+        cur.leftLine == _ghostAnchorLine &&
+        cur.leftColumn == _ghostAnchorCol
+  }
+
+  fun setGhostText(suggestion: String?) = showGhostText(suggestion)
+
+  fun showGhostText(suggestion: String?) {
+    if (isReleased) return
+    if (Looper.myLooper() != Looper.getMainLooper()) {
+      post { showGhostText(suggestion) }
+      return
+    }
+    val cleaned = suggestion?.trimEnd('\r')
+    if (cleaned.isNullOrEmpty()) {
+      clearGhostText()
+      return
+    }
+    val cur = cursor
+    if (cur == null || cur.isSelected) {
+      clearGhostText()
+      return
+    }
+    _ghostAnchorLine = cur.leftLine
+    _ghostAnchorCol = cur.leftColumn
+    _ghostText = cleaned
+    refreshThemeOverlayPaints(force = true)
+    onGhostTextChanged?.invoke(cleaned)
+    try {
+      (getComponent(EditorAutoCompletion::class.java) as? EditorCompletionWindow)
+          ?.takeIf { it.isShowing }
+          ?.refreshAiPredictionItem()
+    } catch (_: Throwable) {}
+    invalidate()
+    postInvalidateOnAnimation()
+  }
+
+  fun refreshThemeVisuals() {
+    refreshThemeOverlayPaints(force = true)
+    applyProScrollbars()
+    invalidate()
+  }
+
+  fun clearGhostText() {
+    if (Looper.myLooper() != Looper.getMainLooper()) {
+      post { clearGhostText() }
+      return
+    }
+    if (_ghostText == null && _aiSuggestions.isEmpty()) return
+    _ghostText = null
+    _aiSuggestions = emptyList()
+    _ghostAnchorLine = -1
+    _ghostAnchorCol = -1
+    onGhostTextChanged?.invoke(null)
+    try {
+      (getComponent(EditorAutoCompletion::class.java) as? EditorCompletionWindow)
+          ?.takeIf { it.isShowing }
+          ?.refreshAiPredictionItem()
+    } catch (_: Throwable) {}
+    invalidate()
+  }
+
+  fun acceptAiSuggestion(suggestion: String): Boolean {
+    if (suggestion.isBlank() || isReleased || !isEditable) return false
+    if (suggestion == _ghostText) {
+      return acceptGhostText()
+    }
+    val cur = cursor ?: return false
+    val line = cur.leftLine
+    val col = cur.leftColumn
+    clearGhostText()
+    return try {
+      text.insert(line, col, suggestion)
+      val lines = suggestion.split('\n')
+      if (lines.size == 1) {
+        val targetCol = (col + lines[0].length).coerceAtMost(text.getColumnCount(line))
+        setSelection(line, targetCol)
+      } else {
+        val targetLine = (line + lines.size - 1).coerceAtMost(text.lineCount - 1)
+        val targetCol = lines.last().length.coerceAtMost(text.getColumnCount(targetLine))
+        setSelection(targetLine, targetCol)
+      }
+      notifyIMEExternalCursorChange()
+      performHapticFeedback(android.view.HapticFeedbackConstants.KEYBOARD_TAP)
+      true
+    } catch (_: Throwable) {
+      false
+    }
+  }
+
+  fun acceptGhostText(): Boolean {
+    val suggestion = _ghostText ?: return false
+    if (isReleased || !isEditable) return false
+    val cur = cursor ?: return false
+    val line = cur.leftLine
+    val col = cur.leftColumn
+    clearGhostText()
+    try {
+      text.insert(line, col, suggestion)
+      val lines = suggestion.split('\n')
+      if (lines.size == 1) {
+        val targetCol = (col + lines[0].length).coerceAtMost(text.getColumnCount(line))
+        setSelection(line, targetCol)
+      } else {
+        val targetLine = (line + lines.size - 1).coerceAtMost(text.lineCount - 1)
+        val targetCol = lines.last().length.coerceAtMost(text.getColumnCount(targetLine))
+        setSelection(targetLine, targetCol)
+      }
+      notifyIMEExternalCursorChange()
+      performHapticFeedback(android.view.HapticFeedbackConstants.KEYBOARD_TAP)
+      return true
+    } catch (_: Throwable) {
+      return false
+    }
+  }
+
+  override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
+    if (_ghostText != null && event != null) {
+      if (keyCode == KeyEvent.KEYCODE_TAB) {
+        if (acceptGhostText()) return true
+      } else if (keyCode == KeyEvent.KEYCODE_ESCAPE) {
+        clearGhostText()
+        return true
+      }
+    }
+    return super.onKeyDown(keyCode, event)
+  }
+
+  // ==================== Code Folding & Gutter Markers ====================
+
+  private fun resolveEffectiveCodeBlocks(): List<io.github.rosemoe.sora.lang.styling.CodeBlock> {
+    if (isLargeFileFastMode) return emptyList()
+    val existing = styles?.blocks
+    if (!existing.isNullOrEmpty()) return existing
+    val docText = text ?: return emptyList()
+    val lineCount = docText.lineCount.coerceAtMost(3500)
+    if (lineCount < 3) return emptyList()
+    val stack = ArrayDeque<Pair<Int, Int>>()
+    val blocks = ArrayList<io.github.rosemoe.sora.lang.styling.CodeBlock>()
+    for (i in 0 until lineCount) {
+      val lineStr = docText.getLineString(i)
+      var inSingle = false
+      var inDouble = false
+      var escaped = false
+      for (cIdx in lineStr.indices) {
+        val ch = lineStr[cIdx]
+        if (escaped) {
+          escaped = false
+          continue
+        }
+        if (ch == '\\') {
+          escaped = true
+          continue
+        }
+        if (!inSingle && ch == '"') {
+          inDouble = !inDouble
+          continue
+        }
+        if (!inDouble && ch == '\'') {
+          inSingle = !inSingle
+          continue
+        }
+        if (inSingle || inDouble) continue
+        if (ch == '/' && cIdx + 1 < lineStr.length && lineStr[cIdx + 1] == '/') break
+        if (ch == '{') {
+          stack.addLast(i to cIdx)
+        } else if (ch == '}' && stack.isNotEmpty()) {
+          val (startL, startC) = stack.removeLast()
+          if (i - startL >= 2) {
+            blocks.add(
+                io.github.rosemoe.sora.lang.styling.CodeBlock().apply {
+                  startLine = startL
+                  startColumn = startC
+                  endLine = i
+                  endColumn = cIdx
+                }
+            )
+          }
+        }
+      }
+    }
+    if (blocks.isNotEmpty()) {
+      styles?.let { s ->
+        s.blocks = blocks
+        s.finishBuilding()
+      }
+    }
+    return blocks
+  }
+
+  fun foldAllBlocks(): Int {
+    val blocks = resolveEffectiveCodeBlocks()
+    foldedStartLines.clear()
+    for (b in blocks) {
+      if (b.endLine - b.startLine >= 2) {
+        foldedStartLines.add(b.startLine)
+      }
+    }
+    invalidate()
+    return foldedStartLines.size
+  }
+
+  fun unfoldAllBlocks() {
+    foldedStartLines.clear()
+    invalidate()
+  }
+
+  fun toggleFoldAtLine(line: Int): Boolean {
+    val blocks = resolveEffectiveCodeBlocks()
+    val block = blocks.firstOrNull { it.startLine == line && it.endLine - it.startLine >= 2 }
+        ?: blocks.filter { line in it.startLine..it.endLine && it.endLine - it.startLine >= 2 }
+            .maxByOrNull { it.startLine }
+        ?: return false
+    if (!foldedStartLines.remove(block.startLine)) {
+      foldedStartLines.add(block.startLine)
+    }
+    invalidate()
+    return true
+  }
+
+  fun getFoldedBlockCount(): Int = foldedStartLines.size
+
+  // ==================== Pinch-to-Zoom & Fast Scrollbars ====================
+
+  private fun applyProScrollbars() {
+    val d = resources.displayMetrics.density
+    val accentColor = DesignTokens.accent(context)
+    val vThumb =
+        GradientDrawable().apply {
+          setColor(androidx.core.graphics.ColorUtils.setAlphaComponent(accentColor, 95))
+          cornerRadius = 3f * d
+          setSize((5f * d).toInt().coerceAtLeast(4), (36f * d).toInt())
+        }
+    val hThumb =
+        GradientDrawable().apply {
+          setColor(androidx.core.graphics.ColorUtils.setAlphaComponent(accentColor, 75))
+          cornerRadius = 3f * d
+          setSize((36f * d).toInt(), (4f * d).toInt().coerceAtLeast(4))
+        }
+    verticalScrollbarThumbDrawable = vThumb
+    horizontalScrollbarThumbDrawable = hThumb
+    isVerticalScrollBarEnabled = true
+    isHorizontalScrollBarEnabled = true
+  }
+
+  override fun onTouchEvent(event: MotionEvent): Boolean {
+    if (event.actionMasked == MotionEvent.ACTION_DOWN) {
+      lastTextSizePxSnapshot = textSizePx
+      // Check tap on gutter fold chevron zone
+      val dividerX = measureTextRegionOffset()
+      val hitZoneStart = (dividerX - SizeUtils.dp2px(18f)).coerceAtLeast(0f)
+      if (event.x in hitZoneStart..dividerX + SizeUtils.dp2px(6f)) {
+        val tappedLine = ((event.y + offsetY) / rowHeight).toInt()
+        val blocks = styles?.blocks.orEmpty()
+        if (blocks.any { it.startLine == tappedLine && it.endLine - it.startLine >= 2 }) {
+          toggleFoldAtLine(tappedLine)
+          return true
+        }
+      }
+    }
+    val handled = super.onTouchEvent(event)
+    if (event.actionMasked == MotionEvent.ACTION_UP || event.actionMasked == MotionEvent.ACTION_POINTER_UP) {
+      val currentPx = textSizePx
+      if (lastTextSizePxSnapshot > 0f && kotlin.math.abs(currentPx - lastTextSizePxSnapshot) > 0.4f) {
+        lastTextSizePxSnapshot = currentPx
+        val sp = currentPx / resources.displayMetrics.scaledDensity
+        val clampedSp = sp.coerceIn(8f, 30f)
+        EditorPreferences.fontSize = clampedSp
+        onFontSizePinchChanged?.invoke(clampedSp)
+      }
+    }
+    return handled
+  }
+
+  override fun onDraw(canvas: Canvas) {
+    super.onDraw(canvas)
+    refreshThemeOverlayPaints()
+    // Sora's EditorRenderer compensates View scrollX/scrollY during super.onDraw and restores it.
+    // Translate back to viewport coordinates before drawing overlays measured against offsetX/offsetY.
+    canvas.save()
+    canvas.translate(scrollX.toFloat(), scrollY.toFloat())
+    try {
+      drawCodeFoldingGutterAndSummary(canvas)
+      drawInlineGhostText(canvas)
+    } finally {
+      canvas.restore()
+    }
+  }
+
+  private fun drawCodeFoldingGutterAndSummary(canvas: Canvas) {
+    if (isLargeFileFastMode) return
+    val blocks = styles?.blocks ?: return
+    if (blocks.isEmpty()) return
+    val firstVis = firstVisibleLine
+    val lastVis = lastVisibleLine
+    val gutterEdgeX = measureTextRegionOffset()
+    if (gutterEdgeX <= 0f) return
+    val d = resources.displayMetrics.density
+    val markerX = (gutterEdgeX - 8f * d).coerceAtLeast(4f * d)
+    val markerRadius = 3.2f * d
+
+    // Dim folded body line ranges subtly & draw fold pill on header line
+    if (foldedStartLines.isNotEmpty()) {
+      foldPillTextPaint.typeface = typefaceText
+      foldPillTextPaint.textSize = textSizePx * 0.85f
+      for (b in blocks) {
+        if (!foldedStartLines.contains(b.startLine)) continue
+        if (b.endLine < firstVis || b.startLine > lastVis) continue
+        // Scrim folded interior lines so collapsed region reads effortlessly
+        for (l in (b.startLine + 1)..b.endLine) {
+          if (l < firstVis || l > lastVis) continue
+          val top = (getRowTop(l) - offsetY).toFloat()
+          val bottom = (getRowBottom(l) - offsetY).toFloat()
+          canvas.drawRect(gutterEdgeX, top, width.toFloat(), bottom, foldLineScrimPaint)
+        }
+        if (b.startLine in firstVis..lastVis) {
+          val lineCols = try { text.getColumnCount(b.startLine) } catch (_: Throwable) { 0 }
+          val endX = getCharOffsetX(b.startLine, lineCols) + 8f * d
+          val baseline = (getRowBaseline(b.startLine) - offsetY).toFloat()
+          val hiddenLines = (b.endLine - b.startLine).coerceAtLeast(1)
+          val pillLabel = "… $hiddenLines lines"
+          val textW = foldPillTextPaint.measureText(pillLabel)
+          val padH = 6f * d
+          val pillTop = (getRowTop(b.startLine) - offsetY + 2f * d)
+          val pillBottom = (getRowBottom(b.startLine) - offsetY - 2f * d)
+          tmpRectF.set(endX, pillTop, endX + textW + padH * 2f, pillBottom)
+          canvas.save()
+          canvas.clipRect(gutterEdgeX, 0f, width.toFloat(), height.toFloat())
+          canvas.drawRoundRect(tmpRectF, 4f * d, 4f * d, foldPillBgPaint)
+          canvas.drawText(pillLabel, endX + padH, baseline, foldPillTextPaint)
+          canvas.restore()
+        }
+      }
+    }
+
+    // Draw clean fold/unfold triangles on foldable start lines in visible viewport
+    for (b in blocks) {
+      if (b.startLine < firstVis || b.startLine > lastVis) continue
+      if (b.endLine - b.startLine < 2) continue
+      val cy = (getRowTop(b.startLine) + getRowBottom(b.startLine)) * 0.5f - offsetY
+      val isFolded = foldedStartLines.contains(b.startLine)
+      val path = android.graphics.Path()
+      if (isFolded) {
+        // Right-pointing triangle ▸
+        path.moveTo(markerX - markerRadius * 0.6f, cy - markerRadius)
+        path.lineTo(markerX + markerRadius * 0.8f, cy)
+        path.lineTo(markerX - markerRadius * 0.6f, cy + markerRadius)
+        path.close()
+      } else {
+        // Down-pointing chevron ▾
+        path.moveTo(markerX - markerRadius, cy - markerRadius * 0.55f)
+        path.lineTo(markerX + markerRadius, cy - markerRadius * 0.55f)
+        path.lineTo(markerX, cy + markerRadius * 0.65f)
+        path.close()
+      }
+      canvas.drawPath(path, foldMarkerPaint)
+    }
+  }
+
+  private fun drawInlineGhostText(canvas: Canvas) {
+    val ghost = _ghostText ?: return
+    if (ghost.isEmpty() || isReleased) return
+    val cur = cursor ?: return
+    if (cur.isSelected) return
+    val line = cur.leftLine
+    val col = cur.leftColumn
+    if (line != _ghostAnchorLine || col != _ghostAnchorCol) return
+
+    val rowH = rowHeight.toFloat().coerceAtLeast(18f)
+    val charLayout =
+        try {
+          layout?.getCharLayoutOffset(line, col)
+        } catch (_: Throwable) {
+          null
+        }
+    val visualRow =
+        if (isWordwrap) {
+          val docY = charLayout?.getOrNull(0) ?: (getCharOffsetY(line, col) + offsetY)
+          val guessed = ((docY - 1f) / rowH).toInt().coerceAtLeast(0)
+          guessed.coerceAtMost((try { layout?.rowCount ?: lineCount } catch (_: Throwable) { lineCount } - 1).coerceAtLeast(0))
+        } else {
+          if (line < firstVisibleLine || line > lastVisibleLine) return
+          line
+        }
+
+    val textStartX = measureTextRegionOffset()
+    val cursorX =
+        if (charLayout != null) {
+          textStartX + charLayout[1] - offsetX
+        } else {
+          getCharOffsetX(line, col)
+        }
+    val rowTopPx = (getRowTop(visualRow) - offsetY).toFloat()
+    val rowBottomPx = (getRowBottom(visualRow) - offsetY).toFloat()
+    val baseline = (getRowBaseline(visualRow) - offsetY).toFloat()
+    if (rowBottomPx < 0f || rowTopPx > height.toFloat()) return
+    val d = resources.displayMetrics.density
+
+    val monoBase = DesignTokens.jetbrainsMonoRegular(context) ?: typefaceText
+    ghostTextPaint.textSize = textSizePx
+    ghostTextPaint.typeface = Typeface.create(monoBase, Typeface.ITALIC)
+    ghostHintPaint.textSize = textSizePx * 0.78f
+    ghostHintPaint.typeface = DesignTokens.figtreeMedium(context) ?: Typeface.DEFAULT_BOLD
+
+    val lines = ghost.split('\n')
+    val firstLineText = lines.firstOrNull().orEmpty()
+    val lineCols = try { text.getColumnCount(line) } catch (_: Throwable) { col }
+    val hasTrailingCharsOnLine = col < lineCols
+
+    canvas.save()
+    canvas.clipRect(textStartX, 0f, width.toFloat(), height.toFloat())
+
+    if (firstLineText.isNotEmpty()) {
+      val textW = ghostTextPaint.measureText(firstLineText)
+      val drawX = (if (hasTrailingCharsOnLine) cursorX + 4f * d else cursorX).coerceAtLeast(textStartX)
+      if (hasTrailingCharsOnLine || lines.size == 1) {
+        val top = rowTopPx + 1f * d
+        val bottom = rowBottomPx - 1f * d
+        tmpRectF.set(drawX - 2f * d, top, (drawX + textW + 8f * d).coerceAtMost(width.toFloat() - 2f * d), bottom)
+        canvas.drawRoundRect(tmpRectF, 4f * d, 4f * d, ghostBlockBgPaint)
+        if (hasTrailingCharsOnLine) {
+          canvas.drawRoundRect(tmpRectF, 4f * d, 4f * d, ghostBlockStrokePaint)
+        }
+      }
+      canvas.drawText(firstLineText, drawX, baseline, ghostTextPaint)
+      if (lines.size == 1) {
+        val tabBadge = " ⇥"
+        val badgeX = drawX + textW + (if (hasTrailingCharsOnLine) 6f * d else 2f * d)
+        if (badgeX + ghostHintPaint.measureText(tabBadge) < width.toFloat() - 4f * d) {
+          canvas.drawText(tabBadge, badgeX, baseline, ghostHintPaint)
+        }
+      }
+    } else if (lines.size > 1) {
+      canvas.drawText(" ⇥", cursorX.coerceAtLeast(textStartX) + 2f * d, baseline, ghostHintPaint)
+    }
+
+    if (lines.size > 1) {
+      val lineStr = try { text.getLineString(line) } catch (_: Throwable) { "" }
+      val leadingWs = lineStr.takeWhile { it == ' ' || it == '\t' }
+      val indentX = getCharOffsetX(line, leadingWs.length.coerceAtMost(lineCols)).coerceIn(textStartX + 4f * d, (width.toFloat() - 80f * d).coerceAtLeast(textStartX + 4f * d))
+      val extraLines = lines.drop(1).take(6)
+      val maxLineW = extraLines.maxOfOrNull { ghostTextPaint.measureText(it) } ?: 0f
+      val boxTop = rowBottomPx + 2f * d
+      val boxBottom = boxTop + extraLines.size * rowH + 8f * d
+      val boxRight = (indentX + maxLineW + 18f * d).coerceAtMost(width.toFloat() - 6f * d)
+      tmpRectF.set(indentX - 4f * d, boxTop, boxRight.coerceAtLeast(indentX + 48f * d), boxBottom)
+      canvas.drawRoundRect(tmpRectF, 8f * d, 8f * d, ghostBlockBgPaint)
+      canvas.drawRoundRect(tmpRectF, 8f * d, 8f * d, ghostBlockStrokePaint)
+
+      extraLines.forEachIndexed { idx, lText ->
+        val y = boxTop + (idx + 1) * rowH - (rowH - textSizePx) * 0.3f
+        canvas.drawText(lText, indentX + 4f * d, y, ghostTextPaint)
+      }
+    }
+
+    canvas.restore()
   }
 }

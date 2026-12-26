@@ -31,15 +31,15 @@
     android:layout_alignParentStart="true"
     android:layout_alignParentEnd="true"
     android:layout_centerHorizontal="true"
-    app:cardCornerRadius="12dp"
+    app:cardCornerRadius="14dp"
     android:layout_marginStart="12dp"
     android:layout_marginEnd="12dp"
     android:layout_marginLeft="12dp"
     android:layout_marginRight="12dp"
     app:strokeWidth="1dp"
-    app:strokeColor="#282E3A"
+    app:strokeColor="?attr/dsBorder"
     app:cardElevation="0dp"
-    app:cardBackgroundColor="#16191F">
+    app:cardBackgroundColor="?attr/dsSurface">
 
     <FrameLayout
       android:id="@+id/blurView"
@@ -76,6 +76,10 @@
     style="@style/AppTheme.TabLayout"
     android:layout_width="match_parent"
     android:layout_height="wrap_content"
+    android:background="?attr/dsSurface"
+    app:tabIndicatorColor="?attr/dsAccent"
+    app:tabSelectedTextColor="?attr/dsAccent"
+    app:tabTextColor="?attr/dsTextSecondary"
     android:layout_below="@id/cardView" />
 
   <androidx.legacy.widget.Space
@@ -87,7 +91,7 @@
 
   <androidx.viewpager2.widget.ViewPager2
     android:id="@+id/pager"
-    android:background="?android:attr/colorBackground"
+    android:background="?attr/dsBg"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
     android:layout_above="@id/space_bottom"
@@ -102,13 +106,15 @@
     android:layout_above="@id/space_bottom"
     android:layout_alignParentEnd="true"
     android:layout_margin="16dp"
-    app:fabCustomSize="42dp"
-    app:maxImageSize="22dp"
+    app:backgroundTint="?attr/dsSurfaceRaised"
+    app:tint="?attr/dsTextPrimary"
+    app:fabCustomSize="44dp"
+    app:maxImageSize="20dp"
     app:elevation="0dp"
     app:hoveredFocusedTranslationZ="0dp"
     app:pressedTranslationZ="0dp"
-    app:shapeAppearanceOverlay="@style/ShapeAppearance.Material3.Corner.Medium"
-    android:src="@drawable/ic_sweep_delete" />
+    app:shapeAppearanceOverlay="@style/ShapeAppearance.Cursed.Pill"
+    android:src="@drawable/ic_lucide_trash_2" />
 
   <com.google.android.material.floatingactionbutton.FloatingActionButton
     android:id="@+id/share_output_fab"
@@ -120,12 +126,14 @@
     android:layout_marginTop="16dp"
     android:layout_marginEnd="16dp"
     android:layout_marginBottom="16dp"
-    app:fabCustomSize="42dp"
-    app:maxImageSize="22dp"
+    app:backgroundTint="?attr/dsSurfaceRaised"
+    app:tint="?attr/dsTextPrimary"
+    app:fabCustomSize="44dp"
+    app:maxImageSize="20dp"
     app:elevation="0dp"
     app:hoveredFocusedTranslationZ="0dp"
     app:pressedTranslationZ="0dp"
-    app:shapeAppearanceOverlay="@style/ShapeAppearance.Material3.Corner.Medium"
-    android:src="@drawable/ic_share" />
+    app:shapeAppearanceOverlay="@style/ShapeAppearance.Cursed.Pill"
+    android:src="@drawable/ic_lucide_share_2" />
 
 </RelativeLayout>

@@ -62,10 +62,10 @@
             app:boxBackgroundMode="filled"
             app:boxStrokeWidth="0dp"
             app:boxStrokeWidthFocused="0dp"
-            app:boxCornerRadiusTopStart="20dp"
-            app:boxCornerRadiusTopEnd="20dp"
-            app:boxCornerRadiusBottomStart="20dp"
-            app:boxCornerRadiusBottomEnd="20dp">
+            app:boxCornerRadiusTopStart="10dp"
+            app:boxCornerRadiusTopEnd="10dp"
+            app:boxCornerRadiusBottomStart="10dp"
+            app:boxCornerRadiusBottomEnd="10dp">
 
             <AutoCompleteTextView
                 android:id="@+id/agent_dropdown"
@@ -88,7 +88,7 @@
             app:cardBackgroundColor="@android:color/transparent"
             app:strokeColor="?attr/colorOnBackground"
             app:strokeWidth="1dp"
-            app:cardCornerRadius="24dp">
+            app:cardCornerRadius="14dp">
 
             <androidx.constraintlayout.widget.ConstraintLayout
                 android:layout_width="match_parent"

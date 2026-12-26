@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+  <!-- ================================================================ -->
+  <!--  CURSED ACS Design System — Light Theme Palette (values)         -->
+  <!-- ================================================================ -->
+  <color name="ds_bg">#F7F8FA</color>
+  <color name="ds_surface">#FFFFFF</color>
+  <color name="ds_surface_raised">#EEF1F5</color>
+  <color name="ds_border">#DDE2EA</color>
+  <color name="ds_text_primary">#14171C</color>
+  <color name="ds_text_secondary">#5B6472</color>
+
+  <color name="ds_accent">#7C3AED</color>
+  <color name="ds_on_accent">#FFFFFF</color>
+  <color name="ds_accent_tint">#EDE9FE</color>
+  <color name="ds_accent_secondary">#B86E00</color>
+
+  <color name="ds_success">#22C55E</color>
+  <color name="ds_success_tint">#DCFCE7</color>
+  <color name="ds_warning">#B86E00</color>
+  <color name="ds_warning_tint">#FEF6E6</color>
+  <color name="ds_error">#D92D43</color>
+  <color name="ds_error_tint">#FDECEE</color>
+  <color name="ds_info">#1D6FD6</color>
+  <color name="ds_info_tint">#EBF3FE</color>
+
+  <color name="ds_scrim">#6614171C</color>
+  <color name="ds_ripple">#1A7C3AED</color>
+  <color name="ds_drag_handle">#C2CAD6</color>
+  <color name="ds_shimmer_base">#E6EAF0</color>
+  <color name="ds_shimmer_highlight">#F4F6F9</color>
+</resources>

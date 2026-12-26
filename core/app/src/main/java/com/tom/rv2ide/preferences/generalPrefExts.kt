@@ -26,6 +26,8 @@ import com.tom.rv2ide.preferences.internal.GeneralPreferences
 import com.tom.rv2ide.resources.R.drawable
 import com.tom.rv2ide.resources.R.string
 import com.tom.rv2ide.resources.localization.LocaleProvider
+import com.tom.rv2ide.ui.design.CursedToast
+import com.tom.rv2ide.ui.design.ThemePreferenceManager
 import com.tom.rv2ide.ui.themes.IDETheme
 import com.tom.rv2ide.ui.themes.IThemeManager
 import kotlinx.parcelize.IgnoredOnParcel
@@ -103,7 +105,7 @@ class UiMode(
     override val key: String = GeneralPreferences.UI_MODE,
     override val title: Int = R.string.idepref_general_uiMode,
     override val summary: Int? = R.string.idepref_general_uiMode_summary,
-    override val icon: Int? = R.drawable.ic_ui_mode,
+    override val icon: Int? = drawable.ic_lucide_sun,
 ) : SingleChoicePreference() {
 
   @IgnoredOnParcel override val dialogCancellable = true
@@ -133,16 +135,15 @@ class UiMode(
       position: Int,
   ) {
     val newMode = (entry?.data as? Int?) ?: AppCompatDelegate.MODE_NIGHT_FOLLOW_SYSTEM
-    val currentMode = GeneralPreferences.uiMode
-    if (newMode == currentMode) return
-
-    AppRestartDialog.show(preference.context) { restart ->
-        if (restart) { 
-            GeneralPreferences.uiMode = newMode
-            android.widget.Toast.makeText(preference.context, "Restarting...", android.widget.Toast.LENGTH_SHORT).show()
-            Handler(Looper.getMainLooper()).postDelayed({ AppRestartDialog.restartApp(preference.context) }, 400)
-        }
+    if (newMode == GeneralPreferences.uiMode) return
+    val act = preference.context as? android.app.Activity
+    if (act != null) {
+      ThemePreferenceManager.setThemeMode(act, newMode)
+    } else {
+      GeneralPreferences.uiMode = newMode
+      AppCompatDelegate.setDefaultNightMode(newMode)
     }
+    CursedToast.success(preference.context, "Theme updated")
   }
 }
 
@@ -151,7 +152,7 @@ class ThemeSelector(
     override val key: String = GeneralPreferences.SELECTED_THEME,
     override val title: Int = R.string.idepref_general_themeSelector_title,
     override val summary: Int? = R.string.idepref_general_themeSelector_summary,
-    override val icon: Int? = R.drawable.ic_color_scheme,
+    override val icon: Int? = drawable.ic_lucide_palette,
 ) : SingleChoicePreference() {
 
   @IgnoredOnParcel private val themes = IDETheme.entries

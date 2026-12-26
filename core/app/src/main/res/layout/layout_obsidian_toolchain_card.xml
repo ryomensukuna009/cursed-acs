@@ -4,10 +4,10 @@
     android:layout_width="match_parent"
     android:layout_height="wrap_content"
     android:layout_marginBottom="12dp"
-    app:cardBackgroundColor="#16191F"
-    app:cardCornerRadius="8dp"
+    app:cardBackgroundColor="?attr/dsSurface"
+    app:cardCornerRadius="@dimen/ds_radius_card"
     app:cardElevation="0dp"
-    app:strokeColor="#282E3A"
+    app:strokeColor="?attr/dsBorder"
     app:strokeWidth="1dp">
 
     <LinearLayout
@@ -34,8 +34,8 @@
                     android:layout_width="18dp"
                     android:layout_height="18dp"
                     android:layout_gravity="center"
-                    android:src="@drawable/ic_package"
-                    app:tint="#6E8BFF" />
+                    android:src="@drawable/ic_lucide_layers"
+                    app:tint="?attr/dsAccent" />
 
             </FrameLayout>
 
@@ -51,22 +51,23 @@
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:ellipsize="end"
+                    android:fontFamily="@font/sora_medium"
                     android:maxLines="1"
                     android:text="Toolchain"
-                    android:textColor="#F1F3F5"
-                    android:textSize="15sp"
-                    android:textStyle="bold" />
+                    android:textColor="?attr/dsTextPrimary"
+                    android:textSize="15.5sp" />
 
                 <TextView
                     android:id="@+id/tvCardSubtitle"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
-                    android:layout_marginTop="1dp"
+                    android:layout_marginTop="2dp"
                     android:ellipsize="middle"
+                    android:fontFamily="@font/jetbrains_mono_regular"
                     android:maxLines="1"
                     android:text="Install directory"
-                    android:textColor="#9AA3B2"
-                    android:textSize="11.5sp" />
+                    android:textColor="?attr/dsTextSecondary"
+                    android:textSize="11sp" />
 
             </LinearLayout>
 
@@ -75,10 +76,11 @@
                 android:layout_width="wrap_content"
                 android:layout_height="26dp"
                 android:background="@drawable/bg_obsidian_row_6dp"
+                android:fontFamily="@font/jetbrains_mono_medium"
                 android:gravity="center"
                 android:paddingHorizontal="8dp"
                 android:text="0 installed"
-                android:textColor="#9AA3B2"
+                android:textColor="?attr/dsTextSecondary"
                 android:textSize="11sp" />
 
         </LinearLayout>
@@ -115,9 +117,10 @@
                     android:layout_marginEnd="8dp"
                     android:layout_weight="1"
                     android:ellipsize="end"
+                    android:fontFamily="@font/figtree_medium"
                     android:maxLines="1"
                     android:text="Active: None"
-                    android:textColor="#F1F3F5"
+                    android:textColor="?attr/dsTextPrimary"
                     android:textSize="12.5sp" />
 
                 <com.google.android.material.button.MaterialButton
@@ -125,6 +128,7 @@
                     style="@style/Widget.Material3.Button.OutlinedButton"
                     android:layout_width="wrap_content"
                     android:layout_height="30dp"
+                    android:fontFamily="@font/figtree_medium"
                     android:insetTop="0dp"
                     android:insetBottom="0dp"
                     android:minWidth="0dp"
@@ -132,12 +136,12 @@
                     android:paddingHorizontal="10dp"
                     android:text="Custom"
                     android:textAllCaps="false"
-                    android:textColor="#6E8BFF"
+                    android:textColor="?attr/dsAccent"
                     android:textSize="11sp"
                     android:visibility="gone"
-                    app:backgroundTint="#1A2238"
-                    app:cornerRadius="6dp"
-                    app:strokeColor="#3A4D8F"
+                    app:backgroundTint="?attr/dsAccentTint"
+                    app:cornerRadius="8dp"
+                    app:strokeColor="?attr/dsAccent"
                     app:strokeWidth="1dp" />
 
             </LinearLayout>
@@ -149,6 +153,7 @@
                 android:layout_height="30dp"
                 android:layout_gravity="end"
                 android:layout_marginTop="6dp"
+                android:fontFamily="@font/figtree_medium"
                 android:insetTop="0dp"
                 android:insetBottom="0dp"
                 android:minWidth="0dp"
@@ -156,12 +161,12 @@
                 android:paddingHorizontal="10dp"
                 android:text="Restart Daemon"
                 android:textAllCaps="false"
-                android:textColor="#6E8BFF"
+                android:textColor="?attr/dsAccent"
                 android:textSize="11sp"
                 android:visibility="gone"
-                app:backgroundTint="#1A2238"
-                app:cornerRadius="6dp"
-                app:strokeColor="#3A4D8F"
+                app:backgroundTint="?attr/dsAccentTint"
+                app:cornerRadius="8dp"
+                app:strokeColor="?attr/dsAccent"
                 app:strokeWidth="1dp" />
 
         </LinearLayout>
@@ -183,16 +188,16 @@
                 android:layout_marginEnd="8dp"
                 android:layout_weight="1"
                 android:hint="Select version to install"
-                app:boxBackgroundColor="#1D212A"
-                app:boxCornerRadiusBottomEnd="6dp"
-                app:boxCornerRadiusBottomStart="6dp"
-                app:boxCornerRadiusTopEnd="6dp"
-                app:boxCornerRadiusTopStart="6dp"
-                app:boxStrokeColor="#282E3A"
+                app:boxBackgroundColor="?attr/dsSurfaceRaised"
+                app:boxCornerRadiusBottomEnd="10dp"
+                app:boxCornerRadiusBottomStart="10dp"
+                app:boxCornerRadiusTopEnd="10dp"
+                app:boxCornerRadiusTopStart="10dp"
+                app:boxStrokeColor="?attr/dsBorder"
                 app:boxStrokeWidth="1dp"
                 app:boxStrokeWidthFocused="1dp"
-                app:endIconTint="#9AA3B2"
-                app:hintTextColor="#9AA3B2">
+                app:endIconTint="?attr/dsTextSecondary"
+                app:hintTextColor="?attr/dsTextSecondary">
 
                 <AutoCompleteTextView
                     android:id="@+id/actvVersionPicker"
@@ -202,10 +207,11 @@
                     android:ellipsize="end"
                     android:focusable="false"
                     android:focusableInTouchMode="false"
+                    android:fontFamily="@font/figtree_medium"
                     android:inputType="none"
                     android:maxLines="1"
                     android:paddingVertical="10dp"
-                    android:textColor="#F1F3F5"
+                    android:textColor="?attr/dsTextPrimary"
                     android:textSize="13sp" />
 
             </com.google.android.material.textfield.TextInputLayout>
@@ -216,20 +222,20 @@
                 android:layout_width="wrap_content"
                 android:layout_height="44dp"
                 android:layout_marginTop="2dp"
+                android:fontFamily="@font/figtree_medium"
                 android:insetTop="0dp"
                 android:insetBottom="0dp"
                 android:paddingHorizontal="14dp"
                 android:text="Download"
                 android:textAllCaps="false"
-                android:textColor="#0D0F12"
+                android:textColor="?attr/dsOnAccent"
                 android:textSize="12.5sp"
-                android:textStyle="bold"
-                app:backgroundTint="#6E8BFF"
-                app:cornerRadius="6dp"
-                app:icon="@drawable/download"
+                app:backgroundTint="?attr/dsAccent"
+                app:cornerRadius="10dp"
+                app:icon="@drawable/ic_lucide_download"
                 app:iconPadding="6dp"
                 app:iconSize="16dp"
-                app:iconTint="#0D0F12" />
+                app:iconTint="?attr/dsOnAccent" />
 
         </LinearLayout>
 
@@ -248,8 +254,8 @@
                 android:id="@+id/progressDownload"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                app:indicatorColor="#6E8BFF"
-                app:trackColor="#282E3A"
+                app:indicatorColor="?attr/dsAccent"
+                app:trackColor="?attr/dsBorder"
                 app:trackCornerRadius="4dp"
                 app:trackThickness="5dp" />
 
@@ -267,9 +273,10 @@
                     android:layout_marginEnd="8dp"
                     android:layout_weight="1"
                     android:ellipsize="end"
+                    android:fontFamily="@font/figtree_regular"
                     android:maxLines="1"
                     android:text="Downloading..."
-                    android:textColor="#9AA3B2"
+                    android:textColor="?attr/dsTextSecondary"
                     android:textSize="11.5sp" />
 
                 <com.google.android.material.button.MaterialButton
@@ -277,6 +284,7 @@
                     style="@style/Widget.Material3.Button.OutlinedButton"
                     android:layout_width="wrap_content"
                     android:layout_height="28dp"
+                    android:fontFamily="@font/figtree_medium"
                     android:insetTop="0dp"
                     android:insetBottom="0dp"
                     android:minWidth="0dp"
@@ -284,11 +292,11 @@
                     android:paddingHorizontal="10dp"
                     android:text="Cancel"
                     android:textAllCaps="false"
-                    android:textColor="#F85149"
+                    android:textColor="?attr/dsError"
                     android:textSize="11sp"
-                    app:backgroundTint="#261316"
-                    app:cornerRadius="6dp"
-                    app:strokeColor="#522328"
+                    app:backgroundTint="?attr/dsErrorTint"
+                    app:cornerRadius="8dp"
+                    app:strokeColor="?attr/dsError"
                     app:strokeWidth="1dp" />
 
             </LinearLayout>
@@ -300,7 +308,7 @@
             android:layout_width="match_parent"
             android:layout_height="1dp"
             android:layout_marginTop="12dp"
-            android:background="#222733" />
+            android:background="?attr/dsBorder" />
 
         <TextView
             android:id="@+id/tvInstalledHeader"
@@ -308,10 +316,10 @@
             android:layout_height="wrap_content"
             android:layout_marginTop="10dp"
             android:layout_marginBottom="4dp"
+            android:fontFamily="@font/figtree_semibold"
             android:text="INSTALLED VERSIONS"
-            android:textColor="#9AA3B2"
-            android:textSize="10.5sp"
-            android:textStyle="bold" />
+            android:textColor="?attr/dsTextSecondary"
+            android:textSize="10.5sp" />
 
         <LinearLayout
             android:id="@+id/containerInstalledVersions"
@@ -323,9 +331,10 @@
             android:id="@+id/tvEmptyInstalled"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
+            android:fontFamily="@font/figtree_regular"
             android:paddingVertical="8dp"
             android:text="No versions installed yet."
-            android:textColor="#6B7280"
+            android:textColor="?attr/dsTextSecondary"
             android:textSize="12sp"
             android:visibility="gone" />
 

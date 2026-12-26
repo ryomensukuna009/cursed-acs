@@ -1,62 +1,98 @@
 <?xml version="1.0" encoding="utf-8"?>
-<androidx.constraintlayout.widget.ConstraintLayout xmlns:android="http://schemas.android.com/apk/res/android"
+<androidx.constraintlayout.widget.ConstraintLayout
+  xmlns:android="http://schemas.android.com/apk/res/android"
   xmlns:app="http://schemas.android.com/apk/res-auto"
   xmlns:tools="http://schemas.android.com/tools"
   android:layout_width="match_parent"
   android:layout_height="match_parent"
+  android:background="?attr/dsBg"
   android:animateLayoutChanges="true"
-  android:orientation="vertical"
   tools:ignore="RtlCompat">
 
-    <com.google.android.material.appbar.AppBarLayout
-      android:id="@+id/appbar"
+  <com.google.android.material.appbar.AppBarLayout
+    android:id="@+id/appbar"
+    android:layout_width="match_parent"
+    android:layout_height="wrap_content"
+    android:background="?attr/dsSurface"
+    android:fitsSystemWindows="true"
+    app:elevation="0dp"
+    app:layout_constraintEnd_toEndOf="parent"
+    app:layout_constraintStart_toStartOf="parent"
+    app:layout_constraintTop_toTopOf="parent">
+
+    <com.google.android.material.appbar.MaterialToolbar
+      android:id="@+id/appToolBar"
       android:layout_width="match_parent"
-      android:layout_height="wrap_content"
-      app:layout_behavior="com.google.android.material.appbar.AppBarLayout$Behavior"
-      app:layout_constraintEnd_toEndOf="parent"
-      app:layout_constraintStart_toStartOf="parent"
-      app:layout_constraintTop_toTopOf="parent"
-      android:background="@android:color/transparent"
-      android:fitsSystemWindows="true">
+      android:layout_height="?attr/actionBarSize"
+      app:title="CURSED ANDROID CODE STUDIO"
+      app:subtitle="Native Workspace"
+      app:titleMarginStart="16dp"
+      app:titleMarginEnd="4dp"
+      app:titleTextAppearance="@style/TextAppearance.Cursed.ToolbarTitle"
+      app:subtitleTextAppearance="@style/TextAppearance.Cursed.Caption"
+      app:titleTextColor="?attr/dsTextPrimary"
+      app:subtitleTextColor="?attr/dsTextSecondary"
+      app:subtitleCentered="false"
+      app:titleCentered="false">
 
-        <com.google.android.material.appbar.MaterialToolbar
-          android:id="@+id/appToolBar"
-          android:layout_width="match_parent"
-          android:layout_height="?attr/actionBarSize"
-          app:titleTextAppearance="@style/TextAppearance.AndroidIDE.TitleLarge.Bold"
-          app:subtitleTextAppearance="@style/TextAppearance.Material3.BodySmall"
-          app:title="@string/app_name"
-          app:subtitle="@string/subtitle_desc"
-          app:subtitleCentered="true"
-          app:titleCentered="true" />
-    </com.google.android.material.appbar.AppBarLayout>
-    <FrameLayout
-      android:id="@+id/fragment_containers_parent"
-      android:layout_width="0dp"
-      android:layout_height="0dp"
-      app:layout_constraintBottom_toBottomOf="parent"
-      app:layout_constraintEnd_toEndOf="parent"
-      app:layout_constraintStart_toStartOf="parent"
-      app:layout_constraintTop_toBottomOf="@id/appbar">
+      <ImageButton
+        android:id="@+id/btnMainThemeToggle"
+        android:layout_width="44dp"
+        android:layout_height="44dp"
+        android:layout_gravity="end|center_vertical"
+        android:background="?attr/selectableItemBackgroundBorderless"
+        android:contentDescription="Switch Dark or Light theme"
+        android:padding="10dp"
+        android:scaleType="centerInside"
+        android:src="@drawable/ic_lucide_sun"
+        app:tint="?attr/dsTextPrimary" />
 
-      <androidx.fragment.app.FragmentContainerView
-        android:id="@+id/main"
-        android:name="com.tom.rv2ide.fragments.MainFragment"
-        android:layout_width="match_parent"
-        android:layout_height="match_parent" />
+      <ImageButton
+        android:id="@+id/btnMainSettings"
+        android:layout_width="44dp"
+        android:layout_height="44dp"
+        android:layout_gravity="end|center_vertical"
+        android:layout_marginEnd="6dp"
+        android:background="?attr/selectableItemBackgroundBorderless"
+        android:contentDescription="@string/msg_preferences"
+        android:padding="10dp"
+        android:scaleType="centerInside"
+        android:src="@drawable/ic_lucide_settings"
+        app:tint="?attr/dsTextSecondary" />
+    </com.google.android.material.appbar.MaterialToolbar>
 
-      <androidx.fragment.app.FragmentContainerView
-        android:id="@+id/template_list"
-        android:name="com.tom.rv2ide.fragments.TemplateListFragment"
-        android:layout_width="match_parent"
-        android:layout_height="match_parent" />
+    <View
+      android:layout_width="match_parent"
+      android:layout_height="1dp"
+      android:background="?attr/dsBorder" />
+  </com.google.android.material.appbar.AppBarLayout>
 
-      <androidx.fragment.app.FragmentContainerView
-        android:id="@+id/template_details"
-        android:name="com.tom.rv2ide.fragments.TemplateDetailsFragment"
-        android:layout_width="match_parent"
-        android:layout_height="match_parent" />
+  <FrameLayout
+    android:id="@+id/fragment_containers_parent"
+    android:layout_width="0dp"
+    android:layout_height="0dp"
+    app:layout_constraintBottom_toBottomOf="parent"
+    app:layout_constraintEnd_toEndOf="parent"
+    app:layout_constraintStart_toStartOf="parent"
+    app:layout_constraintTop_toBottomOf="@id/appbar">
 
-    </FrameLayout>
+    <androidx.fragment.app.FragmentContainerView
+      android:id="@+id/main"
+      android:name="com.tom.rv2ide.fragments.MainFragment"
+      android:layout_width="match_parent"
+      android:layout_height="match_parent" />
 
-  </androidx.constraintlayout.widget.ConstraintLayout>
+    <androidx.fragment.app.FragmentContainerView
+      android:id="@+id/template_list"
+      android:name="com.tom.rv2ide.fragments.TemplateListFragment"
+      android:layout_width="match_parent"
+      android:layout_height="match_parent" />
+
+    <androidx.fragment.app.FragmentContainerView
+      android:id="@+id/template_details"
+      android:name="com.tom.rv2ide.fragments.TemplateDetailsFragment"
+      android:layout_width="match_parent"
+      android:layout_height="match_parent" />
+  </FrameLayout>
+
+</androidx.constraintlayout.widget.ConstraintLayout>

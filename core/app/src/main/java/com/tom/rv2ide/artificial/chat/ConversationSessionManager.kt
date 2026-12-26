@@ -47,7 +47,7 @@ class ConversationSessionManager(
     private val runningSessionIds = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
     private val listeners = CopyOnWriteArrayList<ConversationListener>()
     private var lastStreamNotifyTime: Long = 0L
-    private val STREAM_NOTIFY_INTERVAL_MS = 60L
+    private val STREAM_NOTIFY_INTERVAL_MS = 65L
 
     private val _activeConversationFlow = MutableStateFlow(ChatConversation())
     val activeConversationFlow: StateFlow<ChatConversation> = _activeConversationFlow.asStateFlow()
@@ -527,12 +527,14 @@ class ConversationSessionManager(
         conversationId: String? = null
     ): ChatMessageItem {
         val conv = (conversationId?.let { conversationsById[it] }) ?: getActiveConversation(projectPath)
+        val lastTs = conv.messages.lastOrNull()?.timestamp ?: 0L
+        val msgTs = maxOf(System.currentTimeMillis(), lastTs + 1L)
         val msg = ChatMessageItem(
             id = UUID.randomUUID().toString(),
             conversationId = conv.id,
             role = ChatRole.USER,
             content = content.trim(),
-            timestamp = System.currentTimeMillis(),
+            timestamp = msgTs,
             providerId = providerId,
             providerName = providerName,
             modelId = modelId,
@@ -593,19 +595,21 @@ class ConversationSessionManager(
         conversationId: String? = null
     ): ChatMessageItem {
         val conv = (conversationId?.let { conversationsById[it] }) ?: getActiveConversation(projectPath)
+        val lastTs = conv.messages.lastOrNull()?.timestamp ?: 0L
+        val msgTs = maxOf(System.currentTimeMillis(), requestStartMs, lastTs + 1L)
         val msg = ChatMessageItem(
             id = UUID.randomUUID().toString(),
             conversationId = conv.id,
             role = ChatRole.ASSISTANT,
             content = "",
-            timestamp = System.currentTimeMillis(),
+            timestamp = msgTs,
             providerId = providerId,
             providerName = providerName,
             modelId = modelId,
             isStreaming = true,
             activeToolStatus = initialStatus,
             toolStatusHistory = if (!initialStatus.isNullOrBlank()) listOf(initialStatus) else emptyList(),
-            requestStartMs = requestStartMs
+            requestStartMs = maxOf(requestStartMs, msgTs)
         )
         val updated = conv.copy(
             updatedAt = msg.timestamp,
@@ -1328,12 +1332,15 @@ class ConversationSessionManager(
     }
 
     fun formatDisplayContentFromModelStream(rawText: String): String {
+        val updatedTagRegex = Regex("""\[(?:MAHI|MAIN)[_-]UPDATED\]""", RegexOption.IGNORE_CASE)
         var clean = rawText
             .replace(Regex("""(?s)<(thought|think|thinking|reasoning|analysis|reflection|scratchpad|internal_monologue)>.*?(?:</\1>|$)"""), "")
             .replace(Regex("""(?s)<\|thought\|>.*?(?:<\|/thought\|>|$)"""), "")
             .replace(Regex("""(?s)<\|begin_of_thought\|>.*?(?:<\|end_of_thought\|>|$)"""), "")
+            .replace(updatedTagRegex, "")
         clean = com.tom.rv2ide.artificial.transport.OpenAICompatibleAdapter.stripToolCallMarkup(clean)
             .replace(Regex("""</?(?:thought|think|thinking|reasoning|analysis|reflection|scratchpad|internal_monologue)>"""), "")
+            .replace(updatedTagRegex, "")
             .trim()
 
         if (!clean.contains("FILE_TO_MODIFY:") && !clean.contains("FILE_TO_CREATE:") && !clean.contains("FILE_TO_PATCH:")) {
@@ -1395,7 +1402,7 @@ class ConversationSessionManager(
         existing: List<AssistantBlock>,
         fullCleanText: String
     ): List<AssistantBlock> {
-        if (fullCleanText.isEmpty()) return existing
+        if (fullCleanText.isBlank()) return existing
         val blocks = existing.toMutableList()
         val lastIsMarkdown = blocks.lastOrNull() is AssistantBlock.MarkdownSegment
         val priorCount = if (lastIsMarkdown) blocks.size - 1 else blocks.size
@@ -1476,6 +1483,12 @@ class ConversationSessionManager(
                 }
             }
         }
+        // Drop trailing blank MarkdownSegment so consecutive inspections stay in one TimelineGroup
+        while (blocks.lastOrNull() is AssistantBlock.MarkdownSegment &&
+            (blocks.last() as AssistantBlock.MarkdownSegment).text.isBlank()
+        ) {
+            blocks.removeAt(blocks.lastIndex)
+        }
         val last = blocks.lastOrNull()
         if (last is AssistantBlock.TimelineGroup) {
             val newSteps = last.steps + event
@@ -1526,7 +1539,18 @@ class ConversationSessionManager(
         if (running != null) {
             return running.title.ifBlank { "Working..." }
         }
-        val reads = steps.count { it.eventType == ActivityEventType.FILE_READ || it.eventType == ActivityEventType.SEARCH }
+        val reads = steps.count {
+            it.eventType == ActivityEventType.FILE_READ ||
+                it.eventType == ActivityEventType.SEARCH ||
+                it.metadata["canonicalTool"] in setOf(
+                    "list_directory",
+                    "list_dir",
+                    "list_files",
+                    "list_project_files",
+                    "inspect_file_info",
+                    "get_file_outline"
+                )
+        }
         val writes = steps.count { it.eventType == ActivityEventType.FILE_WRITE }
         val cmds = steps.count { it.eventType == ActivityEventType.TERMINAL_COMMAND }
         val totalDurMs = steps.sumOf { it.durationMs }

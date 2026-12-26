@@ -45,12 +45,12 @@
             android:padding="10dp"
             android:gravity="center_vertical">
 
-            <TextView
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:text="⚠"
-                android:textColor="@color/ai_status_warning"
-                android:textSize="15sp" />
+            <ImageView
+                android:layout_width="16dp"
+                android:layout_height="16dp"
+                android:src="@drawable/ic_lucide_alert_triangle"
+                app:tint="?attr/dsWarning"
+                android:contentDescription="Warning" />
 
             <TextView
                 android:id="@+id/tvReviewConflictDetail"
@@ -159,9 +159,10 @@
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="4dp"
-                android:text="✓ In sync with AI output"
-                android:textSize="11sp"
-                android:textColor="@color/ai_status_success" />
+                android:text="In sync with AI output"
+                android:textSize="11.5sp"
+                android:fontFamily="@font/figtree_medium"
+                android:textColor="?attr/dsSuccess" />
 
             <!-- Visual Diff View -->
             <com.tom.rv2ide.ui.MaxHeightNestedScrollView

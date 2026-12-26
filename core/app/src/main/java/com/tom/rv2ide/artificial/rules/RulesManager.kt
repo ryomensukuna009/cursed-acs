@@ -507,14 +507,14 @@ class RulesManager private constructor(private val appContext: Context) {
             }
             textCol.addView(TextView(context).apply {
                 text = title
-                textSize = 12.5f
-                typeface = Typeface.DEFAULT_BOLD
-                setTextColor(ObsidianDialogHelper.TEXT_PRIMARY)
+                textSize = 13f
+                typeface = com.tom.rv2ide.ui.design.DesignTokens.figtreeMedium(context)
+                setTextColor(com.tom.rv2ide.ui.design.DesignTokens.textPrimary(context))
             })
             textCol.addView(TextView(context).apply {
                 text = sub
-                textSize = 10.5f
-                setTextColor(ObsidianDialogHelper.TEXT_MUTED)
+                textSize = 11f
+                setTextColor(com.tom.rv2ide.ui.design.DesignTokens.textSecondary(context))
                 maxLines = 1
                 ellipsize = TextUtils.TruncateAt.MIDDLE
             })
@@ -558,24 +558,24 @@ class RulesManager private constructor(private val appContext: Context) {
         }
         val editorTitle = TextView(context).apply {
             text = "Edit Rule File"
-            textSize = 12f
-            typeface = Typeface.DEFAULT_BOLD
-            setTextColor(ObsidianDialogHelper.TEXT_SECONDARY)
+            textSize = 12.5f
+            typeface = com.tom.rv2ide.ui.design.DesignTokens.figtreeMedium(context)
+            setTextColor(com.tom.rv2ide.ui.design.DesignTokens.textSecondary(context))
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
         editorHeaderRow.addView(editorTitle)
 
         val importBtn = TextView(context).apply {
             text = "Import File"
-            textSize = 11.5f
-            typeface = Typeface.DEFAULT_BOLD
-            setTextColor(ObsidianDialogHelper.ACCENT_INDIGO)
-            setPadding(px(10), px(5), px(10), px(5))
-            background = ObsidianDialogHelper.rippleSurface(
+            textSize = 12f
+            typeface = com.tom.rv2ide.ui.design.DesignTokens.figtreeMedium(context)
+            setTextColor(com.tom.rv2ide.ui.design.DesignTokens.accent(context))
+            setPadding(px(12), px(5), px(12), px(5))
+            background = com.tom.rv2ide.ui.design.DesignTokens.pillDrawable(
                 context,
-                ObsidianDialogHelper.BG_INDIGO_FILL,
-                ObsidianDialogHelper.STROKE_INDIGO,
-                6
+                com.tom.rv2ide.ui.design.DesignTokens.accentTint(context),
+                com.tom.rv2ide.ui.design.DesignTokens.accent(context),
+                1
             )
             isClickable = true
             isFocusable = true
@@ -609,8 +609,8 @@ class RulesManager private constructor(private val appContext: Context) {
         }
 
         val statusTv = TextView(context).apply {
-            textSize = 11f
-            setTextColor(ObsidianDialogHelper.TEXT_MUTED)
+            textSize = 11.5f
+            setTextColor(com.tom.rv2ide.ui.design.DesignTokens.textSecondary(context))
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
@@ -624,14 +624,14 @@ class RulesManager private constructor(private val appContext: Context) {
             } else ""
             editorInput.setText(text)
             statusTv.text = "Target: ${target.absolutePath}"
-            statusTv.setTextColor(ObsidianDialogHelper.TEXT_MUTED)
+            statusTv.setTextColor(com.tom.rv2ide.ui.design.DesignTokens.textSecondary(context))
         }
 
         fun applyImportedRuleText(importedRaw: String, sourceFileName: String) {
             val cleanImported = importedRaw.replace("\r\n", "\n").trim()
             if (cleanImported.isEmpty()) {
                 statusTv.text = "Selected file '$sourceFileName' is empty."
-                statusTv.setTextColor(ObsidianDialogHelper.STATUS_WARNING)
+                statusTv.setTextColor(com.tom.rv2ide.ui.design.DesignTokens.warning(context))
                 return
             }
             fun commitImported(finalContent: String) {
@@ -651,11 +651,11 @@ class RulesManager private constructor(private val appContext: Context) {
                     withContext(Dispatchers.Main) {
                         if (savedOk) {
                             statusTv.text = "Imported '$sourceFileName' → ${targetFile.name}"
-                            statusTv.setTextColor(Color.parseColor("#3FB950"))
+                            statusTv.setTextColor(com.tom.rv2ide.ui.design.DesignTokens.success(context))
                             onRulesUpdated?.invoke()
                         } else {
                             statusTv.text = "Loaded '$sourceFileName' into editor (tap Save Rules)"
-                            statusTv.setTextColor(ObsidianDialogHelper.STATUS_WARNING)
+                            statusTv.setTextColor(com.tom.rv2ide.ui.design.DesignTokens.warning(context))
                         }
                     }
                 }
@@ -792,14 +792,18 @@ class RulesManager private constructor(private val appContext: Context) {
                 val chip = TextView(context).apply {
                     text = label
                     textSize = 11.5f
-                    typeface = Typeface.MONOSPACE
-                    setTextColor(if (isSelected) ObsidianDialogHelper.ACCENT_INDIGO else ObsidianDialogHelper.TEXT_SECONDARY)
-                    setPadding(px(10), px(5), px(10), px(5))
-                    background = ObsidianDialogHelper.roundedSurface(
+                    typeface = com.tom.rv2ide.ui.design.DesignTokens.jetbrainsMonoRegular(context)
+                    setTextColor(
+                        if (isSelected) com.tom.rv2ide.ui.design.DesignTokens.accent(context)
+                        else com.tom.rv2ide.ui.design.DesignTokens.textSecondary(context)
+                    )
+                    setPadding(px(12), px(5), px(12), px(5))
+                    background = com.tom.rv2ide.ui.design.DesignTokens.pillDrawable(
                         context,
-                        if (isSelected) ObsidianDialogHelper.BG_INDIGO_FILL else ObsidianDialogHelper.BG_SURFACE,
-                        if (isSelected) ObsidianDialogHelper.STROKE_INDIGO else ObsidianDialogHelper.STROKE_HAIRLINE,
-                        6,
+                        if (isSelected) com.tom.rv2ide.ui.design.DesignTokens.accentTint(context)
+                        else com.tom.rv2ide.ui.design.DesignTokens.surface(context),
+                        if (isSelected) com.tom.rv2ide.ui.design.DesignTokens.accent(context)
+                        else com.tom.rv2ide.ui.design.DesignTokens.border(context),
                         1
                     )
                     layoutParams = LinearLayout.LayoutParams(
@@ -817,14 +821,13 @@ class RulesManager private constructor(private val appContext: Context) {
                 val addScoped = TextView(context).apply {
                     text = "+ Scoped Rule"
                     textSize = 11.5f
-                    typeface = Typeface.DEFAULT_BOLD
-                    setTextColor(Color.parseColor("#3FB950"))
-                    setPadding(px(10), px(5), px(10), px(5))
-                    background = ObsidianDialogHelper.roundedSurface(
+                    typeface = com.tom.rv2ide.ui.design.DesignTokens.figtreeMedium(context)
+                    setTextColor(com.tom.rv2ide.ui.design.DesignTokens.success(context))
+                    setPadding(px(12), px(5), px(12), px(5))
+                    background = com.tom.rv2ide.ui.design.DesignTokens.pillDrawable(
                         context,
-                        Color.parseColor("#112419"),
-                        Color.parseColor("#234E2E"),
-                        6,
+                        com.tom.rv2ide.ui.design.DesignTokens.successTint(context),
+                        com.tom.rv2ide.ui.design.DesignTokens.success(context),
                         1
                     )
                     setOnClickListener {
@@ -854,9 +857,9 @@ class RulesManager private constructor(private val appContext: Context) {
         // Starter Templates row
         val tplLabel = TextView(context).apply {
             text = "1-Tap Starter Templates"
-            textSize = 11.5f
-            typeface = Typeface.DEFAULT_BOLD
-            setTextColor(ObsidianDialogHelper.TEXT_SECONDARY)
+            textSize = 12f
+            typeface = com.tom.rv2ide.ui.design.DesignTokens.figtreeMedium(context)
+            setTextColor(com.tom.rv2ide.ui.design.DesignTokens.textSecondary(context))
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
@@ -870,14 +873,13 @@ class RulesManager private constructor(private val appContext: Context) {
             val (tplTitle, tplContent) = getTemplateContent(tplKey)
             tplRow.addView(TextView(context).apply {
                 text = tplTitle
-                textSize = 11f
-                setTextColor(ObsidianDialogHelper.TEXT_PRIMARY)
-                setPadding(px(10), px(5), px(10), px(5))
-                background = ObsidianDialogHelper.roundedSurface(
+                textSize = 11.5f
+                setTextColor(com.tom.rv2ide.ui.design.DesignTokens.textPrimary(context))
+                setPadding(px(12), px(5), px(12), px(5))
+                background = com.tom.rv2ide.ui.design.DesignTokens.pillDrawable(
                     context,
-                    ObsidianDialogHelper.BG_SURFACE,
-                    ObsidianDialogHelper.STROKE_HAIRLINE,
-                    6,
+                    com.tom.rv2ide.ui.design.DesignTokens.surface(context),
+                    com.tom.rv2ide.ui.design.DesignTokens.border(context),
                     1
                 )
                 layoutParams = LinearLayout.LayoutParams(
@@ -934,12 +936,12 @@ class RulesManager private constructor(private val appContext: Context) {
                 fileCache.remove(selectedFile.absolutePath)
                 scopedCache.remove(selectedFile.absolutePath)
                 statusTv.text = "Saved: ${selectedFile.name}"
-                statusTv.setTextColor(Color.parseColor("#3FB950"))
+                statusTv.setTextColor(com.tom.rv2ide.ui.design.DesignTokens.success(context))
                 onRulesUpdated?.invoke()
                 dialog?.dismiss()
             } catch (t: Throwable) {
                 statusTv.text = "Save failed: ${t.message}"
-                statusTv.setTextColor(Color.parseColor("#F85149"))
+                statusTv.setTextColor(com.tom.rv2ide.ui.design.DesignTokens.error(context))
             }
         }
         footer.addView(saveBtn)

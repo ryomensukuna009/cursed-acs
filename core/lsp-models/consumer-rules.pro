@@ -1,0 +1,2 @@
+-keep class com.tom.rv2ide.lsp.models.** { *; }
+-keep class com.tom.rv2ide.lsp.edits.** { *; }

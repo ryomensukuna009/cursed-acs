@@ -340,6 +340,11 @@ object AutonomousRollbackManager {
             }
 
             val normalizedRel = relativePath.replace('\\', '/').trimStart('/')
+            if (com.tom.rv2ide.artificial.rollback.ShadowGitCheckpointManager.isIgnoredBuildArtifact(normalizedRel) ||
+                com.tom.rv2ide.artificial.rollback.ShadowGitCheckpointManager.isIgnoredBuildArtifact(canonicalTarget.absolutePath)
+            ) {
+                return
+            }
             if (journal.entries.containsKey(normalizedRel)) {
                 // Baseline pre-run state already recorded in an earlier wave; keep baseline intact!
                 return
@@ -397,6 +402,11 @@ object AutonomousRollbackManager {
             }
 
             val normalizedRel = relativePath.replace('\\', '/').trimStart('/')
+            if (com.tom.rv2ide.artificial.rollback.ShadowGitCheckpointManager.isIgnoredBuildArtifact(normalizedRel) ||
+                com.tom.rv2ide.artificial.rollback.ShadowGitCheckpointManager.isIgnoredBuildArtifact(canonicalTarget.absolutePath)
+            ) {
+                return
+            }
             var record = journal.entries[normalizedRel]
             val newChecksum = computeSha256(newContent)
 

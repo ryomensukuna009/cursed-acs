@@ -32,14 +32,26 @@ data class SignatureInformation(
     var documentation: MarkupContent,
     var parameters: List<ParameterInformation>,
 ) {
-  constructor() : this("", MarkupContent(), Collections.emptyList())
+  init {
+    if (parameters !is ArrayList<*>) {
+      parameters = ArrayList(parameters)
+    }
+  }
+
+  constructor() : this("", MarkupContent(), ArrayList())
 }
 
 data class SignatureHelp(
     var signatures: List<SignatureInformation>,
     var activeSignature: Int,
     var activeParameter: Int,
-)
+) {
+  init {
+    if (signatures !is ArrayList<*>) {
+      signatures = ArrayList(signatures)
+    }
+  }
+}
 
 data class SignatureHelpParams(
     var file: Path,

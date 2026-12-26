@@ -37,6 +37,11 @@ internal object EditorSidebarActions {
   private val fragmentCache = mutableMapOf<String, Fragment>()
   private var selectActionCallback: ((String) -> Unit)? = null
   private var backNavigationCallback: (() -> Boolean)? = null
+  private var currentActiveActionId: String? = null
+  var onActiveActionChanged: ((String?) -> Unit)? = null
+
+  @JvmStatic
+  fun getCurrentActionId(): String? = currentActiveActionId
 
   @JvmStatic
   fun switchToSecondaryAction(actionId: String) {
@@ -84,24 +89,16 @@ internal object EditorSidebarActions {
             com.tom.rv2ide.R.id.navigation_recycler
         )
 
-    val surfaceColor = com.google.android.material.color.MaterialColors.getColor(
-        binding.navigation,
-        com.google.android.material.R.attr.colorSurface,
-        android.graphics.Color.BLACK
-    )
-    if (androidx.core.graphics.ColorUtils.calculateLuminance(surfaceColor) < 0.45) {
-      val topBorder = android.graphics.drawable.ColorDrawable(android.graphics.Color.parseColor("#1E232D"))
-      val navBg = android.graphics.drawable.ColorDrawable(android.graphics.Color.parseColor("#0D0F12"))
-      val layerDrawable = android.graphics.drawable.LayerDrawable(arrayOf(topBorder, navBg))
-      val oneDp = android.util.TypedValue.applyDimension(
-          android.util.TypedValue.COMPLEX_UNIT_DIP,
-          1f,
-          context.resources.displayMetrics
-      ).toInt().coerceAtLeast(1)
-      layerDrawable.setLayerInset(1, 0, oneDp, 0, 0)
-      binding.navigation.background = layerDrawable
-      binding.navigation.elevation = 0f
-    }
+    // Dual-theme navigation footer with DesignTokens
+    binding.navigation.background =
+        com.tom.rv2ide.ui.design.DesignTokens.roundedSurface(
+            context,
+            fillColor = com.tom.rv2ide.ui.design.DesignTokens.surface(context),
+            strokeColor = com.tom.rv2ide.ui.design.DesignTokens.border(context),
+            cornerDp = 0,
+            strokeDp = 1,
+        )
+    binding.navigation.elevation = 0f
 
     val registry = ActionsRegistry.getInstance()
     val actions = registry.getActions(ActionItem.Location.EDITOR_SIDEBAR)
@@ -163,9 +160,17 @@ internal object EditorSidebarActions {
 
               action.prepare(data)
 
+              val lucideIconRes =
+                  when (actionId) {
+                    FileTreeSidebarAction.ID -> com.tom.rv2ide.resources.R.drawable.ic_lucide_folder
+                    AIAgentSidebarAction.ID -> com.tom.rv2ide.resources.R.drawable.ic_lucide_bot
+                    ProblemsSidebarAction.ID -> com.tom.rv2ide.resources.R.drawable.ic_lucide_alert_circle
+                    MoreToolsSidebarAction.ID -> com.tom.rv2ide.resources.R.drawable.ic_lucide_layout_grid
+                    else -> action.iconRes
+                  }
               SidebarNavigationItem(
                   id = actionId,
-                  icon = ContextCompat.getDrawable(context, action.iconRes),
+                  icon = ContextCompat.getDrawable(context, lucideIconRes),
                   title = action.label,
                   subtitle = action.subtitle,
                   isSelected = actionId == FileTreeSidebarAction.ID,
@@ -205,6 +210,8 @@ internal object EditorSidebarActions {
         previousFragmentId = currentFragmentId
       }
       currentFragmentId = action.id
+      currentActiveActionId = action.id
+      onActiveActionChanged?.invoke(action.id)
       updateTitleVisibility(action.label, action.id)
       updateSubtitleVisibility(action.subtitle, action.id)
       val updatedItems =
@@ -274,6 +281,8 @@ internal object EditorSidebarActions {
               transaction.commitNow()
 
               currentFragmentId = action.id
+              currentActiveActionId = action.id
+              onActiveActionChanged?.invoke(action.id)
 
               updateTitleVisibility(item.title, item.id)
               updateSubtitleVisibility(item.subtitle, item.id)
@@ -322,6 +331,8 @@ internal object EditorSidebarActions {
     initTransaction.commitNow()
 
     currentFragmentId = firstItem.id
+    currentActiveActionId = firstItem.id
+    onActiveActionChanged?.invoke(firstItem.id)
 
     updateTitleVisibility(firstItem.title, firstItem.id)
     updateSubtitleVisibility(firstItem.subtitle, firstItem.id)

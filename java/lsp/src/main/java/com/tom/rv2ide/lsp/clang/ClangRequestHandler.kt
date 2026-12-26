@@ -374,12 +374,12 @@ class ClangRequestHandler(
           withTimeoutOrNull(3000) { deferred.await() }
               ?: run {
                 ClangLogs.warn("Signature help request timed out")
-                SignatureHelp(emptyList(), 0, 0)
+                SignatureHelp(mutableListOf(), 0, 0)
               }
         } catch (e: Exception) {
           ClangLogs.error("Error requesting signature help", e)
-          deferred.complete(SignatureHelp(emptyList(), 0, 0))
-          SignatureHelp(emptyList(), 0, 0)
+          deferred.complete(SignatureHelp(mutableListOf(), 0, 0))
+          SignatureHelp(mutableListOf(), 0, 0)
         }
       }
 
@@ -588,15 +588,15 @@ class ClangRequestHandler(
   private fun convertToSignatureHelp(result: JsonObject?): SignatureHelp {
     if (result == null) {
       ClangLogs.debug("Signature help result is null")
-      return SignatureHelp(emptyList(), 0, 0)
+      return SignatureHelp(mutableListOf(), 0, 0)
     }
 
     try {
       val signatures =
-          result.getAsJsonArray("signatures")?.mapNotNull { element ->
+          result.getAsJsonArray("signatures")?.mapNotNullTo(ArrayList()) { element ->
             try {
               val sig = element.asJsonObject
-              val label = sig.get("label")?.asString ?: return@mapNotNull null
+              val label = sig.get("label")?.asString ?: return@mapNotNullTo null
 
               // Handle documentation (can be string or MarkupContent object)
               val documentation =
@@ -623,10 +623,10 @@ class ClangRequestHandler(
 
               // Parse parameters
               val parameters =
-                  sig.getAsJsonArray("parameters")?.mapNotNull { paramElement ->
+                  sig.getAsJsonArray("parameters")?.mapNotNullTo(ArrayList()) { paramElement ->
                     try {
                       val param = paramElement.asJsonObject
-                      val paramLabel = param.get("label")?.asString ?: return@mapNotNull null
+                      val paramLabel = param.get("label")?.asString ?: return@mapNotNullTo null
 
                       // Handle parameter documentation
                       val paramDoc =
@@ -655,7 +655,7 @@ class ClangRequestHandler(
                       ClangLogs.warn("Failed to parse parameter: {}", e.message)
                       null
                     }
-                  } ?: emptyList()
+                  } ?: mutableListOf()
 
               SignatureInformation(
                   label = label,
@@ -666,7 +666,7 @@ class ClangRequestHandler(
               ClangLogs.warn("Failed to parse signature: {}", e.message)
               null
             }
-          } ?: emptyList()
+          } ?: mutableListOf()
 
       val activeSignature = result.get("activeSignature")?.asInt ?: 0
       val activeParameter = result.get("activeParameter")?.asInt ?: 0
@@ -681,7 +681,7 @@ class ClangRequestHandler(
       return SignatureHelp(signatures, activeSignature, activeParameter)
     } catch (e: Exception) {
       ClangLogs.error("Error converting signature help", e)
-      return SignatureHelp(emptyList(), 0, 0)
+      return SignatureHelp(mutableListOf(), 0, 0)
     }
   }
 }

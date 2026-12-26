@@ -1,17 +1,50 @@
 <?xml version="1.0" encoding="utf-8"?>
-<HorizontalScrollView xmlns:android="http://schemas.android.com/apk/res/android"
-    android:id="@+id/breadcrumbScrollView"
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/breadcrumbRoot"
     android:layout_width="match_parent"
     android:layout_height="28dp"
-    android:scrollbars="none"
-    android:background="?attr/colorSurfaceDim"
-    android:paddingHorizontal="8dp">
+    android:background="?attr/dsSurface"
+    android:orientation="vertical">
 
     <LinearLayout
-        android:id="@+id/breadcrumbContainer"
-        android:layout_width="wrap_content"
-        android:layout_height="match_parent"
+        android:layout_width="match_parent"
+        android:layout_height="0dp"
+        android:layout_weight="1"
+        android:gravity="center_vertical"
         android:orientation="horizontal"
-        android:gravity="center_vertical" />
+        android:paddingHorizontal="10dp">
 
-</HorizontalScrollView>
+        <HorizontalScrollView
+            android:id="@+id/breadcrumbScrollView"
+            android:layout_width="0dp"
+            android:layout_height="match_parent"
+            android:layout_weight="1"
+            android:scrollbars="none">
+
+            <LinearLayout
+                android:id="@+id/breadcrumbContainer"
+                android:layout_width="wrap_content"
+                android:layout_height="match_parent"
+                android:gravity="center_vertical"
+                android:orientation="horizontal" />
+
+        </HorizontalScrollView>
+
+        <TextView
+            android:id="@+id/breadcrumbCursorPos"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginStart="8dp"
+            android:fontFamily="@font/jetbrains_mono_regular"
+            android:text="Ln 1, Col 1"
+            android:textColor="?attr/dsTextSecondary"
+            android:textSize="11sp" />
+
+    </LinearLayout>
+
+    <View
+        android:layout_width="match_parent"
+        android:layout_height="1dp"
+        android:background="?attr/dsBorder" />
+
+</LinearLayout>

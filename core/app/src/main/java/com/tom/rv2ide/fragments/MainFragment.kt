@@ -34,6 +34,7 @@ import com.google.android.material.textfield.TextInputEditText
 import com.google.android.material.textfield.TextInputLayout
 import com.termux.shared.termux.TermuxConstants.TERMUX_APP.TERMUX_ACTIVITY
 import com.tom.rv2ide.R
+import com.tom.rv2ide.activities.AboutActivity
 import com.tom.rv2ide.activities.IDEConfigurations
 import com.tom.rv2ide.activities.MainActivity
 import com.tom.rv2ide.activities.PreferencesActivity
@@ -48,6 +49,9 @@ import com.tom.rv2ide.models.MainScreenAction
 import com.tom.rv2ide.resources.R.string
 import com.tom.rv2ide.tasks.runOnUiThread
 import com.tom.rv2ide.templates.preferences.WizardPreferences
+import com.tom.rv2ide.ui.design.CursedDialogHelper
+import com.tom.rv2ide.ui.design.CursedToast
+import com.tom.rv2ide.ui.design.MotionHelper
 import com.tom.rv2ide.utils.AppLogoManager
 import com.tom.rv2ide.utils.DialogUtils
 import com.tom.rv2ide.utils.Environment
@@ -143,11 +147,167 @@ class MainFragment : BaseFragment() {
 
     binding!!.actions.adapter = MainActionsListAdapter(actions)
     binding?.mainImage?.let { AppLogoManager.bindLogo(it) }
+
+    binding?.btnHeroAbout?.apply {
+      MotionHelper.attachPressSpring(this)
+      setOnClickListener { showAboutDialog() }
+    }
   }
 
   override fun onResume() {
     super.onResume()
     binding?.mainImage?.let { AppLogoManager.bindLogo(it) }
+  }
+
+  private fun showAboutDialog() {
+    val ctx = requireContext()
+    var dialogRef: AlertDialog? = null
+    val shell = CursedDialogHelper.createDialogShell(ctx, 20)
+    shell.addView(
+        CursedDialogHelper.createHeader(
+            ctx,
+            title = "CURSED ANDROID CODE STUDIO",
+            subtitle =
+                "v${com.tom.rv2ide.buildinfo.BuildInfo.VERSION_NAME_SIMPLE} · ${com.tom.rv2ide.app.configuration.IDEBuildConfigProvider.getInstance().cpuAbiName} (${com.tom.rv2ide.BuildConfig.BUILD_TYPE})",
+            onClose = { dialogRef?.dismiss() },
+        )
+    )
+
+    val scroll =
+        android.widget.ScrollView(ctx).apply {
+          layoutParams =
+              android.widget.LinearLayout.LayoutParams(
+                  ViewGroup.LayoutParams.MATCH_PARENT,
+                  ViewGroup.LayoutParams.WRAP_CONTENT,
+              ).apply {
+                topMargin = CursedDialogHelper.dp(ctx, 12)
+              }
+        }
+    val body =
+        android.widget.LinearLayout(ctx).apply {
+          orientation = android.widget.LinearLayout.VERTICAL
+        }
+
+    // Build Info Card
+    val buildBox =
+        android.widget.LinearLayout(ctx).apply {
+          orientation = android.widget.LinearLayout.VERTICAL
+          val p = CursedDialogHelper.dp(ctx, 12)
+          setPadding(p, p, p, p)
+          background =
+              com.tom.rv2ide.ui.design.DesignTokens.roundedSurface(
+                  ctx,
+                  fillColor = com.tom.rv2ide.ui.design.DesignTokens.surface(ctx),
+                  strokeColor = com.tom.rv2ide.ui.design.DesignTokens.border(ctx),
+                  cornerDp = com.tom.rv2ide.ui.design.DesignTokens.RADIUS_INPUT_DP,
+                  strokeDp = 1,
+              )
+        }
+    buildBox.addView(
+        TextView(ctx).apply {
+          text = "BUILD INFO"
+          setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 11f)
+          typeface = com.tom.rv2ide.ui.design.DesignTokens.figtreeSemibold(ctx)
+          setTextColor(com.tom.rv2ide.ui.design.DesignTokens.accent(ctx))
+          letterSpacing = 0.06f
+        }
+    )
+    buildBox.addView(
+        TextView(ctx).apply {
+          text = com.tom.rv2ide.utils.BuildInfoUtils.getBuildInfoHeader()
+          setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 12f)
+          typeface = com.tom.rv2ide.ui.design.DesignTokens.jetbrainsMonoRegular(ctx)
+          setTextColor(com.tom.rv2ide.ui.design.DesignTokens.textPrimary(ctx))
+          setLineSpacing(0f, 1.25f)
+          setPadding(0, CursedDialogHelper.dp(ctx, 6), 0, 0)
+        }
+    )
+    body.addView(buildBox)
+
+    // Credits Card
+    val creditsBox =
+        android.widget.LinearLayout(ctx).apply {
+          orientation = android.widget.LinearLayout.VERTICAL
+          val p = CursedDialogHelper.dp(ctx, 12)
+          setPadding(p, p, p, p)
+          background =
+              com.tom.rv2ide.ui.design.DesignTokens.roundedSurface(
+                  ctx,
+                  fillColor = com.tom.rv2ide.ui.design.DesignTokens.surface(ctx),
+                  strokeColor = com.tom.rv2ide.ui.design.DesignTokens.border(ctx),
+                  cornerDp = com.tom.rv2ide.ui.design.DesignTokens.RADIUS_INPUT_DP,
+                  strokeDp = 1,
+              )
+          layoutParams =
+              android.widget.LinearLayout.LayoutParams(
+                  ViewGroup.LayoutParams.MATCH_PARENT,
+                  ViewGroup.LayoutParams.WRAP_CONTENT,
+              ).apply {
+                topMargin = CursedDialogHelper.dp(ctx, 10)
+              }
+        }
+    creditsBox.addView(
+        TextView(ctx).apply {
+          text = "CREDITS & ATTRIBUTION"
+          setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 11f)
+          typeface = com.tom.rv2ide.ui.design.DesignTokens.figtreeSemibold(ctx)
+          setTextColor(com.tom.rv2ide.ui.design.DesignTokens.accent(ctx))
+          letterSpacing = 0.06f
+        }
+    )
+    creditsBox.addView(
+        TextView(ctx).apply {
+          text =
+              "Lead Creator & Architect: Ryomen Sukuna (@Ryomen_Sukuna_009)\n" +
+                  "Upstream Project: AndroidIDE (GPL-3.0-or-later) by itsaky\n" +
+                  "Core Runtime: Sora Editor · Tree-Sitter · Termux · Eclipse JDT · Clangd"
+          setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 12.5f)
+          typeface = com.tom.rv2ide.ui.design.DesignTokens.figtreeRegular(ctx)
+          setTextColor(com.tom.rv2ide.ui.design.DesignTokens.textSecondary(ctx))
+          setLineSpacing(0f, 1.3f)
+          setPadding(0, CursedDialogHelper.dp(ctx, 6), 0, 0)
+        }
+    )
+    body.addView(creditsBox)
+    scroll.addView(body)
+    shell.addView(scroll)
+
+    val footer =
+        android.widget.LinearLayout(ctx).apply {
+          orientation = android.widget.LinearLayout.HORIZONTAL
+          gravity = android.view.Gravity.END
+          layoutParams =
+              android.widget.LinearLayout.LayoutParams(
+                  ViewGroup.LayoutParams.MATCH_PARENT,
+                  ViewGroup.LayoutParams.WRAP_CONTENT,
+              ).apply {
+                topMargin = CursedDialogHelper.dp(ctx, 16)
+              }
+        }
+    footer.addView(
+        CursedDialogHelper.createPillButton(
+            ctx,
+            "Licenses & Links",
+            role = CursedDialogHelper.ButtonRole.OUTLINE,
+        ) {
+          dialogRef?.dismiss()
+          startActivity(Intent(ctx, AboutActivity::class.java))
+        }.apply {
+          (layoutParams as android.widget.LinearLayout.LayoutParams).marginEnd =
+              CursedDialogHelper.dp(ctx, 8)
+        }
+    )
+    footer.addView(
+        CursedDialogHelper.createPillButton(
+            ctx,
+            "Close",
+            role = CursedDialogHelper.ButtonRole.PRIMARY,
+        ) {
+          dialogRef?.dismiss()
+        }
+    )
+    shell.addView(footer)
+    dialogRef = CursedDialogHelper.showCustomDialog(ctx, shell)
   }
 
   override fun onDestroyView() {
@@ -286,130 +446,151 @@ class MainFragment : BaseFragment() {
     }
 
     bottomSheet.setContentView(sheetView)
+    CursedDialogHelper.styleBottomSheetDialog(bottomSheet)
     bottomSheet.show()
   }
 
   private fun showProjectOptionsDialog(project: File, onActionComplete: () -> Unit) {
-    val options = arrayOf(
-        "Remove from IDE (Keep Files)",
-        "Backup project",
-        "Delete project (Permanent)",
-        "Rename"
+    val ctx = requireContext()
+    var dialogRef: AlertDialog? = null
+    val shell = CursedDialogHelper.createDialogShell(ctx, 20)
+    shell.addView(
+        CursedDialogHelper.createHeader(
+            ctx,
+            title = project.name,
+            subtitle = project.absolutePath,
+            onClose = { dialogRef?.dismiss() },
+        )
     )
-
-    val builder = DialogUtils.newMaterialDialogBuilder(requireContext())
-    builder.setTitle(project.name)
-    builder.setItems(options) { dialog, which ->
-      when (which) {
-        0 -> {
-          showRemoveFromIdeConfirmation(project, onActionComplete)
-        }
-        1 -> {
-          backupProject(project, onActionComplete)
-        }
-        2 -> {
-          showDeleteProjectConfirmation(project, onActionComplete)
-        }
-        3 -> {
-          showRenameDialog(project, onActionComplete)
-        }
-      }
-      dialog.dismiss()
+    val optionsList = android.widget.LinearLayout(ctx).apply {
+      orientation = android.widget.LinearLayout.VERTICAL
+      setPadding(0, CursedDialogHelper.dp(ctx, 14), 0, 0)
     }
-    builder.show()
+    val actions = listOf(
+        Triple("Remove from IDE (Keep Files)", CursedDialogHelper.ButtonRole.SECONDARY) {
+          dialogRef?.dismiss()
+          showRemoveFromIdeConfirmation(project, onActionComplete)
+        },
+        Triple("Backup project (.zip)", CursedDialogHelper.ButtonRole.SECONDARY) {
+          dialogRef?.dismiss()
+          backupProject(project, onActionComplete)
+        },
+        Triple("Rename project", CursedDialogHelper.ButtonRole.OUTLINE) {
+          dialogRef?.dismiss()
+          showRenameDialog(project, onActionComplete)
+        },
+        Triple("Delete project permanently", CursedDialogHelper.ButtonRole.DANGER) {
+          dialogRef?.dismiss()
+          showDeleteProjectConfirmation(project, onActionComplete)
+        },
+    )
+    actions.forEach { (label, role, handler) ->
+      val btn = CursedDialogHelper.createPillButton(ctx, label, role = role, heightDp = 42, onClick = handler)
+      btn.layoutParams = android.widget.LinearLayout.LayoutParams(
+          ViewGroup.LayoutParams.MATCH_PARENT,
+          CursedDialogHelper.dp(ctx, 42),
+      ).apply {
+        bottomMargin = CursedDialogHelper.dp(ctx, 8)
+      }
+      optionsList.addView(btn)
+    }
+    shell.addView(optionsList)
+    dialogRef = CursedDialogHelper.showCustomDialog(ctx, shell)
   }
 
   private fun showRemoveFromIdeConfirmation(project: File, onActionComplete: () -> Unit) {
-    val builder = DialogUtils.newMaterialDialogBuilder(requireContext())
-    builder.setTitle("Remove from IDE")
-    builder.setMessage(
-        "Remove '${project.name}' from Recent Projects and the IDE project list?\n\n" +
-        "NOTE: This will NOT delete any project files, directories, or build assets from storage. " +
-        "You can reopen this project at any time via 'Open an existing project'."
+    val ctx = requireContext()
+    var dialogRef: AlertDialog? = null
+    val shell = CursedDialogHelper.createDialogShell(ctx, 20)
+    shell.addView(CursedDialogHelper.createHeader(ctx, title = "Remove from IDE", onClose = { dialogRef?.dismiss() }))
+    shell.addView(
+        TextView(ctx).apply {
+          text = "Remove '${project.name}' from the project list? Project files on storage will NOT be deleted."
+          setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 15f)
+          typeface = com.tom.rv2ide.ui.design.DesignTokens.figtreeRegular(ctx)
+          setTextColor(com.tom.rv2ide.ui.design.DesignTokens.textSecondary(ctx))
+          setPadding(0, CursedDialogHelper.dp(ctx, 10), 0, CursedDialogHelper.dp(ctx, 18))
+        }
     )
-    builder.setPositiveButton("Remove from IDE") { dialog, _ ->
-      dialog.dismiss()
-      WizardPreferences.removeRecentProject(requireContext(), project.absolutePath)
-      try {
-        WizardPreferences.removeRecentProject(requireContext(), project.canonicalPath)
-        WizardPreferences.hideProject(requireContext(), project.canonicalPath)
-      } catch (_: Throwable) {
-        WizardPreferences.hideProject(requireContext(), project.absolutePath)
-      }
-      flashSuccess("Project '${project.name}' removed from IDE (files preserved)")
-      onActionComplete()
+    val row = android.widget.LinearLayout(ctx).apply {
+      orientation = android.widget.LinearLayout.HORIZONTAL
+      gravity = android.view.Gravity.END
     }
-    builder.setNegativeButton(android.R.string.cancel, null)
-    builder.show()
+    row.addView(
+        CursedDialogHelper.createPillButton(ctx, getString(android.R.string.cancel), role = CursedDialogHelper.ButtonRole.OUTLINE) {
+          dialogRef?.dismiss()
+        }.apply {
+          (layoutParams as android.widget.LinearLayout.LayoutParams).marginEnd = CursedDialogHelper.dp(ctx, 8)
+        }
+    )
+    row.addView(
+        CursedDialogHelper.createPillButton(ctx, "Remove", role = CursedDialogHelper.ButtonRole.PRIMARY) {
+          dialogRef?.dismiss()
+          WizardPreferences.removeRecentProject(ctx, project.absolutePath)
+          try {
+            WizardPreferences.removeRecentProject(ctx, project.canonicalPath)
+            WizardPreferences.hideProject(ctx, project.canonicalPath)
+          } catch (_: Throwable) {
+            WizardPreferences.hideProject(ctx, project.absolutePath)
+          }
+          CursedToast.success(ctx, "Removed '${project.name}' from IDE")
+          onActionComplete()
+        }
+    )
+    shell.addView(row)
+    dialogRef = CursedDialogHelper.showCustomDialog(ctx, shell)
   }
 
   private fun showRenameDialog(project: File, onComplete: () -> Unit) {
-    val builder = DialogUtils.newMaterialDialogBuilder(requireContext())
-    builder.setTitle(getString(string.rename_project))
+    val ctx = requireContext()
+    var dialogRef: AlertDialog? = null
+    val shell = CursedDialogHelper.createDialogShell(ctx, 20)
+    shell.addView(CursedDialogHelper.createHeader(ctx, title = getString(string.rename_project), onClose = { dialogRef?.dismiss() }))
+    val input = CursedDialogHelper.createInput(ctx, getString(string.new_project_name), initialText = project.name)
+    input.selectAll()
+    input.layoutParams = android.widget.LinearLayout.LayoutParams(
+        ViewGroup.LayoutParams.MATCH_PARENT,
+        ViewGroup.LayoutParams.WRAP_CONTENT,
+    ).apply {
+      topMargin = CursedDialogHelper.dp(ctx, 14)
+      bottomMargin = CursedDialogHelper.dp(ctx, 16)
+    }
+    shell.addView(input)
 
-    val inputLayout =
-        TextInputLayout(requireContext()).apply {
-          boxBackgroundMode = TextInputLayout.BOX_BACKGROUND_OUTLINE
-          hint = getString(string.new_project_name)
-          setPadding(64, 16, 64, 16)
+    val row = android.widget.LinearLayout(ctx).apply {
+      orientation = android.widget.LinearLayout.HORIZONTAL
+      gravity = android.view.Gravity.END
+    }
+    row.addView(
+        CursedDialogHelper.createPillButton(ctx, getString(string.cancel), role = CursedDialogHelper.ButtonRole.OUTLINE) {
+          dialogRef?.dismiss()
+        }.apply {
+          (layoutParams as android.widget.LinearLayout.LayoutParams).marginEnd = CursedDialogHelper.dp(ctx, 8)
         }
-
-    val input =
-        TextInputEditText(requireContext()).apply {
-          setText(project.name)
-          selectAll()
-        }
-
-    inputLayout.addView(input)
-    builder.setView(inputLayout)
-
-    builder.setPositiveButton(getString(string.rename)) { dialog, _ ->
-      val newName = input.text?.toString()?.trim()
-
-      when {
-        newName.isNullOrBlank() -> {
-          flashError(string.error)
-        }
-        newName == project.name -> {
-          dialog.dismiss()
-        }
-        !newName.matches(Regex("^[a-zA-Z][a-zA-Z0-9_]*$")) -> {
-          com.google.android.material.dialog
-              .MaterialAlertDialogBuilder(requireContext())
-              .setTitle(getString(string.invalid_name))
-              .setMessage(getString(string.invalid_project_name_message))
-              .setPositiveButton(getString(android.R.string.ok), null)
-              .show()
-        }
-        else -> {
-          val newProjectDir = File(project.parentFile, newName)
-          if (newProjectDir.exists()) {
-            com.google.android.material.dialog
-                .MaterialAlertDialogBuilder(requireContext())
-                .setTitle(getString(string.name_already_exists))
-                .setMessage(getString(string.project_name_exists_message, newName))
-                .setPositiveButton(getString(android.R.string.ok), null)
-                .show()
-          } else {
-            renameProject(project, newProjectDir, onComplete)
-            dialog.dismiss()
+    )
+    row.addView(
+        CursedDialogHelper.createPillButton(ctx, getString(string.rename), role = CursedDialogHelper.ButtonRole.PRIMARY) {
+          val newName = input.text?.toString()?.trim()
+          when {
+            newName.isNullOrBlank() -> CursedToast.error(ctx, getString(string.error))
+            newName == project.name -> dialogRef?.dismiss()
+            !newName.matches(Regex("^[a-zA-Z][a-zA-Z0-9_]*$")) ->
+                CursedToast.error(ctx, getString(string.invalid_project_name_message))
+            else -> {
+              val newProjectDir = File(project.parentFile, newName)
+              if (newProjectDir.exists()) {
+                CursedToast.error(ctx, getString(string.project_name_exists_message, newName))
+              } else {
+                renameProject(project, newProjectDir, onComplete)
+                dialogRef?.dismiss()
+              }
+            }
           }
         }
-      }
-    }
-
-    builder.setNegativeButton(getString(string.cancel)) { dialog, _ -> dialog.dismiss() }
-
-    val alertDialog = builder.show()
-
-    input.requestFocus()
-    val imm =
-        requireContext().getSystemService(android.content.Context.INPUT_METHOD_SERVICE)
-            as android.view.inputmethod.InputMethodManager
-    input.postDelayed(
-        { imm.showSoftInput(input, android.view.inputmethod.InputMethodManager.SHOW_IMPLICIT) },
-        100,
     )
+    shell.addView(row)
+    dialogRef = CursedDialogHelper.showCustomDialog(ctx, shell, softInputAdjustResize = true)
+    input.requestFocus()
   }
 
   private fun renameProject(oldProject: File, newProject: File, onComplete: () -> Unit) {
@@ -452,18 +633,38 @@ class MainFragment : BaseFragment() {
   }
 
   private fun showDeleteProjectConfirmation(project: File, onDeleted: () -> Unit) {
-    val builder = DialogUtils.newMaterialDialogBuilder(requireContext())
-    builder.setTitle("⚠️ Delete Project Permanently")
-    builder.setMessage(
-        "Are you sure you want to PERMANENTLY DELETE '" + project.name + "' and ALL of its files and directories from storage?\n\n" +
-        "DANGER: This action CANNOT be undone! If you only want to stop seeing it in the IDE list, choose 'Remove from IDE' instead."
+    val ctx = requireContext()
+    var dialogRef: AlertDialog? = null
+    val shell = CursedDialogHelper.createDialogShell(ctx, 20)
+    shell.addView(CursedDialogHelper.createHeader(ctx, title = "Delete Project Permanently", onClose = { dialogRef?.dismiss() }))
+    shell.addView(
+        TextView(ctx).apply {
+          text = "Permanently delete '${project.name}' and all files from storage? This action cannot be undone."
+          setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 15f)
+          typeface = com.tom.rv2ide.ui.design.DesignTokens.figtreeRegular(ctx)
+          setTextColor(com.tom.rv2ide.ui.design.DesignTokens.textSecondary(ctx))
+          setPadding(0, CursedDialogHelper.dp(ctx, 10), 0, CursedDialogHelper.dp(ctx, 18))
+        }
     )
-    builder.setPositiveButton("Permanent Delete") { dialog, _ ->
-      deleteProject(project, onDeleted)
-      dialog.dismiss()
+    val row = android.widget.LinearLayout(ctx).apply {
+      orientation = android.widget.LinearLayout.HORIZONTAL
+      gravity = android.view.Gravity.END
     }
-    builder.setNegativeButton(getString(string.cancel)) { dialog, _ -> dialog.dismiss() }
-    builder.show()
+    row.addView(
+        CursedDialogHelper.createPillButton(ctx, getString(string.cancel), role = CursedDialogHelper.ButtonRole.OUTLINE) {
+          dialogRef?.dismiss()
+        }.apply {
+          (layoutParams as android.widget.LinearLayout.LayoutParams).marginEnd = CursedDialogHelper.dp(ctx, 8)
+        }
+    )
+    row.addView(
+        CursedDialogHelper.createPillButton(ctx, "Permanent Delete", role = CursedDialogHelper.ButtonRole.DANGER) {
+          dialogRef?.dismiss()
+          deleteProject(project, onDeleted)
+        }
+    )
+    shell.addView(row)
+    dialogRef = CursedDialogHelper.showCustomDialog(ctx, shell)
   }
 
   fun backupProject(project: File, onComplete: () -> Unit = {}) {
@@ -683,6 +884,7 @@ class MainFragment : BaseFragment() {
     sheetBinding.btnCancel.setOnClickListener { bottomSheet.dismiss() }
 
     bottomSheet.setContentView(sheetBinding.root)
+    CursedDialogHelper.styleBottomSheetDialog(bottomSheet)
     bottomSheet.show()
   }
 
@@ -876,6 +1078,8 @@ class MainFragment : BaseFragment() {
         onProjectLongClick(project)
         true
       }
+      MotionHelper.attachPressSpring(holder.root)
+      MotionHelper.animateItemEntry(holder.root, position)
     }
 
     override fun getItemCount() = filteredProjects.size

@@ -4,7 +4,7 @@
     android:layout_width="match_parent"
     android:layout_height="wrap_content"
     android:orientation="vertical"
-    android:background="?attr/colorSurface"
+    android:background="@drawable/bg_cursed_sheet"
     android:padding="16dp">
 
     <!-- Header Drag Handle -->
@@ -13,7 +13,7 @@
         android:layout_height="4dp"
         android:layout_gravity="center_horizontal"
         android:layout_marginBottom="12dp"
-        android:background="@drawable/bg_code_tag" />
+        android:background="@drawable/bg_cursed_input" />
 
     <!-- Search Input Row -->
     <com.google.android.material.textfield.TextInputLayout
@@ -21,11 +21,14 @@
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         app:boxBackgroundMode="outline"
+        app:boxBackgroundColor="?attr/dsSurfaceRaised"
+        app:boxStrokeColor="?attr/dsBorder"
         app:boxCornerRadiusBottomEnd="12dp"
         app:boxCornerRadiusBottomStart="12dp"
         app:boxCornerRadiusTopEnd="12dp"
         app:boxCornerRadiusTopStart="12dp"
-        app:startIconDrawable="@drawable/ic_search"
+        app:startIconDrawable="@drawable/ic_lucide_search"
+        app:startIconTint="?attr/dsTextSecondary"
         app:endIconMode="clear_text">
 
         <com.google.android.material.textfield.TextInputEditText

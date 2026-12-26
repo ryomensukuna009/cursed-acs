@@ -2,17 +2,21 @@ package com.tom.rv2ide.ui
 
 import android.app.Activity
 import android.content.Context
+import android.os.Build
 import android.util.AttributeSet
 import android.util.Log
 import android.view.KeyEvent
 import android.view.View
 import android.view.ViewGroup
+import android.view.WindowInsets
 import android.view.inputmethod.InputMethodManager
 import android.widget.EditText
 import android.widget.FrameLayout
+import androidx.core.graphics.Insets
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
+import com.tom.rv2ide.R
 
 /**
  * Custom [FrameLayout] that wraps the entire side panel drawer.
@@ -49,6 +53,57 @@ class SidePanelNavView @JvmOverloads constructor(
             }
         }
     private var lastDismissTimestamp = 0L
+
+    override fun dispatchApplyWindowInsets(insets: WindowInsets): WindowInsets {
+        // ContentTranslatingDrawerLayout (fitsSystemWindows=true) already offsets startNav above the
+        // system navigation bar via bottomMargin. Strip bottom system/nav bar insets before forwarding
+        // to EditorSidebarFragment so its bottom navigation bar never receives double bottom padding.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val compat = WindowInsetsCompat.toWindowInsetsCompat(insets, this)
+            val ime = compat.getInsets(WindowInsetsCompat.Type.ime())
+            val sys = compat.getInsets(WindowInsetsCompat.Type.systemBars())
+            val nav = compat.getInsets(WindowInsetsCompat.Type.navigationBars())
+            val stripped = WindowInsetsCompat.Builder(compat)
+                .setInsets(
+                    WindowInsetsCompat.Type.systemBars(),
+                    Insets.of(sys.left, sys.top, sys.right, 0)
+                )
+                .setInsets(
+                    WindowInsetsCompat.Type.navigationBars(),
+                    Insets.of(nav.left, nav.top, nav.right, 0)
+                )
+                .setInsets(
+                    WindowInsetsCompat.Type.ime(),
+                    Insets.of(ime.left, ime.top, ime.right, ime.bottom)
+                )
+                .build()
+                .toWindowInsets()
+            if (stripped != null) {
+                return super.dispatchApplyWindowInsets(stripped)
+            }
+        }
+        return super.dispatchApplyWindowInsets(insets)
+    }
+
+    override fun onLayout(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) {
+        super.onLayout(changed, left, top, right, bottom)
+        val navBar = findViewById<View>(R.id.navigation) ?: return
+        val rootInsets = ViewCompat.getRootWindowInsets(this)
+        val navBottomInset = rootInsets?.getInsets(WindowInsetsCompat.Type.navigationBars())?.bottom ?: 0
+        val marginBottom = (layoutParams as? MarginLayoutParams)?.bottomMargin ?: 0
+        val rootH = rootView?.height ?: 0
+        val loc = IntArray(2)
+        getLocationInWindow(loc)
+        val viewWindowBottom = loc[1] + height
+        val alreadyClearedNavBar = marginBottom >= navBarMinThreshold(navBottomInset) ||
+            (rootH > 0 && navBottomInset > 0 && viewWindowBottom <= rootH - navBottomInset + 4)
+        val desiredBottomPad = if (alreadyClearedNavBar) 0 else navBottomInset
+        if (navBar.paddingBottom != desiredBottomPad) {
+            navBar.setPadding(navBar.paddingLeft, navBar.paddingTop, navBar.paddingRight, desiredBottomPad)
+        }
+    }
+
+    private fun navBarMinThreshold(navInset: Int): Int = if (navInset > 0) navInset - 4 else 1
 
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
         val targetWidth = targetDrawerWidthPx

@@ -815,10 +815,11 @@ class ModelDiscoveryService(
                     }.trim()
                     if (rawId.isEmpty()) continue
 
-                    // For Gemini OpenAI-compatible endpoint, IDs returned by /models often start with "models/"
-                    // while /chat/completions accepts either or the bare model ID; normalize display/id cleanly
+                    // Normalize OpenCode / Gemini prefixed IDs consistently
                     if (protocol == ApiProtocol.GEMINI_OPENAI && rawId.startsWith("models/")) {
                         rawId = rawId.removePrefix("models/")
+                    } else if (providerId.equals("opencode", ignoreCase = true) && rawId.startsWith("opencode/", ignoreCase = true)) {
+                        rawId = rawId.substringAfter('/')
                     }
 
                     val displayName = item.optString("title")
@@ -872,24 +873,32 @@ class ModelDiscoveryService(
                         else -> null
                     }
 
-                    // Parse input modalities (e.g. image / vision support)
-                    val inMods = item.optJSONArray("input_modalities")?.let { arr ->
-                        (0 until arr.length()).mapNotNull { idx -> arr.optString(idx).takeIf { s -> s.isNotBlank() } }
-                    } ?: item.optJSONArray("modalities")?.let { arr ->
-                        (0 until arr.length()).mapNotNull { idx -> arr.optString(idx).takeIf { s -> s.isNotBlank() } }
-                    }
-
-                    val inferred = try {
+                    // Parse real modality/vision metadata from provider JSON before falling back to catalog
+                    val (inMods, outMods) = extractModalitiesFromJson(item)
+                    val catalogMgr = runCatching {
                         com.tom.rv2ide.artificial.models.ModelCatalogManager.getInstance(
                             com.tom.rv2ide.app.IDEApplication.instance.applicationContext
-                        ).inferCapabilities(providerId, rawId)
-                    } catch (_: Exception) { null }
+                        )
+                    }.getOrNull()
+                    if (inMods != null) {
+                        val apiVision = inMods.any { it.equals("image", ignoreCase = true) || it.equals("vision", ignoreCase = true) }
+                        catalogMgr?.registerModel(
+                            providerId = providerId,
+                            modelId = rawId,
+                            displayName = displayName,
+                            supportsVision = apiVision,
+                            contextLength = ctxLen ?: 128000,
+                            maxOutputTokens = maxOut
+                        )
+                    }
+                    val inferred = catalogMgr?.inferCapabilities(providerId, rawId)
 
                     val finalCaps = if (inferred != null) {
                         inferred.copy(
                             contextLength = ctxLen ?: inferred.contextLength,
                             maxOutputTokens = maxOut ?: inferred.maxOutputTokens,
                             inputModalities = inMods ?: inferred.inputModalities,
+                            outputModalities = outMods ?: inferred.outputModalities,
                             pricingPromptPerToken = promptPrice ?: inferred.pricingPromptPerToken,
                             pricingCompletionPerToken = completionPrice ?: inferred.pricingCompletionPerToken,
                             requiresSubscription = reqSub ?: inferred.requiresSubscription
@@ -899,6 +908,7 @@ class ModelDiscoveryService(
                             contextLength = ctxLen,
                             maxOutputTokens = maxOut,
                             inputModalities = inMods,
+                            outputModalities = outMods,
                             supportsStreaming = TriStateCapability.UNKNOWN,
                             supportsToolCalling = TriStateCapability.UNKNOWN,
                             pricingPromptPerToken = promptPrice,
@@ -949,14 +959,6 @@ class ModelDiscoveryService(
                 if (it.has("max_completion_tokens")) it.optInt("max_completion_tokens").takeIf { v -> v > 0 } else null
             }
 
-            val arch = obj.optJSONObject("architecture")
-            val inMods = arch?.optJSONArray("input_modalities")?.let { arr ->
-                (0 until arr.length()).mapNotNull { idx -> arr.optString(idx).takeIf { it.isNotBlank() } }
-            }
-            val outMods = arch?.optJSONArray("output_modalities")?.let { arr ->
-                (0 until arr.length()).mapNotNull { idx -> arr.optString(idx).takeIf { it.isNotBlank() } }
-            }
-
             val supportedParams = obj.optJSONArray("supported_parameters")?.let { arr ->
                 (0 until arr.length()).mapNotNull { idx -> arr.optString(idx).lowercase().takeIf { it.isNotBlank() } }
             }
@@ -966,6 +968,28 @@ class ModelDiscoveryService(
                 id.contains("r1", ignoreCase = true) || id.contains("reasoner", ignoreCase = true) -> TriStateCapability.UNSUPPORTED
                 else -> TriStateCapability.UNKNOWN
             }
+
+            val (extractedIn, extractedOut) = extractModalitiesFromJson(obj)
+            val inMods = extractedIn
+            val outMods = extractedOut
+            val catalogMgr = runCatching {
+                com.tom.rv2ide.artificial.models.ModelCatalogManager.getInstance(
+                    com.tom.rv2ide.app.IDEApplication.instance.applicationContext
+                )
+            }.getOrNull()
+            if (inMods != null) {
+                val apiVision = inMods.any { it.equals("image", ignoreCase = true) || it.equals("vision", ignoreCase = true) }
+                catalogMgr?.registerModel(
+                    providerId = providerId,
+                    modelId = id,
+                    displayName = name,
+                    supportsVision = apiVision,
+                    supportsTools = toolSupport == TriStateCapability.SUPPORTED,
+                    contextLength = ctxLen ?: 128000,
+                    maxOutputTokens = maxCompletion
+                )
+            }
+            val inferred = catalogMgr?.inferCapabilities(providerId, id)
 
             val pricing = obj.optJSONObject("pricing")
             val promptPrice = pricing?.optString("prompt")?.takeIf { it.isNotBlank() }
@@ -978,12 +1002,13 @@ class ModelDiscoveryService(
                     displayName = name,
                     description = desc,
                     capabilities = ModelCapabilities(
-                        contextLength = ctxLen,
-                        maxOutputTokens = maxCompletion,
-                        inputModalities = inMods,
+                        contextLength = ctxLen ?: inferred?.contextLength,
+                        maxOutputTokens = maxCompletion ?: inferred?.maxOutputTokens,
+                        inputModalities = inMods ?: inferred?.inputModalities,
                         outputModalities = outMods,
                         supportsStreaming = TriStateCapability.UNKNOWN,
-                        supportsToolCalling = toolSupport,
+                        supportsToolCalling = if (toolSupport != TriStateCapability.UNKNOWN) toolSupport else (inferred?.supportsToolCalling ?: TriStateCapability.UNKNOWN),
+                        supportsThinking = inferred?.supportsThinking ?: TriStateCapability.UNKNOWN,
                         pricingPromptPerToken = promptPrice,
                         pricingCompletionPerToken = completionPrice
                     ),
@@ -1033,6 +1058,24 @@ class ModelDiscoveryService(
                 "streamGenerateContent" in methods -> TriStateCapability.SUPPORTED
                 else -> TriStateCapability.UNKNOWN
             }
+            val (apiInMods, apiOutMods) = extractModalitiesFromJson(obj)
+            val catalogMgr = runCatching {
+                com.tom.rv2ide.artificial.models.ModelCatalogManager.getInstance(
+                    com.tom.rv2ide.app.IDEApplication.instance.applicationContext
+                )
+            }.getOrNull()
+            if (apiInMods != null) {
+                val apiVision = apiInMods.any { it.equals("image", ignoreCase = true) || it.equals("vision", ignoreCase = true) }
+                catalogMgr?.registerModel(
+                    providerId = providerId,
+                    modelId = id,
+                    displayName = displayName,
+                    supportsVision = apiVision,
+                    contextLength = inputLimit ?: 1048576,
+                    maxOutputTokens = outputLimit
+                )
+            }
+            val inferred = catalogMgr?.inferCapabilities(providerId, id)
 
             models.add(
                 DiscoveredModel(
@@ -1041,11 +1084,14 @@ class ModelDiscoveryService(
                     displayName = displayName,
                     description = desc,
                     capabilities = ModelCapabilities(
-                        contextLength = inputLimit,
-                        maxOutputTokens = outputLimit,
+                        contextLength = inputLimit ?: inferred?.contextLength,
+                        maxOutputTokens = outputLimit ?: inferred?.maxOutputTokens,
+                        inputModalities = apiInMods ?: inferred?.inputModalities,
+                        outputModalities = apiOutMods,
                         supportsStreaming = streamSupport,
-                        supportsToolCalling = TriStateCapability.UNKNOWN,
-                        supportsSearchGrounding = TriStateCapability.UNKNOWN
+                        supportsToolCalling = inferred?.supportsToolCalling ?: TriStateCapability.UNKNOWN,
+                        supportsThinking = inferred?.supportsThinking ?: TriStateCapability.UNKNOWN,
+                        supportsSearchGrounding = inferred?.supportsSearchGrounding ?: TriStateCapability.UNKNOWN
                     ),
                     discoveredAtMs = discoveredAtMs
                 )
@@ -1076,13 +1122,27 @@ class ModelDiscoveryService(
             val id = obj.optString("id").trim()
             if (id.isEmpty()) continue
             val displayName = obj.optString("display_name", id).ifBlank { id }
+            val (apiInMods, apiOutMods) = extractModalitiesFromJson(obj)
+            val catalogMgr = runCatching {
+                com.tom.rv2ide.artificial.models.ModelCatalogManager.getInstance(
+                    com.tom.rv2ide.app.IDEApplication.instance.applicationContext
+                )
+            }.getOrNull()
+            if (apiInMods != null) {
+                val apiVision = apiInMods.any { it.equals("image", ignoreCase = true) || it.equals("vision", ignoreCase = true) }
+                catalogMgr?.registerModel(providerId = providerId, modelId = id, displayName = displayName, supportsVision = apiVision)
+            }
+            val inferred = catalogMgr?.inferCapabilities(providerId, id)
             models.add(
                 DiscoveredModel(
                     providerId = providerId,
                     id = id,
                     displayName = displayName,
                     ownedBy = "anthropic",
-                    capabilities = ModelCapabilities(),
+                    capabilities = inferred?.copy(
+                        inputModalities = apiInMods ?: inferred.inputModalities,
+                        outputModalities = apiOutMods ?: inferred.outputModalities
+                    ) ?: ModelCapabilities(inputModalities = apiInMods, outputModalities = apiOutMods),
                     discoveredAtMs = discoveredAtMs
                 )
             )
@@ -1123,6 +1183,24 @@ class ModelDiscoveryService(
             val quant = details?.optString("quantization_level")?.takeIf { it.isNotBlank() }
             val descParts = listOfNotNull(family, paramSize, quant)
             val desc = if (descParts.isEmpty()) null else descParts.joinToString(" • ")
+            val ollamaCaps = obj.optJSONArray("capabilities")?.let { arr ->
+                (0 until arr.length()).mapNotNull { idx -> arr.optString(idx).lowercase().takeIf { it.isNotBlank() } }
+            }.orEmpty()
+            val families = details?.optJSONArray("families")?.let { arr ->
+                (0 until arr.length()).mapNotNull { idx -> arr.optString(idx).lowercase().takeIf { it.isNotBlank() } }
+            }.orEmpty()
+            val (apiInMods, _) = extractModalitiesFromJson(obj)
+            val ollamaVisionMods = when {
+                apiInMods != null -> apiInMods
+                ollamaCaps.any { it == "vision" || it == "image" } -> listOf("text", "image")
+                families.any { it.contains("clip") || it.contains("mllama") || it.contains("vl") } -> listOf("text", "image")
+                else -> null
+            }
+            val inferred = runCatching {
+                com.tom.rv2ide.artificial.models.ModelCatalogManager.getInstance(
+                    com.tom.rv2ide.app.IDEApplication.instance.applicationContext
+                ).inferCapabilities(providerId, id)
+            }.getOrNull()
 
             models.add(
                 DiscoveredModel(
@@ -1131,7 +1209,10 @@ class ModelDiscoveryService(
                     displayName = id,
                     description = desc,
                     ownedBy = "ollama",
-                    capabilities = ModelCapabilities(),
+                    capabilities = inferred?.copy(
+                        inputModalities = ollamaVisionMods ?: inferred.inputModalities,
+                        supportsToolCalling = if ("tools" in ollamaCaps) TriStateCapability.SUPPORTED else inferred.supportsToolCalling
+                    ) ?: ModelCapabilities(inputModalities = ollamaVisionMods),
                     discoveredAtMs = discoveredAtMs
                 )
             )
@@ -1165,6 +1246,60 @@ class ModelDiscoveryService(
         val models = parseStandardModelArray(profile.id, profile.protocol, arr, idField, discoveredAtMs)
         val nextPageUrl = extractNextPageUrl(root, baseDiscoveryUrl)
         return PageParseResult(models, nextPageUrl)
+    }
+
+    private fun extractModalitiesFromJson(item: JSONObject): Pair<List<String>?, List<String>?> {
+        val arch = item.optJSONObject("architecture")
+        val modObj = item.optJSONObject("modalities")
+        val capsObj = item.optJSONObject("capabilities")
+
+        fun readStringArray(arr: JSONArray?): List<String>? {
+            if (arr == null) return null
+            val list = (0 until arr.length())
+                .mapNotNull { idx -> arr.optString(idx).trim().lowercase().takeIf { it.isNotBlank() } }
+            return list.takeIf { it.isNotEmpty() }
+        }
+
+        var inMods = readStringArray(item.optJSONArray("input_modalities"))
+            ?: readStringArray(item.optJSONArray("inputModalities"))
+            ?: readStringArray(item.optJSONArray("supportedInputModalities"))
+            ?: readStringArray(arch?.optJSONArray("input_modalities"))
+            ?: readStringArray(modObj?.optJSONArray("input"))
+            ?: readStringArray(capsObj?.optJSONArray("input"))
+            ?: readStringArray(capsObj?.optJSONArray("input_modalities"))
+            ?: readStringArray(item.optJSONArray("modalities"))
+
+        if (inMods == null) {
+            val explicitVision: Boolean? = when {
+                item.has("supports_vision") -> item.optBoolean("supports_vision", false)
+                item.has("supportsVision") -> item.optBoolean("supportsVision", false)
+                item.has("supports_images") -> item.optBoolean("supports_images", false)
+                item.has("supportsImages") -> item.optBoolean("supportsImages", false)
+                item.has("vision") -> item.optBoolean("vision", false)
+                item.has("multimodal") -> item.optBoolean("multimodal", false)
+                capsObj?.has("vision") == true -> capsObj.optBoolean("vision", false)
+                capsObj?.has("image") == true -> capsObj.optBoolean("image", false)
+                modObj?.has("image") == true -> modObj.optBoolean("image", false)
+                capsObj?.has("supports_vision") == true -> capsObj.optBoolean("supports_vision", false)
+                capsObj?.has("supportsImages") == true -> capsObj.optBoolean("supportsImages", false)
+                item.opt("attachment") is Boolean -> item.optBoolean("attachment", false)
+                capsObj?.opt("attachment") is Boolean -> capsObj.optBoolean("attachment", false)
+                else -> null
+            }
+            if (explicitVision == true) {
+                inMods = listOf("text", "image")
+            } else if (explicitVision == false) {
+                inMods = listOf("text")
+            }
+        }
+
+        val outMods = readStringArray(item.optJSONArray("output_modalities"))
+            ?: readStringArray(item.optJSONArray("outputModalities"))
+            ?: readStringArray(arch?.optJSONArray("output_modalities"))
+            ?: readStringArray(modObj?.optJSONArray("output"))
+            ?: readStringArray(capsObj?.optJSONArray("output"))
+
+        return inMods to outMods
     }
 
     private fun extractNextPageUrl(root: JSONObject, baseDiscoveryUrl: String): String? {
@@ -1354,11 +1489,20 @@ class ModelDiscoveryService(
             Triple("gemini-2.5-pro", "Gemini 2.5 Pro (Zen)", false)
         )
         return defaults.map { (id, name, isFree) ->
+            val inferred = runCatching {
+                com.tom.rv2ide.artificial.models.ModelCatalogManager.getInstance(
+                    com.tom.rv2ide.app.IDEApplication.instance.applicationContext
+                ).inferCapabilities("opencode", id)
+            }.getOrNull()
+            val base = inferred ?: ModelCapabilities(
+                supportsStreaming = TriStateCapability.SUPPORTED,
+                supportsToolCalling = TriStateCapability.SUPPORTED
+            )
             DiscoveredModel(
                 providerId = "opencode",
                 id = id,
                 displayName = name,
-                capabilities = ModelCapabilities(
+                capabilities = base.copy(
                     supportsStreaming = TriStateCapability.SUPPORTED,
                     supportsToolCalling = TriStateCapability.SUPPORTED,
                     pricingPromptPerToken = if (isFree) "0" else null,
@@ -1379,11 +1523,16 @@ class ModelDiscoveryService(
             "qwen-plus" to "Qwen Plus"
         )
         return defaults.map { (id, name) ->
+            val inferred = runCatching {
+                com.tom.rv2ide.artificial.models.ModelCatalogManager.getInstance(
+                    com.tom.rv2ide.app.IDEApplication.instance.applicationContext
+                ).inferCapabilities("qwen", id)
+            }.getOrNull()
             DiscoveredModel(
                 providerId = "qwen",
                 id = id,
                 displayName = name,
-                capabilities = ModelCapabilities(
+                capabilities = inferred ?: ModelCapabilities(
                     supportsStreaming = TriStateCapability.SUPPORTED,
                     supportsToolCalling = TriStateCapability.SUPPORTED
                 ),
@@ -1402,11 +1551,16 @@ class ModelDiscoveryService(
             "o3-mini" to "o3-mini (Copilot)"
         )
         return defaults.map { (id, name) ->
+            val inferred = runCatching {
+                com.tom.rv2ide.artificial.models.ModelCatalogManager.getInstance(
+                    com.tom.rv2ide.app.IDEApplication.instance.applicationContext
+                ).inferCapabilities("github", id)
+            }.getOrNull()
             DiscoveredModel(
                 providerId = "github",
                 id = id,
                 displayName = name,
-                capabilities = ModelCapabilities(
+                capabilities = inferred ?: ModelCapabilities(
                     supportsStreaming = TriStateCapability.SUPPORTED,
                     supportsToolCalling = TriStateCapability.SUPPORTED
                 ),
@@ -1423,11 +1577,16 @@ class ModelDiscoveryService(
             "gpt-oss-120b" to "GPT-OSS 120B (Cerebras)"
         )
         return defaults.map { (id, name) ->
+            val inferred = runCatching {
+                com.tom.rv2ide.artificial.models.ModelCatalogManager.getInstance(
+                    com.tom.rv2ide.app.IDEApplication.instance.applicationContext
+                ).inferCapabilities("cerebras", id)
+            }.getOrNull()
             DiscoveredModel(
                 providerId = "cerebras",
                 id = id,
                 displayName = name,
-                capabilities = ModelCapabilities(
+                capabilities = inferred ?: ModelCapabilities(
                     supportsStreaming = TriStateCapability.SUPPORTED,
                     supportsToolCalling = TriStateCapability.SUPPORTED
                 ),

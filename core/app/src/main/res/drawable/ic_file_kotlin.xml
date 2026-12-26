@@ -1,11 +1,15 @@
 <?xml version="1.0" encoding="utf-8"?>
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
-    android:width="24dp"
-    android:height="24dp"
+    android:width="16dp"
+    android:height="16dp"
     android:viewportWidth="24"
     android:viewportHeight="24">
+    <!-- Crisp Antigravity Kotlin rounded-square frame + K ribbon (tinted by FileIconManager) -->
     <path
-        android:fillColor="#ffffff"
-        android:pathData="M2,2H22L12,12L22,22H2Z" />
-
+        android:fillColor="#FFFFFF"
+        android:fillType="evenOdd"
+        android:pathData="M4.2,2.0H19.8A2.2,2.2 0,0 1,22.0 4.2V19.8A2.2,2.2 0,0 1,19.8 22.0H4.2A2.2,2.2 0,0 1,2.0 19.8V4.2A2.2,2.2 0,0 1,4.2 2.0ZM4.6,3.9A0.7,0.7 0,0 0,3.9 4.6V19.4A0.7,0.7 0,0 0,4.6 20.1H19.4A0.7,0.7 0,0 0,20.1 19.4V4.6A0.7,0.7 0,0 0,19.4 3.9H4.6Z" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M7.2,6.2H9.7V11.4L14.4,6.2H17.5L12.1,12.0L17.6,17.8H14.5L10.3,13.3L9.7,14.0V17.8H7.2V6.2Z" />
 </vector>

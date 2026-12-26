@@ -484,7 +484,19 @@ class HermesEngineManager private constructor(context: Context) {
             val kind = if (BuiltInMcpServerBridge.isBuiltInServer(srv)) "builtin" else srv.transportType.name
             "${srv.id}:$kind:${srv.endpointUrl}:${srv.command}"
         }
-        return "port=$proxyPort;host=v32;mcpSdk=${isMcpSdkInstalled()};$mcpPart".hashCode().toString()
+        return "port=$proxyPort;host=v41;mcpSdk=${isMcpSdkInstalled()};$mcpPart".hashCode().toString()
+    }
+
+    private fun shellSingleQuote(raw: String): String =
+        "'" + raw.replace("'", "'\"'\"'") + "'"
+
+    fun resolveEffectiveProjectRoot(projectRoot: File?): File {
+        val resolved = projectRoot?.takeIf { it.isDirectory }
+            ?: runCatching { SharedBuildOrchestrator.getActiveProjectDir()?.takeIf { it.isDirectory } }.getOrNull()
+            ?: runCatching { com.tom.rv2ide.projects.IProjectManager.getInstance().projectDir?.takeIf { it.isDirectory } }.getOrNull()
+            ?: runCatching { com.tom.rv2ide.problems.ProjectProblemRegistry.getInstance().getProjectRoot()?.takeIf { it.isDirectory } }.getOrNull()
+            ?: runCatching { com.tom.rv2ide.utils.ProjectHelper.getProjectRoot()?.takeIf { it.isDirectory } }.getOrNull()
+        return resolved ?: getHomeDir()
     }
 
     /**
@@ -492,9 +504,10 @@ class HermesEngineManager private constructor(context: Context) {
      * enabled Plugins, and active MCP servers into `HERMES_HOME` before starting a turn.
      */
     fun syncContextToHermesHome(projectRoot: File?, activeAndReferencedPaths: List<String> = emptyList()) {
+        val resolvedProject = resolveEffectiveProjectRoot(projectRoot)
         val hermesHome = getHermesHomeDir()
         val proxy = LocalAgentLlmProxy.getInstance(appContext)
-        proxy.activeProjectRoot = projectRoot
+        proxy.activeProjectRoot = resolvedProject
         proxy.ensureStarted()
         val openAiBaseUrl = proxy.getOpenAiBaseUrl()
         val localToken = proxy.localToken
@@ -502,6 +515,12 @@ class HermesEngineManager private constructor(context: Context) {
         val reg = ProviderRegistryManager.getInstance(appContext)
         val profile = reg.getActiveProfile()
         val modelId = Agents(appContext).getAgent().ifBlank { profile.selectedModelId }.ifBlank { "gpt-4o-mini" }
+
+        val buildMode = runCatching { SharedBuildOrchestrator.getCurrentBuildMode() }.getOrDefault(BuildMode.GRADLE)
+        val activeNdk = runCatching { NdkResolver.findActiveNdkDir(resolvedProject, buildMode) }.getOrNull()
+        val androidHome = try { Environment.ANDROID_HOME?.takeIf { it.exists() } } catch (_: Throwable) { null }
+        val usrBinHost = BuiltInMcpServerBridge.resolveUsrBinDir(appContext).absolutePath
+        val acsBinHost = File(getHomeDir(), ".acs/bin").also { it.mkdirs() }.absolutePath
 
         // 1. Write .env (provide every env key Hermes v0.19.0 may resolve)
         File(hermesHome, ".env").writeText(
@@ -513,15 +532,28 @@ class HermesEngineManager private constructor(context: Context) {
                 appendLine("HERMES_MODEL=$modelId")
                 appendLine("PYTHONUNBUFFERED=1")
                 appendLine("HERMES_VERIFY_ON_STOP=0")
+                appendLine("RISH_APPLICATION_ID=com.tom.rv2ide")
+                appendLine("PWD=${resolvedProject.absolutePath}")
+                appendLine("CURSED_PROJECT_ROOT=${resolvedProject.absolutePath}")
+                if (androidHome != null) {
+                    appendLine("ANDROID_HOME=${androidHome.absolutePath}")
+                    appendLine("ANDROID_SDK_ROOT=${androidHome.absolutePath}")
+                }
+                if (activeNdk != null && activeNdk.exists()) {
+                    appendLine("ANDROID_NDK_HOME=${activeNdk.absolutePath}")
+                    appendLine("ANDROID_NDK_ROOT=${activeNdk.absolutePath}")
+                }
+                appendLine("PATH=/opt/hermes-venv/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/data/user/0/com.tom.rv2ide/files/usr/bin:$usrBinHost:$acsBinHost:/system/bin:/system/xbin")
             }
         )
 
         // 2. Sync Rules + Plugin Rules + Toolchain Isolation into $HERMES_HOME/AGENTS.md
-        val buildMode = runCatching { SharedBuildOrchestrator.getCurrentBuildMode() }.getOrDefault(BuildMode.GRADLE)
-        val activeNdk = runCatching { NdkResolver.findActiveNdkDir(projectRoot, buildMode) }.getOrNull()
         val toolchainBlock = buildString {
             appendLine("=== CURSED ACS TOOLCHAIN & WORKSPACE ===")
-            if (projectRoot != null) appendLine("Workspace: ${projectRoot.absolutePath}")
+            appendLine("Workspace: ${resolvedProject.absolutePath}")
+            if (resolvedProject.absolutePath.any { it == ' ' || it == '[' || it == ']' }) {
+                appendLine("Bracket/Space Path Rule: This workspace path contains spaces/brackets. Always single-quote paths in shell commands (e.g. ${shellSingleQuote(resolvedProject.absolutePath)}) and prefer relative paths or cursed_acs_mcp tools without passing unescaped brackets into glob patterns.")
+            }
             if (buildMode == BuildMode.OFFLINE_NDK) {
                 appendLine("Build Mode: OFFLINE_NDK (Java + C/C++ NDK via ndk-build / OfflineBuildEngine only; no Kotlin/Compose).")
                 appendLine("Offline NDK: ${activeNdk?.absolutePath ?: "\$HOME/offline-ndk/aide_ndk_arm64"} (NEVER mix with Online Gradle/SDK NDK).")
@@ -529,12 +561,13 @@ class HermesEngineManager private constructor(context: Context) {
                 appendLine("Build Mode: GRADLE (Online Gradle + Android SDK/NDK).")
                 appendLine("Online NDK: ${activeNdk?.absolutePath ?: "\$ANDROID_HOME/ndk"} (NEVER mix with \$HOME/offline-ndk).")
             }
-            appendLine("Execution & Build Rules:")
+            appendLine("Execution & Persistence Policy:")
+            appendLine(BuiltInMcpServerBridge.ANDROID_EXECUTION_PERSISTENCE_POLICY)
             appendLine("- For comment-only, formatting, or single-line text edits: verify by reading back edited lines with read_file; do NOT run compilers, ndk-build, or /tmp/hermes-verify-* scripts.")
             appendLine("- Give ONE concise final summary after all tool steps finish; never repeat the same summary block multiple times.")
-            appendLine("- Android NDK/Gradle binaries use Android Bionic and CANNOT run inside PRoot's terminal (causes exit code 127). Only build when asked or after substantive code edits, using `android_host_build` (cursed_acs_mcp) with default `mode=\"auto\"` — it runs the exact IDE Build button pipeline (full Offline NDK .so + APK packaging OR full Gradle APK build automatically, streaming to Build Output). Use `mode=\"ndk_only\"` only when asked for .so-only compile. Use `get_ide_diagnostics` (cursed_acs_mcp) to read IDE Error Tab/LSP/build errors.")
+            appendLine("- Host/Device & Build Tools (`cursed_acs_mcp`): Use `launch_android_app`, `read_device_logcat`, `run_host_shell`, `ide_build_apk`, `android_host_build`, `get_ide_diagnostics`, and RE/Memory tools (`apk_manifest`, `apk_inspect`, `dex_search`, `il2cpp_search`, `arm_patch_calc`, `memory_*`).")
         }.trim()
-        val rulesBundle = RulesManager.getInstance(appContext).resolveActiveRules(projectRoot, activeAndReferencedPaths)
+        val rulesBundle = RulesManager.getInstance(appContext).resolveActiveRules(resolvedProject, activeAndReferencedPaths)
         val pluginRules = runCatching { PluginManager.getInstance(appContext).buildEnabledPluginRulesBlock() }.getOrDefault("")
         val combinedRules = buildString {
             // Put mandatory user/project rules (.acsrules, agent.md, AGENTS.md) FIRST at highest priority
@@ -650,15 +683,38 @@ class HermesEngineManager private constructor(context: Context) {
         val profile = reg.getActiveProfile()
         val modelId = Agents(appContext).getAgent().ifBlank { profile.selectedModelId }.ifBlank { "gpt-4o-mini" }
         val hermesHome = getHermesHomeDir()
-        val workDir = projectRoot?.takeIf { it.isDirectory } ?: getHomeDir()
+        val workDir = resolveEffectiveProjectRoot(projectRoot)
         val buildMode = runCatching { SharedBuildOrchestrator.getCurrentBuildMode() }.getOrDefault(BuildMode.GRADLE)
-        val activeNdk = runCatching { NdkResolver.findActiveNdkDir(projectRoot, buildMode) }.getOrNull()
+        val activeNdk = runCatching { NdkResolver.findActiveNdkDir(workDir, buildMode) }.getOrNull()
         val ndkEnv = runCatching { NdkResolver.getNdkEnvironment(activeNdk) }.getOrDefault(emptyMap())
         val androidHome = try { Environment.ANDROID_HOME?.takeIf { it.exists() } } catch (_: Throwable) { null }
+        val usrBinHost = BuiltInMcpServerBridge.resolveUsrBinDir(appContext).absolutePath
+        val prefixDir = runCatching { Environment.PREFIX?.takeIf { it.isDirectory } }.getOrNull()
+        val acsBinHost = File(getHomeDir(), ".acs/bin").also { it.mkdirs() }.absolutePath
+        val hostSystemPath = listOf(
+            "/data/user/0/com.tom.rv2ide/files/usr/bin",
+            usrBinHost,
+            acsBinHost,
+            System.getenv("PATH").orEmpty(),
+            "/system/bin",
+            "/system/xbin"
+        ).flatMap { it.split(':') }.filter { it.isNotBlank() }.distinct().joinToString(":")
+        val quotedWorkDir = shellSingleQuote(workDir.absolutePath)
 
         val pb = if (isCustomCommandEnabled()) {
-            val parts = getCustomAcpCommand().split(Regex("""\s+""")).filter { it.isNotBlank() }
-            ProcessBuilder(parts)
+            val hostSh = File("/data/user/0/com.tom.rv2ide/files/usr/bin/bash").takeIf { it.exists() }?.absolutePath
+                ?: File(usrBinHost, "sh").takeIf { it.exists() }?.absolutePath
+                ?: "/system/bin/sh"
+            val quotedHostPath = shellSingleQuote(hostSystemPath)
+            ProcessBuilder(
+                listOf(
+                    hostSh,
+                    "-c",
+                    "cd $quotedWorkDir 2>/dev/null || true; " +
+                        "export PWD=$quotedWorkDir PATH=$quotedHostPath RISH_APPLICATION_ID='com.tom.rv2ide'; " +
+                        "exec ${getCustomAcpCommand()}"
+                )
+            )
         } else {
             val proot = resolveProotBinaryPath()
                 ?: throw IllegalStateException("Static PRoot binary not found. Run Hermes setup in Packages Configurations.")
@@ -676,6 +732,15 @@ class HermesEngineManager private constructor(context: Context) {
                     "-b", "${hermesHome.absolutePath}:${hermesHome.absolutePath}"
                 )
             )
+            if (prefixDir != null && !prefixDir.absolutePath.startsWith(home.absolutePath)) {
+                cmd.add("-b")
+                cmd.add("${prefixDir.absolutePath}:${prefixDir.absolutePath}")
+            }
+            val canonicalUsrDir = File("/data/user/0/com.tom.rv2ide/files/usr")
+            if (canonicalUsrDir.exists() && canonicalUsrDir.absolutePath != prefixDir?.absolutePath) {
+                cmd.add("-b")
+                cmd.add("${canonicalUsrDir.absolutePath}:${canonicalUsrDir.absolutePath}")
+            }
             if (androidHome != null && !androidHome.absolutePath.startsWith(home.absolutePath)) {
                 cmd.add("-b")
                 cmd.add("${androidHome.absolutePath}:${androidHome.absolutePath}")
@@ -689,11 +754,26 @@ class HermesEngineManager private constructor(context: Context) {
                 cmd.add("-b")
                 cmd.add("${workDir.absolutePath}:${workDir.absolutePath}")
             }
-            val acsBin = File(home, ".acs/bin").also { it.mkdirs() }.absolutePath
+            val prootPath = listOf(
+                "/opt/hermes-venv/bin",
+                "/usr/local/sbin",
+                "/usr/local/bin",
+                "/usr/sbin",
+                "/usr/bin",
+                "/sbin",
+                "/bin",
+                "/data/user/0/com.tom.rv2ide/files/usr/bin",
+                usrBinHost,
+                acsBinHost,
+                "/system/bin",
+                "/system/xbin"
+            ).distinct().joinToString(":")
             val envArgs = mutableListOf(
                 "-w", workDir.absolutePath,
                 "/usr/bin/env", "-i",
                 "HOME=${home.absolutePath}",
+                "PWD=${workDir.absolutePath}",
+                "CURSED_PROJECT_ROOT=${workDir.absolutePath}",
                 "HERMES_HOME=${hermesHome.absolutePath}",
                 "OPENAI_BASE_URL=$openAiBaseUrl",
                 "HERMES_BASE_URL=$openAiBaseUrl",
@@ -701,10 +781,11 @@ class HermesEngineManager private constructor(context: Context) {
                 "OPENROUTER_API_KEY=$localToken",
                 "HERMES_MODEL=$modelId",
                 "CURSED_BUILD_MODE=${buildMode.name}",
+                "RISH_APPLICATION_ID=com.tom.rv2ide",
                 "PYTHONUNBUFFERED=1",
                 "HERMES_VERIFY_ON_STOP=0",
                 "TERM=xterm-256color",
-                "PATH=/opt/hermes-venv/bin:$acsBin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+                "PATH=$prootPath"
             )
             if (androidHome != null) {
                 envArgs.add("ANDROID_HOME=${androidHome.absolutePath}")
@@ -713,8 +794,13 @@ class HermesEngineManager private constructor(context: Context) {
             ndkEnv.forEach { (k, v) ->
                 if (k != "PATH" && v.isNotBlank()) envArgs.add("$k=$v")
             }
-            envArgs.add("/opt/hermes-venv/bin/hermes")
-            envArgs.add("acp")
+            envArgs.add("/bin/sh")
+            envArgs.add("-c")
+            envArgs.add(
+                "cd $quotedWorkDir 2>/dev/null || true; " +
+                    "export PWD=$quotedWorkDir RISH_APPLICATION_ID='com.tom.rv2ide'; " +
+                    "exec /opt/hermes-venv/bin/hermes acp"
+            )
             cmd.addAll(envArgs)
             ProcessBuilder(cmd)
         }
@@ -722,10 +808,10 @@ class HermesEngineManager private constructor(context: Context) {
         val env = pb.environment()
         try { Environment.putEnvironment(env, false) } catch (_: Throwable) {}
         applyProotEnvironment(env)
-        val acsBinHost = File(getHomeDir(), ".acs/bin").also { it.mkdirs() }.absolutePath
-        val prefixBinHost = runCatching { Environment.BIN_DIR?.takeIf { it.isDirectory }?.absolutePath }.getOrNull()
-        val existingEnvPath = env["PATH"] ?: System.getenv("PATH") ?: "/usr/local/bin:/usr/bin:/bin"
-        env["PATH"] = listOfNotNull(acsBinHost, prefixBinHost, existingEnvPath).distinct().joinToString(":")
+        env["PATH"] = hostSystemPath
+        env["PWD"] = workDir.absolutePath
+        env["CURSED_PROJECT_ROOT"] = workDir.absolutePath
+        env["RISH_APPLICATION_ID"] = "com.tom.rv2ide"
         env["HERMES_HOME"] = hermesHome.absolutePath
         env["OPENAI_BASE_URL"] = openAiBaseUrl
         env["HERMES_BASE_URL"] = openAiBaseUrl
