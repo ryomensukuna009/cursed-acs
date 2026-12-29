@@ -37,6 +37,10 @@ class ThemeManager : IThemeManager {
     val isDarkMode = ThemePreferenceManager.isDarkActive(activity)
 
     if (theme == IDETheme.MATERIAL_YOU) {
+      activity.setTheme(
+          if (isDarkMode) com.tom.rv2ide.resources.R.style.Theme_AndroidIDE_Base_Dark
+          else com.tom.rv2ide.resources.R.style.Theme_AndroidIDE_Base_Light
+      )
       if (DynamicColors.isDynamicColorAvailable()) {
         DynamicColors.applyToActivityIfAvailable(activity)
       }

@@ -554,8 +554,14 @@ object CursedDialogHelper {
       cancelable: Boolean = true,
       softInputAdjustResize: Boolean = false,
   ): AlertDialog {
+    val builder =
+        runCatching {
+          MaterialAlertDialogBuilder(ctx, R.style.ThemeOverlay_Cursed_MaterialAlertDialog)
+        }.getOrElse {
+          MaterialAlertDialogBuilder(ctx)
+        }
     val dialog =
-        MaterialAlertDialogBuilder(ctx, R.style.ThemeOverlay_Cursed_MaterialAlertDialog)
+        builder
             .setView(contentView)
             .setCancelable(cancelable)
             .create()
@@ -569,10 +575,10 @@ object CursedDialogHelper {
         )
       }
     }
-    scanAndAttachCopyHooks(contentView, ctx)
+    runCatching { scanAndAttachCopyHooks(contentView, ctx) }
     dialog.show()
-    applyDialogWindowEffects(dialog, widthPercent)
-    MotionHelper.animateDialogIn(contentView)
+    runCatching { applyDialogWindowEffects(dialog, widthPercent) }
+    runCatching { MotionHelper.animateDialogIn(contentView) }
     return dialog
   }
 

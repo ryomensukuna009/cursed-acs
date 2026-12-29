@@ -117,6 +117,8 @@ import com.tom.rv2ide.tooling.api.models.BuildVariantInfo
 
 import com.tom.rv2ide.tooling.api.models.mapToSelectedVariants
 
+import com.tom.rv2ide.utils.BuildLogErrorExtractor
+
 import com.tom.rv2ide.utils.DURATION_INDEFINITE
 
 import com.tom.rv2ide.utils.DialogUtils.newMaterialDialogBuilder
@@ -139,13 +141,19 @@ import java.io.File
 
 import java.util.concurrent.CompletableFuture
 
+import java.util.concurrent.atomic.AtomicLong
+
 import java.util.regex.Pattern
 
 import java.util.stream.Collectors
 
 import kotlinx.coroutines.Dispatchers
 
+import kotlinx.coroutines.Job
+
 import kotlinx.coroutines.launch
+
+import kotlinx.coroutines.withContext
 
 import android.view.WindowManager
 
@@ -177,15 +185,19 @@ abstract class ProjectHandlerActivity : BaseEditorActivity() {
 
   protected var syncNotificationFlashbar: Flashbar? = null
 
+  protected var initFailedFlashbar: Flashbar? = null
 
+  protected var projectSetupFailedDialog: AlertDialog? = null
 
   protected var isFromSavedInstance = false
 
   protected var shouldInitialize = false
 
-  protected var hasPromptedToolchainMismatch = false
+  protected val hasPromptedToolchainMismatch = java.util.concurrent.atomic.AtomicBoolean(false)
 
+  protected val initGenerationId = AtomicLong(0L)
 
+  protected var projectSetupJob: Job? = null
 
   protected var initializingFuture: CompletableFuture<out InitializeResult?>? = null
 
@@ -367,11 +379,23 @@ abstract class ProjectHandlerActivity : BaseEditorActivity() {
 
     syncNotificationFlashbar = null
 
+    initFailedFlashbar?.dismiss()
 
+    initFailedFlashbar = null
+
+    runCatching { projectSetupFailedDialog?.dismiss() }
+    projectSetupFailedDialog = null
+    runCatching { com.tom.rv2ide.toolchain.AutoFixConfigBottomSheet.dismissOnOpenPromptDialog() }
 
     if (isDestroying) {
 
       releaseServerListener()
+
+      initGenerationId.incrementAndGet()
+
+      this.projectSetupJob?.cancel()
+
+      this.projectSetupJob = null
 
       this.initializingFuture?.cancel(true)
 
@@ -473,6 +497,35 @@ abstract class ProjectHandlerActivity : BaseEditorActivity() {
 
 
 
+  fun dismissProjectSetupErrorUi() {
+    runOnUiThread {
+      runCatching { projectSetupFailedDialog?.dismiss() }
+      projectSetupFailedDialog = null
+      runCatching { initFailedFlashbar?.dismiss() }
+      initFailedFlashbar = null
+      runCatching { syncNotificationFlashbar?.dismiss() }
+      syncNotificationFlashbar = null
+    }
+  }
+
+  fun cancelInFlightDefaultInitAndAdvanceGeneration(): Long {
+    val nextGen = initGenerationId.incrementAndGet()
+    runCatching { initializingFuture?.cancel(true) }
+    initializingFuture = null
+    runCatching { projectSetupJob?.cancel() }
+    projectSetupJob = null
+    editorViewModel.isInitializing = false
+    dismissProjectSetupErrorUi()
+    return nextGen
+  }
+
+  override fun openAutoFixConfigSheet(autoStart: Boolean) {
+    if (autoStart) {
+      cancelInFlightDefaultInitAndAdvanceGeneration()
+    }
+    super.openAutoFixConfigSheet(autoStart)
+  }
+
   fun notifySyncNeeded() {
 
     notifySyncNeeded { initializeProject() }
@@ -543,7 +596,90 @@ abstract class ProjectHandlerActivity : BaseEditorActivity() {
 
   fun startServices() {
 
+    initLspClient()
 
+    val projectDir = runCatching { ProjectManagerImpl.getInstance().projectDir }.getOrNull()
+    val orchestratorBusy =
+        com.tom.rv2ide.toolchain.ProjectAutoFixOrchestrator.liveState.value.isRunning
+    if (!orchestratorBusy &&
+        !isFromSavedInstance &&
+        projectDir != null &&
+        projectDir.isDirectory &&
+        hasPromptedToolchainMismatch.compareAndSet(false, true)
+    ) {
+      editorActivityScope.launch(Dispatchers.IO) {
+        val plan = runCatching {
+          com.tom.rv2ide.toolchain.ProjectAutoConfigAnalyzer.analyze(
+              this@ProjectHandlerActivity,
+              projectDir,
+          )
+        }.onFailure { err ->
+          log.warn("ProjectAutoConfigAnalyzer failed in startServices: {}", err.message, err)
+        }.getOrNull()
+        if (plan != null) {
+          runCatching {
+            com.tom.rv2ide.toolchain.ProjectAutoFixOrchestrator.updateBadgeAttention(
+                projectDir,
+                plan.needsConfigurationOrFix,
+                plan.detectedMode,
+            )
+          }
+        }
+        withContext(Dispatchers.Main.immediate) {
+          if (isFinishing || isDestroyed) return@withContext
+          if (plan != null && plan.shouldPromptOnOpen) {
+            com.tom.rv2ide.toolchain.AutoFixConfigBottomSheet.showOnOpenPromptDialog(
+                activity = this@ProjectHandlerActivity,
+                plan = plan,
+                onAutoConfigure = {
+                  openAutoFixConfigSheet(autoStart = true)
+                },
+                onManualSkip = { dontAskAgain ->
+                  if (dontAskAgain) {
+                    editorActivityScope.launch(Dispatchers.IO) {
+                      runCatching {
+                        com.tom.rv2ide.toolchain.ProjectAutoConfigAnalyzer.saveState(
+                            projectRoot = projectDir,
+                            plan = plan,
+                            configuredBuildMode = if (BuildPreferences.isOfflineNdkBuild) "OFFLINE_NDK" else "GRADLE",
+                            jdkVersion = plan.inventory.activeJdkMajor?.toString(),
+                            gradleVersion = plan.inventory.activeGradleVersion,
+                            ndkVersion = plan.inventory.activeOnlineNdk,
+                            dontAskAgain = true,
+                        )
+                      }
+                    }
+                  }
+                  continueStartServicesAfterPrompt()
+                },
+            )
+          } else {
+            continueStartServicesAfterPrompt()
+          }
+        }
+      }
+      return
+    }
+
+    continueStartServicesAfterPrompt()
+  }
+
+  private fun continueStartServicesAfterPrompt() {
+    if (isFinishing || isDestroyed) return
+
+    if (BuildPreferences.isOfflineNdkBuild) {
+      log.info("Offline NDK Mode active: keeping GradleBuildService, ToolingServer, and Gradle daemons asleep.")
+      com.tom.rv2ide.lifecycle.ToolchainLifecycleManager.enforceBuildModeIsolation(
+          this,
+          editorViewModel.getOpenedFiles(),
+      )
+      ThreadUtils.runOnUiThread {
+        preProjectInit()
+        postProjectInit(true, null)
+        setStatus("Offline NDK Mode: Ready")
+      }
+      return
+    }
 
     val service = Lookup.getDefault().lookup(BuildService.KEY_BUILD_SERVICE) as GradleBuildService?
 
@@ -588,10 +724,6 @@ abstract class ProjectHandlerActivity : BaseEditorActivity() {
       log.error("Gradle build service doesn't exist or the IDE is not allowed to access it.")
 
     }
-
-
-
-    initLspClient()
 
   }
 
@@ -766,6 +898,11 @@ abstract class ProjectHandlerActivity : BaseEditorActivity() {
       return
     }
 
+    if (com.tom.rv2ide.toolchain.ProjectAutoFixOrchestrator.liveState.value.isRunning) {
+      log.info("Auto-Configure & Initialize is running; skipping competing default initialization.")
+      return
+    }
+
     if (editorViewModel.isInitializing) {
       if (this.initializingFuture?.isDone == false && !this.initializingFuture!!.isCancelled) {
         log.warn("Project initialization already in progress. Skipping duplicate request.")
@@ -790,6 +927,8 @@ abstract class ProjectHandlerActivity : BaseEditorActivity() {
     if (BuildPreferences.isOfflineNdkBuild) {
 
       log.info("Offline NDK build mode is active. Setting up offline project environment...")
+
+      cancelInFlightDefaultInitAndAdvanceGeneration()
 
       ThreadUtils.runOnUiThread {
 
@@ -851,23 +990,56 @@ abstract class ProjectHandlerActivity : BaseEditorActivity() {
 
 
 
-    if (!hasPromptedToolchainMismatch && (shouldInitialize || (!isFromSavedInstance && !initialized))) {
-      hasPromptedToolchainMismatch = true
+    if ((shouldInitialize || (!isFromSavedInstance && !initialized)) &&
+        hasPromptedToolchainMismatch.compareAndSet(false, true)
+    ) {
       editorActivityScope.launch(Dispatchers.IO) {
-        val mismatches = try {
-          com.tom.rv2ide.toolchain.ProjectToolchainResolver.findMismatches(projectDir)
-        } catch (_: Throwable) {
-          emptyList()
+        val plan = runCatching {
+          com.tom.rv2ide.toolchain.ProjectAutoConfigAnalyzer.analyze(
+              this@ProjectHandlerActivity,
+              projectDir,
+          )
+        }.onFailure { err ->
+          log.warn("ProjectAutoConfigAnalyzer failed in initializeProject: {}", err.message, err)
+        }.getOrNull()
+        if (plan != null) {
+          runCatching {
+            com.tom.rv2ide.toolchain.ProjectAutoFixOrchestrator.updateBadgeAttention(
+                projectDir,
+                plan.needsConfigurationOrFix,
+                plan.detectedMode,
+            )
+          }
         }
-        ThreadUtils.runOnUiThread {
-          if (isFinishing || isDestroyed) return@runOnUiThread
-          if (mismatches.isNotEmpty()) {
-            postProjectInit(false, null)
-            com.tom.rv2ide.toolchain.ProjectToolchainPromptDialog.show(
-                context = this@ProjectHandlerActivity,
-                projectDir = projectDir,
-                mismatches = mismatches,
-                onUseActiveProceed = { initializeProject(buildVariants) },
+        withContext(Dispatchers.Main.immediate) {
+          if (isFinishing || isDestroyed) return@withContext
+          if (plan != null && plan.shouldPromptOnOpen) {
+            stopAndHideProgressIndicator()
+            editorViewModel.isInitializing = false
+            com.tom.rv2ide.projectdata.state.Initialization.setInitializing(false)
+            setStatus("Waiting for project configuration...")
+            com.tom.rv2ide.toolchain.AutoFixConfigBottomSheet.showOnOpenPromptDialog(
+                activity = this@ProjectHandlerActivity,
+                plan = plan,
+                onAutoConfigure = { openAutoFixConfigSheet(autoStart = true) },
+                onManualSkip = { dontAskAgain ->
+                  if (dontAskAgain) {
+                    editorActivityScope.launch(Dispatchers.IO) {
+                      runCatching {
+                        com.tom.rv2ide.toolchain.ProjectAutoConfigAnalyzer.saveState(
+                            projectRoot = projectDir,
+                            plan = plan,
+                            configuredBuildMode = if (BuildPreferences.isOfflineNdkBuild) "OFFLINE_NDK" else "GRADLE",
+                            jdkVersion = plan.inventory.activeJdkMajor?.toString(),
+                            gradleVersion = plan.inventory.activeGradleVersion,
+                            ndkVersion = plan.inventory.activeOnlineNdk,
+                            dontAskAgain = true,
+                        )
+                      }
+                    }
+                  }
+                  initializeProject(buildVariants)
+                },
             )
           } else {
             initializeProject(buildVariants)
@@ -877,11 +1049,16 @@ abstract class ProjectHandlerActivity : BaseEditorActivity() {
       return
     }
 
+    val myGen = cancelInFlightDefaultInitAndAdvanceGeneration()
+    editorViewModel.isInitializing = true
+    val gradleSvc = buildService as? GradleBuildService
+    gradleSvc?.clearRecentLogBuffers()
+
     this.initializingFuture =
 
         if (shouldInitialize || (!isFromSavedInstance && !initialized)) {
 
-          log.debug("Sending init request to tooling server..")
+          log.debug("Sending init request to tooling server (gen={})..", myGen)
 
           buildService.initializeProject(createProjectInitParams(projectDir, buildVariants))
 
@@ -905,7 +1082,10 @@ abstract class ProjectHandlerActivity : BaseEditorActivity() {
 
       releaseServerListener()
 
-
+      if (myGen != initGenerationId.get()) {
+        log.debug("Ignoring stale Gradle initialization callback (gen={}, current={})", myGen, initGenerationId.get())
+        return@whenCompleteAsync
+      }
 
       if (result == null || !result.isSuccessful || error != null) {
 
@@ -915,9 +1095,35 @@ abstract class ProjectHandlerActivity : BaseEditorActivity() {
 
         }
 
+        val fullInitLog = buildString {
+          gradleSvc?.getRecentFullOutputAndStderr()?.takeIf { it.isNotBlank() }?.let {
+            appendLine(it)
+            appendLine()
+          }
+          if (result?.failure != null) {
+            appendLine("Failure enum: ${result.failure}")
+          }
+          if (error != null) {
+            appendLine("Exception: ${error.javaClass.name}: ${error.message}")
+            appendLine(error.stackTraceToString())
+          }
+        }.trim()
 
+        BuildLogErrorExtractor.writeInitLogAsync(
+            projectRoot = projectDir,
+            rawLog = fullInitLog.ifBlank { "Tooling API initialization failed (${result?.failure?.name ?: "UNKNOWN"})." },
+            headerMeta = "Operation: DEFAULT_PROJECT_INIT | Status: FAILED | Gen: $myGen",
+        )
 
-        ThreadUtils.runOnUiThread { postProjectInit(false, result?.failure) }
+        val extracted = BuildLogErrorExtractor.extractErrors(fullInitLog)
+        val detailMsg = extracted.summary.takeIf { it.isNotBlank() }
+            ?: error?.message
+            ?: result?.failure?.name?.let { "Tooling API failed: $it" }
+
+        ThreadUtils.runOnUiThread {
+          if (myGen != initGenerationId.get()) return@runOnUiThread
+          postProjectInit(false, result?.failure, detailMsg, fullInitLog)
+        }
 
         return@whenCompleteAsync
 
@@ -925,7 +1131,7 @@ abstract class ProjectHandlerActivity : BaseEditorActivity() {
 
 
 
-      onProjectInitialized(result)
+      onProjectInitialized(result, myGen)
 
     }
 
@@ -1030,8 +1236,33 @@ abstract class ProjectHandlerActivity : BaseEditorActivity() {
     Lookup.getDefault().update(BuildService.KEY_BUILD_SERVICE, service)
 
     service.setEventListener(mBuildEventListener)
+    service.addBuildStateListener { inProg ->
+      runOnUiThread {
+        if (!isFinishing && !isDestroyed) {
+          editorViewModel.isBuildInProgress =
+              inProg || com.tom.rv2ide.builder.SharedBuildOrchestrator.isBuildRunning()
+        }
+      }
+    }
+    editorViewModel.isBuildInProgress =
+        service.isBuildInProgress || com.tom.rv2ide.builder.SharedBuildOrchestrator.isBuildRunning()
 
+    if (BuildPreferences.isOfflineNdkBuild) {
+      service.stopToolingServerForIdle()
+      com.tom.rv2ide.lifecycle.ToolchainLifecycleManager.enforceBuildModeIsolation(
+          this,
+          editorViewModel.getOpenedFiles(),
+      )
+      initializeProject()
+      return
+    }
 
+    if (com.tom.rv2ide.toolchain.ProjectAutoFixOrchestrator.liveState.value.isRunning) {
+      if (!service.isToolingServerStarted()) {
+        service.startToolingServer {}
+      }
+      return
+    }
 
     if (!service.isToolingServerStarted()) {
 
@@ -1107,14 +1338,196 @@ abstract class ProjectHandlerActivity : BaseEditorActivity() {
 
 
 
-  protected open fun onProjectInitialized(result: InitializeResult) {
+  internal fun onAutoConfigProjectInitialized(result: InitializeResult) {
+    val gen = cancelInFlightDefaultInitAndAdvanceGeneration()
+    onProjectInitialized(result, gen)
+  }
+
+  /**
+   * Executes [ProjectManagerImpl.setupProject] + full workspace verification on [Dispatchers.IO]
+   * and only reports success if BOTH Tooling API and workspace loading succeeded cleanly.
+   * Clears any stale error banners/dialogs and sets the top banner to `Project initialized` on success.
+   */
+  internal suspend fun applyAutoConfigProjectInitializedAndVerify(
+      result: InitializeResult,
+      capturedToolingLog: String = "",
+      projectRoot: File? = null,
+  ): Pair<Boolean, String?> =
+      withContext(Dispatchers.IO) {
+        val gen = cancelInFlightDefaultInitAndAdvanceGeneration()
+        val manager = ProjectManagerImpl.getInstance()
+        if (projectRoot != null) {
+          val curDir = runCatching { manager.projectDir.canonicalFile }.getOrNull()
+          val targetCanon = runCatching { projectRoot.canonicalFile }.getOrDefault(projectRoot)
+          if (curDir == null || curDir != targetCanon) {
+            manager.openProject(targetCanon)
+          }
+        }
+        manager.cachedInitResult = result
+        val projDir = projectRoot ?: runCatching { manager.projectDir }.getOrNull()
+        val gradleSvc =
+            Lookup.getDefault().lookup(BuildService.KEY_BUILD_SERVICE) as? GradleBuildService
+
+        try {
+          var proxy = Lookup.getDefault().lookup(BuildService.KEY_PROJECT_PROXY)
+          if (proxy == null) {
+            val waitStart = System.currentTimeMillis()
+            while (proxy == null && System.currentTimeMillis() - waitStart < 3_000L) {
+              kotlinx.coroutines.delay(150L)
+              proxy = Lookup.getDefault().lookup(BuildService.KEY_PROJECT_PROXY)
+            }
+          }
+          if (proxy == null) {
+            val errMsg = "Tooling API project proxy (KEY_PROJECT_PROXY) is unavailable after Gradle initialization."
+            BuildLogErrorExtractor.writeInitLogAtomically(
+                projectRoot = projDir,
+                rawLog = "$errMsg\n\n$capturedToolingLog".trim(),
+                headerMeta = "Operation: AUTOCONFIG_WORKSPACE_VERIFY | Status: PROXY_NULL | Gen: $gen",
+            )
+            return@withContext false to errMsg
+          }
+
+          manager.setupProject(proxy)
+          val workspace = manager.getWorkspace()
+          if (workspace == null || manager.lastSetupError != null) {
+            val realErr = buildInitFailureDiagnostic(
+                manager = manager,
+                result = result,
+                exception = null,
+                extraToolingLog = capturedToolingLog.ifBlank { gradleSvc?.getRecentFullOutputAndStderr().orEmpty() },
+            )
+            BuildLogErrorExtractor.writeInitLogAtomically(
+                projectRoot = projDir,
+                rawLog = realErr,
+                headerMeta = "Operation: AUTOCONFIG_WORKSPACE_VERIFY | Status: FAILED | Gen: $gen",
+            )
+            return@withContext false to realErr
+          }
+
+          manager.projectInitialized = true
+          manager.notifyProjectUpdate()
+          updateBuildVariants(workspace.getAndroidVariantSelections())
+
+          BuildLogErrorExtractor.writeInitLogAtomically(
+              projectRoot = projDir,
+              rawLog = buildString {
+                if (capturedToolingLog.isNotBlank()) appendLine(capturedToolingLog.trimEnd())
+                appendLine()
+                appendLine("Workspace verified: rootProject=${workspace.getRootProject().name}, modules=${workspace.getSubProjects().size}")
+              },
+              headerMeta = "Operation: AUTOCONFIG_WORKSPACE_VERIFY | Status: SUCCESS | Gen: $gen",
+          )
+
+          withContext(Dispatchers.Main) {
+            if (gen == initGenerationId.get() && !isFinishing && !isDestroyed) {
+              dismissProjectSetupErrorUi()
+              postProjectInit(true, null)
+            }
+          }
+          true to null
+        } catch (e: Exception) {
+          log.error("Auto-config workspace verification failed", e)
+          val realErr = buildInitFailureDiagnostic(
+              manager = manager,
+              result = result,
+              exception = e,
+              extraToolingLog = capturedToolingLog.ifBlank { gradleSvc?.getRecentFullOutputAndStderr().orEmpty() },
+          )
+          BuildLogErrorExtractor.writeInitLogAtomically(
+              projectRoot = projDir,
+              rawLog = realErr,
+              headerMeta = "Operation: AUTOCONFIG_WORKSPACE_VERIFY | Status: EXCEPTION | Gen: $gen",
+          )
+          false to realErr
+        }
+      }
+
+  internal fun notifyAutoConfigOfflineReady() {
+    cancelInFlightDefaultInitAndAdvanceGeneration()
+    com.tom.rv2ide.lifecycle.ToolchainLifecycleManager.enforceBuildModeIsolation(
+        this,
+        editorViewModel.getOpenedFiles(),
+    )
+    preProjectInit()
+    postProjectInit(true, null)
+    setStatus("Offline NDK Mode: Ready")
+  }
+
+  private fun buildInitFailureDiagnostic(
+      manager: ProjectManagerImpl,
+      result: InitializeResult?,
+      exception: Exception?,
+      extraToolingLog: String = "",
+  ): String {
+    val gradleSvc =
+        Lookup.getDefault().lookup(BuildService.KEY_BUILD_SERVICE) as? GradleBuildService
+    val toolingTail =
+        extraToolingLog.ifBlank { gradleSvc?.getRecentFullOutputAndStderr().orEmpty() }
+    return buildString {
+      val setupErr = manager.lastSetupError?.trim()
+      if (!setupErr.isNullOrBlank()) {
+        val lines = setupErr.lines()
+        val firstLine = lines.firstOrNull { it.isNotBlank() }?.trim().orEmpty()
+        appendLine("Workspace Setup Error: $firstLine")
+        lines.drop(1).filter { it.isNotBlank() }.forEach { appendLine(it) }
+        appendLine()
+      }
+      if (exception != null) {
+        appendLine("Exception: ${exception.javaClass.name}: ${exception.message ?: exception.javaClass.simpleName}")
+        appendLine(exception.stackTraceToString().lineSequence().take(18).joinToString("\n"))
+        var cause = exception.cause
+        var depth = 1
+        while (cause != null && depth < 5) {
+          appendLine("Caused by ($depth): ${cause.javaClass.name}: ${cause.message}")
+          appendLine(cause.stackTraceToString().lineSequence().take(10).joinToString("\n"))
+          cause = cause.cause
+          depth++
+        }
+      }
+      val stack = manager.lastSetupStackTrace
+      if (!stack.isNullOrBlank() && exception == null) {
+        appendLine("Setup Stack Trace:")
+        appendLine(stack.lineSequence().take(16).joinToString("\n"))
+        appendLine()
+      }
+      if (result?.failure != null) {
+        appendLine("Tooling API Failure: ${result.failure}")
+      }
+      if (toolingTail.isNotBlank() && setupErr.isNullOrBlank() && exception == null) {
+        appendLine("=== Gradle Tooling Output / stderr (last 60 lines) ===")
+        appendLine(toolingTail.lines().filter { it.isNotBlank() }.takeLast(60).joinToString("\n"))
+      } else if (toolingTail.isNotBlank()) {
+        val hasRealGradleError = BuildLogErrorExtractor.containsBuildFailureMarker(toolingTail) ||
+            BuildLogErrorExtractor.extractErrors(toolingTail, maxErrorLines = 10, maxTailLines = 10).extractedErrors.isNotEmpty()
+        if (hasRealGradleError) {
+          appendLine("=== Gradle Tooling Output / stderr (last 60 lines) ===")
+          appendLine(toolingTail.lines().filter { it.isNotBlank() }.takeLast(60).joinToString("\n"))
+        }
+      }
+    }.trim().ifBlank { "Workspace initialization failed (no output captured from Gradle Tooling API)." }
+  }
+
+  protected open fun onProjectInitialized(
+      result: InitializeResult,
+      generationId: Long = initGenerationId.get(),
+  ) {
+
+    if (generationId != initGenerationId.get()) {
+      log.debug("Ignoring stale onProjectInitialized (gen={}, current={})", generationId, initGenerationId.get())
+      return
+    }
 
     val manager = ProjectManagerImpl.getInstance()
 
-    if (isFromSavedInstance && manager.projectInitialized && result == manager.cachedInitResult) {
+    if (isFromSavedInstance && manager.hasValidWorkspaceLoaded() && result == manager.cachedInitResult) {
 
       log.debug("Not setting up project as this a configuration change")
-
+      com.tom.rv2ide.tasks.runOnUiThread {
+        if (generationId == initGenerationId.get()) {
+          dismissProjectSetupErrorUi()
+          postProjectInit(true, null)
+        }
+      }
       return
 
     }
@@ -1123,83 +1536,145 @@ abstract class ProjectHandlerActivity : BaseEditorActivity() {
 
     manager.cachedInitResult = result
 
-    editorActivityScope.launch(Dispatchers.IO) {
+    projectSetupJob?.cancel()
+    projectSetupJob =
+        editorActivityScope.launch(Dispatchers.IO) {
 
-      try {
+          val projDir = runCatching { manager.projectDir }.getOrNull()
+          val gradleSvc =
+              Lookup.getDefault().lookup(BuildService.KEY_BUILD_SERVICE) as? GradleBuildService
 
-        manager.setupProject()
+          try {
 
-        val workspace = manager.getWorkspace()
+            manager.setupProject()
 
+            if (generationId != initGenerationId.get()) {
+              log.debug("Discarding stale setupProject completion (gen={}, current={})", generationId, initGenerationId.get())
+              return@launch
+            }
 
-
-        if (workspace == null) {
-
-          com.tom.rv2ide.tasks.runOnUiThread {
-
-            showProjectSetupFailedDialog(
-
-                "Workspace initialization failed. The project structure could not be analyzed.",
-
-                null,
-
-            )
-
-            postProjectInit(false, null)
-
-          }
-
-          return@launch
-
-        }
+            val workspace = manager.getWorkspace()
 
 
 
-        manager.notifyProjectUpdate()
+            if (workspace == null || manager.lastSetupError != null) {
 
-        updateBuildVariants(workspace.getAndroidVariantSelections())
+              val fullDiagnostic = buildInitFailureDiagnostic(
+                  manager = manager,
+                  result = result,
+                  exception = null,
+                  extraToolingLog = gradleSvc?.getRecentFullOutputAndStderr().orEmpty(),
+              )
+              BuildLogErrorExtractor.writeInitLogAtomically(
+                  projectRoot = projDir,
+                  rawLog = fullDiagnostic,
+                  headerMeta = "Operation: PROJECT_WORKSPACE_SETUP | Status: FAILED | Gen: $generationId",
+              )
+              val extracted = BuildLogErrorExtractor.extractErrors(fullDiagnostic)
+              val concise =
+                  extracted.summary.takeIf { it.isNotBlank() }
+                      ?: manager.lastSetupError
+                      ?: "Workspace initialization failed: Gradle returned an empty/invalid project model."
 
+              com.tom.rv2ide.tasks.runOnUiThread {
 
+                if (generationId != initGenerationId.get()) return@runOnUiThread
 
-        com.tom.rv2ide.tasks.runOnUiThread { postProjectInit(true, null) }
+                showProjectSetupFailedDialog(
+                    errorMessage = concise,
+                    exception = null,
+                    rawDiagnosticTail = fullDiagnostic,
+                )
 
-      } catch (e: Exception) {
-
-        log.error("Project setup failed", e)
-
-        com.tom.rv2ide.tasks.runOnUiThread {
-
-          val errorMessage =
-
-              when {
-
-                e.message?.contains("workspace", ignoreCase = true) == true ->
-
-                    "Failed to configure workspace: ${e.message}"
-
-                e.message?.contains("build", ignoreCase = true) == true ->
-
-                    "Failed to build project model: ${e.message}"
-
-                else -> "Project setup failed: ${e.message ?: "Unknown error occurred"}"
+                postProjectInit(false, null, concise, fullDiagnostic)
 
               }
 
-          showProjectSetupFailedDialog(errorMessage, e)
+              return@launch
 
-          postProjectInit(false, null)
+            }
+
+
+
+            manager.notifyProjectUpdate()
+
+            updateBuildVariants(workspace.getAndroidVariantSelections())
+
+            BuildLogErrorExtractor.writeInitLogAtomically(
+                projectRoot = projDir,
+                rawLog = buildString {
+                  val tail = gradleSvc?.getRecentFullOutputAndStderr().orEmpty()
+                  if (tail.isNotBlank()) appendLine(tail)
+                  appendLine("Workspace verified: rootProject=${workspace.getRootProject().name}, modules=${workspace.getSubProjects().size}")
+                },
+                headerMeta = "Operation: PROJECT_WORKSPACE_SETUP | Status: SUCCESS | Gen: $generationId",
+            )
+
+
+
+            com.tom.rv2ide.tasks.runOnUiThread {
+              if (generationId != initGenerationId.get()) return@runOnUiThread
+              dismissProjectSetupErrorUi()
+              postProjectInit(true, null)
+            }
+
+          } catch (e: Exception) {
+
+            if (generationId != initGenerationId.get()) return@launch
+
+            log.error("Project setup failed", e)
+
+            val fullDiagnostic = buildInitFailureDiagnostic(
+                manager = manager,
+                result = result,
+                exception = e,
+                extraToolingLog = gradleSvc?.getRecentFullOutputAndStderr().orEmpty(),
+            )
+            BuildLogErrorExtractor.writeInitLogAtomically(
+                projectRoot = projDir,
+                rawLog = fullDiagnostic,
+                headerMeta = "Operation: PROJECT_WORKSPACE_SETUP | Status: EXCEPTION | Gen: $generationId",
+            )
+
+            com.tom.rv2ide.tasks.runOnUiThread {
+
+              if (generationId != initGenerationId.get()) return@runOnUiThread
+
+              val errorMessage =
+
+                  when {
+
+                    e.message?.contains("workspace", ignoreCase = true) == true ->
+
+                        "Failed to configure workspace: ${e.message}"
+
+                    e.message?.contains("build", ignoreCase = true) == true ->
+
+                        "Failed to build project model: ${e.message}"
+
+                    else -> "Project setup failed: ${e.message ?: "Unknown error occurred"}"
+
+                  }
+
+              showProjectSetupFailedDialog(errorMessage, e, fullDiagnostic)
+
+              postProjectInit(false, null, errorMessage, fullDiagnostic)
+
+            }
+
+          }
 
         }
-
-      }
-
-    }
 
   }
 
 
 
-  private fun showProjectSetupFailedDialog(errorMessage: String, exception: Exception?) {
+  private fun showProjectSetupFailedDialog(
+      errorMessage: String,
+      exception: Exception?,
+      rawDiagnosticTail: String = "",
+  ) {
 
       if (isFinishing || isDestroyed) {
 
@@ -1209,7 +1684,12 @@ abstract class ProjectHandlerActivity : BaseEditorActivity() {
 
       }
 
-  
+      runCatching { projectSetupFailedDialog?.dismiss() }
+      projectSetupFailedDialog = null
+
+      val gradleSvc =
+          Lookup.getDefault().lookup(BuildService.KEY_BUILD_SERVICE) as? GradleBuildService
+      val extraLog = rawDiagnosticTail.ifBlank { gradleSvc?.getRecentFullOutputAndStderr().orEmpty() }
 
       val fullErrorDetails = buildString {
 
@@ -1219,7 +1699,7 @@ abstract class ProjectHandlerActivity : BaseEditorActivity() {
 
         appendLine()
 
-  
+
 
         if (exception != null) {
 
@@ -1235,7 +1715,7 @@ abstract class ProjectHandlerActivity : BaseEditorActivity() {
 
           appendLine(exception.stackTraceToString())
 
-  
+
 
           var cause = exception.cause
 
@@ -1261,9 +1741,18 @@ abstract class ProjectHandlerActivity : BaseEditorActivity() {
 
         }
 
+        if (extraLog.isNotBlank() && !toString().contains(extraLog.take(80))) {
+          appendLine()
+          appendLine("Gradle Tooling Output / stderr (last 60 lines):")
+          appendLine(extraLog.lines().filter { it.isNotBlank() }.takeLast(60).joinToString("\n"))
+        }
+
+        appendLine()
+        appendLine("Full log saved at `${BuildLogErrorExtractor.INIT_LOG_REL_PATH}` (and `${BuildLogErrorExtractor.BUILD_LOG_REL_PATH}`).")
+
       }
 
-  
+
 
       try {
 
@@ -1281,7 +1770,7 @@ abstract class ProjectHandlerActivity : BaseEditorActivity() {
 
       }
 
-  
+
 
       if (isFinishing || isDestroyed) {
 
@@ -1291,7 +1780,22 @@ abstract class ProjectHandlerActivity : BaseEditorActivity() {
 
       }
 
-  
+      val extracted = BuildLogErrorExtractor.extractErrors(fullErrorDetails, maxErrorLines = 15, maxTailLines = 25)
+      val fixWithAiPrompt = buildString {
+        appendLine("Project initialization / setup failed. Please diagnose and fix the issue:")
+        appendLine()
+        if (extracted.extractedErrors.isNotEmpty()) {
+          appendLine("Extracted Errors:")
+          extracted.extractedErrors.forEach { appendLine(it) }
+        } else {
+          appendLine(errorMessage)
+        }
+        appendLine()
+        appendLine(
+            "Full log saved at `${BuildLogErrorExtractor.BUILD_LOG_REL_PATH}` (and `${BuildLogErrorExtractor.INIT_LOG_REL_PATH}`). " +
+                "Inspect `${BuildLogErrorExtractor.INIT_LOG_REL_PATH}` first and use `analyze_project_toolchain`, `configure_project_toolchain`, `install_ide_package`, or `auto_fix_and_init_project` if toolchain/config changes are needed."
+        )
+      }
 
       val builder = newMaterialDialogBuilder(this)
 
@@ -1299,7 +1803,7 @@ abstract class ProjectHandlerActivity : BaseEditorActivity() {
 
       builder.setMessage(
 
-          "The project could not be initialized properly.\n\n$errorMessage\n\nFull error details have been copied to clipboard.\n\nYou can try:\n• Update top level build.gradle\n• Syncing the project again\n• Checking if all required files are present\n• Restarting the IDE"
+          "The project could not be initialized properly.\n\n${errorMessage.take(600)}\n\nFull error details have been copied to clipboard.\nFull log: ${BuildLogErrorExtractor.INIT_LOG_REL_PATH}\n\nYou can try:\n• Auto-Fix to repair toolchain/config automatically\n• Fix with AI to analyze logs and fix code/config\n• Syncing or retrying project initialization"
 
       )
 
@@ -1307,83 +1811,68 @@ abstract class ProjectHandlerActivity : BaseEditorActivity() {
 
       builder.setCancelable(false)
 
-  
 
-      builder.setPositiveButton("Retry") { dialog, _ ->
+
+      builder.setPositiveButton("Auto-Fix") { dialog, _ ->
 
         dialog.dismiss()
 
+        projectSetupFailedDialog = null
+
         if (!isFinishing && !isDestroyed) {
 
-            initializeProject()
+          openAutoFixConfigSheet(autoStart = true)
 
         }
 
       }
 
-  
 
-      builder.setNegativeButton("Close Project") { dialog, _ ->
+
+      builder.setNegativeButton("Fix with AI") { dialog, _ ->
 
         dialog.dismiss()
 
+        projectSetupFailedDialog = null
+
         if (!isFinishing && !isDestroyed) {
 
-            confirmProjectClose()
+          handOffToAiAgent(fixWithAiPrompt)
 
         }
 
       }
 
-  
 
-      builder.setNeutralButton("View Error") { dialog, _ ->
 
-        if (isFinishing || isDestroyed) {
+      builder.setNeutralButton("Retry / Close") { dialog, _ ->
 
-            return@setNeutralButton
+        dialog.dismiss()
 
-        }
+        projectSetupFailedDialog = null
 
-        
+        if (!isFinishing && !isDestroyed) {
 
-        val errorBuilder = newMaterialDialogBuilder(this)
-
-        errorBuilder.setTitle("Full Error Details")
-
-        errorBuilder.setMessage(fullErrorDetails)
-
-        errorBuilder.setPositiveButton("OK") { d, _ -> d.dismiss() }
-
-        errorBuilder.setNeutralButton("Copy Again") { d, _ ->
-
-          try {
-
-            val clipboard = getSystemService(CLIPBOARD_SERVICE) as android.content.ClipboardManager
-
-            val clip = android.content.ClipData.newPlainText("Project Setup Error", fullErrorDetails)
-
-            clipboard.setPrimaryClip(clip)
-
-          } catch (e: Exception) {
-
-            log.error("Failed to copy error to clipboard", e)
-
+          val subBuilder = newMaterialDialogBuilder(this)
+          subBuilder.setTitle("Project Setup Options")
+          subBuilder.setItems(arrayOf("Retry Initialization", "Close Project")) { subDlg, which ->
+            subDlg.dismiss()
+            if (which == 0) initializeProject() else confirmProjectClose()
           }
+          subBuilder.setNegativeButton(android.R.string.cancel, null)
+          subBuilder.show()
 
         }
 
-        errorBuilder.show()
-
       }
 
-  
+
 
       try {
 
           if (!isFinishing && !isDestroyed) {
 
-              builder.show()
+              projectSetupFailedDialog = builder.show()
 
           }
 
@@ -1398,6 +1887,7 @@ abstract class ProjectHandlerActivity : BaseEditorActivity() {
 
 
   protected open fun preProjectInit() {
+    dismissProjectSetupErrorUi()
     com.tom.rv2ide.actions.build.QuickRunWithCancellationAction.resetCancellation()
     com.tom.rv2ide.builder.SharedBuildOrchestrator.resetCancellation()
     com.tom.rv2ide.projectdata.state.Initialization.setInitializing(true)
@@ -1414,7 +1904,12 @@ abstract class ProjectHandlerActivity : BaseEditorActivity() {
     content.bottomSheet.appendBuildOut("[Project Initialization Started]")
   }
 
-  protected open fun postProjectInit(isSuccessful: Boolean, failure: TaskExecutionResult.Failure?) {
+  protected open fun postProjectInit(
+      isSuccessful: Boolean,
+      failure: TaskExecutionResult.Failure?,
+      detailMessage: String? = null,
+      fullLogDetail: String? = null,
+  ) {
     val manager = ProjectManagerImpl.getInstance()
     try {
       stopAndHideProgressIndicator()
@@ -1424,7 +1919,7 @@ abstract class ProjectHandlerActivity : BaseEditorActivity() {
         setStatus(initFailed)
         com.tom.rv2ide.problems.ProjectProblemRegistry.getInstance().setBuildState(
             com.tom.rv2ide.fragments.sidebar.BuildState.BUILD_FAILED,
-            "Project Initialization Failed"
+            detailMessage?.lines()?.firstOrNull()?.take(160) ?: "Project Initialization Failed"
         )
 
         val msg =
@@ -1435,13 +1930,60 @@ abstract class ProjectHandlerActivity : BaseEditorActivity() {
               else -> null
             }?.let { "$initFailed: ${getString(it)}" }
 
-        flashError(msg ?: initFailed)
+        val errBannerMsg =
+            detailMessage?.lines()?.firstOrNull { it.isNotBlank() }?.take(140)
+                ?: msg
+                ?: initFailed
+        runCatching {
+          initFailedFlashbar?.dismiss()
+          val bar =
+              flashbarBuilder(duration = 5000L)
+                  .withIcon(
+                      R.drawable.ic_lucide_x_circle,
+                      colorFilter = com.tom.rv2ide.utils.COLOR_ERROR,
+                  )
+                  .title(initFailed)
+                  .message(errBannerMsg)
+                  .positiveActionText("Auto-Fix")
+                  .positiveActionTapListener { b ->
+                    b.dismiss()
+                    if (!isFinishing && !isDestroyed) {
+                      openAutoFixConfigSheet(autoStart = true)
+                    }
+                  }
+                  .negativeActionText("Fix with AI")
+                  .negativeActionTapListener { b ->
+                    b.dismiss()
+                    if (!isFinishing && !isDestroyed) {
+                      val aiPrompt = buildString {
+                        appendLine("Project initialization failed: ${detailMessage ?: errBannerMsg}")
+                        if (!fullLogDetail.isNullOrBlank()) {
+                          val ext = BuildLogErrorExtractor.extractErrors(fullLogDetail, maxErrorLines = 15, maxTailLines = 30)
+                          if (ext.extractedErrors.isNotEmpty()) {
+                            appendLine()
+                            appendLine("Extracted Errors:")
+                            ext.extractedErrors.forEach { appendLine(it) }
+                          }
+                        }
+                        appendLine()
+                        appendLine("Full log saved at `${BuildLogErrorExtractor.BUILD_LOG_REL_PATH}` (and `${BuildLogErrorExtractor.INIT_LOG_REL_PATH}`).")
+                      }
+                      handOffToAiAgent(aiPrompt)
+                    }
+                  }
+                  .build()
+          initFailedFlashbar = bar
+          bar.show()
+        }.onFailure {
+          flashError(errBannerMsg)
+        }
 
         editorViewModel.isInitializing = false
         manager.projectInitialized = false
         return
       }
 
+      dismissProjectSetupErrorUi()
       initialSetup()
       setStatus(getString(string.msg_project_initialized))
       com.tom.rv2ide.problems.ProjectProblemRegistry.getInstance().setBuildState(

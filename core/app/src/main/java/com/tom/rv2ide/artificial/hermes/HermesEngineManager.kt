@@ -17,7 +17,10 @@ import com.tom.rv2ide.builder.BuildMode
 import com.tom.rv2ide.builder.SharedBuildOrchestrator
 import com.tom.rv2ide.ndk.NdkResolver
 import com.tom.rv2ide.utils.Environment
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -70,11 +73,34 @@ class HermesEngineManager private constructor(context: Context) {
 
     private val appContext = context.applicationContext ?: context
     private val prefs = PreferenceManager.getDefaultSharedPreferences(appContext)
+    private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val httpClient = OkHttpClient.Builder()
         .connectTimeout(25, TimeUnit.SECONDS)
         .readTimeout(120, TimeUnit.SECONDS)
         .followRedirects(true)
         .build()
+
+    private val healthProbeClient = OkHttpClient.Builder()
+        .connectTimeout(2, TimeUnit.SECONDS)
+        .readTimeout(3, TimeUnit.SECONDS)
+        .writeTimeout(3, TimeUnit.SECONDS)
+        .build()
+
+    fun evictConnectionPoolAsync() {
+        ioScope.launch {
+            runCatching { httpClient.connectionPool.evictAll() }
+            runCatching { healthProbeClient.connectionPool.evictAll() }
+        }
+    }
+
+    fun pingHealthEndpoint(url: String): Boolean {
+        return try {
+            val req = Request.Builder().url(url).get().build()
+            healthProbeClient.newCall(req).execute().use { it.isSuccessful }
+        } catch (_: Throwable) {
+            false
+        }
+    }
 
     @Volatile
     var isInstalling: Boolean = false
@@ -563,9 +589,11 @@ class HermesEngineManager private constructor(context: Context) {
             }
             appendLine("Execution & Persistence Policy:")
             appendLine(BuiltInMcpServerBridge.ANDROID_EXECUTION_PERSISTENCE_POLICY)
+            appendLine("- EXPLICIT-ONLY SKILLS RULE: NEVER call `skill_view`, `skills_list`, `skill_manage`, or read any `SKILL.md` / skill file unless the user explicitly types `/<skill>` or asks about skills.")
             appendLine("- For comment-only, formatting, or single-line text edits: verify by reading back edited lines with read_file; do NOT run compilers, ndk-build, or /tmp/hermes-verify-* scripts.")
             appendLine("- Give ONE concise final summary after all tool steps finish; never repeat the same summary block multiple times.")
             appendLine("- Host/Device & Build Tools (`cursed_acs_mcp`): Use `launch_android_app`, `read_device_logcat`, `run_host_shell`, `ide_build_apk`, `android_host_build`, `get_ide_diagnostics`, and RE/Memory tools (`apk_manifest`, `apk_inspect`, `dex_search`, `il2cpp_search`, `arm_patch_calc`, `memory_*`).")
+            appendLine("- Autonomous Toolchain & Auto-Fix (`cursed_acs_mcp`): Use `analyze_project_toolchain`, `list_ide_packages`, `install_ide_package`, `configure_project_toolchain`, and `auto_fix_and_init_project` to diagnose mismatches, download missing JDK/Gradle/NDK/SDK/AAPT2 packages, switch Offline NDK <-> Gradle modes, and fix init errors directly.")
         }.trim()
         val rulesBundle = RulesManager.getInstance(appContext).resolveActiveRules(resolvedProject, activeAndReferencedPaths)
         val pluginRules = runCatching { PluginManager.getInstance(appContext).buildEnabledPluginRulesBlock() }.getOrDefault("")

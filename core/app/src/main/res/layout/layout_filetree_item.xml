@@ -64,6 +64,14 @@
     android:textSize="14sp"
     tools:text="FileTreeFragment.kt" />
 
+  <View
+    android:id="@+id/filetree_open_dot"
+    android:layout_width="7dp"
+    android:layout_height="7dp"
+    android:layout_marginStart="6dp"
+    android:visibility="gone"
+    tools:visibility="visible" />
+
   <TextView
     android:id="@+id/filetree_hint"
     android:layout_width="wrap_content"

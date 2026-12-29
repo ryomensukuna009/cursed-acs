@@ -133,17 +133,11 @@ data class AgentActivityEvent(
     companion object {
         fun fromJson(obj: JSONObject): AgentActivityEvent {
             val typeStr = obj.optString("eventType", ActivityEventType.TASK_PROGRESS.name)
-            val type = try {
-                ActivityEventType.valueOf(typeStr)
-            } catch (_: Exception) {
-                ActivityEventType.TASK_PROGRESS
-            }
+            val type = runCatching { ActivityEventType.valueOf(typeStr) }
+                .getOrDefault(ActivityEventType.TASK_PROGRESS)
             val statusStr = obj.optString("status", ActivityEventStatus.COMPLETED.name)
-            val status = try {
-                ActivityEventStatus.valueOf(statusStr)
-            } catch (_: Exception) {
-                ActivityEventStatus.COMPLETED
-            }
+            val status = runCatching { ActivityEventStatus.valueOf(statusStr) }
+                .getOrDefault(ActivityEventStatus.COMPLETED)
             val metaMap = mutableMapOf<String, String>()
             val metaObj = obj.optJSONObject("metadata")
             if (metaObj != null) {
@@ -608,6 +602,10 @@ data class ChatMessageItem(
 
     val tokensPerSecond: Double = 0.0,
 
+    val promptTokens: Int = 0,
+
+    val cachedTokens: Int = 0,
+
     val attachedMentions: List<AttachedMentionRef> = emptyList(),
 
     val blocks: List<AssistantBlock> = emptyList()
@@ -677,6 +675,8 @@ data class ChatMessageItem(
         if (completionMs > 0L) put("completionMs", completionMs)
         if (outputTokens > 0) put("outputTokens", outputTokens)
         if (tokensPerSecond > 0.0) put("tokensPerSecond", tokensPerSecond)
+        if (promptTokens > 0) put("promptTokens", promptTokens)
+        if (cachedTokens > 0) put("cachedTokens", cachedTokens)
         if (attachedMentions.isNotEmpty()) {
             val mArr = JSONArray()
             attachedMentions.forEach { mArr.put(it.toJson()) }
@@ -819,18 +819,18 @@ data class ChatMessageItem(
 
             val citArr = obj.optJSONArray("citations") ?: JSONArray()
             val citations = (0 until citArr.length()).mapNotNull { idx ->
-                citArr.optJSONObject(idx)?.let { c -> CitationItem.fromJson(c) }
+                citArr.optJSONObject(idx)?.let { c -> runCatching { CitationItem.fromJson(c) }.getOrNull() }
             }
 
             val modArr = obj.optJSONArray("fileModifications") ?: JSONArray()
             val mods = (0 until modArr.length()).mapNotNull { idx ->
-                modArr.optJSONObject(idx)?.let { ChatFileModification.fromJson(it) }
+                modArr.optJSONObject(idx)?.let { runCatching { ChatFileModification.fromJson(it) }.getOrNull() }
             }
 
             val actArr = obj.optJSONArray("activityTimeline")
             val timeline = if (actArr != null && actArr.length() > 0) {
                 (0 until actArr.length()).mapNotNull { idx ->
-                    actArr.optJSONObject(idx)?.let { AgentActivityEvent.fromJson(it) }
+                    actArr.optJSONObject(idx)?.let { runCatching { AgentActivityEvent.fromJson(it) }.getOrNull() }
                 }
             } else {
                 val migrated = mutableListOf<AgentActivityEvent>()
@@ -954,14 +954,14 @@ data class ChatMessageItem(
             val mentionsArr = obj.optJSONArray("attachedMentions")
             val parsedMentions = if (mentionsArr != null) {
                 (0 until mentionsArr.length()).mapNotNull { idx ->
-                    mentionsArr.optJSONObject(idx)?.let { AttachedMentionRef.fromJson(it) }
+                    mentionsArr.optJSONObject(idx)?.let { runCatching { AttachedMentionRef.fromJson(it) }.getOrNull() }
                 }
             } else emptyList()
 
             val blocksArr = obj.optJSONArray("blocks")
             val parsedBlocks = if (blocksArr != null) {
                 (0 until blocksArr.length()).mapNotNull { idx ->
-                    blocksArr.optJSONObject(idx)?.let { AssistantBlock.fromJson(it) }
+                    blocksArr.optJSONObject(idx)?.let { runCatching { AssistantBlock.fromJson(it) }.getOrNull() }
                 }
             } else emptyList()
 
@@ -1026,6 +1026,10 @@ data class ChatMessageItem(
                 outputTokens = obj.optInt("outputTokens", 0),
 
                 tokensPerSecond = obj.optDouble("tokensPerSecond", 0.0).let { if (it.isNaN() || it.isInfinite()) 0.0 else it },
+
+                promptTokens = obj.optInt("promptTokens", 0),
+
+                cachedTokens = obj.optInt("cachedTokens", 0),
 
                 attachedMentions = parsedMentions,
 
@@ -1129,7 +1133,7 @@ data class ChatConversation(
 
             val msgs = (0 until msgArr.length()).mapNotNull { idx ->
 
-                msgArr.optJSONObject(idx)?.let { ChatMessageItem.fromJson(it) }
+                msgArr.optJSONObject(idx)?.let { runCatching { ChatMessageItem.fromJson(it) }.getOrNull() }
 
             }
 

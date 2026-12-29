@@ -39,6 +39,15 @@ object AcsIgnoreManager {
 
     private val cache = ConcurrentHashMap<String, CachedRules>()
 
+    fun invalidateCache(projectRoot: File? = null) {
+        if (projectRoot == null) {
+            cache.clear()
+        } else {
+            val key = runCatching { projectRoot.canonicalPath }.getOrDefault(projectRoot.absolutePath)
+            cache.remove(key)
+        }
+    }
+
     fun isEnabled(context: Context? = null): Boolean {
         val ctx = context?.applicationContext
             ?: runCatching { com.tom.rv2ide.app.IDEApplication.instance.applicationContext }.getOrNull()
@@ -71,7 +80,105 @@ object AcsIgnoreManager {
 
     fun blockedMessage(path: String): String = "[Blocked by .acsignore: $path]"
 
+    /**
+     * Explicit allowlist for IDE diagnostic/build/init logs so agents and users can ALWAYS
+     * inspect `.acs/logs/last_build_output.txt`, `.acs/logs/last_init_output.txt`, and siblings,
+     * even if a project's `.acsignore` contains `.acs/` or `*.log` or `*.txt`.
+     */
+    fun isExplicitlyWhitelistedRelativePath(relativePath: String): Boolean {
+        val normPath = relativePath.trim().replace('\\', '/').trimStart('/')
+        if (normPath == ".acs/logs" || normPath.startsWith(".acs/logs/")) return true
+        val norm = relativePath.replace('\\', '/').trimStart('/').trimEnd('/')
+        return norm == ".acs/logs" || norm.startsWith(".acs/logs/")
+    }
+
+    /**
+     * Stricter check for files manually attached by the user (`@file` / attachment chips):
+     * blocks only sensitive secret patterns (`.env*`, `*.keystore`, `*.jks`, `*.p12`,
+     * `google-services.json`, `*.pem`, `*.key`, `secrets/`, `local.properties` / secret patterns),
+     * never blocking `.acs/logs/` or non-secret code/config files.
+     */
+    fun isSensitiveSecretFile(projectRoot: File?, file: File, context: Context? = null): Boolean {
+        if (!isEnabled(context)) return false
+        val rel = if (projectRoot != null) {
+            runCatching { file.relativeTo(projectRoot).path.replace('\\', '/') }.getOrDefault(file.name)
+        } else {
+            file.name
+        }
+        val norm = rel.replace('\\', '/').trimStart('/').trimEnd('/')
+        if (norm.isEmpty() || isExplicitlyWhitelistedRelativePath(norm)) return false
+        val fileName = norm.substringAfterLast('/')
+        val secretDefaults = listOf(
+            "local.properties",
+            "*.jks",
+            "*.keystore",
+            "*.p12",
+            "google-services.json",
+            ".env",
+            ".env.*",
+            "*.pem",
+            "*.key",
+            "secrets/"
+        )
+        val rules = secretDefaults.mapNotNull { compileRule(it) }
+        val userSecretLines = if (projectRoot != null) {
+            val f = getIgnoreFile(projectRoot)
+            if (f.isFile) {
+                runCatching {
+                    f.readLines(Charsets.UTF_8).filter { line ->
+                        val t = line.trim()
+                        val tl = t.lowercase(java.util.Locale.ROOT)
+                        t.isNotEmpty() && !t.startsWith("#") && (
+                            tl.contains("secret") ||
+                                tl.contains("token") ||
+                                tl.contains("credential") ||
+                                tl.contains("password") ||
+                                tl.contains("apikey") ||
+                                tl.contains("api_key") ||
+                                tl.contains(".env") ||
+                                tl.contains(".jks") ||
+                                tl.contains(".keystore") ||
+                                tl.contains(".p12") ||
+                                tl.contains(".pem") ||
+                                tl.contains(".key") ||
+                                tl.contains("google-services")
+                            )
+                    }
+                }.getOrDefault(emptyList()).mapNotNull { compileRule(it) }
+            } else emptyList()
+        } else emptyList()
+
+        for (rule in (rules + userSecretLines)) {
+            if (rule.dirOnly && !file.isDirectory) {
+                val segments = norm.split('/')
+                if (segments.dropLast(1).any { seg -> rule.regex.matches(seg) || rule.regex.matches("$seg/") }) {
+                    return !rule.isNegation
+                }
+                continue
+            }
+            val matched = if (rule.matchBasenameOnly) {
+                rule.regex.matches(fileName) || norm.split('/').any { rule.regex.matches(it) }
+            } else {
+                rule.regex.matches(norm)
+            }
+            if (matched) return !rule.isNegation
+        }
+        return false
+    }
+
     fun isIgnored(projectRoot: File?, file: File, context: Context? = null): Boolean {
+        val rawNorm = file.absolutePath.replace('\\', '/')
+        if (rawNorm.endsWith("/.acs/logs") || rawNorm.contains("/.acs/logs/")) return false
+        val canonNorm = runCatching { file.canonicalPath.replace('\\', '/') }.getOrNull()
+        if (canonNorm != null && (canonNorm.endsWith("/.acs/logs") || canonNorm.contains("/.acs/logs/"))) return false
+        if (projectRoot != null) {
+            val relFromCanon = runCatching {
+                val rootCanon = projectRoot.canonicalFile
+                val fileCanon = file.canonicalFile
+                fileCanon.relativeToOrNull(rootCanon)?.path?.replace('\\', '/')
+            }.getOrNull()
+            if (relFromCanon != null && isExplicitlyWhitelistedRelativePath(relFromCanon)) return false
+        }
         if (!isEnabled(context)) return false
         val rel = if (projectRoot != null) {
             runCatching { file.relativeTo(projectRoot).path.replace('\\', '/') }.getOrDefault(file.name)
@@ -90,6 +197,7 @@ object AcsIgnoreManager {
         if (!isEnabled(context)) return false
         val norm = relativePath.replace('\\', '/').trimStart('/').trimEnd('/')
         if (norm.isEmpty()) return false
+        if (isExplicitlyWhitelistedRelativePath(norm)) return false
         val rules = loadRules(projectRoot)
         val fileName = norm.substringAfterLast('/')
 
@@ -141,7 +249,8 @@ object AcsIgnoreManager {
                 runCatching {
                     f.readLines(Charsets.UTF_8).forEach { line ->
                         val t = line.trim()
-                        if (t.isNotEmpty() && !t.startsWith("#")) {
+                        val isLegacyLogsRule = t == ".acs/logs/" || t == ".acs/logs" || t == "/.acs/logs/" || t == ".acs/" || t == ".acs"
+                        if (t.isNotEmpty() && !t.startsWith("#") && !isLegacyLogsRule) {
                             if (t.startsWith("!")) {
                                 globs.add(t.substring(1).trim())
                             } else {

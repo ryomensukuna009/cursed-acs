@@ -207,7 +207,7 @@ internal object ProjectSearchAndRepoMapTools {
         if (root == null || !root.exists()) return noProjectError(toolCall)
         val subDir = args.optString("subDirectory", args.optString("path", "")).takeIf { it.isNotBlank() }
         val limit = if (args.has("limit")) args.optInt("limit", 120) else 120
-        if (subDir != null && ActionPolicyGate.isPathOutsideProject(subDir, root)) {
+        if (subDir != null && !ActionPolicyGate.isTurboModeActive() && ActionPolicyGate.isPathOutsideProject(subDir, root)) {
             val targetCanon = ActionPolicyGate.resolveCanonicalTarget(subDir, root)
             val approved = ActionPolicyGate.requestOutOfWorkspaceAccess(
                 actionLabel = "List Directory",
@@ -288,7 +288,7 @@ internal object ProjectSearchAndRepoMapTools {
         if (root == null || !root.exists()) return noProjectError(toolCall)
         val targetPath = args.optString("filePath", args.optString("path", "")).trim()
         if (targetPath.isEmpty()) return invalidArgError(toolCall, "Error: 'filePath' parameter is required.")
-        if (ActionPolicyGate.isPathOutsideProject(targetPath, root)) {
+        if (!ActionPolicyGate.isTurboModeActive() && ActionPolicyGate.isPathOutsideProject(targetPath, root)) {
             val targetCanon = ActionPolicyGate.resolveCanonicalTarget(targetPath, root)
             val approved = ActionPolicyGate.requestOutOfWorkspaceAccess(
                 actionLabel = "Inspect File",
@@ -529,7 +529,7 @@ internal object ProjectSearchAndRepoMapTools {
         } else {
             null
         }
-        if (ActionPolicyGate.isPathOutsideProject(resolvedFile ?: candidateFile, root)) {
+        if (!ActionPolicyGate.isTurboModeActive() && ActionPolicyGate.isPathOutsideProject(resolvedFile ?: candidateFile, root)) {
             val targetCanon = ActionPolicyGate.resolveCanonicalTarget(rawPath, root)
             val approved = ActionPolicyGate.requestOutOfWorkspaceAccess(
                 actionLabel = "Read File Outline",

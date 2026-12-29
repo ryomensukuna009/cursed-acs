@@ -2,6 +2,7 @@ package com.tom.rv2ide.artificial.opencode
 
 import android.content.Context
 import android.os.Build
+import android.os.Looper
 import android.util.Base64
 import android.util.Log
 import androidx.preference.PreferenceManager
@@ -9,7 +10,10 @@ import com.tom.rv2ide.artificial.hermes.LocalAgentLlmProxy
 import com.tom.rv2ide.artificial.tools.ProcessTreeKiller
 import com.tom.rv2ide.toolchain.ToolchainDownloadClient
 import com.tom.rv2ide.utils.Environment
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import okhttp3.Credentials
 import okhttp3.OkHttpClient
@@ -80,12 +84,28 @@ class OpenCodeEngineManager private constructor(context: Context) {
         }
     }
 
+    private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
     private val httpClient = OkHttpClient.Builder()
         .dns(ipv4FirstDns)
         .connectTimeout(25, TimeUnit.SECONDS)
         .readTimeout(120, TimeUnit.SECONDS)
         .followRedirects(true)
         .build()
+
+    private val probeHttpClient = OkHttpClient.Builder()
+        .dns(ipv4FirstDns)
+        .connectTimeout(2, TimeUnit.SECONDS)
+        .readTimeout(3, TimeUnit.SECONDS)
+        .writeTimeout(3, TimeUnit.SECONDS)
+        .build()
+
+    fun evictConnectionPoolAsync() {
+        ioScope.launch {
+            runCatching { httpClient.connectionPool.evictAll() }
+            runCatching { probeHttpClient.connectionPool.evictAll() }
+        }
+    }
 
     @Volatile
     var isInstalling: Boolean = false
@@ -163,16 +183,12 @@ class OpenCodeEngineManager private constructor(context: Context) {
             return false to "Daemon idle (starts on demand)"
         }
         return try {
-            val probeClient = OkHttpClient.Builder()
-                .connectTimeout(1, TimeUnit.SECONDS)
-                .readTimeout(2, TimeUnit.SECONDS)
-                .build()
             val req = Request.Builder()
                 .url("http://127.0.0.1:$port/api/info")
                 .header("Authorization", Credentials.basic("opencode", daemonPassword))
                 .get()
                 .build()
-            probeClient.newCall(req).execute().use { resp ->
+            probeHttpClient.newCall(req).execute().use { resp ->
                 if (resp.isSuccessful) true to "Live /api/info OK (127.0.0.1:$port)"
                 else false to "HTTP ${resp.code} on 127.0.0.1:$port"
             }
@@ -655,8 +671,8 @@ class OpenCodeEngineManager private constructor(context: Context) {
                 env["http_proxy"] = forwardProxyUrl
                 env["https_proxy"] = forwardProxyUrl
                 env["all_proxy"] = forwardProxyUrl
-                env["NO_PROXY"] = "127.0.0.1,localhost,::1"
-                env["no_proxy"] = "127.0.0.1,localhost,::1"
+                env["NO_PROXY"] = "127.0.0.1,localhost,::1,10.0.0.0/8,192.168.0.0/16"
+                env["no_proxy"] = "127.0.0.1,localhost,::1,10.0.0.0/8,192.168.0.0/16"
                 env["NODE_USE_ENV_PROXY"] = "1"
             }.onFailure {
                 Log.w(TAG, "Failed to start forward proxy for OpenCode: ${it.message}")
@@ -773,6 +789,13 @@ class OpenCodeEngineManager private constructor(context: Context) {
         }
     }
 
+    fun markFreshSessionRequired(projectRoot: File?) {
+        val canon = canonicalProjectPath(projectRoot)
+        if (canon.isNotBlank()) {
+            freshSessionPendingForProjects.add(canon)
+        }
+    }
+
     fun consumeFreshSessionRequired(projectRoot: File?): Boolean {
         val canon = canonicalProjectPath(projectRoot)
         if (canon.isBlank()) return false
@@ -812,35 +835,36 @@ class OpenCodeEngineManager private constructor(context: Context) {
         val baseUrl = proxy.getOpenAiBaseUrl()
         val mcpUrl = proxy.getUnifiedLocalMcpUrl()
         val token = proxy.localToken
+        val lowerProv = providerId.trim().lowercase(Locale.ROOT)
+        val isOpenCodeProv = lowerProv == "opencode" || lowerProv == "opencode_zen" || lowerProv == "opencode-zen"
         val safeModel = modelId.ifBlank { "default" }
-        val normalizedModel = if (providerId.equals("opencode", ignoreCase = true)) {
-            safeModel.removePrefix("opencode/").removePrefix("OPENCODE/")
+        val normalizedModel = if (isOpenCodeProv) {
+            safeModel.removePrefix("opencode/").removePrefix("OPENCODE/").removePrefix("cursed-proxy/")
         } else {
-            safeModel
+            safeModel.removePrefix("cursed-proxy/")
         }
+        val capabilityProvId = if (isOpenCodeProv) "opencode" else providerId
 
-        val isTurbo = com.tom.rv2ide.artificial.policy.AgentExecutionMode.getSavedMode(appContext) ==
-            com.tom.rv2ide.artificial.policy.AgentExecutionMode.AUTONOMOUS ||
-            com.tom.rv2ide.artificial.policy.ApprovalManager.isTurbo(appContext)
+        val isTurbo = com.tom.rv2ide.artificial.policy.ActionPolicyGate.isTurboModeActive(appContext)
 
         val activeRulesBlock = runCatching {
             com.tom.rv2ide.artificial.rules.RulesManager.getInstance(appContext)
                 .resolveActiveRules(workspaceDir, emptyList())
                 .promptBlock
         }.getOrDefault("")
-        val hostToolsHint = "\n\n[Android Execution & Persistence Policy]\n${com.tom.rv2ide.artificial.mcp.BuiltInMcpServerBridge.ANDROID_EXECUTION_PERSISTENCE_POLICY}\n\n[IDE Build & Device Tools (`cursed_acs_mcp`)]\n- Use `launch_android_app` to launch installed apps, `read_device_logcat` for Shizuku/su/adb/host logcat & native logs, and `run_host_shell` for host Android/Termux commands in the project directory (safely handles spaces and `[`/`]` paths).\n- When asked to build or compile the Android APK, call `ide_build_apk` (or `android_host_build`) directly — it invokes the IDE Build button pipeline (Offline NDK or Gradle according to the active project mode) and returns structured APK path & Diagnostics errors.\n"
+        val hostToolsHint = "\n\n[Android Execution & Persistence Policy]\n${com.tom.rv2ide.artificial.mcp.BuiltInMcpServerBridge.ANDROID_EXECUTION_PERSISTENCE_POLICY}\n\n[Explicit-Only Skills Rule]\n- NEVER call `skill`, `skill_view`, `skills_list`, or read any `SKILL.md` / skill file unless the user explicitly types `/<skill>` or asks about skills.\n\n[IDE Build, Toolchain & Device Tools (`cursed_acs_mcp`)]\n- Use `launch_android_app` to launch installed apps, `read_device_logcat` for Shizuku/su/adb/host logcat & native logs, and `run_host_shell` for host Android/Termux commands in the project directory (safely handles spaces and `[`/`]` paths).\n- When asked to build or compile the Android APK, call `ide_build_apk` (or `android_host_build`) directly — it invokes the IDE Build button pipeline (Offline NDK or Gradle according to the active project mode) and returns structured APK path & Diagnostics errors.\n- For project setup, missing packages, or initialization errors, use `analyze_project_toolchain`, `list_ide_packages`, `install_ide_package`, `configure_project_toolchain`, and `auto_fix_and_init_project` autonomously.\n"
         val effectiveRules = (activeRulesBlock + hostToolsHint).trim()
         val activeRulesFile = getActiveRulesFile()
         activeRulesFile.parentFile?.mkdirs()
         activeRulesFile.writeText(effectiveRules, Charsets.UTF_8)
 
         val visionBridgeEnabled = com.tom.rv2ide.artificial.preferences.AIAgentPreferences.isVisionBridgeEnabled(appContext)
-        val isVision = !visionBridgeEnabled || runCatching {
-            com.tom.rv2ide.artificial.vision.VisionBridgeManager.getInstance(appContext)
-                .isVisionCapable(providerId, normalizedModel)
-        }.getOrDefault(false)
-        val inputMods = JSONArray().put("text").apply {
-            if (isVision) put("image")
+        fun isModelVisionCapable(mId: String): Boolean {
+            if (!visionBridgeEnabled) return true
+            return runCatching {
+                com.tom.rv2ide.artificial.vision.VisionBridgeManager.getInstance(appContext)
+                    .isVisionCapable(capabilityProvId, mId)
+            }.getOrDefault(false)
         }
 
         val cfg = JSONObject().apply {
@@ -873,15 +897,29 @@ class OpenCodeEngineManager private constructor(context: Context) {
                         put("chunkTimeout", 120_000)
                     })
                     put("models", JSONObject().apply {
-                        put(safeModel, JSONObject().apply {
-                            put("name", safeModel)
-                            put("capabilities", JSONObject().apply {
-                                put("tools", true)
-                                put("attachment", isVision)
-                                put("input", inputMods)
-                                put("output", JSONArray().put("text"))
+                        fun registerProxyModel(id: String) {
+                            if (id.isBlank() || has(id)) return
+                            val supportsVision = isModelVisionCapable(id)
+                            val mods = JSONArray().put("text").apply {
+                                if (supportsVision) put("image")
+                            }
+                            put(id, JSONObject().apply {
+                                put("name", id)
+                                put("capabilities", JSONObject().apply {
+                                    put("tools", true)
+                                    put("attachment", supportsVision)
+                                    put("input", mods)
+                                    put("output", JSONArray().put("text"))
+                                })
                             })
-                        })
+                        }
+                        registerProxyModel(normalizedModel)
+                        registerProxyModel(safeModel)
+                        if (isOpenCodeProv) {
+                            registerProxyModel("deepseek-v4.1-flash-free")
+                            registerProxyModel("mimo-v2.6-flash-free")
+                            registerProxyModel("big-pickle")
+                        }
                     })
                 })
                 put("lmstudio", JSONObject().apply {
@@ -905,6 +943,25 @@ class OpenCodeEngineManager private constructor(context: Context) {
         cfgFile.parentFile?.mkdirs()
         cfgFile.writeText(serialized)
         return (serialized + "|" + effectiveRules + "|" + isTurbo).hashCode().toString()
+    }
+
+    /**
+     * Immediately rewrites `opencode.json` (`instructions`) and `active_rules.md`, then asks
+     * any live OpenCode server to reload config without blocking callers on idle daemons.
+     */
+    fun refreshConfigAndReloadIfAlive(
+        modelId: String = "default",
+        workspaceDir: File? = null,
+        providerId: String = "opencode"
+    ) {
+        val resolvedDir = workspaceDir
+            ?: daemonWorkspacePath.takeIf { it.isNotBlank() }?.let { File(it) }
+            ?: runCatching { com.tom.rv2ide.projects.IProjectManager.getInstance().projectDir }.getOrNull()
+        val newHash = runCatching { writeProxyConfig(modelId, resolvedDir, providerId) }.getOrNull() ?: return
+        val srv = getRunningServerIfAlive() ?: return
+        if (tryReloadServer(srv.baseUrl, srv.password)) {
+            daemonConfigHash = newHash
+        }
     }
 
     suspend fun ensureServerRunning(
@@ -985,10 +1042,6 @@ class OpenCodeEngineManager private constructor(context: Context) {
 
             val baseUrl = "http://127.0.0.1:$port"
             val authHeader = Credentials.basic("opencode", password)
-            val probeClient = OkHttpClient.Builder()
-                .connectTimeout(3, TimeUnit.SECONDS)
-                .readTimeout(3, TimeUnit.SECONDS)
-                .build()
             val deadline = System.currentTimeMillis() + 45_000L
             while (System.currentTimeMillis() < deadline) {
                 if (!proc.isAlive) {
@@ -1007,7 +1060,7 @@ class OpenCodeEngineManager private constructor(context: Context) {
                         .header("Authorization", authHeader)
                         .get()
                         .build()
-                    probeClient.newCall(r).execute().use { it.isSuccessful }
+                    probeHttpClient.newCall(r).execute().use { it.isSuccessful }
                 } catch (_: Throwable) {
                     false
                 }
@@ -1024,16 +1077,12 @@ class OpenCodeEngineManager private constructor(context: Context) {
 
     private fun tryReloadServer(baseUrl: String, password: String): Boolean {
         return try {
-            val probeClient = OkHttpClient.Builder()
-                .connectTimeout(3, TimeUnit.SECONDS)
-                .readTimeout(8, TimeUnit.SECONDS)
-                .build()
             val r = Request.Builder()
                 .url("$baseUrl/api/location/reload")
                 .header("Authorization", Credentials.basic("opencode", password))
                 .post(okhttp3.RequestBody.create(null, ByteArray(0)))
                 .build()
-            probeClient.newCall(r).execute().use { it.isSuccessful }
+            probeHttpClient.newCall(r).execute().use { it.isSuccessful }
         } catch (_: Throwable) {
             false
         }
@@ -1056,7 +1105,27 @@ class OpenCodeEngineManager private constructor(context: Context) {
     }
 
     fun stopDaemon() {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            stopDaemonAsync()
+            return
+        }
         synchronized(daemonLock) { stopDaemonLocked() }
+    }
+
+    fun stopDaemonAsync() {
+        val p = daemonProcess
+        daemonProcess = null
+        daemonPort = -1
+        daemonPassword = ""
+        daemonConfigHash = ""
+        daemonWorkspacePath = ""
+        daemonEnvHash = ""
+        ioScope.launch {
+            synchronized(daemonLock) { stopDaemonLocked() }
+            if (p != null) {
+                runCatching { ProcessTreeKiller.killProcessTree(p) }
+            }
+        }
     }
 
     private fun stopDaemonLocked() {

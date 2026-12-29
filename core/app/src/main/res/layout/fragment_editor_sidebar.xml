@@ -67,13 +67,61 @@
             android:layout_height="1dp"
             android:background="?attr/dsBorder" />
 
-        <androidx.recyclerview.widget.RecyclerView
-            android:id="@+id/navigation_recycler"
+        <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="48dp"
+            android:orientation="horizontal"
+            android:gravity="center_vertical"
             android:paddingHorizontal="6dp"
-            android:paddingVertical="2dp"
-            android:clipToPadding="false" />
+            android:paddingVertical="2dp">
+
+            <androidx.recyclerview.widget.RecyclerView
+                android:id="@+id/navigation_recycler"
+                android:layout_width="0dp"
+                android:layout_height="44dp"
+                android:layout_weight="1"
+                android:clipToPadding="false" />
+
+            <FrameLayout
+                android:id="@+id/navigation_auto_config_container"
+                android:layout_width="48dp"
+                android:layout_height="44dp"
+                android:layout_gravity="center">
+
+                <com.google.android.material.button.MaterialButton
+                    android:id="@+id/btn_sidebar_auto_config"
+                    style="@style/Widget.Material3.Button.IconButton"
+                    android:layout_width="48dp"
+                    android:layout_height="44dp"
+                    android:layout_gravity="center"
+                    android:contentDescription="Auto-Configure &amp; Init"
+                    android:gravity="center"
+                    android:insetLeft="2dp"
+                    android:insetTop="2dp"
+                    android:insetRight="2dp"
+                    android:insetBottom="2dp"
+                    android:minWidth="48dp"
+                    android:minHeight="44dp"
+                    android:padding="0dp"
+                    app:backgroundTint="@android:color/transparent"
+                    app:cornerRadius="10dp"
+                    app:icon="@drawable/ic_lucide_sliders_horizontal"
+                    app:iconGravity="textStart"
+                    app:iconPadding="0dp"
+                    app:iconSize="22dp" />
+
+                <View
+                    android:id="@+id/view_auto_config_status_dot"
+                    android:layout_width="8dp"
+                    android:layout_height="8dp"
+                    android:layout_gravity="top|end"
+                    android:layout_marginTop="7dp"
+                    android:layout_marginEnd="7dp"
+                    android:visibility="gone" />
+
+            </FrameLayout>
+
+        </LinearLayout>
 
     </LinearLayout>
 

@@ -35,6 +35,15 @@ class CopyAction(context: Context, override val order: Int) : BaseEditorAction()
 
   override val id: String = "ide.editor.code.text.copy"
 
+  override fun prepare(data: ActionData) {
+    super.prepare(data)
+    if (!visible) {
+      return
+    }
+    visible = getEditor(data)?.cursor?.isSelected ?: false
+    enabled = visible
+  }
+
   override suspend fun execAction(data: ActionData): Boolean {
     val editor = getEditor(data) ?: return false
     editor.copyText()

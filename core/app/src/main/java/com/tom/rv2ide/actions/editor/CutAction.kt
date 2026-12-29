@@ -39,7 +39,7 @@ class CutAction(context: Context, override val order: Int) : BaseEditorAction() 
       return
     }
 
-    visible = getEditor(data)?.isEditable ?: false
+    visible = getEditor(data)?.let { it.isEditable && it.cursor.isSelected } ?: false
     enabled = visible
   }
 

@@ -56,7 +56,12 @@
 
   <color name="_greenish_light_colorOutline">#ff6e7971</color>
 
-  <style name="Theme.AndroidIDE.Greenish" parent="Theme.AndroidIDE">
+  <color name="_greenish_light_colorSurfaceCard">#FFFFFFFF</color>
+  <color name="_greenish_light_colorSurfaceRaised">#FFE4F0E8</color>
+  <color name="_greenish_light_colorBorder">#FFC5DBD0</color>
+
+  <style name="Theme.AndroidIDE.Greenish" parent="Theme.AndroidIDE.Base.Light">
+    <item name="isLightTheme">true</item>
     <item name="colorPrimary">@color/_greenish_light_colorPrimary</item>
     <item name="colorPrimaryContainer">@color/_greenish_light_colorPrimaryContainer</item>
     <item name="colorPrimaryDark">@color/_greenish_light_colorPrimaryDark</item>
@@ -81,16 +86,58 @@
     <item name="colorOnErrorContainer">@color/_greenish_light_colorOnErrorContainer</item>
 
     <item name="android:colorBackground">@color/_greenish_light_colorBackground</item>
+    <item name="android:windowBackground">@color/_greenish_light_colorBackground</item>
     <item name="colorOnBackground">@color/_greenish_light_colorOnBackground</item>
 
-    <item name="colorSurface">@color/_greenish_light_colorSurface</item>
+    <item name="colorSurface">@color/_greenish_light_colorSurfaceCard</item>
     <item name="colorSurfaceInverse">@color/_greenish_light_colorSurfaceInverse</item>
-    <item name="colorSurfaceVariant">@color/_greenish_light_colorSurfaceVariant</item>
+    <item name="colorSurfaceVariant">@color/_greenish_light_colorSurfaceRaised</item>
+    <item name="colorSurfaceContainerLowest">@color/_greenish_light_colorBackground</item>
+    <item name="colorSurfaceContainerLow">@color/_greenish_light_colorSurfaceCard</item>
+    <item name="colorSurfaceContainer">@color/_greenish_light_colorSurfaceCard</item>
+    <item name="colorSurfaceContainerHigh">@color/_greenish_light_colorSurfaceRaised</item>
+    <item name="colorSurfaceContainerHighest">@color/_greenish_light_colorSurfaceVariant</item>
     <item name="colorOnSurface">@color/_greenish_light_colorOnSurface</item>
     <item name="colorOnSurfaceInverse">@color/_greenish_light_colorOnSurfaceInverse</item>
     <item name="colorOnSurfaceVariant">@color/_greenish_light_colorOnSurfaceVariant</item>
 
-    <item name="colorOutline">@color/_greenish_light_colorOutline</item>
+    <item name="colorOutline">@color/_greenish_light_colorBorder</item>
+    <item name="colorOutlineVariant">@color/_greenish_light_colorBorder</item>
+    <item name="android:statusBarColor">@color/_greenish_light_colorSurfaceCard</item>
+    <item name="android:navigationBarColor">@color/_greenish_light_colorSurfaceCard</item>
+    <item name="android:textColorPrimary">@color/_greenish_light_colorOnSurface</item>
+    <item name="android:textColorSecondary">@color/_greenish_light_colorOnSurfaceVariant</item>
+    <item name="colorControlNormal">@color/_greenish_light_colorOnSurface</item>
+    <item name="colorControlActivated">@color/_greenish_light_colorPrimary</item>
+
+    <item name="dsBg">@color/_greenish_light_colorBackground</item>
+    <item name="dsSurface">@color/_greenish_light_colorSurfaceCard</item>
+    <item name="dsSurfaceRaised">@color/_greenish_light_colorSurfaceRaised</item>
+    <item name="dsBorder">@color/_greenish_light_colorBorder</item>
+    <item name="dsTextPrimary">@color/_greenish_light_colorOnSurface</item>
+    <item name="dsTextSecondary">@color/_greenish_light_colorOnSurfaceVariant</item>
+    <item name="dsAccent">@color/_greenish_light_colorPrimary</item>
+    <item name="dsOnAccent">@color/_greenish_light_colorOnPrimary</item>
+    <item name="dsAccentTint">@color/_greenish_light_colorPrimaryContainer</item>
+    <item name="dsAccentSecondary">@color/_greenish_light_colorTertiary</item>
+    <item name="dsSuccess">@color/_greenish_light_colorPrimary</item>
+    <item name="dsSuccessTint">@color/_greenish_light_colorPrimaryContainer</item>
+    <item name="dsWarning">@color/ds_warning</item>
+    <item name="dsWarningTint">@color/ds_warning_tint</item>
+    <item name="dsError">@color/_greenish_light_colorError</item>
+    <item name="dsErrorTint">@color/_greenish_light_colorErrorContainer</item>
+    <item name="dsInfo">@color/_greenish_light_colorTertiary</item>
+    <item name="dsInfoTint">@color/_greenish_light_colorTertiaryContainer</item>
+
+    <item name="tabTextColor">@color/_greenish_light_colorOnSurfaceVariant</item>
+    <item name="tabSelectedTextColor">@color/_greenish_light_colorPrimary</item>
+    <item name="tabIndicatorColor">@color/_greenish_light_colorPrimary</item>
+    <item name="termuxActivityDrawerBackground">@color/_greenish_light_colorSurfaceCard</item>
+    <item name="termuxActivityDrawerImageTint">@color/_greenish_light_colorOnSurface</item>
+    <item name="extraKeysButtonTextColor">@color/_greenish_light_colorOnSurface</item>
+    <item name="extraKeysButtonActiveTextColor">@color/_greenish_light_colorPrimary</item>
+    <item name="extraKeysButtonBackgroundColor">@color/_greenish_light_colorSurfaceRaised</item>
+    <item name="extraKeysButtonActiveBackgroundColor">@color/_greenish_light_colorPrimaryContainer</item>
   </style>
 
   <!--========================================================-->
@@ -131,7 +178,12 @@
 
   <color name="_greenish_dark_colorOutline">#ff899a8e</color>
 
-  <style name="Theme.AndroidIDE.Greenish.Dark" parent="Theme.AndroidIDE.Greenish">
+  <color name="_greenish_dark_colorSurfaceCard">#ff151c17</color>
+  <color name="_greenish_dark_colorSurfaceRaised">#ff202b24</color>
+  <color name="_greenish_dark_colorBorder">#ff2e3d33</color>
+
+  <style name="Theme.AndroidIDE.Greenish.Dark" parent="Theme.AndroidIDE.Base.Dark">
+    <item name="isLightTheme">false</item>
     <item name="colorPrimary">@color/_greenish_dark_colorPrimary</item>
     <item name="colorPrimaryDark">@color/_greenish_dark_colorPrimaryDark</item>
     <item name="colorOnPrimary">@color/_greenish_dark_colorOnPrimary</item>
@@ -151,16 +203,58 @@
     <item name="colorOnErrorContainer">@color/_greenish_dark_colorOnErrorContainer</item>
 
     <item name="android:colorBackground">@color/_greenish_dark_colorBackground</item>
+    <item name="android:windowBackground">@color/_greenish_dark_colorBackground</item>
     <item name="colorOnBackground">@color/_greenish_dark_colorOnBackground</item>
 
-    <item name="colorSurface">@color/_greenish_dark_colorSurface</item>
+    <item name="colorSurface">@color/_greenish_dark_colorSurfaceCard</item>
     <item name="colorOnSurface">@color/_greenish_dark_colorOnSurface</item>
-    <item name="colorSurfaceVariant">@color/_greenish_dark_colorSurfaceVariant</item>
+    <item name="colorSurfaceVariant">@color/_greenish_dark_colorSurfaceRaised</item>
+    <item name="colorSurfaceContainerLowest">@color/_greenish_dark_colorBackground</item>
+    <item name="colorSurfaceContainerLow">@color/_greenish_dark_colorSurfaceCard</item>
+    <item name="colorSurfaceContainer">@color/_greenish_dark_colorSurfaceCard</item>
+    <item name="colorSurfaceContainerHigh">@color/_greenish_dark_colorSurfaceRaised</item>
+    <item name="colorSurfaceContainerHighest">@color/_greenish_dark_colorSurfaceVariant</item>
     <item name="colorOnSurfaceVariant">@color/_greenish_dark_colorOnSurfaceVariant</item>
-    <item name="colorOutline">@color/_greenish_dark_colorOutline</item>
+    <item name="colorOutline">@color/_greenish_dark_colorBorder</item>
+    <item name="colorOutlineVariant">@color/_greenish_dark_colorBorder</item>
     <item name="colorOnSurfaceInverse">@color/_greenish_dark_colorOnSurfaceInverse</item>
     <item name="colorSurfaceInverse">@color/_greenish_dark_colorSurfaceInverse</item>
     <item name="colorPrimaryInverse">@color/_greenish_dark_colorPrimaryInverse</item>
+    <item name="android:statusBarColor">@color/_greenish_dark_colorSurfaceCard</item>
+    <item name="android:navigationBarColor">@color/_greenish_dark_colorSurfaceCard</item>
+    <item name="android:textColorPrimary">@color/_greenish_dark_colorOnSurface</item>
+    <item name="android:textColorSecondary">@color/_greenish_dark_colorOnSurfaceVariant</item>
+    <item name="colorControlNormal">@color/_greenish_dark_colorOnSurface</item>
+    <item name="colorControlActivated">@color/_greenish_dark_colorPrimary</item>
+
+    <item name="dsBg">@color/_greenish_dark_colorBackground</item>
+    <item name="dsSurface">@color/_greenish_dark_colorSurfaceCard</item>
+    <item name="dsSurfaceRaised">@color/_greenish_dark_colorSurfaceRaised</item>
+    <item name="dsBorder">@color/_greenish_dark_colorBorder</item>
+    <item name="dsTextPrimary">@color/_greenish_dark_colorOnSurface</item>
+    <item name="dsTextSecondary">@color/_greenish_dark_colorOnSurfaceVariant</item>
+    <item name="dsAccent">@color/_greenish_dark_colorPrimary</item>
+    <item name="dsOnAccent">@color/_greenish_dark_colorOnPrimary</item>
+    <item name="dsAccentTint">@color/_greenish_dark_colorPrimaryContainer</item>
+    <item name="dsAccentSecondary">@color/_greenish_dark_colorTertiary</item>
+    <item name="dsSuccess">@color/_greenish_dark_colorPrimary</item>
+    <item name="dsSuccessTint">@color/_greenish_dark_colorPrimaryContainer</item>
+    <item name="dsWarning">@color/ds_warning</item>
+    <item name="dsWarningTint">@color/ds_warning_tint</item>
+    <item name="dsError">@color/_greenish_dark_colorError</item>
+    <item name="dsErrorTint">@color/_greenish_dark_colorErrorContainer</item>
+    <item name="dsInfo">@color/_greenish_dark_colorTertiary</item>
+    <item name="dsInfoTint">@color/_greenish_dark_colorTertiaryContainer</item>
+
+    <item name="tabTextColor">@color/_greenish_dark_colorOnSurfaceVariant</item>
+    <item name="tabSelectedTextColor">@color/_greenish_dark_colorPrimary</item>
+    <item name="tabIndicatorColor">@color/_greenish_dark_colorPrimary</item>
+    <item name="termuxActivityDrawerBackground">@color/_greenish_dark_colorSurfaceCard</item>
+    <item name="termuxActivityDrawerImageTint">@color/_greenish_dark_colorOnSurface</item>
+    <item name="extraKeysButtonTextColor">@color/_greenish_dark_colorOnSurface</item>
+    <item name="extraKeysButtonActiveTextColor">@color/_greenish_dark_colorPrimary</item>
+    <item name="extraKeysButtonBackgroundColor">@color/_greenish_dark_colorSurfaceRaised</item>
+    <item name="extraKeysButtonActiveBackgroundColor">@color/_greenish_dark_colorPrimaryContainer</item>
   </style>
 
 </resources>

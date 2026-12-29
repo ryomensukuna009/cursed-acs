@@ -97,6 +97,7 @@ class CodeEditorView(context: Context, file: File, selection: Range) :
   private var _ghostPillView: LinearLayout? = null
   private var _ghostPreviewTv: TextView? = null
   private var _ghostCodeBox: View? = null
+  private var _ghostCodeScroll: android.widget.HorizontalScrollView? = null
   private var _ghostRefreshBtn: ImageView? = null
   private var _ghostAcceptBtn: TextView? = null
   private var _ghostDismissBtn: ImageView? = null
@@ -113,6 +114,8 @@ class CodeEditorView(context: Context, file: File, selection: Range) :
   private var _pagedFindBtn: TextView? = null
   private var _pagedEditSaveBtn: TextView? = null
   private var pagedLoader: PagedLargeFileLoader? = null
+  private var virtualizedHugeView: VirtualizedLargeFileView? = null
+  private var editorContainerRef: FrameLayout? = null
   private var currentPageIndex: Int = 0
   private var isHugePageUnlocked: Boolean = false
   private var isLargeFileFastModeActive: Boolean = false
@@ -136,6 +139,7 @@ class CodeEditorView(context: Context, file: File, selection: Range) :
 
   private var analysisJob: Job? = null
   private var reloadJob: Job? = null
+  private var lspBindJob: Job? = null
   private var aiPredictionController: com.tom.rv2ide.artificial.completion.AICodePredictionController? = null
 
   var currentFile: File = file
@@ -161,28 +165,41 @@ class CodeEditorView(context: Context, file: File, selection: Range) :
     private val log = LoggerFactory.getLogger(CodeEditorView::class.java)
     private const val TIER1_SIZE_BYTES = 400L * 1024L
     private const val TIER1_LINE_THRESHOLD = 8_000
+    private const val TIER1_MINIFIED_SINGLE_LINE_CHARS = 8_000
+    private const val TIER1_MINIFIED_MAX_LINES = 10
+    private const val VIRTUALIZED_PLAIN_SIZE_BYTES = 512L * 1024L
+    private const val VIRTUALIZED_ANY_SIZE_BYTES = 1024L * 1024L
     private const val TIER2_SIZE_BYTES = 2L * 1024L * 1024L
+    private val VIRTUALIZED_PLAIN_EXTS = setOf("txt", "log", "dump", "cs", "smali", "json")
+  }
+
+  fun isVirtualizedOrLargeFile(): Boolean =
+      isLargeFileFastModeActive || virtualizedHugeView != null || pagedLoader != null
+
+  private fun shouldUseVirtualizedView(targetFile: File, fileSize: Long): Boolean {
+    if (fileSize >= VIRTUALIZED_ANY_SIZE_BYTES) return true
+    val ext = targetFile.extension.lowercase()
+    return fileSize >= VIRTUALIZED_PLAIN_SIZE_BYTES && ext in VIRTUALIZED_PLAIN_EXTS
   }
 
   init {
     _binding = LayoutCodeEditorBinding.inflate(LayoutInflater.from(context))
 
-    val isHeavyFile = file.exists() && file.length() >= TIER1_SIZE_BYTES
-    isLargeFileFastModeActive = isHeavyFile
+    isLargeFileFastModeActive = false
     binding.editor.file = file
     binding.editor.apply {
-      isLargeFileFastMode = isHeavyFile
+      isLargeFileFastMode = false
       isLineNumberEnabled = EditorPreferences.showLineNumbers
-      isHighlightCurrentBlock = !isHeavyFile
+      isHighlightCurrentBlock = true
       isHighlightCurrentLine = true
       setPinLineNumber(EditorPreferences.pinLineNumbers)
-      props.autoCompletionOnComposing = !isHeavyFile
+      props.autoCompletionOnComposing = true
       props.deleteMultiSpaces = if (EditorPreferences.deleteTabsOnBackspace) -1 else 1
       props.deleteEmptyLineFast = EditorPreferences.deleteEmptyLines
-      props.stickyScroll = EditorPreferences.stickyScrollEnabled && !isHeavyFile
-      isWordwrap = EditorPreferences.wordwrap && !isHeavyFile
-      isBlockLineEnabled = !isHeavyFile
-      isHighlightBracketPair = !isHeavyFile
+      props.stickyScroll = EditorPreferences.stickyScrollEnabled
+      isWordwrap = EditorPreferences.wordwrap
+      isBlockLineEnabled = true
+      isHighlightBracketPair = true
       tabWidth = EditorPreferences.tabSize
       lineSpacingMultiplier = 1.15f
       dividerWidth = SizeUtils.dp2px(2f).toFloat()
@@ -213,8 +230,8 @@ class CodeEditorView(context: Context, file: File, selection: Range) :
       visibility = GONE // Hidden by default
     }
 
-    // Create sleek raised surface preview card + Accept (⇥) / Dismiss (×) pill for inline AI ghost text
-    _ghostPillView = buildGhostPill(context)
+    // Bottom floating AI suggestion card is permanently disabled; all AI suggestions stream directly inside IntelliSense.
+    _ghostPillView = null
     _fastModeBanner = buildFastModeBanner(context)
     _pagedStripView = buildPagedStrip(context)
 
@@ -222,7 +239,7 @@ class CodeEditorView(context: Context, file: File, selection: Range) :
 
     removeAllViews()
 
-    // Wrap the editor, top inline search bar, fast-mode banner, and ghost pill inside FrameLayout
+    // Wrap the editor, top inline search bar, and fast-mode banner inside FrameLayout
     val editorContainer = FrameLayout(context).apply {
       layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f)
       addView(binding.root)
@@ -235,9 +252,9 @@ class CodeEditorView(context: Context, file: File, selection: Range) :
           )
       )
       _fastModeBanner?.let { addView(it) }
-      _ghostPillView?.let { addView(it) }
       _suggestionView?.let { addView(it) }
     }
+    editorContainerRef = editorContainer
 
     addView(editorContainer)
     _pagedStripView?.let { addView(it) }
@@ -248,38 +265,25 @@ class CodeEditorView(context: Context, file: File, selection: Range) :
       }
     }
 
-    binding.editor.onGhostTextChanged = { ghost ->
+    binding.editor.onGhostTextChanged = { _ ->
       runOnUiThread {
-        val pill = _ghostPillView
-        if (pill != null) {
-          pill.animate().cancel()
-          if (!ghost.isNullOrEmpty()) {
-            bindGhostPreviewContent(ghost)
-            refreshGhostCardTheme()
-            if (pill.visibility != View.VISIBLE) {
-              pill.alpha = 0f
-              pill.visibility = View.VISIBLE
-              pill.bringToFront()
-              if (MotionHelper.isReduceMotionEnabled(context)) {
-                pill.alpha = 1f
-              } else {
-                pill.animate().alpha(1f).setDuration(140L).start()
-              }
-            } else {
-              pill.alpha = 1f
-              pill.bringToFront()
-            }
-          } else {
-            pill.alpha = 1f
-            pill.visibility = View.GONE
-          }
-        }
+        _ghostPillView?.animate()?.cancel()
+        _ghostPillView?.visibility = View.GONE
       }
     }
 
     binding.editor.onAiPredictionLoadingChanged = { inFlight ->
       runOnUiThread { updateBreadcrumbAiIndicator(inFlight) }
     }
+
+    binding.editor.isSuppressingContentEvents = true
+    try {
+      binding.editor.setText("Loading file…")
+      binding.editor.markUnmodified()
+    } finally {
+      binding.editor.isSuppressingContentEvents = false
+    }
+    _binding?.rwProgress?.isVisible = true
 
     readFileAndApplySelection(file, selection)
 
@@ -325,13 +329,24 @@ class CodeEditorView(context: Context, file: File, selection: Range) :
 
   /** Called when the editor has been selected and is visible to the user. */
   fun onEditorSelected() {
-    _binding?.editor?.onEditorSelected()
-        ?: run { log.warn("onEditorSelected() called but no editor instance is available") }
+    val ed = _binding?.editor ?: run {
+      log.warn("onEditorSelected() called but no editor instance is available")
+      return
+    }
+    ed.onEditorSelected()
+    if (virtualizedHugeView == null) {
+      ed.ensureSyntaxHighlightingAndTheme(this.file)
+    }
+    androidx.core.view.ViewCompat.requestApplyInsets(ed)
   }
 
   /** Begins search mode and shows the [search layout][EditorSearchLayout]. */
   @JvmOverloads
   fun beginSearch(expandReplace: Boolean = false) {
+    virtualizedHugeView?.let {
+      it.openFindBar()
+      return
+    }
     if (_binding == null || _searchLayout == null) {
       log.warn("Editor layout is null content=$binding, searchLayout=$searchLayout")
       return
@@ -379,58 +394,13 @@ class CodeEditorView(context: Context, file: File, selection: Range) :
     val extraCount = (lines.size - 3).coerceAtLeast(0)
     _ghostPreviewTv?.text =
         if (extraCount > 0) "$previewLines\n+$extraCount more lines" else previewLines
+    _ghostCodeScroll?.post { _ghostCodeScroll?.scrollTo(0, 0) }
     _ghostHeaderTitle?.text =
         if (lines.size > 1) "AI Suggestion (${lines.size} lines)" else "AI Suggestion"
   }
 
   private fun refreshGhostCardTheme() {
-    val ctx = context
-    val pill = _ghostPillView ?: return
-    val d = ctx.resources.displayMetrics.density
-    val accent = DesignTokens.accent(ctx)
-    pill.background =
-        DesignTokens.roundedSurface(
-            ctx,
-            fillColor = DesignTokens.surfaceRaised(ctx),
-            strokeColor = ColorUtils.setAlphaComponent(accent, 130),
-            cornerDp = 12,
-            strokeDp = 1,
-        )
-    _ghostCodeBox?.background =
-        DesignTokens.roundedSurface(
-            ctx,
-            fillColor = DesignTokens.bg(ctx),
-            strokeColor = DesignTokens.border(ctx),
-            cornerDp = 8,
-            strokeDp = 1,
-        )
-    _ghostPreviewTv?.setTextColor(DesignTokens.textPrimary(ctx))
-    _ghostHeaderIcon?.setColorFilter(accent)
-    _ghostHeaderTitle?.setTextColor(DesignTokens.textSecondary(ctx))
-    _ghostRefreshBtn?.apply {
-      background =
-          DesignTokens.rippleSurface(
-              ctx,
-              fillColor = DesignTokens.surface(ctx),
-              strokeColor = DesignTokens.border(ctx),
-              cornerDp = 8,
-          )
-      setColorFilter(accent)
-    }
-    _ghostAcceptBtn?.apply {
-      background = DesignTokens.pillDrawable(ctx, accent, 0, 0)
-      setTextColor(DesignTokens.onAccent(ctx))
-    }
-    _ghostDismissBtn?.apply {
-      background =
-          DesignTokens.rippleSurface(
-              ctx,
-              fillColor = DesignTokens.surface(ctx),
-              strokeColor = DesignTokens.border(ctx),
-              cornerDp = 8,
-          )
-      setColorFilter(DesignTokens.textSecondary(ctx))
-    }
+    _ghostPillView?.visibility = View.GONE
   }
 
   private fun buildGhostPill(context: Context): LinearLayout {
@@ -452,7 +422,7 @@ class CodeEditorView(context: Context, file: File, selection: Range) :
         setMargins(px(12), px(12), px(14), px(64))
       }
 
-      // Live JetBrains Mono preview block (up to 3 lines) above action buttons
+      // Live JetBrains Mono preview block (up to 3 lines) above action buttons with horizontal scroll
       val codeBox = LinearLayout(context).apply {
         orientation = LinearLayout.VERTICAL
         setPadding(px(10), px(8), px(10), px(8))
@@ -463,16 +433,44 @@ class CodeEditorView(context: Context, file: File, selection: Range) :
           bottomMargin = px(8)
         }
       }
+      val maxCodeBoxW = (maxCardW - px(44)).coerceAtLeast(px(140))
+      val codeScroll = object : android.widget.HorizontalScrollView(context) {
+        override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+          val mode = MeasureSpec.getMode(widthMeasureSpec)
+          val size = MeasureSpec.getSize(widthMeasureSpec)
+          val clampedW = if (mode == MeasureSpec.UNSPECIFIED) {
+            MeasureSpec.makeMeasureSpec(maxCodeBoxW, MeasureSpec.AT_MOST)
+          } else {
+            MeasureSpec.makeMeasureSpec(minOf(size, maxCodeBoxW), mode)
+          }
+          super.onMeasure(clampedW, heightMeasureSpec)
+        }
+      }.apply {
+        isFillViewport = true
+        isHorizontalScrollBarEnabled = false
+        overScrollMode = View.OVER_SCROLL_NEVER
+        isHorizontalFadingEdgeEnabled = true
+        setFadingEdgeLength(px(12))
+        layoutParams = LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        )
+      }
       val previewTv = TextView(context).apply {
-        maxWidth = maxCardW - px(44)
         maxLines = 4
-        ellipsize = TextUtils.TruncateAt.END
+        setHorizontallyScrolling(true)
         textSize = 11.5f
         typeface = DesignTokens.jetbrainsMonoRegular(context) ?: Typeface.MONOSPACE
         setLineSpacing(2f * d, 1.15f)
+        layoutParams = FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.WRAP_CONTENT,
+            FrameLayout.LayoutParams.WRAP_CONTENT
+        )
       }
-      codeBox.addView(previewTv)
+      codeScroll.addView(previewTv)
+      codeBox.addView(codeScroll)
       _ghostCodeBox = codeBox
+      _ghostCodeScroll = codeScroll
       _ghostPreviewTv = previewTv
       addView(codeBox)
 
@@ -871,6 +869,11 @@ class CodeEditorView(context: Context, file: File, selection: Range) :
   suspend fun save(): Boolean {
     val file = this.file ?: return false
 
+    if (virtualizedHugeView != null) {
+      // Huge files (> 2 MB) commit edits via atomic byte-range patches directly in the viewer.
+      return false
+    }
+
     val loader = pagedLoader
     if (loader != null) {
       if (!isModified) return false
@@ -922,6 +925,9 @@ class CodeEditorView(context: Context, file: File, selection: Range) :
 
     markUnmodified()
     notifySaved()
+    if (file.extension in setOf("kt", "c", "cpp")) {
+      startDiagnosticAnalysis(file)
+    }
     runOnUiThread {
       (context as? com.tom.rv2ide.activities.editor.EditorHandlerActivity)?.refreshTabModifiedState(file)
     }
@@ -1005,57 +1011,185 @@ class CodeEditorView(context: Context, file: File, selection: Range) :
     }
   }
 
+  private fun scanPrefixIsMinified(file: File, fileSize: Long): Boolean {
+    if (fileSize <= 0L || !file.isFile) return false
+    val maxScanBytes = 64 * 1024
+    val buf = ByteArray(minOf(fileSize, maxScanBytes.toLong()).toInt().coerceAtLeast(0))
+    if (buf.isEmpty()) return false
+    return runCatching {
+      file.inputStream().use { inp ->
+        var total = 0
+        while (total < buf.size) {
+          val n = inp.read(buf, total, buf.size - total)
+          if (n <= 0) break
+          total += n
+        }
+        var curLineChars = 0
+        var maxLineChars = 0
+        var lineCount = 1
+        for (i in 0 until total) {
+          val b = buf[i].toInt() and 0xFF
+          if (b == 0x0A) {
+            if (curLineChars > maxLineChars) maxLineChars = curLineChars
+            curLineChars = 0
+            lineCount++
+            if (lineCount > TIER1_MINIFIED_MAX_LINES) {
+              // Normal multi-line code file: never engage Light Mode just because 1-5 lines hold base64 literals
+              return@runCatching false
+            }
+          } else if ((b and 0xC0) != 0x80) {
+            curLineChars++
+          }
+        }
+        if (curLineChars > maxLineChars) maxLineChars = curLineChars
+        lineCount <= TIER1_MINIFIED_MAX_LINES && maxLineChars >= TIER1_MINIFIED_SINGLE_LINE_CHARS
+      }
+    }.getOrDefault(false)
+  }
+
+  private fun isTrueMinifiedContent(content: Content): Boolean {
+    val lines = content.lineCount
+    if (lines <= 0 || lines > TIER1_MINIFIED_MAX_LINES) return false
+    for (i in 0 until lines) {
+      if (content.getColumnCount(i) >= TIER1_MINIFIED_SINGLE_LINE_CHARS) return true
+    }
+    return false
+  }
+
   private fun readFileAndApplySelection(file: File, selection: Range) {
     codeEditorScope.launch(Dispatchers.Main.immediate) {
       updateReadWriteProgress(0)
 
-      val isHuge = file.exists() && file.length() > TIER2_SIZE_BYTES
-      if (isHuge) {
-        val loader = PagedLargeFileLoader(file)
-        pagedLoader = loader
-        currentPageIndex = 0
-        isHugePageUnlocked = false
-        isLargeFileFastModeActive = true
-
-        val loaded = withContext(readWriteContext) {
-          selection.validate()
-          loader.loadPage(0)
+      val (fileExists, fileSize, isHuge) =
+          withContext(readWriteContext) {
+            val ex = file.exists() && file.isFile
+            val sz = if (ex) file.length() else 0L
+            Triple(ex, sz, ex && shouldUseVirtualizedView(file, sz))
+          }
+      if (!fileExists) {
+        _binding?.editor?.apply {
+          isSuppressingContentEvents = true
+          try {
+            setText("")
+            markUnmodified()
+          } finally {
+            isSuppressingContentEvents = false
+          }
         }
-        val ideEditor = _binding?.editor ?: return@launch
-        ideEditor.engageLargeFileFastMode()
-        initializeContent(loaded.content, file, selection)
-        ideEditor.isEditable = false
         _binding?.rwProgress?.isVisible = false
-        if (!_fastModeBannerDismissed) {
-          _fastModeBannerLabel?.text = "Large file mode · fast scrolling (256 KB window)"
-          _fastModeBanner?.visibility = View.VISIBLE
-        }
-        _pagedStripView?.visibility = View.VISIBLE
-        refreshPagedStripState()
         return@launch
       }
+      if (isHuge) {
+        pagedLoader = null
+        _pagedStripView?.visibility = View.GONE
+        isLargeFileFastModeActive = true
+        _binding?.editor?.apply {
+          isSuppressingContentEvents = true
+          try {
+            setText("")
+            markUnmodified()
+          } finally {
+            isSuppressingContentEvents = false
+          }
+          engageLargeFileFastMode()
+          visibility = View.GONE
+        }
+        (context as? com.tom.rv2ide.activities.editor.EditorHandlerActivity)?.let { handler ->
+          handler.breadcrumbCoordinator?.attachEditor(null)
+          handler.stickyScrollCoordinator?.attachEditor(null)
+        }
+        val container = editorContainerRef
+        if (container != null) {
+          virtualizedHugeView?.close()
+          virtualizedHugeView?.let { container.removeView(it) }
+          val vView =
+              VirtualizedLargeFileView(
+                  context = context,
+                  file = file,
+                  scope = codeEditorScope,
+                  onProgressChanged = { pct ->
+                    runOnUiThread {
+                      updateReadWriteProgress(pct)
+                      if (pct >= 100) _binding?.rwProgress?.isVisible = false
+                    }
+                  },
+                  onSavedOnDisk = { savedFile ->
+                    markUnmodified()
+                    notifySaved()
+                    runOnUiThread {
+                      (context as? com.tom.rv2ide.activities.editor.EditorHandlerActivity)
+                          ?.refreshTabModifiedState(savedFile)
+                    }
+                  },
+              )
+          virtualizedHugeView = vView
+          container.addView(
+              vView,
+              0,
+              FrameLayout.LayoutParams(
+                  FrameLayout.LayoutParams.MATCH_PARENT,
+                  FrameLayout.LayoutParams.MATCH_PARENT,
+              ),
+          )
+          _fastModeBanner?.bringToFront()
+          if (!_fastModeBannerDismissed) {
+            _fastModeBannerLabel?.text = "Virtualized viewer · tap any line to edit"
+            _fastModeBanner?.visibility = View.VISIBLE
+          }
+          selection.validate()
+          vView.loadInitial(selection.start.line)
+          return@launch
+        }
+      }
 
+      virtualizedHugeView?.let { prev ->
+        prev.close()
+        editorContainerRef?.removeView(prev)
+        virtualizedHugeView = null
+      }
+      _binding?.editor?.visibility = View.VISIBLE
       pagedLoader = null
       _pagedStripView?.visibility = View.GONE
       withEditingDisabled {
-        val content =
+        val (content, minifiedPrefix) =
             withContext(readWriteContext) {
               selection.validate()
-              try {
-                file.inputStream().use { stream -> ContentIO.createFrom(stream) }
-              } catch (_: Throwable) {
-                file.readContent(this@CodeEditorView::updateReadWriteProgress)
-              }
+              val isMiniPrefix = scanPrefixIsMinified(file, fileSize)
+              val loadedContent =
+                  try {
+                    file.inputStream().use { stream -> ContentIO.createFrom(stream) }
+                  } catch (_: Throwable) {
+                    runCatching { file.readContent(this@CodeEditorView::updateReadWriteProgress) }
+                        .getOrElse { Content("") }
+                  }
+              loadedContent to isMiniPrefix
             }
 
-        val engageFast = (file.exists() && file.length() >= TIER1_SIZE_BYTES) ||
-            content.lineCount >= TIER1_LINE_THRESHOLD
+        val engageFast =
+            fileSize >= TIER1_SIZE_BYTES ||
+                minifiedPrefix ||
+                content.lineCount >= TIER1_LINE_THRESHOLD ||
+                isTrueMinifiedContent(content)
         isLargeFileFastModeActive = engageFast
+        _binding?.editor?.isLargeFileFastMode = engageFast
         if (engageFast) {
           _binding?.editor?.engageLargeFileFastMode()
           if (!_fastModeBannerDismissed) {
-            _fastModeBannerLabel?.text = "Large file mode · fast scrolling"
+            _fastModeBannerLabel?.text =
+                if (minifiedPrefix || isTrueMinifiedContent(content)) {
+                  "Light mode · minified lines"
+                } else {
+                  "Large file mode · fast scrolling"
+                }
             _fastModeBanner?.visibility = View.VISIBLE
+          }
+        } else {
+          _binding?.editor?.apply {
+            isHighlightCurrentBlock = true
+            isBlockLineEnabled = true
+            isHighlightBracketPair = true
+            props.stickyScroll = EditorPreferences.stickyScrollEnabled
+            isWordwrap = EditorPreferences.wordwrap
           }
         }
         initializeContent(content, file, selection)
@@ -1071,6 +1205,10 @@ class CodeEditorView(context: Context, file: File, selection: Range) :
   fun reloadContentFromDisk(preserveCursor: Boolean = true) {
     val f = this.file ?: return
     if (!f.exists() || !f.isFile) return
+    virtualizedHugeView?.let {
+      it.reloadIndex()
+      return
+    }
     if (pagedLoader != null) {
       navigatePagedChunk(currentPageIndex)
       return
@@ -1185,7 +1323,11 @@ class CodeEditorView(context: Context, file: File, selection: Range) :
     }
 
     binding.editor.setupLanguage(file)
-    binding.editor.setLanguageServer(createLanguageServer(file))
+    if (EditorPreferences.enableIntelliSense) {
+      bindLanguageServerAsync(file)
+    } else {
+      binding.editor.setIntelliSenseEnabled(false)
+    }
 
     if (IDELanguageClientImpl.isInitialized()) {
       binding.editor.setLanguageClient(IDELanguageClientImpl.getInstance())
@@ -1215,20 +1357,38 @@ class CodeEditorView(context: Context, file: File, selection: Range) :
     }
   }
 
+  private fun bindLanguageServerAsync(file: File) {
+    lspBindJob?.cancel()
+    if (!file.isFile || isLargeFileFastModeActive || !EditorPreferences.enableIntelliSense) {
+      return
+    }
+    lspBindJob =
+        com.tom.rv2ide.lifecycle.ToolchainLifecycleManager.ensureLanguageServerForFileAsync(
+            context = context,
+            file = file,
+            skipHeavyAnalysis = isLargeFileFastModeActive,
+        ) { server ->
+          val editorView = _binding?.editor ?: return@ensureLanguageServerForFileAsync
+          if (currentFile == file &&
+              !isLargeFileFastModeActive &&
+              EditorPreferences.enableIntelliSense) {
+            editorView.setLanguageServer(server)
+            if (IDELanguageClientImpl.isInitialized()) {
+              editorView.setLanguageClient(IDELanguageClientImpl.getInstance())
+            }
+          }
+        }
+  }
+
   private fun createLanguageServer(file: File): ILanguageServer? {
-    if (!file.isFile) {
+    if (!file.isFile || !EditorPreferences.enableIntelliSense) {
       return null
     }
-
-    val serverID: String =
-        when (file.extension) {
-          "java" -> JavaLanguageServer.SERVER_ID
-          "xml" -> XMLLanguageServer.SERVER_ID
-          "kt" -> KotlinLanguageServer.SERVER_ID
-          "cpp", "c" -> ClangLanguageServer.SERVER_ID
-          else -> return null
-        }
-    return ILanguageServerRegistry.getDefault().getServer(serverID)
+    return com.tom.rv2ide.lifecycle.ToolchainLifecycleManager.ensureLanguageServerForFile(
+        context = context,
+        file = file,
+        skipHeavyAnalysis = isLargeFileFastModeActive,
+    )
   }
 
   private fun configureEditorIfNeeded() {
@@ -1291,6 +1451,7 @@ class CodeEditorView(context: Context, file: File, selection: Range) :
       textSize = 14f
     }
     binding.editor.setTextSize(textSize)
+    virtualizedHugeView?.refreshTheme()
   }
 
   private fun onUseIcuPrefChanged() {
@@ -1302,6 +1463,7 @@ class CodeEditorView(context: Context, file: File, selection: Range) :
     val typeface = customOrJBMono(state)
     binding.editor.typefaceText = typeface
     binding.editor.typefaceLineNumber = typeface
+    virtualizedHugeView?.refreshTheme()
   }
 
   private fun onDeleteEmptyLinesPrefChanged() {
@@ -1322,6 +1484,19 @@ class CodeEditorView(context: Context, file: File, selection: Range) :
 
   private fun onShowLineNumbersPrefChanged() {
     binding.editor.isLineNumberEnabled = EditorPreferences.showLineNumbers
+  }
+
+  private fun onEnableIntelliSensePrefChanged() {
+    val enabled = EditorPreferences.enableIntelliSense
+    val active = enabled && !isLargeFileFastModeActive
+    binding.editor.setIntelliSenseEnabled(active)
+    if (!active) {
+      lspBindJob?.cancel()
+      lspBindJob = null
+      return
+    }
+    bindLanguageServerAsync(currentFile)
+    aiPredictionController?.refreshNow()
   }
 
   internal fun markUnmodified() {
@@ -1361,6 +1536,7 @@ class CodeEditorView(context: Context, file: File, selection: Range) :
       EditorPreferences.STICKY_SCROLL_ENABLED -> onStickyScrollEnabeldPrefChanged()
       EditorPreferences.PIN_LINE_NUMBERS -> onPinLineNumbersPrefChanged()
       EditorPreferences.SHOW_LINE_NUMBERS -> onShowLineNumbersPrefChanged()
+      EditorPreferences.ENABLE_INTELLISENSE -> onEnableIntelliSensePrefChanged()
       GeneralPreferences.UI_MODE,
       GeneralPreferences.SELECTED_THEME -> applyThemeScheme()
     }
@@ -1373,11 +1549,17 @@ class CodeEditorView(context: Context, file: File, selection: Range) :
   }
 
   fun applyThemeScheme() {
+    virtualizedHugeView?.refreshTheme()
     val ideEditor = _binding?.editor ?: return
     if (ideEditor.isReleased) return
     ideEditor.colorScheme = SchemeAndroidIDE.newInstance(context)
+    ideEditor.ensureSyntaxHighlightingAndTheme(this.file)
     ideEditor.refreshThemeVisuals()
     refreshGhostCardTheme()
+  }
+
+  internal fun notifySavedOnly() {
+    notifySaved()
   }
 
   private fun notifySaved() {
@@ -1397,11 +1579,15 @@ class CodeEditorView(context: Context, file: File, selection: Range) :
   }
 
   override fun close() {
+    lspBindJob?.cancel()
+    lspBindJob = null
     reloadJob?.cancel()
     analysisJob?.cancel()
     aiPredictionController?.detach()
     aiPredictionController = null
     updateBreadcrumbAiIndicator(false)
+    virtualizedHugeView?.close()
+    virtualizedHugeView = null
     codeEditorScope.cancelIfActive("Cancellation was requested")
     _binding?.editor?.apply {
       clearDiagnostics()

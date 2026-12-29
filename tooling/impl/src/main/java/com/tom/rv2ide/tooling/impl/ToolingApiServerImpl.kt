@@ -92,7 +92,10 @@ internal class ToolingApiServerImpl(private val project: ProjectImpl) : ITooling
     private set
 
   /** Whether a build or project synchronization is in progress. */
+  @Volatile
   private var isBuildInProgress: Boolean = false
+  @Volatile
+  private var buildStartedAtMs: Long = 0L
 
   /** Whether the server has a live connection to Gradle. */
   val isConnected: Boolean
@@ -443,15 +446,38 @@ internal class ToolingApiServerImpl(private val project: ProjectImpl) : ITooling
   private inline fun <T : Any?> runBuild(crossinline action: () -> T): CompletableFuture<T> =
       supplyAsync {
         if (isBuildInProgress) {
-          log.error("Cannot run build, build is already in prorgess!")
-          throw IllegalStateException("Build is already in progress")
+          log.warn("runBuild: stale or active build lock detected (age={}ms); cancelling and recovering before starting new build", if (buildStartedAtMs > 0L) System.currentTimeMillis() - buildStartedAtMs else -1L)
+          try {
+            val tok = this.buildCancellationToken
+            this.buildCancellationToken = null
+            tok?.cancel()
+          } catch (t: Throwable) {
+            log.warn("runBuild: error cancelling previous token: {}", t.message)
+          }
+          val deadlineMs = System.currentTimeMillis() + 2_500L
+          while (isBuildInProgress && System.currentTimeMillis() < deadlineMs) {
+            try {
+              Thread.sleep(50L)
+            } catch (_: InterruptedException) {
+              break
+            }
+          }
+          if (isBuildInProgress) {
+            log.warn("runBuild: force-clearing unresponsive isBuildInProgress lock after waiting 2.5s")
+            isBuildInProgress = false
+          }
         }
 
         isBuildInProgress = true
+        buildStartedAtMs = System.currentTimeMillis()
         try {
           action()
+        } catch (err: Throwable) {
+          log.error("ToolingApiServerImpl.runBuild failed with root cause: {}", err.cause?.message ?: err.message, err)
+          throw err
         } finally {
           isBuildInProgress = false
+          buildStartedAtMs = 0L
         }
       }
 

@@ -69,13 +69,39 @@ class AICodePredictionController(
 
           cancelPending()
 
-          if (event.action != ContentChangeEvent.ACTION_INSERT) return@subscribeEvent
-          val inserted = event.changedText?.toString().orEmpty()
-          // Skip bulk pastes or empty inserts to keep predictions intentional and snappy
-          if (inserted.isEmpty() || inserted.length > 16) return@subscribeEvent
-          if (!editor.isEditable) return@subscribeEvent
+          if (!com.tom.rv2ide.preferences.internal.EditorPreferences.enableIntelliSense || !editor.isEditable) {
+            return@subscribeEvent
+          }
 
-          schedulePrediction()
+          when (event.action) {
+            ContentChangeEvent.ACTION_INSERT -> {
+              val inserted = event.changedText?.toString().orEmpty()
+              // Skip bulk pastes or empty inserts to keep predictions intentional and snappy
+              if (inserted.isEmpty() || inserted.length > 16) return@subscribeEvent
+              schedulePrediction()
+            }
+            ContentChangeEvent.ACTION_DELETE -> {
+              val deletedLen = event.changedText?.length ?: 0
+              if (deletedLen !in 1..12 || editor.cursor.isSelected) return@subscribeEvent
+              val lineNum = event.changeStart.line
+              val col = event.changeStart.column
+              val text = editor.text
+              if (lineNum in 0 until text.lineCount) {
+                val lineText = text.getLineString(lineNum)
+                val safeCol = col.coerceIn(0, lineText.length)
+                val charBefore = if (safeCol > 0) lineText[safeCol - 1] else '\u0000'
+                val charAfter = if (safeCol < lineText.length) lineText[safeCol] else '\u0000'
+                val prefix = lineText.substring(0, safeCol)
+                if (Character.isJavaIdentifierPart(charBefore) ||
+                    Character.isJavaIdentifierPart(charAfter) ||
+                    prefix.endsWith(".") ||
+                    prefix.endsWith("::") ||
+                    prefix.endsWith("->")) {
+                  schedulePrediction()
+                }
+              }
+            }
+          }
         }
 
     selectionReceipt =
@@ -107,7 +133,8 @@ class AICodePredictionController(
   }
 
   fun refreshNow() {
-    if (!isAttached || editor.isReleased || !editor.isEditable) return
+    if (!isAttached || editor.isReleased || !editor.isEditable ||
+        !com.tom.rv2ide.preferences.internal.EditorPreferences.enableIntelliSense) return
     cancelPending()
     cache.evictAll()
     schedulePrediction(immediate = true)
@@ -118,24 +145,35 @@ class AICodePredictionController(
     pendingJob.getAndSet(null)?.cancel()
     inFlightCall.getAndSet(null)?.cancel()
     editor.setAiPredictionInFlight(false)
+    editor.post {
+      if (!editor.isReleased) {
+        (editor.getComponent(io.github.rosemoe.sora.widget.component.EditorAutoCompletion::class.java)
+            as? com.tom.rv2ide.editor.ui.EditorCompletionWindow)
+            ?.setAiPredictionLoading(false)
+      }
+    }
   }
 
   private fun cancelPendingAndClearGhost() {
     cancelPending()
     editor.post {
       if (!editor.isReleased) {
+        (editor.getComponent(io.github.rosemoe.sora.widget.component.EditorAutoCompletion::class.java)
+            as? com.tom.rv2ide.editor.ui.EditorCompletionWindow)
+            ?.updateStreamedAiSuggestions(emptyList())
         editor.clearGhostText()
       }
     }
   }
 
   private fun schedulePrediction(immediate: Boolean = false) {
+    if (!com.tom.rv2ide.preferences.internal.EditorPreferences.enableIntelliSense) return
     if (!AICodePredictionStore.isReady(appContext)) return
 
     val config = AICodePredictionStore.loadConfig(appContext)
     val apiKey = AICodePredictionStore.getApiKey(appContext)
     if (!AICodePredictionStore.hasCredentials(config, apiKey)) return
-    val maxSuggestions = aiPrefs.getInt("pred_max_suggestions", 10).coerceIn(3, 10)
+    val maxSuggestions = aiPrefs.getInt("pred_max_suggestions", config.maxAiSuggestions).coerceIn(1, 50)
 
     val job =
         scope.launch {
@@ -143,6 +181,7 @@ class AICodePredictionController(
             delay(config.debounceMs)
           }
           if (!isActive || !isAttached || editor.isReleased) return@launch
+          if (!com.tom.rv2ide.preferences.internal.EditorPreferences.enableIntelliSense) return@launch
           if (!AICodePredictionStore.isReady(appContext)) return@launch
 
           // Snapshot bounded context window and cursor coordinates on Main thread
@@ -205,11 +244,18 @@ class AICodePredictionController(
 
           val myGen = requestGeneration.incrementAndGet()
           editor.setAiPredictionInFlight(true)
+          editor.post {
+            if (!editor.isReleased) {
+              (editor.getComponent(io.github.rosemoe.sora.widget.component.EditorAutoCompletion::class.java)
+                  as? com.tom.rv2ide.editor.ui.EditorCompletionWindow)
+                  ?.setAiPredictionLoading(true)
+            }
+          }
 
           val predictions =
               withContext(Dispatchers.IO) {
                 try {
-                  AICodePredictionClient.requestPredictions(
+                  AICodePredictionClient.requestPredictionsStreaming(
                       config = config,
                       apiKey = apiKey,
                       language = snapshot.language,
@@ -226,6 +272,15 @@ class AICodePredictionController(
                           call.cancel()
                         }
                       },
+                      onSuggestionReady = { partial ->
+                        if (isActive && isAttached && requestGeneration.get() == myGen && partial.isNotEmpty()) {
+                          editor.post {
+                            if (isAttached && requestGeneration.get() == myGen) {
+                              applyIfStillAtCursor(snapshot.line, snapshot.column, partial)
+                            }
+                          }
+                        }
+                      },
                       context = appContext,
                   )
                 } catch (_: CancellationException) {
@@ -236,6 +291,13 @@ class AICodePredictionController(
                   inFlightCall.set(null)
                   if (requestGeneration.get() == myGen) {
                     editor.setAiPredictionInFlight(false)
+                    editor.post {
+                      if (!editor.isReleased) {
+                        (editor.getComponent(io.github.rosemoe.sora.widget.component.EditorAutoCompletion::class.java)
+                            as? com.tom.rv2ide.editor.ui.EditorCompletionWindow)
+                            ?.setAiPredictionLoading(false)
+                      }
+                    }
                   }
                 }
               }
@@ -252,12 +314,16 @@ class AICodePredictionController(
   }
 
   private fun applyIfStillAtCursor(expectedLine: Int, expectedCol: Int, suggestions: List<String>) {
-    if (!isAttached || editor.isReleased || editor.isSuppressingContentEvents) return
+    if (!isAttached || editor.isReleased || editor.isSuppressingContentEvents ||
+        !com.tom.rv2ide.preferences.internal.EditorPreferences.enableIntelliSense) return
     val cur = editor.cursor ?: return
     if (cur.isSelected || cur.leftLine != expectedLine || cur.leftColumn != expectedCol) {
       return
     }
     val best = suggestions.firstOrNull() ?: return
+    (editor.getComponent(io.github.rosemoe.sora.widget.component.EditorAutoCompletion::class.java)
+        as? com.tom.rv2ide.editor.ui.EditorCompletionWindow)
+        ?.updateStreamedAiSuggestions(suggestions)
     editor.setGhostText(best)
     editor.setAiSuggestions(suggestions)
   }

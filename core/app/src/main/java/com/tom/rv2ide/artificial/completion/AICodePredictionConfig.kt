@@ -101,12 +101,16 @@ data class AICodePredictionConfig(
     val maxTokens: Int = DEFAULT_MAX_TOKENS,
     val contextLinesBefore: Int = DEFAULT_CONTEXT_BEFORE,
     val contextLinesAfter: Int = DEFAULT_CONTEXT_AFTER,
+    val maxAiSuggestions: Int = DEFAULT_MAX_SUGGESTIONS,
 ) {
   companion object {
     const val DEFAULT_DEBOUNCE_MS = 450L
     const val DEFAULT_MAX_TOKENS = 96
     const val DEFAULT_CONTEXT_BEFORE = 60
     const val DEFAULT_CONTEXT_AFTER = 20
+    const val DEFAULT_MAX_SUGGESTIONS = 10
+    const val MIN_AI_SUGGESTIONS = 1
+    const val MAX_AI_SUGGESTIONS = 50
   }
 }
 
@@ -126,6 +130,7 @@ object AICodePredictionStore {
   private const val KEY_MAX_TOKENS = "pred_max_tokens"
   private const val KEY_CTX_BEFORE = "pred_context_lines_before"
   private const val KEY_CTX_AFTER = "pred_context_lines_after"
+  private const val KEY_MAX_SUGGESTIONS = "pred_max_suggestions"
   private const val KEY_USAGE_UTC_DAY = "pred_usage_utc_day"
   private const val KEY_USAGE_REQ_TODAY = "pred_usage_req_today"
   private const val KEY_USAGE_TOK_TODAY = "pred_usage_tok_today"
@@ -163,6 +168,9 @@ object AICodePredictionStore {
         maxTokens = p.getInt(KEY_MAX_TOKENS, AICodePredictionConfig.DEFAULT_MAX_TOKENS).coerceIn(16, 512),
         contextLinesBefore = p.getInt(KEY_CTX_BEFORE, AICodePredictionConfig.DEFAULT_CONTEXT_BEFORE).coerceIn(10, 300),
         contextLinesAfter = p.getInt(KEY_CTX_AFTER, AICodePredictionConfig.DEFAULT_CONTEXT_AFTER).coerceIn(0, 150),
+        maxAiSuggestions =
+            p.getInt(KEY_MAX_SUGGESTIONS, AICodePredictionConfig.DEFAULT_MAX_SUGGESTIONS)
+                .coerceIn(AICodePredictionConfig.MIN_AI_SUGGESTIONS, AICodePredictionConfig.MAX_AI_SUGGESTIONS),
     )
   }
 
@@ -175,9 +183,16 @@ object AICodePredictionStore {
         .putString(KEY_MODEL_ID, config.modelId.trim())
         .putString(KEY_REQUEST_MODE, config.requestMode.name)
         .putLong(KEY_DEBOUNCE_MS, config.debounceMs.coerceIn(120L, 3000L))
-        .putInt(KEY_MAX_TOKENS, config.maxTokens.coerceIn(16, 512))
+        .putInt(KEY_MAX_TOKENS, config.maxTokens.coerceIn(16, 2048))
         .putInt(KEY_CTX_BEFORE, config.contextLinesBefore.coerceIn(10, 300))
         .putInt(KEY_CTX_AFTER, config.contextLinesAfter.coerceIn(0, 150))
+        .putInt(
+            KEY_MAX_SUGGESTIONS,
+            config.maxAiSuggestions.coerceIn(
+                AICodePredictionConfig.MIN_AI_SUGGESTIONS,
+                AICodePredictionConfig.MAX_AI_SUGGESTIONS,
+            ),
+        )
         .apply()
 
     if (apiKey != null) {

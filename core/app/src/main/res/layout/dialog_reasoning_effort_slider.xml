@@ -26,7 +26,7 @@
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:text="Reasoning Effort"
-                android:textColor="@color/ai_text_primary"
+                android:textColor="?attr/dsTextPrimary"
                 android:textSize="15sp"
                 android:textStyle="bold" />
 
@@ -36,7 +36,7 @@
                 android:layout_height="wrap_content"
                 android:layout_marginTop="2dp"
                 android:text="AUTO · Dynamic Budget"
-                android:textColor="@color/ai_accent_indigo"
+                android:textColor="?attr/dsAccent"
                 android:textSize="12sp"
                 android:textStyle="bold" />
         </LinearLayout>
@@ -51,7 +51,7 @@
             android:focusable="true"
             android:gravity="center"
             android:text="✕"
-            android:textColor="@color/ai_text_secondary"
+            android:textColor="?attr/dsTextSecondary"
             android:textSize="13sp" />
     </LinearLayout>
 
@@ -74,7 +74,7 @@
             android:focusable="true"
             android:gravity="center"
             android:text="Auto"
-            android:textColor="@color/ai_text_secondary"
+            android:textColor="?attr/dsTextSecondary"
             android:textSize="11.5sp"
             android:textStyle="bold" />
 
@@ -89,7 +89,7 @@
             android:focusable="true"
             android:gravity="center"
             android:text="Off"
-            android:textColor="@color/ai_text_secondary"
+            android:textColor="?attr/dsTextSecondary"
             android:textSize="11.5sp"
             android:textStyle="bold" />
 
@@ -104,7 +104,7 @@
             android:focusable="true"
             android:gravity="center"
             android:text="Low"
-            android:textColor="@color/ai_text_secondary"
+            android:textColor="?attr/dsTextSecondary"
             android:textSize="11.5sp"
             android:textStyle="bold" />
 
@@ -119,7 +119,7 @@
             android:focusable="true"
             android:gravity="center"
             android:text="Med"
-            android:textColor="@color/ai_text_secondary"
+            android:textColor="?attr/dsTextSecondary"
             android:textSize="11.5sp"
             android:textStyle="bold" />
 
@@ -134,7 +134,7 @@
             android:focusable="true"
             android:gravity="center"
             android:text="High"
-            android:textColor="@color/ai_text_secondary"
+            android:textColor="?attr/dsTextSecondary"
             android:textSize="11.5sp"
             android:textStyle="bold" />
 
@@ -148,7 +148,7 @@
             android:focusable="true"
             android:gravity="center"
             android:text="Max"
-            android:textColor="@color/ai_text_secondary"
+            android:textColor="?attr/dsTextSecondary"
             android:textSize="11.5sp"
             android:textStyle="bold" />
     </LinearLayout>
@@ -172,12 +172,12 @@
             android:valueFrom="0.0"
             android:valueTo="5.0"
             app:labelBehavior="gone"
-            app:thumbColor="@color/ai_accent_indigo"
-            app:tickColorActive="@color/ai_text_primary"
-            app:tickColorInactive="@color/ai_text_muted"
+            app:thumbColor="?attr/dsAccent"
+            app:tickColorActive="?attr/dsTextPrimary"
+            app:tickColorInactive="?attr/dsTextSecondary"
             app:tickVisible="true"
-            app:trackColorActive="@color/ai_accent_indigo"
-            app:trackColorInactive="#252B37" />
+            app:trackColorActive="?attr/dsAccent"
+            app:trackColorInactive="?attr/dsBorder" />
 
         <com.google.android.material.textview.MaterialTextView
             android:id="@+id/tvEffortDescription"
@@ -188,7 +188,7 @@
             android:minLines="2"
             android:paddingHorizontal="4dp"
             android:text="Model dynamically adjusts internal reasoning tokens based on query complexity."
-            android:textColor="@color/ai_text_secondary"
+            android:textColor="?attr/dsTextSecondary"
             android:textSize="12sp" />
     </LinearLayout>
 
@@ -212,11 +212,11 @@
             android:paddingHorizontal="16dp"
             android:text="Cancel"
             android:textAllCaps="false"
-            android:textColor="@color/ai_text_secondary"
+            android:textColor="?attr/dsTextSecondary"
             android:textSize="12.5sp"
-            app:backgroundTint="@color/ai_surface_chip"
+            app:backgroundTint="?attr/dsSurfaceRaised"
             app:cornerRadius="6dp"
-            app:strokeColor="@color/ai_stroke_hairline"
+            app:strokeColor="?attr/dsBorder"
             app:strokeWidth="1dp" />
 
         <com.google.android.material.button.MaterialButton
@@ -230,10 +230,10 @@
             android:paddingHorizontal="18dp"
             android:text="Apply"
             android:textAllCaps="false"
-            android:textColor="@color/ai_send_btn_icon"
+            android:textColor="?attr/dsOnAccent"
             android:textSize="12.5sp"
             android:textStyle="bold"
-            app:backgroundTint="@color/ai_send_btn_bg"
+            app:backgroundTint="?attr/dsAccent"
             app:cornerRadius="6dp" />
     </LinearLayout>
 

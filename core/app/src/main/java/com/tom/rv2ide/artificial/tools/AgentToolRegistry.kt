@@ -64,6 +64,11 @@ object AgentToolRegistry {
     const val TOOL_LAUNCH_ANDROID_APP = "launch_android_app"
     const val TOOL_READ_DEVICE_LOGCAT = "read_device_logcat"
     const val TOOL_RUN_HOST_SHELL = "run_host_shell"
+    const val TOOL_ANALYZE_PROJECT_TOOLCHAIN = "analyze_project_toolchain"
+    const val TOOL_LIST_IDE_PACKAGES = "list_ide_packages"
+    const val TOOL_INSTALL_IDE_PACKAGE = "install_ide_package"
+    const val TOOL_CONFIGURE_PROJECT_TOOLCHAIN = "configure_project_toolchain"
+    const val TOOL_AUTO_FIX_AND_INIT_PROJECT = "auto_fix_and_init_project"
 
     data class McpRegisteredToolBinding(
         val exposedName: String,
@@ -757,6 +762,131 @@ object AgentToolRegistry {
         )
     )
 
+    val analyzeProjectToolchainToolDefinition = ToolDefinition(
+        name = TOOL_ANALYZE_PROJECT_TOOLCHAIN,
+        description = "Inspect opened project build requirements (AGP, Gradle, JDK, NDK, compileSdk, CMake, Android.mk/Application.mk), compare with installed IDE packages, and return missing packages & toolchain mismatches.",
+        parameters = listOf(
+            ToolParameterProperty(
+                name = "project_path",
+                type = "string",
+                description = "Optional project root directory path (defaults to active project root).",
+                required = false
+            )
+        )
+    )
+
+    val listIdePackagesToolDefinition = ToolDefinition(
+        name = TOOL_LIST_IDE_PACKAGES,
+        description = "List all installed and downloadable JDK, Gradle, Online NDK, Offline NDK, SDK Platform, Build-Tools, CMake, and ARM64 aapt2 packages in CURSED ACS.",
+        parameters = listOf(
+            ToolParameterProperty(
+                name = "category",
+                type = "string",
+                description = "Category filter: all, jdk, gradle, online_ndk, offline_ndk, ndk, sdk, build_tools, cmake, or aapt2.",
+                required = false
+            ),
+            ToolParameterProperty(
+                name = "fetch_remote_catalog",
+                type = "boolean",
+                description = "Include remote downloadable catalog alongside local packages (default true).",
+                required = false
+            )
+        )
+    )
+
+    val installIdePackageToolDefinition = ToolDefinition(
+        name = TOOL_INSTALL_IDE_PACKAGE,
+        description = "Download and install a JDK, Gradle, Online NDK, Offline NDK, SDK Platform, Build-Tools, CMake, or ARM64 aapt2 package via ToolchainPackageManager.",
+        parameters = listOf(
+            ToolParameterProperty(
+                name = "category",
+                type = "string",
+                description = "Package category: jdk, gradle, online_ndk, offline_ndk, ndk, sdk, build_tools, cmake, or aapt2.",
+                required = true
+            ),
+            ToolParameterProperty(
+                name = "version",
+                type = "string",
+                description = "Package version (e.g. '17', '8.11.1', '27.2.12479018', '35', '35.0.0', '3.22.1', 'aide_ndk_arm64', or 'latest').",
+                required = true
+            )
+        )
+    )
+
+    val configureProjectToolchainToolDefinition = ToolDefinition(
+        name = TOOL_CONFIGURE_PROJECT_TOOLCHAIN,
+        description = "Switch Offline NDK vs Gradle build mode, activate JDK/Gradle/NDK versions in IDE settings, and safely patch local.properties/gradle.properties (with automatic .acs/autoconfig_backup snapshot).",
+        parameters = listOf(
+            ToolParameterProperty(
+                name = "build_mode",
+                type = "string",
+                description = "Optional build mode: 'OFFLINE_NDK' or 'GRADLE'.",
+                required = false
+            ),
+            ToolParameterProperty(
+                name = "jdk_version",
+                type = "string",
+                description = "Optional JDK version to activate (e.g. '11', '17', '21').",
+                required = false
+            ),
+            ToolParameterProperty(
+                name = "gradle_version",
+                type = "string",
+                description = "Optional installed Gradle version to activate.",
+                required = false
+            ),
+            ToolParameterProperty(
+                name = "ndk_version",
+                type = "string",
+                description = "Optional NDK version to activate.",
+                required = false
+            ),
+            ToolParameterProperty(
+                name = "apply_arm64_aapt2",
+                type = "boolean",
+                description = "Write ARM64 aapt2 override to gradle.properties.",
+                required = false
+            ),
+            ToolParameterProperty(
+                name = "update_local_properties",
+                type = "boolean",
+                description = "Write clean local.properties (sdk.dir).",
+                required = false
+            ),
+            ToolParameterProperty(
+                name = "project_path",
+                type = "string",
+                description = "Optional project root directory path.",
+                required = false
+            )
+        )
+    )
+
+    val autoFixAndInitProjectToolDefinition = ToolDefinition(
+        name = TOOL_AUTO_FIX_AND_INIT_PROJECT,
+        description = "Run ProjectAutoFixOrchestrator end-to-end: analyze project, download missing toolchains, configure IDE + properties (with backup), initialize project, and self-heal init errors (up to 5 attempts).",
+        parameters = listOf(
+            ToolParameterProperty(
+                name = "allow_downloads",
+                type = "boolean",
+                description = "Allow automatic package downloads (default true).",
+                required = false
+            ),
+            ToolParameterProperty(
+                name = "max_attempts",
+                type = "integer",
+                description = "Max retry attempts (1..5, default 5).",
+                required = false
+            ),
+            ToolParameterProperty(
+                name = "project_path",
+                type = "string",
+                description = "Optional project root directory path.",
+                required = false
+            )
+        )
+    )
+
     /**
      * Curated non-overlapping core toolset exposed to the LLM schema (11 core + 2 conditional web tools).
      * All legacy canonical tool names and aliases remain registered in [ALL_REGISTERED_TOOLS]
@@ -779,6 +909,11 @@ object AgentToolRegistry {
         launchAndroidAppToolDefinition,
         readDeviceLogcatToolDefinition,
         runHostShellToolDefinition,
+        analyzeProjectToolchainToolDefinition,
+        listIdePackagesToolDefinition,
+        installIdePackageToolDefinition,
+        configureProjectToolchainToolDefinition,
+        autoFixAndInitProjectToolDefinition,
         updatePlanToolDefinition
     )
 
@@ -815,6 +950,11 @@ object AgentToolRegistry {
         launchAndroidAppToolDefinition,
         readDeviceLogcatToolDefinition,
         runHostShellToolDefinition,
+        analyzeProjectToolchainToolDefinition,
+        listIdePackagesToolDefinition,
+        installIdePackageToolDefinition,
+        configureProjectToolchainToolDefinition,
+        autoFixAndInitProjectToolDefinition,
         memoryUpdateToolDefinition,
         memoryDeleteToolDefinition,
         loadSkillToolDefinition,
@@ -837,7 +977,10 @@ object AgentToolRegistry {
         TOOL_MANAGE_TERMINAL_PROCESS,
         TOOL_TERMINAL_PROCESS,
         TOOL_LAUNCH_ANDROID_APP,
-        TOOL_RUN_HOST_SHELL
+        TOOL_RUN_HOST_SHELL,
+        TOOL_INSTALL_IDE_PACKAGE,
+        TOOL_CONFIGURE_PROJECT_TOOLCHAIN,
+        TOOL_AUTO_FIX_AND_INIT_PROJECT
     )
 
     fun isMutatingTool(toolName: String): Boolean {
@@ -859,6 +1002,8 @@ object AgentToolRegistry {
         getFileOutlineToolDefinition,
         getBuildDiagnosticsToolDefinition,
         readDeviceLogcatToolDefinition,
+        analyzeProjectToolchainToolDefinition,
+        listIdePackagesToolDefinition,
         updatePlanToolDefinition
     )
 
@@ -1021,6 +1166,11 @@ object AgentToolRegistry {
             "launch_app", "start_android_app", "open_android_app" -> TOOL_LAUNCH_ANDROID_APP
             "read_logcat", "logcat", "device_logcat" -> TOOL_READ_DEVICE_LOGCAT
             "host_shell", "run_android_shell" -> TOOL_RUN_HOST_SHELL
+            "analyze_toolchain", "check_toolchain", "inspect_toolchain" -> TOOL_ANALYZE_PROJECT_TOOLCHAIN
+            "list_packages", "list_toolchains" -> TOOL_LIST_IDE_PACKAGES
+            "install_package", "download_ide_package", "download_toolchain" -> TOOL_INSTALL_IDE_PACKAGE
+            "configure_toolchain", "switch_toolchain", "set_toolchain" -> TOOL_CONFIGURE_PROJECT_TOOLCHAIN
+            "auto_fix_project", "auto_configure_project", "fix_project_init" -> TOOL_AUTO_FIX_AND_INIT_PROJECT
             else -> trimmed
         }
     }

@@ -24,6 +24,10 @@ public class FileTreeViewHolder extends TreeNode.BaseNodeViewHolder<File> {
   public interface TreeRowStateProvider {
     boolean isActiveOpenFile(File file);
 
+    default boolean isOpenTabFile(File file) {
+      return false;
+    }
+
     boolean isSelected(File file);
 
     default boolean isMultiSelectMode() {
@@ -135,6 +139,8 @@ public class FileTreeViewHolder extends TreeNode.BaseNodeViewHolder<File> {
     final boolean isDimmed = FileIconManager.isDimmedPath(boundFile);
     final boolean isActive =
         stateProvider != null && stateProvider.isActiveOpenFile(boundFile);
+    final boolean isOpenTab =
+        stateProvider != null && stateProvider.isOpenTabFile(boundFile);
     final boolean isSelected =
         stateProvider != null && stateProvider.isSelected(boundFile);
     final boolean multiMode =
@@ -147,13 +153,31 @@ public class FileTreeViewHolder extends TreeNode.BaseNodeViewHolder<File> {
     final FileIconManager.FileIconSpec spec =
         FileIconManager.getIconSpec(boundFile, expanded);
     binding.filetreeIcon.setImageResource(spec.getIconRes());
-    binding.filetreeIcon.setImageTintList(ColorStateList.valueOf(spec.getTintColor()));
+    final int tintColor =
+        (boundFile != null && !boundFile.isDirectory())
+            ? com.tom.rv2ide.utils.FileTypeColorPalette.colorForPath(
+                binding.filetreeIcon.getContext(), boundFile.getName())
+            : spec.getTintColor();
+    binding.filetreeIcon.setImageTintList(ColorStateList.valueOf(tintColor));
 
     final FileTreeRowLayout rowRoot = binding.filetreeRowRoot;
     rowRoot.setActiveOpenFile(isActive);
     rowRoot.setTreeSelected(!isActive && isSelected);
     rowRoot.setMultiSelected(multiSelected);
     rowRoot.setAlpha(isDimmed ? 0.54f : 1.0f);
+
+    if (binding.filetreeOpenDot != null) {
+      if (isOpenTab) {
+        android.graphics.drawable.GradientDrawable dot = new android.graphics.drawable.GradientDrawable();
+        dot.setShape(android.graphics.drawable.GradientDrawable.OVAL);
+        dot.setColor(DesignTokens.accent(context));
+        binding.filetreeOpenDot.setBackground(dot);
+        binding.filetreeOpenDot.setAlpha(isActive ? 1.0f : 0.72f);
+        binding.filetreeOpenDot.setVisibility(View.VISIBLE);
+      } else {
+        binding.filetreeOpenDot.setVisibility(View.GONE);
+      }
+    }
 
     if (multiMode) {
       binding.filetreeMultiselectCheck.setVisibility(View.VISIBLE);
@@ -217,7 +241,12 @@ public class FileTreeViewHolder extends TreeNode.BaseNodeViewHolder<File> {
       final FileIconManager.FileIconSpec spec =
           FileIconManager.getIconSpec(boundFile, expanded);
       binding.filetreeIcon.setImageResource(spec.getIconRes());
-      binding.filetreeIcon.setImageTintList(ColorStateList.valueOf(spec.getTintColor()));
+      final int tintColor =
+          (boundFile != null && !boundFile.isDirectory())
+              ? com.tom.rv2ide.utils.FileTypeColorPalette.colorForPath(
+                  binding.filetreeIcon.getContext(), boundFile.getName())
+              : spec.getTintColor();
+      binding.filetreeIcon.setImageTintList(ColorStateList.valueOf(tintColor));
     }
   }
 

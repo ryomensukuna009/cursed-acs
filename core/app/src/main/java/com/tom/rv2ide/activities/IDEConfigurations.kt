@@ -884,7 +884,7 @@ class IDEConfigurations : EdgeToEdgeIDEActivity() {
     val activeOnlineNdk = onlineNdks.firstOrNull { it.isActive }
     val ndkAvail =
         if (remoteOnlineNdkVersions.isNotEmpty()) remoteOnlineNdkVersions
-        else listOf("27.2.12479018", "26.3.11579264", "25.2.9519653")
+        else com.tom.rv2ide.toolchain.ToolchainPackageManager.DEFAULT_ONLINE_NDK_VERSIONS
     cardHolders[ToolchainKind.ONLINE_NDK]?.bindState(
         installed = onlineNdks,
         availableVersions = ndkAvail,
@@ -944,7 +944,7 @@ class IDEConfigurations : EdgeToEdgeIDEActivity() {
 
     val btAvail =
         if (remoteBuildToolsUrls.isNotEmpty()) remoteBuildToolsUrls.keys.toList()
-        else listOf("34.0.4")
+        else com.tom.rv2ide.toolchain.ToolchainPackageManager.DEFAULT_BUILD_TOOLS_VERSIONS
     cardHolders[ToolchainKind.SDK_BUILD_TOOLS]?.bindState(
         installed = buildTools,
         availableVersions = btAvail,
@@ -954,7 +954,7 @@ class IDEConfigurations : EdgeToEdgeIDEActivity() {
 
     val cmakeAvail =
         if (remoteCmakeVersions.isNotEmpty()) remoteCmakeVersions
-        else listOf("3.31.6", "3.22.1")
+        else com.tom.rv2ide.toolchain.ToolchainPackageManager.DEFAULT_CMAKE_VERSIONS
     cardHolders[ToolchainKind.CMAKE]?.bindState(
         installed = cmakes,
         availableVersions = cmakeAvail,
@@ -1777,10 +1777,7 @@ class IDEConfigurations : EdgeToEdgeIDEActivity() {
       btnSmoke.visibility = View.VISIBLE
 
       btnUse.setOnClickListener {
-        IBuildSystemUtils.setNdkVersion(ver)
-        prefManager.putString("bs_native_kit_version", ver)
-        prefManager.putString("pref_active_offline_ndk_version", ver)
-        prefManager.putBoolean("ndk_installed", true)
+        com.tom.rv2ide.toolchain.ToolchainPackageManager.setActiveOfflineNdk(ver)
         flashSuccess("Active Offline NDK set to $ver")
         refreshOfflineNdkTab(includeSizes = false)
       }

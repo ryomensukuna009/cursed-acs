@@ -33,9 +33,16 @@ object ApprovalManager {
         } catch (_: Exception) {}
     }
 
-    fun isTurbo(context: Context): Boolean = getApprovalMode(context) == MODE_TURBO
+    fun isTurbo(context: Context): Boolean {
+        val mode = AgentExecutionMode.getSavedMode(context)
+        if (mode == AgentExecutionMode.PLAN_MODE || mode == AgentExecutionMode.SIDE_AGENT) {
+            return false
+        }
+        return mode == AgentExecutionMode.AUTONOMOUS || getApprovalMode(context) == MODE_TURBO
+    }
 
     fun isApproved(context: Context, actionKey: String): Boolean {
+        if (isTurbo(context)) return true
         return ActionPolicyGate.isActionPermittedSync(
             context = context,
             actionType = ActionType.MODIFY_FILE,
@@ -50,6 +57,10 @@ object ApprovalManager {
         actionKey: String = targetDetail,
         proposedDiff: String? = null
     ): ApprovalDecision {
+        // #1 short-circuit: Turbo mode never triggers any confirmation prompts
+        if (ActionPolicyGate.isTurboModeActive(context)) {
+            return ApprovalDecision.APPROVE_ONCE
+        }
         val actionType = when {
             actionName.contains("Build", ignoreCase = true) -> ActionType.EXECUTE_BUILD
             actionName.contains("Create", ignoreCase = true) -> ActionType.CREATE_FILE

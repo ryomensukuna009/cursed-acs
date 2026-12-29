@@ -26,9 +26,15 @@ import android.text.style.ForegroundColorSpan
 import android.text.style.StyleSpan
 import android.util.TypedValue
 import android.view.LayoutInflater
+import android.view.MotionEvent
 import android.view.View
+import android.view.ViewConfiguration
 import android.view.ViewGroup
+import android.widget.ListView
 import android.widget.TextView
+import androidx.core.graphics.ColorUtils
+import kotlin.math.abs
+import kotlin.math.hypot
 import com.tom.rv2ide.editor.R
 import com.tom.rv2ide.editor.databinding.LayoutCompletionItemBinding
 import com.tom.rv2ide.lookup.Lookup
@@ -74,10 +80,19 @@ class CompletionListAdapter : EditorCompletionAdapter() {
   @Volatile
   var currentPrefix: String = ""
 
+  companion object {
+    private val SYNTAX_KEYWORD_REGEX = Regex(
+        """\b(val|var|fun|return|if|else|when|for|while|do|class|object|interface|override|private|protected|public|internal|suspend|inline|data|sealed|enum|import|package|null|true|false|this|super|void|int|long|float|double|boolean|char|const|let|function|async|await|try|catch|throw|new)\b"""
+    )
+    private val SYNTAX_STRING_REGEX = Regex("""("[^"\\]*(?:\\.[^"\\]*)*"|'[^'\\]*(?:\\.[^'\\]*)*')""")
+    private val SYNTAX_NUMBER_REGEX = Regex("""\b\d+(?:\.\d+)?[fFlLuU]?\b""")
+    private val SYNTAX_PUNCT_REGEX = Regex("""(->|::|[()\[\]{}.,:;=<>!?+\-*/&|])""")
+  }
+
   override fun getItemHeight(): Int {
     return TypedValue.applyDimension(
             TypedValue.COMPLEX_UNIT_DIP,
-            40f,
+            46f,
             Resources.getSystem().displayMetrics,
         )
         .toInt()
@@ -93,7 +108,8 @@ class CompletionListAdapter : EditorCompletionAdapter() {
         convertView?.let { LayoutCompletionItemBinding.bind(it) }
             ?: LayoutCompletionItemBinding.inflate(LayoutInflater.from(context), parent, false)
     val item = getItem(position) as LspCompletionItem
-    val label = item.ideLabel
+    val rawLabel = item.ideLabel
+    val label = if (rawLabel.length > 320) rawLabel.take(320) else rawLabel
     val rawDesc = item.detail.orEmpty()
     val tagMatch = Regex("""^\[(AI|SNIP|IMGUI|JNI|HOOK|GL|NDK|FN|VAR|MAC|XML|KTS|JSON|JS|TS)\]\s*(.*)$""").find(rawDesc)
     val badgeTag = tagMatch?.groupValues?.get(1)
@@ -106,6 +122,8 @@ class CompletionListAdapter : EditorCompletionAdapter() {
 
     binding.completionIconText.text = header
     binding.completionLabel.text = highlightMatchedLabel(label, currentPrefix, isAi)
+    binding.completionLabelScroll.scrollX = 0
+    attachHorizontalScrollTouchHelper(binding.completionLabelScroll, binding.root, position)
     binding.completionType.text = rightTypePreview
     binding.completionType.visibility = if (rightTypePreview.isEmpty()) View.GONE else View.VISIBLE
     binding.completionDetail.text = desc
@@ -122,19 +140,108 @@ class CompletionListAdapter : EditorCompletionAdapter() {
     return binding.root
   }
 
+  private fun findParentListView(view: View): ListView? {
+    var p = view.parent
+    var hops = 0
+    while (p != null && hops < 10) {
+      if (p is ListView) return p
+      p = p.parent
+      hops++
+    }
+    return null
+  }
+
+  @android.annotation.SuppressLint("ClickableViewAccessibility")
+  private fun attachHorizontalScrollTouchHelper(
+      scrollView: android.widget.HorizontalScrollView,
+      rowRoot: View,
+      position: Int,
+  ) {
+    scrollView.setTag(R.id.completion_label_scroll, position)
+    if (scrollView.getTag(R.id.completion_label) === java.lang.Boolean.TRUE) {
+      return
+    }
+    scrollView.setTag(R.id.completion_label, java.lang.Boolean.TRUE)
+    val touchSlop = ViewConfiguration.get(scrollView.context).scaledTouchSlop.toFloat()
+    var downRawX = 0f
+    var downRawY = 0f
+    var downTimeMs = 0L
+    var maxMovePx = 0f
+    var isHorizontalDrag = false
+    var isVerticalDrag = false
+
+    scrollView.setOnTouchListener { v, ev ->
+      when (ev.actionMasked) {
+        MotionEvent.ACTION_DOWN -> {
+          downRawX = ev.rawX
+          downRawY = ev.rawY
+          downTimeMs = ev.eventTime
+          maxMovePx = 0f
+          isHorizontalDrag = false
+          isVerticalDrag = false
+          v.parent?.requestDisallowInterceptTouchEvent(false)
+          false
+        }
+        MotionEvent.ACTION_MOVE -> {
+          val dx = abs(ev.rawX - downRawX)
+          val dy = abs(ev.rawY - downRawY)
+          val dist = hypot(dx, dy)
+          if (dist > maxMovePx) maxMovePx = dist
+          val canScrollH = v.canScrollHorizontally(1) || v.canScrollHorizontally(-1)
+          if (!isHorizontalDrag && !isVerticalDrag) {
+            when {
+              dy > touchSlop && dy >= dx -> {
+                isVerticalDrag = true
+                v.parent?.requestDisallowInterceptTouchEvent(false)
+              }
+              dx > touchSlop && dx > dy * 1.4f && canScrollH -> {
+                isHorizontalDrag = true
+                v.parent?.requestDisallowInterceptTouchEvent(true)
+              }
+            }
+          } else if (isHorizontalDrag) {
+            v.parent?.requestDisallowInterceptTouchEvent(true)
+          }
+          // Let vertical drags pass cleanly to ListView while preventing horizontal twitching
+          isVerticalDrag
+        }
+        MotionEvent.ACTION_UP -> {
+          v.parent?.requestDisallowInterceptTouchEvent(false)
+          val elapsed = ev.eventTime - downTimeMs
+          if (!isHorizontalDrag && !isVerticalDrag && maxMovePx < touchSlop && elapsed < 350L) {
+            val rowPos = (v.getTag(R.id.completion_label_scroll) as? Int) ?: -1
+            val lv = findParentListView(v)
+            if (lv != null && rowPos in 0 until lv.count) {
+              lv.performItemClick(rowRoot, rowPos, lv.adapter?.getItemId(rowPos) ?: rowPos.toLong())
+              return@setOnTouchListener true
+            }
+          }
+          false
+        }
+        MotionEvent.ACTION_CANCEL -> {
+          v.parent?.requestDisallowInterceptTouchEvent(false)
+          isHorizontalDrag = false
+          isVerticalDrag = false
+          false
+        }
+        else -> false
+      }
+    }
+  }
+
   private fun kindBadgeLetter(kind: com.tom.rv2ide.lsp.models.CompletionItemKind): String {
     return when (kind) {
-      FUNCTION, METHOD, CONSTRUCTOR -> "F"
-      CLASS -> "C"
-      INTERFACE -> "I"
-      ENUM, ENUM_MEMBER -> "E"
+      FUNCTION, METHOD, CONSTRUCTOR -> "FN"
+      CLASS -> "CLS"
+      INTERFACE -> "IF"
+      ENUM, ENUM_MEMBER -> "ENM"
       ANNOTATION_TYPE -> "@"
       TYPE_PARAMETER -> "T"
-      MODULE -> "M"
-      VARIABLE, VALUE -> "V"
-      PROPERTY, FIELD -> "P"
-      KEYWORD -> "K"
-      SNIPPET -> "S"
+      MODULE -> "PKG"
+      VARIABLE, VALUE -> "VAR"
+      PROPERTY, FIELD -> "PRP"
+      KEYWORD -> "KW"
+      SNIPPET -> "SNP"
       NONE -> "•"
     }
   }
@@ -177,13 +284,33 @@ class CompletionListAdapter : EditorCompletionAdapter() {
       query: String,
       isAiPrediction: Boolean = false,
   ): CharSequence {
+    if (label.isEmpty()) return label
+    val ssb = SpannableStringBuilder(label)
+
+    // Subtle monospace syntax tinting across operators, numbers, keywords, and strings
+    val punctColor = DesignTokens.textSecondary(context)
+    val kwColor = DesignTokens.accentSecondary(context)
+    val strColor = DesignTokens.success(context)
+    val numColor = DesignTokens.warning(context)
+    for (m in SYNTAX_PUNCT_REGEX.findAll(label)) {
+      ssb.setSpan(ForegroundColorSpan(punctColor), m.range.first, m.range.last + 1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+    }
+    for (m in SYNTAX_NUMBER_REGEX.findAll(label)) {
+      ssb.setSpan(ForegroundColorSpan(numColor), m.range.first, m.range.last + 1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+    }
+    for (m in SYNTAX_KEYWORD_REGEX.findAll(label)) {
+      ssb.setSpan(ForegroundColorSpan(kwColor), m.range.first, m.range.last + 1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+    }
+    for (m in SYNTAX_STRING_REGEX.findAll(label)) {
+      ssb.setSpan(ForegroundColorSpan(strColor), m.range.first, m.range.last + 1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+    }
+
     val cleanQuery = query.trim().substringAfterLast('.').substringAfterLast("::").substringAfterLast("->")
       .removePrefix("<").removePrefix("@").removePrefix("\"")
-    if (cleanQuery.isEmpty() || label.isEmpty()) return label
+    if (cleanQuery.isEmpty()) return ssb
 
     val highlightColor =
         if (isAiPrediction) DesignTokens.accent(context) else DesignTokens.info(context)
-    val ssb = SpannableStringBuilder(label)
     val lowerLabel = label.lowercase()
     val lowerQuery = cleanQuery.lowercase()
 
@@ -223,23 +350,21 @@ class CompletionListAdapter : EditorCompletionAdapter() {
   ) {
     val ctx = binding.root.context
     setItemBackground(binding, isCurrent, isAiPrediction)
+    binding.completionLabel.setTextColor(DesignTokens.textPrimary(ctx))
+    binding.completionDetail.setTextColor(DesignTokens.textSecondary(ctx))
+    binding.completionApiInfo.setTextColor(DesignTokens.textSecondary(ctx))
+    binding.divider.setBackgroundColor(ColorUtils.setAlphaComponent(DesignTokens.border(ctx), 140))
+
     if (isAiPrediction) {
       val accent = DesignTokens.accent(ctx)
-      binding.completionLabel.setTextColor(DesignTokens.textPrimary(ctx))
-      binding.completionDetail.setTextColor(accent)
-      binding.completionApiInfo.setTextColor(DesignTokens.textSecondary(ctx))
       binding.completionType.setTextColor(accent)
-      binding.divider.setBackgroundColor(DesignTokens.border(ctx))
-      binding.completionIconCard.setCardBackgroundColor(DesignTokens.accentTint(ctx))
+      binding.completionIconCard.setCardBackgroundColor(ColorUtils.setAlphaComponent(accent, 42))
+      binding.completionIconCard.strokeColor = ColorUtils.setAlphaComponent(accent, 120)
       binding.completionIconText.setTextColor(accent)
       return
     }
 
-    binding.completionLabel.setTextColor(DesignTokens.textPrimary(ctx))
-    binding.completionDetail.setTextColor(DesignTokens.textSecondary(ctx))
-    binding.completionApiInfo.setTextColor(DesignTokens.textSecondary(ctx))
     binding.completionType.setTextColor(DesignTokens.textSecondary(ctx))
-    binding.divider.setBackgroundColor(DesignTokens.border(ctx))
 
     val accentColor = when (badgeTag) {
       "SNIP" -> DesignTokens.success(ctx)
@@ -266,8 +391,8 @@ class CompletionListAdapter : EditorCompletionAdapter() {
         NONE -> DesignTokens.textSecondary(ctx)
       }
     }
-    val fillBg = Color.argb(38, Color.red(accentColor), Color.green(accentColor), Color.blue(accentColor))
-    binding.completionIconCard.setCardBackgroundColor(fillBg)
+    binding.completionIconCard.setCardBackgroundColor(ColorUtils.setAlphaComponent(accentColor, 38))
+    binding.completionIconCard.strokeColor = ColorUtils.setAlphaComponent(accentColor, 110)
     binding.completionIconText.setTextColor(accentColor)
   }
 

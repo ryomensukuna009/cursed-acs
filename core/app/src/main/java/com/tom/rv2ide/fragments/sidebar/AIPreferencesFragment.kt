@@ -224,6 +224,7 @@ class AIPreferencesFragment(
         syncCodeCompletionToggle()
         updateActivityStyleUi()
         predictionPrefsController?.syncCopyButtonVisibility()
+        syncMaxAiSuggestionsControl?.invoke()
     }
 
     override fun onPause() {
@@ -264,6 +265,7 @@ class AIPreferencesFragment(
             rootView = view,
             notifyUser = ::showSnackbar,
         ).also { it.bind() }
+        setupMaxAiSuggestionsControl(view)
 
         val advHeader = view.findViewById<View>(R.id.advancedSettingsHeader)
         val advBody = view.findViewById<View>(R.id.advancedSettingsBody)
@@ -422,17 +424,203 @@ class AIPreferencesFragment(
         val lower = rawId.lowercase()
         val oauthReg = OAuthAccountRegistry.getInstance(ctx)
         val keyPoolMgr = ProviderKeyPoolManager.getInstance(ctx)
+        val hasApiKey = keyPoolMgr.getKeys(rawId).isNotEmpty() ||
+            !SecureKeyStore.getProviderApiKey(ctx, rawId).isNullOrBlank()
         return when {
             lower == "antigravity" || lower == "agy" ||
-                lower == "google-antigravity" || lower == "google_antigravity" -> true
+                lower == "google-antigravity" || lower == "google_antigravity" ||
+                lower == "antigravity_oauth" -> true
+            lower == "chatgpt_oauth" || lower == "codex_oauth" -> true
             lower == "opencode" || lower == "opencode_zen" || lower == "opencode-zen" ->
-                hasSignedInOpenCodeOAuth(ctx) ||
-                    (keyPoolMgr.getKeys(rawId).isEmpty() && SecureKeyStore.getProviderApiKey(ctx, rawId).isNullOrBlank())
+                hasSignedInOpenCodeOAuth(ctx) || !hasApiKey
             lower == "openai" || lower == "chatgpt" ->
-                oauthReg.getAccounts("openai").isNotEmpty() && keyPoolMgr.getKeys(rawId).isEmpty()
+                !hasApiKey || oauthReg.getAccounts("openai").isNotEmpty()
             else ->
-                oauthReg.getAccounts(rawId).isNotEmpty() && keyPoolMgr.getKeys(rawId).isEmpty()
+                oauthReg.getAccounts(rawId).isNotEmpty() && !hasApiKey
         }
+    }
+
+    private var accountLoginShortcutBanner: LinearLayout? = null
+    private var syncMaxAiSuggestionsControl: (() -> Unit)? = null
+
+    private fun setupMaxAiSuggestionsControl(rootView: View) {
+        val count3 = rootView.findViewById<View>(R.id.predCount3Btn) ?: return
+        val buttonRow = count3.parent as? ViewGroup ?: return
+        val section = buttonRow.parent as? ViewGroup ?: return
+        buttonRow.visibility = View.GONE
+
+        val ctx = requireContext()
+        val d = resources.displayMetrics.density
+        val tag = "max_ai_suggestions_slider_v2"
+        if (section.findViewWithTag<View>(tag) != null) return
+
+        fun readCount(): Int {
+            val prefs = ctx.applicationContext.getSharedPreferences("ai_preferences", Context.MODE_PRIVATE)
+            return prefs.getInt("pred_max_suggestions", 10).coerceIn(1, 50)
+        }
+
+        fun persistCount(value: Int) {
+            val clamped = value.coerceIn(1, 50)
+            ctx.applicationContext.getSharedPreferences("ai_preferences", Context.MODE_PRIVATE)
+                .edit()
+                .putInt("pred_max_suggestions", clamped)
+                .apply()
+            val cur = com.tom.rv2ide.artificial.completion.AICodePredictionStore.loadConfig(ctx)
+            if (cur.maxAiSuggestions != clamped) {
+                com.tom.rv2ide.artificial.completion.AICodePredictionStore.saveConfig(
+                    ctx,
+                    cur.copy(maxAiSuggestions = clamped),
+                )
+            }
+            com.tom.rv2ide.app.BaseApplication.getBaseInstance().prefManager
+                .putInt("pred_max_suggestions", clamped)
+        }
+
+        val wrapper = LinearLayout(ctx).apply {
+            this.tag = tag
+            orientation = LinearLayout.VERTICAL
+            setPadding((10 * d).toInt(), (8 * d).toInt(), (10 * d).toInt(), (8 * d).toInt())
+            background = DesignTokens.roundedSurface(
+                ctx,
+                DesignTokens.surface(ctx),
+                DesignTokens.border(ctx),
+                cornerDp = 10,
+                strokeDp = 1,
+            )
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply {
+                topMargin = (6 * d).toInt()
+            }
+        }
+
+        val topRow = LinearLayout(ctx).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val hintTv = TextView(ctx).apply {
+            text = "Range 1–50 suggestions"
+            textSize = 11.5f
+            setTextColor(DesignTokens.textSecondary(ctx))
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val badgeTv = TextView(ctx).apply {
+            textSize = 12f
+            setTextColor(DesignTokens.onAccent(ctx))
+            setPadding((10 * d).toInt(), (3 * d).toInt(), (10 * d).toInt(), (3 * d).toInt())
+            background = DesignTokens.roundedSurface(
+                ctx,
+                DesignTokens.accent(ctx),
+                DesignTokens.accent(ctx),
+                cornerDp = 8,
+                strokeDp = 0,
+            )
+        }
+        topRow.addView(hintTv)
+        topRow.addView(badgeTv)
+
+        val controlsRow = LinearLayout(ctx).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = (6 * d).toInt() }
+        }
+        val minusBtn = CursedDialogHelper.createPillButton(
+            ctx, "-", CursedDialogHelper.ButtonRole.OUTLINE, heightDp = 30
+        ) {}
+        val plusBtn = CursedDialogHelper.createPillButton(
+            ctx, "+", CursedDialogHelper.ButtonRole.OUTLINE, heightDp = 30
+        ) {}
+        val seekBar = android.widget.SeekBar(ctx).apply {
+            max = 49
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginStart = (6 * d).toInt()
+                marginEnd = (6 * d).toInt()
+            }
+        }
+
+        fun applyVal(v: Int, save: Boolean) {
+            val clamped = v.coerceIn(1, 50)
+            badgeTv.text = "$clamped"
+            if (seekBar.progress != clamped - 1) {
+                seekBar.progress = clamped - 1
+            }
+            if (save) persistCount(clamped)
+        }
+
+        applyVal(readCount(), save = false)
+        minusBtn.setOnClickListener { applyVal(readCount() - 1, save = true) }
+        plusBtn.setOnClickListener { applyVal(readCount() + 1, save = true) }
+        seekBar.setOnSeekBarChangeListener(object : android.widget.SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(sb: android.widget.SeekBar?, progress: Int, fromUser: Boolean) {
+                val c = (progress + 1).coerceIn(1, 50)
+                badgeTv.text = "$c"
+                if (fromUser) persistCount(c)
+            }
+            override fun onStartTrackingTouch(sb: android.widget.SeekBar?) {}
+            override fun onStopTrackingTouch(sb: android.widget.SeekBar?) {}
+        })
+
+        controlsRow.addView(minusBtn)
+        controlsRow.addView(seekBar)
+        controlsRow.addView(plusBtn)
+        wrapper.addView(topRow)
+        wrapper.addView(controlsRow)
+
+        val insertAt = (section.indexOfChild(buttonRow) + 1).coerceAtMost(section.childCount)
+        section.addView(wrapper, insertAt)
+        syncMaxAiSuggestionsControl = { applyVal(readCount(), save = false) }
+    }
+
+    private fun ensureAccountLoginShortcutBanner(ctx: Context): LinearLayout {
+        accountLoginShortcutBanner?.let { return it }
+        val d = resources.displayMetrics.density
+        val row = LinearLayout(ctx).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding((12 * d).toInt(), (9 * d).toInt(), (12 * d).toInt(), (9 * d).toInt())
+            background = DesignTokens.roundedSurface(
+                ctx,
+                DesignTokens.surface(ctx),
+                DesignTokens.border(ctx),
+                cornerDp = 10,
+                strokeDp = 1,
+            )
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply {
+                topMargin = (8 * d).toInt()
+                bottomMargin = (4 * d).toInt()
+            }
+            setOnClickListener {
+                preferencesTabLayout.getTabAt(1)?.select()
+            }
+        }
+        val statusTv = TextView(ctx).apply {
+            tag = "oauth_shortcut_text"
+            textSize = 12f
+            setTextColor(DesignTokens.textSecondary(ctx))
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val linkTv = TextView(ctx).apply {
+            text = "Accounts →"
+            textSize = 12f
+            setTextColor(DesignTokens.accent(ctx))
+            setPadding((8 * d).toInt(), 0, 0, 0)
+        }
+        row.addView(statusTv)
+        row.addView(linkTv)
+
+        val host = cardApiProvidersContent ?: containerApiProviders
+        val anchorIdx = host.indexOfChild(modelDiscoveryStatusText)
+        val insertIdx = if (anchorIdx >= 0) anchorIdx + 1 else host.childCount
+        host.addView(row, insertIdx.coerceIn(0, host.childCount))
+        accountLoginShortcutBanner = row
+        return row
     }
 
     private fun updateProviderActionButtonsState() {
@@ -451,37 +639,49 @@ class AIPreferencesFragment(
         val profile = registryManager.getProfile(currentId)
         val isAccountLogin = isAccountLoginProvider(profile)
         val allowOverride = CursedDialogHelper.isAllowConfigureForAccountLogin(ctx)
-        val disabled = isAccountLogin && !allowOverride
+        val hideManualForOAuth = isAccountLogin && !allowOverride
 
-        val disabledBg = ColorStateList.valueOf(DesignTokens.border(ctx))
-        val disabledFg = ColorStateList.valueOf(DesignTokens.textSecondary(ctx))
+        val providerButtonsRow = editProviderBtn.parent as? View
+        val modelButtonsRow =
+            if (::fetchModelsBtn.isInitialized) fetchModelsBtn.parent as? View else null
 
-        if (disabled) {
-            editProviderBtn.isEnabled = false
-            editProviderBtn.isClickable = false
-            editProviderBtn.alpha = 0.38f
-            editProviderBtn.backgroundTintList = disabledBg
-            editProviderBtn.setTextColor(disabledFg)
+        if (hideManualForOAuth) {
+            editProviderBtn.visibility = View.GONE
+            addProviderBtn.visibility = View.GONE
+            testProviderBtn.visibility = View.GONE
+            providerButtonsRow?.visibility = View.GONE
 
-            addProviderBtn.isEnabled = false
-            addProviderBtn.isClickable = false
-            addProviderBtn.alpha = 0.38f
-            addProviderBtn.backgroundTintList = disabledBg
-            addProviderBtn.setTextColor(disabledFg)
-            addProviderBtn.iconTint = disabledFg
+            // Keep Fetch Models permanently visible and functional for OAuth providers too
+            modelButtonsRow?.visibility = View.VISIBLE
+            if (::fetchModelsBtn.isInitialized) {
+                fetchModelsBtn.visibility = View.VISIBLE
+                fetchModelsBtn.isEnabled = true
+                fetchModelsBtn.isClickable = true
+                (fetchModelsBtn.layoutParams as? LinearLayout.LayoutParams)?.let { lp ->
+                    lp.marginEnd = 0
+                    fetchModelsBtn.layoutParams = lp
+                }
+            }
+            if (::searchModelsBtn.isInitialized) searchModelsBtn.visibility = View.GONE
 
-            testProviderBtn.isEnabled = false
-            testProviderBtn.isClickable = false
-            testProviderBtn.alpha = 0.38f
-            testProviderBtn.backgroundTintList = disabledBg
-            testProviderBtn.setTextColor(disabledFg)
+            val banner = ensureAccountLoginShortcutBanner(ctx)
+            val label = banner.findViewWithTag<TextView>("oauth_shortcut_text")
+            val displayName = profile?.displayName ?: currentId
+            label?.text = "Account login active ($displayName) · Manage in Accounts tab"
+            banner.visibility = View.VISIBLE
         } else {
+            providerButtonsRow?.visibility = View.VISIBLE
+            modelButtonsRow?.visibility = View.VISIBLE
+            accountLoginShortcutBanner?.visibility = View.GONE
+
+            editProviderBtn.visibility = View.VISIBLE
             editProviderBtn.isEnabled = true
             editProviderBtn.isClickable = true
             editProviderBtn.alpha = 1.0f
             editProviderBtn.backgroundTintList = savedEditBtnBgTint
             savedEditBtnTextColors?.let { editProviderBtn.setTextColor(it) }
 
+            addProviderBtn.visibility = View.VISIBLE
             addProviderBtn.isEnabled = true
             addProviderBtn.isClickable = true
             addProviderBtn.alpha = 1.0f
@@ -489,11 +689,27 @@ class AIPreferencesFragment(
             savedAddBtnTextColors?.let { addProviderBtn.setTextColor(it) }
             addProviderBtn.iconTint = savedAddBtnIconTint
 
+            testProviderBtn.visibility = View.VISIBLE
             testProviderBtn.isEnabled = true
             testProviderBtn.isClickable = true
             testProviderBtn.alpha = 1.0f
             testProviderBtn.backgroundTintList = savedTestBtnBgTint
             savedTestBtnTextColors?.let { testProviderBtn.setTextColor(it) }
+
+            if (::fetchModelsBtn.isInitialized) {
+                fetchModelsBtn.visibility = View.VISIBLE
+                fetchModelsBtn.isEnabled = true
+                fetchModelsBtn.isClickable = true
+                (fetchModelsBtn.layoutParams as? LinearLayout.LayoutParams)?.let { lp ->
+                    lp.marginEnd = DesignTokens.dp(ctx, 6)
+                    fetchModelsBtn.layoutParams = lp
+                }
+            }
+            if (::searchModelsBtn.isInitialized) {
+                searchModelsBtn.visibility = View.VISIBLE
+                searchModelsBtn.isEnabled = true
+                searchModelsBtn.isClickable = true
+            }
         }
     }
 
@@ -1948,8 +2164,10 @@ class AIPreferencesFragment(
             viewLifecycleOwner.lifecycleScope.launch(Dispatchers.IO) {
                 val allAccs = registry.getAllAccounts()
                 registry.expireRateLimitCooldowns()
-                // Explicit user tap only (zero background Antigravity polling): resets Antigravity ready state cleanly
-                registry.resetAntigravityAccountsToReady()
+                val activeProvNow = agents.getProvider()
+                val activeModelForAgy = if (activeProvNow.equals("antigravity", ignoreCase = true) ||
+                    activeProvNow.equals("agy", ignoreCase = true)
+                ) agents.getAgent().takeIf { it.isNotBlank() } else null
 
                 var probedCount = 0
                 var failedCount = 0
@@ -1957,12 +2175,24 @@ class AIPreferencesFragment(
 
                 for (acc in allAccs) {
                     val canon = OAuthAccountRegistry.canonicalProvider(acc.provider)
-                    if (canon == "antigravity") {
-                        probedCount++
-                        continue
-                    }
                     try {
                         val refreshedAcc = ProviderOAuthManager.refreshOAuthTokenIfNeeded(ctx, acc) ?: acc
+                        if (canon == "antigravity") {
+                            val agyRes = com.tom.rv2ide.artificial.auth.AntigravityManager.fetchAntigravityAccountQuota(
+                                token = refreshedAcc.accessToken,
+                                projectIdHint = null,
+                                accountKey = refreshedAcc.id,
+                                targetModelId = activeModelForAgy,
+                                context = ctx
+                            )
+                            if (agyRes.fullQuota.rawLoaded || agyRes.remainingFraction != null) {
+                                probedCount++
+                            } else {
+                                failedCount++
+                                lastErr = agyRes.probe.errorMessage ?: agyRes.summaryText
+                            }
+                            continue
+                        }
                         if (canon == "openai") {
                             val gpt = ProviderOAuthManager.fetchChatGptQuota(refreshedAcc.accessToken)
                             if (gpt.remainingFraction != null) {
@@ -2044,8 +2274,12 @@ class AIPreferencesFragment(
                     val ocCreds = ocAuth.fetchCredentials().getOrNull().orEmpty()
                         .filter { it.integrationId.equals("opencode", ignoreCase = true) }
                     openCodeCredCount = ocCreds.size
-                    for (cred in ocCreds) {
-                        runCatching { ocAuth.fetchLiveQuotaForCredential(cred) }
+                    if (ocCreds.isEmpty() && openCodeKeyCount == 0) {
+                        runCatching { ocAuth.fetchBuiltinFreeQuota() }
+                    } else {
+                        for (cred in ocCreds) {
+                            runCatching { ocAuth.fetchLiveQuotaForCredential(cred, manualRefresh = true) }
+                        }
                     }
                 }
 
@@ -2205,6 +2439,8 @@ class AIPreferencesFragment(
             if (isOpenCodeHub) {
                 val ocEngineMgr = com.tom.rv2ide.artificial.opencode.OpenCodeEngineManager.getInstance(ctx)
                 val ocAuthClient = com.tom.rv2ide.artificial.opencode.OpenCodeAuthClient.getInstance(ctx)
+                ocAuthClient.clearStaleFreeTierCooldownsOnStartup()
+                val cleanedOpenCodeKeys = keyPoolMgr.getKeys("opencode")
                 val cachedCreds = ocAuthClient.getCachedCredentials()
                     .filter { it.integrationId.equals("opencode", ignoreCase = true) }
 
@@ -2212,7 +2448,7 @@ class AIPreferencesFragment(
                 val hasActiveOAuthCred = cachedCreds.any {
                     globalTargetKey == "oauth:${it.id}" || (globalTargetKey.isBlank() && it.active)
                 }
-                val hasActivePoolKey = openCodeKeys.any {
+                val hasActivePoolKey = cleanedOpenCodeKeys.any {
                     globalTargetKey == "key:${it.id}" || (globalTargetKey.isBlank() && it.isActive && !hasActiveOAuthCred)
                 }
                 val isFreeRowActive = isOpenCodeActiveProvider && (
@@ -2256,20 +2492,18 @@ class AIPreferencesFragment(
                     gravity = Gravity.CENTER_VERTICAL
                 }
                 val freeQuotaSync = ocAuthClient.getCredentialQuotaInfo("builtin_free")
+                val isFreeGoPlan = freeQuotaSync.plan.equals("Go", ignoreCase = true) &&
+                    (freeQuotaSync.usedPercent != null || freeQuotaSync.remainingPercent != null)
                 val freeRingView = QuotaRingView(ctx).apply {
                     layoutParams = LinearLayout.LayoutParams(DesignTokens.dp(ctx, 22), DesignTokens.dp(ctx, 22)).apply {
                         marginEnd = DesignTokens.dp(ctx, 10)
                     }
-                    if (isOcReady && (freeQuotaSync.usedPercent != null || freeQuotaSync.isRateLimited || freeQuotaSync.isExhausted || freeQuotaSync.requestsToday > 0 || freeQuotaSync.isFreeTierReady)) {
-                        bindFromUsage(
-                            usedPercent = freeQuotaSync.usedPercent,
-                            isExhausted = freeQuotaSync.isExhausted || freeQuotaSync.isAuthError,
-                            isRateLimited = freeQuotaSync.isRateLimited,
-                            isHealthyUnknown = freeQuotaSync.isFreeTierReady
-                        )
-                    } else {
-                        bindFromUsage(usedPercent = null, isExhausted = false, isRateLimited = false, isHealthyUnknown = false)
-                    }
+                    bindFromUsage(
+                        usedPercent = if (isFreeGoPlan) freeQuotaSync.usedPercent else null,
+                        isExhausted = false,
+                        isRateLimited = false,
+                        isHealthyUnknown = !isFreeGoPlan && isFreeRowActive
+                    )
                 }
                 freeTopRow.addView(freeRingView)
                 freeTopRow.addView(TextView(ctx).apply {
@@ -2297,20 +2531,14 @@ class AIPreferencesFragment(
                     }
                 }
                 val freeStatusTv = TextView(ctx).apply {
-                    val freeDetail = freeQuotaSync.statusText.ifBlank { "Built-in Free Models · No API key required" }
                     text = when {
                         !isOcReady -> "Not installed · Install OpenCode in Chat"
-                        freeQuotaSync.isRateLimited -> "Cooldown · $freeDetail"
-                        freeQuotaSync.isExhausted -> "Exhausted · $freeDetail"
-                        isFreeRowActive -> "Active · $freeDetail"
-                        else -> "Standby · $freeDetail"
+                        else -> ocAuthClient.formatUsageDisplayLine(isFreeRowActive, freeQuotaSync)
                     }
                     textSize = 12f
                     setTextColor(
                         when {
                             !isOcReady -> DesignTokens.textSecondary(ctx)
-                            freeQuotaSync.isRateLimited -> DesignTokens.warning(ctx)
-                            freeQuotaSync.isExhausted -> DesignTokens.error(ctx)
                             isFreeRowActive -> DesignTokens.success(ctx)
                             else -> DesignTokens.textSecondary(ctx)
                         }
@@ -2353,6 +2581,27 @@ class AIPreferencesFragment(
                             aiAgent.setProvider("opencode")
                             registryManager.setActiveProvider("opencode")
                             aiAgent.reinitializeWithSelectedModel()
+                            val selectedModelId = agents.getAgent().ifBlank { "default" }
+                            val activeProj = runCatching { com.tom.rv2ide.projects.IProjectManager.getInstance().projectDir }.getOrNull()
+                            viewLifecycleOwner.lifecycleScope.launch(Dispatchers.IO) {
+                                ocAuthClient.syncAuthStoreForActiveTarget(
+                                    forceAnonymousFree = true,
+                                    modelId = selectedModelId,
+                                    workspaceDir = activeProj
+                                )
+                                ocEngineMgr.markFreshSessionRequired(activeProj)
+                                ocEngineMgr.refreshConfigAndReloadIfAlive(
+                                    modelId = selectedModelId,
+                                    workspaceDir = activeProj,
+                                    providerId = "opencode"
+                                )
+                                runCatching {
+                                    ctx.getSharedPreferences("opencode_session_map_v1", Context.MODE_PRIVATE)
+                                        .edit()
+                                        .clear()
+                                        .apply()
+                                }
+                            }
                             renderAccountCards()
                             showSnackbar("Active account set to OpenCode Built-in Free Models")
                         }
@@ -2361,7 +2610,7 @@ class AIPreferencesFragment(
                 freeBottomRow.addView(freeBtns)
                 freeInner.addView(freeBottomRow)
                 freeCard.addView(freeInner)
-                val hasSignedInOpenCodeAccounts = cachedCreds.isNotEmpty() || openCodeKeys.isNotEmpty()
+                val hasSignedInOpenCodeAccounts = cachedCreds.isNotEmpty() || cleanedOpenCodeKeys.isNotEmpty()
                 freeCard.visibility = if (hasSignedInOpenCodeAccounts) View.GONE else View.VISIBLE
                 cardContent.addView(freeCard)
 
@@ -2380,17 +2629,16 @@ class AIPreferencesFragment(
                     isRowActive: Boolean,
                     quotaInfo: com.tom.rv2ide.artificial.opencode.OpenCodeAuthClient.OpenCodeQuotaInfo
                 ): Pair<String, Int> {
-                    return when {
-                        quotaInfo.isAuthError -> quotaInfo.statusText to DesignTokens.error(ctx)
-                        quotaInfo.isExhausted -> quotaInfo.statusText to DesignTokens.error(ctx)
-                        quotaInfo.isRateLimited -> "Cooldown · ${quotaInfo.statusText}" to DesignTokens.warning(ctx)
-                        isRowActive -> "Active · ${quotaInfo.statusText}" to DesignTokens.success(ctx)
-                        else -> "Standby · ${quotaInfo.statusText}" to DesignTokens.textSecondary(ctx)
+                    if (quotaInfo.isAuthError) {
+                        return quotaInfo.statusText.ifBlank { "Session expired" } to DesignTokens.error(ctx)
                     }
+                    val text = ocAuthClient.formatUsageDisplayLine(isRowActive, quotaInfo)
+                    val color = if (isRowActive) DesignTokens.success(ctx) else DesignTokens.textSecondary(ctx)
+                    return text to color
                 }
 
                 fun populateOpenCodeCredRows(creds: List<com.tom.rv2ide.artificial.opencode.OpenCodeAuthClient.SavedCredential>) {
-                    freeCard.visibility = if (creds.isNotEmpty() || openCodeKeys.isNotEmpty()) View.GONE else View.VISIBLE
+                    freeCard.visibility = if (creds.isNotEmpty() || cleanedOpenCodeKeys.isNotEmpty()) View.GONE else View.VISIBLE
                     ocCredsHost.removeAllViews()
                     credRowRefs.clear()
                     for (cred in creds) {
@@ -2399,6 +2647,8 @@ class AIPreferencesFragment(
                                 (globalTargetKey.isBlank() && cred.active)
                             )
                         val quotaInfo = ocAuthClient.getCredentialQuotaInfo(cred.id)
+                        val isGoAccount = quotaInfo.plan.equals("Go", ignoreCase = true) &&
+                            (quotaInfo.usedPercent != null || quotaInfo.remainingPercent != null)
 
                         val cCard = MaterialCardView(ctx).apply {
                             radius = DesignTokens.RADIUS_INPUT_DP * density
@@ -2423,10 +2673,10 @@ class AIPreferencesFragment(
                         val ringView = QuotaRingView(ctx).apply {
                             layoutParams = LinearLayout.LayoutParams(DesignTokens.dp(ctx, 24), DesignTokens.dp(ctx, 24)).apply { marginEnd = DesignTokens.dp(ctx, 10) }
                             bindFromUsage(
-                                usedPercent = quotaInfo.usedPercent,
-                                isExhausted = quotaInfo.isExhausted || quotaInfo.isAuthError,
-                                isRateLimited = quotaInfo.isRateLimited,
-                                isHealthyUnknown = quotaInfo.isFreeTierReady
+                                usedPercent = if (isGoAccount) quotaInfo.usedPercent else null,
+                                isExhausted = quotaInfo.isAuthError,
+                                isRateLimited = false,
+                                isHealthyUnknown = !isGoAccount && !quotaInfo.isAuthError && isCredActive
                             )
                         }
                         topCredRow.addView(ringView)
@@ -2444,9 +2694,9 @@ class AIPreferencesFragment(
                             ellipsize = android.text.TextUtils.TruncateAt.MIDDLE
                             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
                         })
-                        val badgeLabel = quotaInfo.plan.ifBlank { cred.plan }.ifBlank { "${cred.integrationId} ${cred.type}" }
+                        val badgeLabel = if (isGoAccount) "GO" else "FREE"
                         val badgeTv = TextView(ctx).apply {
-                            text = badgeLabel.uppercase()
+                            text = badgeLabel
                             textSize = 10.5f
                             typeface = DesignTokens.figtreeMedium(ctx)
                             setTextColor(DesignTokens.success(ctx))
@@ -2511,11 +2761,27 @@ class AIPreferencesFragment(
                                     aiAgent.setProvider("opencode")
                                     registryManager.setActiveProvider("opencode")
                                     aiAgent.reinitializeWithSelectedModel()
+                                    val selectedModelId = agents.getAgent().ifBlank { "default" }
+                                    val activeProj = runCatching { com.tom.rv2ide.projects.IProjectManager.getInstance().projectDir }.getOrNull()
+                                    viewLifecycleOwner.lifecycleScope.launch(Dispatchers.IO) {
+                                        ocAuthClient.activateCredential(
+                                            id = cred.id,
+                                            modelId = selectedModelId,
+                                            workspaceDir = activeProj
+                                        )
+                                        // Clear stale OpenCode session map so next turn loads fresh session with full rules + carry-over context
+                                        runCatching {
+                                            ctx.getSharedPreferences("opencode_session_map_v1", Context.MODE_PRIVATE)
+                                                .edit()
+                                                .clear()
+                                                .apply()
+                                        }
+                                        withContext(Dispatchers.Main) {
+                                            if (isAdded) renderAccountCards()
+                                        }
+                                    }
                                     renderAccountCards()
                                     showSnackbar("Active OpenCode account set to ${cred.email.ifBlank { cred.label }}")
-                                    viewLifecycleOwner.lifecycleScope.launch(Dispatchers.IO) {
-                                        ocAuthClient.activateCredential(cred.id)
-                                    }
                                 }
                             })
                         }
@@ -2590,15 +2856,17 @@ class AIPreferencesFragment(
                                 if (isAdded) populateOpenCodeCredRows(liveCreds)
                             }
                         }
-                        if (liveCreds.isEmpty() && openCodeKeys.isEmpty()) {
+                        if (liveCreds.isEmpty() && cleanedOpenCodeKeys.isEmpty()) {
                             val freeQuota = ocAuthClient.fetchBuiltinFreeQuota()
+                            val isFreeGo = freeQuota.plan.equals("Go", ignoreCase = true) &&
+                                (freeQuota.usedPercent != null || freeQuota.remainingPercent != null)
                             withContext(Dispatchers.Main) {
                                 if (!isAdded) return@withContext
                                 freeRingView.bindFromUsage(
-                                    usedPercent = freeQuota.usedPercent,
-                                    isExhausted = freeQuota.isExhausted || freeQuota.isAuthError,
-                                    isRateLimited = freeQuota.isRateLimited,
-                                    isHealthyUnknown = freeQuota.isFreeTierReady
+                                    usedPercent = if (isFreeGo) freeQuota.usedPercent else null,
+                                    isExhausted = false,
+                                    isRateLimited = false,
+                                    isHealthyUnknown = !isFreeGo && isFreeRowActive
                                 )
                                 val (freeText, freeColor) = formatCredStatusLine(isFreeRowActive, freeQuota)
                                 freeStatusTv.text = freeText
@@ -2607,36 +2875,37 @@ class AIPreferencesFragment(
                         }
                         for (cred in liveCreds) {
                             val quotaInfo = ocAuthClient.fetchLiveQuotaForCredential(cred)
+                            val isGoAccount = quotaInfo.plan.equals("Go", ignoreCase = true) &&
+                                (quotaInfo.usedPercent != null || quotaInfo.remainingPercent != null)
                             withContext(Dispatchers.Main) {
                                 if (!isAdded) return@withContext
                                 val refs = credRowRefs[cred.id] ?: return@withContext
                                 refs.ringView.bindFromUsage(
-                                    usedPercent = quotaInfo.usedPercent,
-                                    isExhausted = quotaInfo.isExhausted || quotaInfo.isAuthError,
-                                    isRateLimited = quotaInfo.isRateLimited,
-                                    isHealthyUnknown = quotaInfo.isFreeTierReady
+                                    usedPercent = if (isGoAccount) quotaInfo.usedPercent else null,
+                                    isExhausted = quotaInfo.isAuthError,
+                                    isRateLimited = false,
+                                    isHealthyUnknown = !isGoAccount && !quotaInfo.isAuthError && refs.isRowActive
                                 )
                                 val (newText, newColor) = formatCredStatusLine(refs.isRowActive, quotaInfo)
                                 refs.statusTv.text = newText
                                 refs.statusTv.setTextColor(newColor)
-                                val updatedBadge = quotaInfo.plan.ifBlank { cred.plan }
-                                if (updatedBadge.isNotBlank()) {
-                                    refs.badgeTv.text = updatedBadge.uppercase()
-                                }
+                                refs.badgeTv.text = if (isGoAccount) "GO" else "FREE"
                             }
                         }
                     }
                 }
 
-                if (openCodeKeys.isNotEmpty()) {
-                    val nowMs = System.currentTimeMillis()
-                    for ((idx, entry) in openCodeKeys.withIndex()) {
-                        val isCooldown = entry.status == com.tom.rv2ide.artificial.providers.KeyEntryStatus.RATE_LIMITED && entry.cooldownUntilMs > nowMs
-                        val isBad = entry.status == com.tom.rv2ide.artificial.providers.KeyEntryStatus.INVALID || entry.status == com.tom.rv2ide.artificial.providers.KeyEntryStatus.EXHAUSTED
+                if (cleanedOpenCodeKeys.isNotEmpty()) {
+                    for ((idx, entry) in cleanedOpenCodeKeys.withIndex()) {
                         val isKeyActive = isOpenCodeActiveProvider && (
                             globalTargetKey == "key:${entry.id}" ||
                                 (globalTargetKey.isBlank() && entry.isActive && !hasActiveOAuthCred)
                             )
+                        val keyQuota = ocAuthClient.getCredentialQuotaInfo("key_${entry.id}")
+                        val mergedKeyInfo = keyQuota.copy(
+                            requestsToday = maxOf(entry.requestsUsedToday, keyQuota.requestsToday),
+                            tokensToday = maxOf(entry.tokensUsedToday, keyQuota.tokensToday)
+                        )
                         val kCard = MaterialCardView(ctx).apply {
                             radius = DesignTokens.RADIUS_INPUT_DP * density
                             strokeWidth = DesignTokens.dp(ctx, 1)
@@ -2658,7 +2927,7 @@ class AIPreferencesFragment(
                         }
                         top.addView(QuotaRingView(ctx).apply {
                             layoutParams = LinearLayout.LayoutParams(DesignTokens.dp(ctx, 22), DesignTokens.dp(ctx, 22)).apply { marginEnd = DesignTokens.dp(ctx, 10) }
-                            bindFromUsage(usedPercent = entry.usedPercent, isExhausted = isBad, isRateLimited = isCooldown, isHealthyUnknown = !isBad && !isCooldown && entry.usedPercent == null)
+                            bindFromUsage(usedPercent = null, isExhausted = false, isRateLimited = false, isHealthyUnknown = isKeyActive)
                         })
                         val labelCol = LinearLayout(ctx).apply {
                             orientation = LinearLayout.VERTICAL
@@ -2671,19 +2940,9 @@ class AIPreferencesFragment(
                             setTextColor(DesignTokens.textPrimary(ctx))
                         })
                         labelCol.addView(TextView(ctx).apply {
-                            val prefix = if (isKeyActive) "Active" else "Standby"
-                            text = when {
-                                isBad -> "Invalid / Exhausted"
-                                isCooldown -> "Cooldown · Resets in ${keyPoolMgr.formatCooldownRemaining(entry.cooldownUntilMs)}"
-                                !entry.quotaSummary.isNullOrBlank() -> "$prefix · ${entry.quotaSummary}"
-                                else -> "$prefix · Ready"
-                            }
+                            text = ocAuthClient.formatUsageDisplayLine(isKeyActive, mergedKeyInfo)
                             textSize = 11.5f
-                            setTextColor(when {
-                                isBad || isCooldown -> DesignTokens.error(ctx)
-                                isKeyActive -> DesignTokens.success(ctx)
-                                else -> DesignTokens.textSecondary(ctx)
-                            })
+                            setTextColor(if (isKeyActive) DesignTokens.success(ctx) else DesignTokens.textSecondary(ctx))
                         })
                         top.addView(labelCol)
                         kCol.addView(top)
@@ -2701,6 +2960,27 @@ class AIPreferencesFragment(
                                 aiAgent.setProvider("opencode")
                                 registryManager.setActiveProvider("opencode")
                                 aiAgent.reinitializeWithSelectedModel()
+                                val selectedModelId = agents.getAgent().ifBlank { "default" }
+                                val activeProj = runCatching { com.tom.rv2ide.projects.IProjectManager.getInstance().projectDir }.getOrNull()
+                                viewLifecycleOwner.lifecycleScope.launch(Dispatchers.IO) {
+                                    ocAuthClient.syncAuthStoreForActiveTarget(
+                                        forceAnonymousFree = false,
+                                        modelId = selectedModelId,
+                                        workspaceDir = activeProj
+                                    )
+                                    ocEngineMgr.markFreshSessionRequired(activeProj)
+                                    ocEngineMgr.refreshConfigAndReloadIfAlive(
+                                        modelId = selectedModelId,
+                                        workspaceDir = activeProj,
+                                        providerId = "opencode"
+                                    )
+                                    runCatching {
+                                        ctx.getSharedPreferences("opencode_session_map_v1", Context.MODE_PRIVATE)
+                                            .edit()
+                                            .clear()
+                                            .apply()
+                                    }
+                                }
                                 renderAccountCards()
                             }.apply {
                                 layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, (28 * density).toInt()).apply { marginEnd = (6 * density).toInt() }
@@ -2784,6 +3064,17 @@ class AIPreferencesFragment(
                     val isAntigravityProvider = (p.id == "antigravity" || p.id == "agy")
                     val nowMs = System.currentTimeMillis()
                     val isActiveCooldown = acc.status == OAuthAccountStatus.RATE_LIMITED && acc.cooldownUntilMs > nowMs
+                    val activeModelForAgy = if (isAntigravityProvider && (globalActiveProvider.equals("antigravity", ignoreCase = true) || globalActiveProvider.equals("agy", ignoreCase = true))) {
+                        agents.getAgent().takeIf { it.isNotBlank() }
+                    } else null
+                    val cachedAgyQuota = if (isAntigravityProvider) {
+                        com.tom.rv2ide.artificial.auth.AntigravityManager.getCachedAccountQuota(
+                            accountKey = acc.id,
+                            token = acc.accessToken,
+                            targetModelId = activeModelForAgy,
+                            context = ctx
+                        )
+                    } else null
 
                     val ringView = QuotaRingView(ctx).apply {
                         layoutParams = LinearLayout.LayoutParams(DesignTokens.dp(ctx, 24), DesignTokens.dp(ctx, 24)).apply {
@@ -2791,10 +3082,10 @@ class AIPreferencesFragment(
                         }
                         if (isAntigravityProvider) {
                             bindFromUsage(
-                                usedPercent = null,
-                                isExhausted = acc.status == OAuthAccountStatus.EXPIRED,
+                                usedPercent = cachedAgyQuota?.usedFraction,
+                                isExhausted = acc.status == OAuthAccountStatus.EXPIRED || cachedAgyQuota?.isExhausted == true,
                                 isRateLimited = isActiveCooldown,
-                                isHealthyUnknown = !isActiveCooldown && acc.status != OAuthAccountStatus.EXPIRED
+                                isHealthyUnknown = false
                             )
                         } else {
                             bindFromUsage(
@@ -2854,16 +3145,21 @@ class AIPreferencesFragment(
                                     else -> "${remSec}s"
                                 }
                             } else ""
+                            val dualSummary = cachedAgyQuota?.summaryText?.takeIf {
+                                it.isNotBlank() && cachedAgyQuota.fullQuota.rawLoaded
+                            }
                             text = when {
                                 acc.status == OAuthAccountStatus.EXPIRED -> "Session Expired"
-                                isActiveCooldown -> "Rate limited · Cooldown $remLabel"
-                                isRowActive -> "Active · ${OAuthAccountRegistry.ANTIGRAVITY_READY_SUMMARY}"
-                                else -> "Standby · ${OAuthAccountRegistry.ANTIGRAVITY_READY_SUMMARY}"
+                                isActiveCooldown -> dualSummary ?: "Rate Limited · Cooldown $remLabel"
+                                cachedAgyQuota?.isExhausted == true -> "Limit Reached · ${dualSummary ?: "0% Remaining"}"
+                                dualSummary != null -> if (isRowActive) "Active · $dualSummary" else "Standby · $dualSummary"
+                                isRowActive -> "Active · Not able to fetch quota"
+                                else -> "Standby · Not able to fetch quota"
                             }
                             textSize = 12f
                             setTextColor(when {
-                                acc.status == OAuthAccountStatus.EXPIRED -> DesignTokens.error(ctx)
-                                isActiveCooldown -> DesignTokens.error(ctx)
+                                acc.status == OAuthAccountStatus.EXPIRED || cachedAgyQuota?.isExhausted == true -> DesignTokens.error(ctx)
+                                isActiveCooldown -> DesignTokens.warning(ctx)
                                 isRowActive -> DesignTokens.success(ctx)
                                 else -> DesignTokens.textSecondary(ctx)
                             })
@@ -2908,7 +3204,12 @@ class AIPreferencesFragment(
                     }
                     statusTv.setOnLongClickListener {
                         val diagText = if (isAntigravityProvider) {
-                            "Provider: ${p.name}\nStatus: ${if (isActiveCooldown) "RATE_LIMITED" else "HEALTHY (Ready)"}\nMode: Request-driven (switches only on HTTP 429; zero remote quota polling)"
+                            val fq = cachedAgyQuota?.fullQuota
+                            val g5Str = fq?.gemini5h?.let { "${(it.remainingFraction * 100).toInt()}% (${it.countdown.ifBlank { "Ready" }})" } ?: "--"
+                            val gWkStr = fq?.geminiWeekly?.let { "${(it.remainingFraction * 100).toInt()}% (${it.countdown.ifBlank { "Ready" }})" } ?: "--"
+                            val c5Str = fq?.claude5h?.let { "${(it.remainingFraction * 100).toInt()}% (${it.countdown.ifBlank { "Ready" }})" } ?: "--"
+                            val cWkStr = fq?.claudeWeekly?.let { "${(it.remainingFraction * 100).toInt()}% (${it.countdown.ifBlank { "Ready" }})" } ?: "--"
+                            "Provider: ${p.name}\nStatus: ${if (isActiveCooldown) "RATE_LIMITED (429 Cooldown)" else acc.status.name}\nGemini 5h: $g5Str\nGemini Weekly: $gWkStr\n3P 5h: $c5Str\n3P Weekly: $cWkStr\nEndpoint: ${cachedAgyQuota?.probe?.endpoint ?: "daily-cloudcode-pa"}"
                         } else {
                             "Provider: ${p.name}\nStatus: ${acc.status.name}\nSummary: ${acc.usageSummary.ifBlank { "Not probed yet — tap Refresh Quotas" }}"
                         }

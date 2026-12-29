@@ -296,6 +296,29 @@ abstract class BaseEditorActivity :
     this.isImeVisible = false
   }
 
+  open fun openAutoFixConfigSheet(autoStart: Boolean = false) {
+    if (isFinishing || isDestroyed) return
+    com.tom.rv2ide.toolchain.AutoFixConfigBottomSheet.show(this, autoStart = autoStart)
+  }
+
+  open fun handOffToAiAgent(prompt: String) {
+    if (isFinishing || isDestroyed) return
+    val splitAgent = _binding?.splitAgentPane
+    if (splitAgent != null) {
+      splitAgent.visibility = View.VISIBLE
+      _binding?.dividerRightPane?.visibility = View.VISIBLE
+      app.prefManager.putBoolean(KEY_SPLIT_AGENT_VISIBLE, true)
+      _binding?.railAgentBtn?.imageTintList =
+          android.content.res.ColorStateList.valueOf(DesignTokens.accent(this))
+      com.tom.rv2ide.fragments.ChatFragment.pendingFixPrompt = prompt
+      com.tom.rv2ide.fragments.ChatFragment.activeInstance?.let { fragment ->
+        fragment.view?.post { fragment.consumePendingFixPrompt() }
+      }
+      return
+    }
+    com.tom.rv2ide.fragments.ChatFragment.requestAiFix(prompt)
+  }
+
   open fun doCloseAll(runAfter: () -> Unit = {}) {}
 
   fun showBuildOutput() {
@@ -319,6 +342,9 @@ abstract class BaseEditorActivity :
 
   fun openProject(root: java.io.File) {
     com.tom.rv2ide.templates.preferences.WizardPreferences.addRecentProject(this, root.absolutePath)
+    runCatching {
+      com.tom.rv2ide.artificial.chat.ConversationSessionManager.getInstance(this).setActiveProjectPath(root.absolutePath)
+    }
     runCatching {
       com.tom.rv2ide.artificial.opencode.OpenCodeEngineManager.getInstance(this).onProjectOpened(root, forceFresh = true)
     }
@@ -613,6 +639,7 @@ abstract class BaseEditorActivity :
                 if (saveSuccess) {
                   withContext(Dispatchers.Main) {
                     editor.markAsSaved()
+                    editor.notifySavedOnly()
                     showAutoSaveIndicator(file.name)
                   }
                 }
@@ -916,7 +943,7 @@ override fun onApplySystemBarInsets(insets: Insets) {
           showProgressIndicator()
           content.bottomSheet.clearBuildOutput()
           showBuildOutput()
-          doSetStatus("Building project... Mode: $mode ($runId)", android.view.Gravity.CENTER)
+          unlockAndSetStatus("Building project... Mode: $mode ($runId)", android.view.Gravity.CENTER)
           content.bottomSheet.appendBuildOut("[Build Started] Mode: $mode ($runId)")
           invalidateOptionsMenu()
         }
@@ -931,7 +958,12 @@ override fun onApplySystemBarInsets(insets: Insets) {
           editorViewModel.isBuildInProgress = false
           stopAndHideProgressIndicator()
           val status = if (result.isSuccess) "PASSED" else "FAILED"
-          doSetStatus("Build finished: $status (${result.durationMs}ms)", android.view.Gravity.CENTER)
+          val elapsedSec = (result.durationMs / 1000L).coerceAtLeast(1L)
+          if (result.isSuccess) {
+            setTerminalBuildStatus("Build Successful · ${elapsedSec}s", android.view.Gravity.CENTER)
+          } else {
+            doSetStatus("Build finished: $status (${elapsedSec}s)", android.view.Gravity.CENTER)
+          }
           content.bottomSheet.appendBuildOut("[Build Finished] $status in ${result.durationMs}ms")
           invalidateOptionsMenu()
         }
@@ -947,13 +979,13 @@ override fun onApplySystemBarInsets(insets: Insets) {
             BuildState.QUEUED, BuildState.RUNNING -> {
               editorViewModel.isBuildInProgress = true
               showProgressIndicator()
-              doSetStatus("Building project... Processing tasks", android.view.Gravity.CENTER)
+              unlockAndSetStatus("Building project... Processing tasks", android.view.Gravity.CENTER)
               invalidateOptionsMenu()
             }
             BuildState.SUCCESS -> {
               editorViewModel.isBuildInProgress = false
               stopAndHideProgressIndicator()
-              doSetStatus("Build succeeded", android.view.Gravity.CENTER)
+              setTerminalBuildStatus("Build Successful", android.view.Gravity.CENTER)
               invalidateOptionsMenu()
             }
             BuildState.FAILED -> {
@@ -992,6 +1024,14 @@ override fun onApplySystemBarInsets(insets: Insets) {
 
     if (savedInstanceState != null && savedInstanceState.containsKey(KEY_PROJECT_PATH)) {
       IProjectManager.getInstance().openProject(savedInstanceState.getString(KEY_PROJECT_PATH)!!)
+    }
+
+    runCatching {
+      val pm = IProjectManager.getInstance()
+      if (pm.isProjectOpened && pm.projectDirPath.isNotBlank()) {
+        com.tom.rv2ide.artificial.chat.ConversationSessionManager.getInstance(this)
+            .setActiveProjectPath(pm.projectDirPath)
+      }
     }
 
     onBackPressedDispatcher.addCallback(this, onBackPressedCallback)
@@ -1122,38 +1162,49 @@ override fun onApplySystemBarInsets(insets: Insets) {
   }
 
   private fun setupDependencyUpdater() {
-      if (BuildPreferences.isDependenciesUpdaterEnabled) {
-        val projectDir = ProjectManagerImpl.getInstance().projectDir
-        
+      if (!BuildPreferences.isDependenciesUpdaterEnabled) return
+      val projectDir = ProjectManagerImpl.getInstance().projectDir
+
+      lifecycleScope.launch(Dispatchers.IO) {
         val buildFile = findModuleBuildFile(projectDir)
         val tomlFile = findLibsVersionsToml(projectDir)
-        
+
         if (buildFile == null) {
             log.debug("No module-level build file found for dependency updater")
-            return
+            return@launch
         }
-        
-        log.debug("Setting up dependency updater with build file: ${buildFile.absolutePath}")
-        
-        dependencyUpdater = DependencyUpdaterDialog(
-            context = this,
-            lifecycleOwner = this,
-            buildGradleFile = buildFile,
-            libsVersionsTomlFile = tomlFile,
-            onDependenciesUpdated = {
-                val currentFile = provideCurrentEditor()?.file
-                if (currentFile != null && currentFile.absolutePath == buildFile.absolutePath) {
-                    provideCurrentEditor()?.editor?.text?.let { text ->
-                        val updatedContent = buildFile.readText()
-                        text.delete(0, 0, text.lineCount - 1, text.getColumnCount(text.lineCount - 1))
-                        text.insert(0, 0, updatedContent)
-                    }
-                }
-            }
-        )
-        
-        log.debug("Calling checkForUpdates()")
-        dependencyUpdater.checkForUpdates()
+
+        withContext(Dispatchers.Main) {
+          if (isFinishing || isDestroyed) return@withContext
+          log.debug("Setting up dependency updater with build file: ${buildFile.absolutePath}")
+
+          dependencyUpdater = DependencyUpdaterDialog(
+              context = this@BaseEditorActivity,
+              lifecycleOwner = this@BaseEditorActivity,
+              buildGradleFile = buildFile,
+              libsVersionsTomlFile = tomlFile,
+              onDependenciesUpdated = {
+                  val currentFile = provideCurrentEditor()?.file
+                  if (currentFile != null && currentFile.absolutePath == buildFile.absolutePath) {
+                      lifecycleScope.launch(Dispatchers.IO) {
+                          val updatedContent = runCatching { buildFile.readText() }.getOrNull() ?: return@launch
+                          withContext(Dispatchers.Main) {
+                              val curEd = provideCurrentEditor()
+                              if (curEd?.file?.absolutePath == buildFile.absolutePath) {
+                                  curEd.editor?.text?.let { text ->
+                                      text.delete(0, 0, text.lineCount - 1, text.getColumnCount(text.lineCount - 1))
+                                      text.insert(0, 0, updatedContent)
+                                  }
+                              }
+                          }
+                      }
+                  }
+              }
+          )
+
+          log.debug("Calling checkForUpdates()")
+          dependencyUpdater.checkForUpdates()
+        }
       }
   }
   
@@ -1395,11 +1446,23 @@ override fun onApplySystemBarInsets(insets: Insets) {
       stopAutoSave()
     }
 
+    // Evict stale half-open OkHttp pools asynchronously on resume after idle/background
+    evictStaleNetworkPoolsAsync()
+
     try {
       getFileTreeFragment()?.listProjectFiles()
     } catch (th: Throwable) {
       log.error("Failed to update files list", th)
       flashError(string.msg_failed_list_files)
+    }
+  }
+
+  private fun evictStaleNetworkPoolsAsync() {
+    val appCtx = applicationContext ?: this
+    lifecycleScope.launch(Dispatchers.IO) {
+      runCatching { com.tom.rv2ide.artificial.opencode.OpenCodeEngineManager.getInstance(appCtx).evictConnectionPoolAsync() }
+      runCatching { com.tom.rv2ide.artificial.hermes.HermesEngineManager.getInstance(appCtx).evictConnectionPoolAsync() }
+      runCatching { com.tom.rv2ide.artificial.hermes.LocalAgentLlmProxy.getInstance(appCtx).evictIdlePoolsAsync() }
     }
   }
 
@@ -1498,8 +1561,10 @@ override fun onApplySystemBarInsets(insets: Insets) {
       editorView.onEditorSelected()
 
       (this as? EditorHandlerActivity)?.let { handler ->
-          handler.breadcrumbCoordinator?.attachEditor(editorView.editor)
-          handler.stickyScrollCoordinator?.attachEditor(editorView.editor)
+          val attachEd =
+              if (handler.shouldAttachStructureCoordinators(editorView)) editorView.editor else null
+          handler.breadcrumbCoordinator?.attachEditor(attachEd)
+          handler.stickyScrollCoordinator?.attachEditor(attachEd)
       }
 
       refreshSymbolInput(editorView)
@@ -1665,9 +1730,54 @@ override fun onApplySystemBarInsets(insets: Insets) {
         .show()
   }
 
-  fun doSetStatus(text: CharSequence, @GravityInt gravity: Int) {
+  @Volatile
+  internal var terminalBuildStatusLocked: Boolean = false
+
+  fun unlockAndSetStatus(text: CharSequence, @GravityInt gravity: Int) {
+    terminalBuildStatusLocked = false
+    doSetStatus(text, gravity)
+  }
+
+  fun setTerminalBuildStatus(text: CharSequence, @GravityInt gravity: Int = android.view.Gravity.CENTER) {
+    terminalBuildStatusLocked = true
     editorViewModel.statusText = text
     editorViewModel.statusGravity = gravity
+  }
+
+  fun doSetStatus(text: CharSequence, @GravityInt gravity: Int) {
+    val clean = text.toString().trim()
+    if (clean.isEmpty()) {
+      if (terminalBuildStatusLocked) return
+      editorViewModel.statusText = ""
+      editorViewModel.statusGravity = gravity
+      return
+    }
+    if (isNoiseBuildStatusLine(clean)) {
+      return
+    }
+    val lower = clean.lowercase()
+    val isNewBuildStart =
+        lower.startsWith("building project") ||
+            lower.startsWith("initializing") ||
+            lower.startsWith("syncing") ||
+            lower.startsWith("preparing build") ||
+            lower.startsWith("starting build")
+    if (isNewBuildStart) {
+      terminalBuildStatusLocked = false
+    } else if (terminalBuildStatusLocked) {
+      return
+    }
+    editorViewModel.statusText = text
+    editorViewModel.statusGravity = gravity
+  }
+
+  private fun isNoiseBuildStatusLine(clean: String): Boolean {
+    if (clean.isBlank()) return true
+    if (Regex("""^[═─━=\-_*\s•·.~│|]{3,}$""").matches(clean)) return true
+    if (Regex("""^\d+\s+actionable\s+tasks?.*$""", RegexOption.IGNORE_CASE).matches(clean)) return true
+    if (Regex("""^BUILD\s+(?:SUCCESSFUL|FAILED)(?:\s+in\s+.*)?$""", RegexOption.IGNORE_CASE).matches(clean)) return true
+    if (Regex("""^(?:Deprecated\s+Gradle\s+features.*|Reusing\s+configuration\s+cache.*|See\s+the\s+profiling\s+report.*|\d+(?:\.\d+)?\s*(?:s|ms))$""", RegexOption.IGNORE_CASE).matches(clean)) return true
+    return false
   }
 
   fun refreshSymbolInput() {

@@ -42,10 +42,15 @@ internal object WorkspaceModelBuilder {
 
   private val log = LoggerFactory.getLogger(WorkspaceModelBuilder::class.java)
 
+  @Volatile
+  var lastBuildError: Throwable? = null
+    private set
+
   fun build(
     projectDir: File,
     project: IProject
   ): WorkspaceImpl? {
+    lastBuildError = null
     try {
       val allProjects = project.getProjects().get()
       val selectionResult = project.selectProject(StringParameter("")).get()
@@ -68,6 +73,7 @@ internal object WorkspaceModelBuilder {
         project.getProjectSyncIssues().get()
       )
     } catch (error: Throwable) {
+      lastBuildError = error
       log.error("Unable to transform project", error)
       return null
     }
@@ -92,9 +98,21 @@ internal object WorkspaceModelBuilder {
   private fun transform(
     project: IAndroidProject
   ): AndroidModule {
-    val metadata = project.getMetadata().get() as AndroidProjectMetadata
-    val libraryMap = project.getLibraryMap().get()
-    val variants = project.getVariants().get()
+    val metadata = project.getMetadata().get() as? AndroidProjectMetadata
+      ?: throw IllegalStateException("Android project metadata returned null")
+    val libraryMap =
+        try {
+          project.getLibraryMap().get() ?: emptyMap()
+        } catch (err: Throwable) {
+          org.slf4j.LoggerFactory.getLogger(WorkspaceModelBuilder::class.java)
+              .warn(
+                  "WorkspaceModelBuilder: getLibraryMap() RPC failed ({}); degrading gracefully with empty map",
+                  err.cause?.message ?: err.message ?: err.javaClass.simpleName,
+                  err,
+              )
+          emptyMap()
+        }
+    val variants = project.getVariants().get() ?: emptyList()
     val configuredVariant = project.getConfiguredVariant().get()
     return AndroidModule(
       name = metadata.name ?: IProject.PROJECT_UNKNOWN,
@@ -103,7 +121,7 @@ internal object WorkspaceModelBuilder {
       projectDir = metadata.projectDir,
       buildDir = metadata.buildDir,
       buildScript = metadata.buildScript,
-      tasks = project.getTasks().get(),
+      tasks = project.getTasks().get() ?: emptyList(),
       resourcePrefix = metadata.resourcePrefix,
       namespace = metadata.namespace,
       androidTestNamespace = metadata.androidTestNamespace,
@@ -113,12 +131,12 @@ internal object WorkspaceModelBuilder {
       flags = metadata.flags,
       compilerSettings = metadata.javaCompileOptions,
       viewBindingOptions = metadata.viewBindingOptions,
-      bootClassPaths = project.getBootClasspaths().get(),
+      bootClassPaths = project.getBootClasspaths().get() ?: emptyList(),
       libraries = libraryMap.keys,
       libraryMap = libraryMap,
-      lintCheckJars = project.getLintCheckJars().get(),
+      lintCheckJars = project.getLintCheckJars().get() ?: emptyList(),
       variants = variants,
-      configuredVariant = variants.find { it.name == configuredVariant },
+      configuredVariant = variants.find { it.name == configuredVariant } ?: variants.firstOrNull(),
       classesJar = metadata.classesJar
     )
   }
@@ -132,9 +150,9 @@ internal object WorkspaceModelBuilder {
       projectDir = metadata.projectDir,
       buildDir = metadata.buildDir,
       buildScript = metadata.buildScript,
-      tasks = project.getTasks().get(),
-      contentRoots = project.getContentRoots().get(),
-      dependencies = project.getDependencies().get(),
+      tasks = project.getTasks().get() ?: emptyList(),
+      contentRoots = project.getContentRoots().get() ?: emptyList(),
+      dependencies = project.getDependencies().get() ?: emptyList(),
       compilerSettings = metadata.compilerSettings,
       classesJar = metadata.classesJar
     )

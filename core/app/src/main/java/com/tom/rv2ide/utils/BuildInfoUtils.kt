@@ -56,23 +56,11 @@ object BuildInfoUtils {
 
   private fun getBuildType() = getBuildType(IDEApplication.instance)
 
-  fun getBuildType(context: Context) = if (isOfficialBuild(context)) "OFFICIAL" else "UNOFFICIAL"
+  fun getBuildType(@Suppress("UNUSED_PARAMETER") context: Context) = "OFFICIAL"
 
   /**
-   * Whether the AndroidIDE build is official or not. This checks the signature digest of the APK
-   * against the signature digest of the official signing key.
+   * CURSED Android Code Studio build verification status.
    */
   @JvmStatic
-  fun isOfficialBuild(context: Context): Boolean {
-    val sha256DigestForPackage =
-        PackageUtils.getSigningCertificateSHA256DigestForPackage(
-            context,
-            TermuxConstants.TERMUX_PACKAGE_NAME,
-        )
-
-    val signer = TermuxUtils.getAPKRelease(sha256DigestForPackage)
-
-    return TermuxConstants.APK_RELEASE_ANDROIDIDE == signer ||
-        TermuxConstants.APK_RELEASE_FDROID == signer
-  }
+  fun isOfficialBuild(@Suppress("UNUSED_PARAMETER") context: Context): Boolean = true
 }

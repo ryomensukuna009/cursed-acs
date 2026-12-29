@@ -41,6 +41,7 @@ import com.tom.rv2ide.tooling.api.IAndroidProject
 import com.tom.rv2ide.tooling.api.IProject
 import com.tom.rv2ide.tooling.api.messages.result.InitializeResult
 import com.tom.rv2ide.tooling.api.models.BuildVariantInfo
+import com.tom.rv2ide.tooling.api.models.params.StringParameter
 import com.tom.rv2ide.utils.DocumentUtils
 import com.tom.rv2ide.utils.flashError
 import com.tom.rv2ide.utils.withStopWatch
@@ -77,6 +78,15 @@ class ProjectManagerImpl : IProjectManager, EventReceiver {
 
   var projectInitialized: Boolean = false
   var cachedInitResult: InitializeResult? = null
+  @Volatile var lastSetupError: String? = null
+    private set
+  @Volatile var lastSetupStackTrace: String? = null
+    private set
+
+  fun hasValidWorkspaceLoaded(): Boolean {
+    val ws = _workspace ?: return false
+    return projectInitialized && ws.getRootProject() != null && lastSetupError == null
+  }
 
   override val projectDir: File
     get() = checkNotNull(_projectDir) { "Cannot get project directory. Path has not been set." }
@@ -97,43 +107,127 @@ class ProjectManagerImpl : IProjectManager, EventReceiver {
   }
 
   override suspend fun setupProject(project: IProject) {
-    this._workspace =
+    lastSetupError = null
+    lastSetupStackTrace = null
+    projectInitialized = false
+
+    val cachingProxy = CachingProject(project)
+    val builtWorkspace =
         withStopWatch("Transform project proxy") {
           withContext(Dispatchers.IO) {
-            WorkspaceModelBuilder.build(projectDir, CachingProject(project))
+            WorkspaceModelBuilder.build(projectDir, cachingProxy)
           }
         }
 
+    if (builtWorkspace == null) {
+      val wbError = WorkspaceModelBuilder.lastBuildError
+      val diagnosticFailure =
+          withContext(Dispatchers.IO) { diagnoseWorkspaceBuildFailure(project, wbError) }
+      lastSetupError = diagnosticFailure.first
+      lastSetupStackTrace = diagnosticFailure.second
+      this._workspace = null
+      projectInitialized = false
+      return
+    }
+
+    this._workspace = builtWorkspace
     val rootProject = this.getWorkspace() ?: return
 
-    // build variants must be updated before the sources and classpaths are indexed
-    updateBuildVariants { buildVariants -> _workspace!!.setVariantSelections(buildVariants) }
+    try {
+      // build variants must be updated before the sources and classpaths are indexed
+      updateBuildVariants { buildVariants -> _workspace!!.setVariantSelections(buildVariants) }
 
-    log.info(
-        "Found {} project sync issues: {}",
-        rootProject.getProjectSyncIssues().syncIssues.size,
-        rootProject.getProjectSyncIssues().syncIssues,
-    )
+      log.info(
+          "Found {} project sync issues: {}",
+          rootProject.getProjectSyncIssues().syncIssues.size,
+          rootProject.getProjectSyncIssues().syncIssues,
+      )
 
-    withStopWatch("Setup project") {
-      val indexerScope = CoroutineScope(Dispatchers.Default)
-      val modulesFlow = flow {
-        rootProject.getSubProjects().filterIsInstance<ModuleProject>().forEach { emit(it) }
-      }
+      withStopWatch("Setup project") {
+        val indexerScope = CoroutineScope(Dispatchers.Default)
+        val modulesFlow = flow {
+          rootProject.getSubProjects().filterIsInstance<ModuleProject>().forEach { emit(it) }
+        }
 
-      val jobs =
-          modulesFlow.map { module ->
-            indexerScope.async {
-              module.indexSourcesAndClasspaths()
-              if (module is AndroidModule) {
-                module.readResources()
+        val jobs =
+            modulesFlow.map { module ->
+              indexerScope.async {
+                runCatching { module.indexSourcesAndClasspaths() }.onFailure { err ->
+                  log.warn("Module indexSourcesAndClasspaths warning for '{}': {}", module.path, err.message)
+                }
+                if (module is AndroidModule) {
+                  runCatching { module.readResources() }.onFailure { err ->
+                    log.warn("Module readResources warning for '{}': {}", module.path, err.message)
+                  }
+                }
               }
             }
-          }
 
-      // wait for the indexing to finish
-      jobs.toList().awaitAll()
+        // wait for the indexing to finish
+        jobs.toList().awaitAll()
+      }
+      projectInitialized = true
+    } catch (t: Throwable) {
+      lastSetupError = buildCauseChainSummary(t)
+      lastSetupStackTrace = t.stackTraceToString().lineSequence().take(18).joinToString("\n")
+      this._workspace = null
+      projectInitialized = false
+      throw t
     }
+  }
+
+  private fun diagnoseWorkspaceBuildFailure(
+      project: IProject,
+      wbError: Throwable? = null,
+  ): Pair<String, String> {
+    if (wbError != null) {
+      val chain = buildCauseChainSummary(wbError)
+      val stackTop = wbError.stackTraceToString().lineSequence().take(16).joinToString("\n")
+      return chain to stackTop
+    }
+    return try {
+      val allProjects = project.getProjects().get()
+      val sel = project.selectProject(StringParameter("")).get()
+      if (!sel.isSuccessful) {
+        return "Tooling API could not select root Gradle project at '${projectDir.absolutePath}'." to ""
+      }
+      val rootType = project.getType().get()
+      if (rootType == null) {
+        return "Root project type returned null by Gradle Tooling API." to ""
+      }
+      if (allProjects.isEmpty()) {
+        return "Gradle returned 0 subprojects/modules for '${projectDir.name}'." to ""
+      }
+      val syncIssues = runCatching { project.getProjectSyncIssues().get().syncIssues }.getOrNull()
+      val syncMsg =
+          syncIssues
+              ?.takeIf { it.isNotEmpty() }
+              ?.joinToString("\n") { "[${it.severity}] ${it.message}" }
+      val msg =
+          if (!syncMsg.isNullOrBlank()) {
+            "Workspace model transformation failed with project sync issues:\n$syncMsg"
+          } else {
+            "WorkspaceModelBuilder returned null while transforming project modules (${allProjects.size} module(s) reported)."
+          }
+      msg to ""
+    } catch (t: Throwable) {
+      buildCauseChainSummary(t) to t.stackTraceToString().lineSequence().take(16).joinToString("\n")
+    }
+  }
+
+  private fun buildCauseChainSummary(t: Throwable): String {
+    val parts = ArrayList<String>()
+    var cur: Throwable? = t
+    var depth = 0
+    while (cur != null && depth < 6) {
+      val m = cur.message?.trim().takeIf { !it.isNullOrBlank() } ?: cur.javaClass.simpleName
+      if (parts.none { it == m }) {
+        parts.add(if (depth == 0) "${cur.javaClass.simpleName}: $m" else "Caused by ${cur.javaClass.simpleName}: $m")
+      }
+      cur = cur.cause
+      depth++
+    }
+    return parts.joinToString("\n")
   }
 
   override fun destroy() {
@@ -145,6 +239,8 @@ class ProjectManagerImpl : IProjectManager, EventReceiver {
     this._projectDir = null
     this.cachedInitResult = null
     this.projectInitialized = false
+    this.lastSetupError = null
+    this.lastSetupStackTrace = null
   }
 
   @JvmOverloads
@@ -236,7 +332,9 @@ class ProjectManagerImpl : IProjectManager, EventReceiver {
 
         val variantName = subproject.configuredVariant?.name ?: IAndroidProject.DEFAULT_VARIANT
 
-        val moduleDir = File(projectDir, subproject.path.replace(":", File.separator))
+        val moduleDir =
+            subproject.projectDir.takeIf { it.isDirectory }
+                ?: File(projectDir, subproject.path.replace(":", File.separator))
         val gradleInfo = GradleFileParser.parseModuleBuildGradle(moduleDir)
 
         buildVariants[subproject.path] =

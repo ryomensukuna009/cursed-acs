@@ -50,7 +50,8 @@ data class OpenCodeTurnResult(
     val rollbackSessionId: String?,
     val hookWarnings: List<String> = emptyList(),
     val errorMessage: String? = null,
-    val nativeImageFailed: Boolean = false
+    val nativeImageFailed: Boolean = false,
+    val promptCharCount: Int = 0
 )
 
 /**
@@ -73,9 +74,7 @@ class OpenCodeClient(private val context: Context) {
     // Independent background scope so Turbo permission auto-replies never cancel on Activity/Fragment lifecycle
     private val permissionReplyScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
-    private fun isTurboMode(): Boolean =
-        AgentExecutionMode.getSavedMode(appContext) == AgentExecutionMode.AUTONOMOUS ||
-            ApprovalManager.isTurbo(appContext)
+    private fun isTurboMode(): Boolean = ActionPolicyGate.isTurboModeActive(appContext)
 
     private fun isValidOpenCodeSessionId(id: String?): Boolean =
         !id.isNullOrBlank() && id.startsWith("ses_")
@@ -120,32 +119,57 @@ class OpenCodeClient(private val context: Context) {
             .apply()
     }
 
+    private fun normalizeOpenCodeModelSlug(modelId: String): String {
+        val clean = modelId.trim().ifBlank { "default" }
+        return when {
+            clean.startsWith("opencode/", ignoreCase = true) ->
+                clean.substringAfter('/').trim().ifBlank { clean }
+            clean.startsWith("cursed-proxy/", ignoreCase = true) ->
+                clean.substringAfter('/').trim().ifBlank { clean }
+            else -> clean
+        }
+    }
+
     private fun resolveOpenCodeTargetModel(
         providerId: String,
         modelId: String,
-        forceBuiltinFreeProxy: Boolean = false
+        forceLegacyProxy: Boolean = false
     ): Pair<String, String> {
         val cleanModel = modelId.trim().ifBlank { "default" }
-        if (forceBuiltinFreeProxy) {
-            return Pair("cursed-proxy", cleanModel)
+        val isOpenCodeProv = OpenCodeAuthClient.isOpenCodeProviderOrModel(providerId, cleanModel)
+        if (forceLegacyProxy) {
+            val proxyModel = if (isOpenCodeProv) normalizeOpenCodeModelSlug(cleanModel) else cleanModel.removePrefix("cursed-proxy/")
+            return Pair("cursed-proxy", proxyModel)
         }
-        val lowerProv = providerId.trim().lowercase()
-        if (lowerProv == "opencode" || lowerProv == "opencode_zen" || lowerProv == "opencode-zen") {
+        if (isOpenCodeProv) {
             if (cleanModel.contains('/')) {
                 val targetProv = cleanModel.substringBefore('/').trim()
                 val targetModel = cleanModel.substringAfter('/').trim().ifBlank { cleanModel }
                 if (targetProv.isNotBlank() && !targetProv.equals("cursed-proxy", ignoreCase = true)) {
                     return Pair(targetProv, targetModel)
                 }
+                if (targetProv.equals("cursed-proxy", ignoreCase = true)) {
+                    return Pair("cursed-proxy", targetModel)
+                }
             }
-            val hasPoolKey = runCatching {
-                com.tom.rv2ide.artificial.providers.ProviderKeyPoolManager.getInstance(appContext).getKeys("opencode").isNotEmpty()
-            }.getOrDefault(false)
-            if (!hasPoolKey) {
-                return Pair("opencode", cleanModel)
-            }
+            // Primary path: Direct Native Bun connection to opencode.ai with synced auth.json
+            return Pair("opencode", cleanModel)
         }
-        return Pair("cursed-proxy", cleanModel)
+        return Pair("cursed-proxy", cleanModel.removePrefix("cursed-proxy/"))
+    }
+
+    private fun buildFreeOpenCodeFallbackModels(currentModelId: String): List<String> {
+        val normCurrent = currentModelId.trim().removePrefix("opencode/").lowercase(java.util.Locale.ROOT)
+        val priority = listOf("deepseek-v4.1-flash-free", "mimo-v2.6-flash-free", "big-pickle")
+        val discovered = runCatching {
+            com.tom.rv2ide.artificial.providers.ProviderRegistryManager.getInstance(appContext)
+                .getCachedModels("opencode")
+                .map { it.id.trim().removePrefix("opencode/") }
+                .filter { isFreeOpenCodeModel(it) }
+        }.getOrDefault(emptyList())
+        return (priority + discovered)
+            .distinctBy { it.lowercase(java.util.Locale.ROOT) }
+            .filter { it.isNotBlank() && it.lowercase(java.util.Locale.ROOT) != normCurrent }
     }
 
     private fun isFreeOpenCodeModel(modelId: String): Boolean {
@@ -153,22 +177,76 @@ class OpenCodeClient(private val context: Context) {
         return m.endsWith("-free") || m == "big-pickle" || m == "gpt-5-nano" || m.contains("free")
     }
 
+    private fun clearAllMappedSessionsForSwitch() {
+        sessionPrefs.edit().clear().apply()
+    }
+
     private fun isOpenCodeRotatableError(errMsg: String?): Boolean {
-        if (errMsg.isNullOrBlank()) return false
-        val l = errMsg.lowercase()
-        return l.contains("429") ||
-            l.contains("rate limit") ||
-            l.contains("rate_limit") ||
-            l.contains("too many requests") ||
+        return OpenCodeAuthClient.isFreeTierOrQuotaLimitError(errMsg, isOpenCodeContext = true)
+    }
+
+    private fun isDirectNativeFallbackEligibleError(
+        errMsg: String?,
+        nativeImageFailed: Boolean = false
+    ): Boolean {
+        if (nativeImageFailed) return true
+        if (errMsg.isNullOrBlank()) return true
+        val l = errMsg.trim().lowercase(java.util.Locale.ROOT)
+        if (l == "cancelled") return false
+        return isOpenCodeRotatableError(errMsg) ||
+            l.contains("http ") ||
+            l.contains("status ") ||
+            l.contains("provider") ||
+            l.contains("credential") ||
+            l.contains("auth") ||
             l.contains("freeusagelimit") ||
-            l.contains("quota") ||
-            l.contains("402") ||
-            l.contains("credits") ||
-            l.contains("401") ||
-            l.contains("403") ||
-            l.contains("unauthorized") ||
-            l.contains("token expired") ||
-            l.contains("invalid api key")
+            l.contains("free usage limit") ||
+            l.contains("tls") ||
+            l.contains("ssl") ||
+            l.contains("cert") ||
+            l.contains("connect") ||
+            l.contains("socket") ||
+            l.contains("reset by peer") ||
+            l.contains("broken pipe") ||
+            l.contains("eof") ||
+            l.contains("timeout") ||
+            l.contains("timed out") ||
+            l.contains("unreachable") ||
+            l.contains("dns") ||
+            l.contains("fetch") ||
+            l.contains("empty") ||
+            l.contains("stream") ||
+            l.contains("not found") ||
+            l.contains("400") ||
+            l.contains("404") ||
+            l.contains("500") ||
+            l.contains("502") ||
+            l.contains("503") ||
+            l.contains("504") ||
+            l.contains("failed") ||
+            l.contains("error")
+    }
+
+    private fun isPayloadOrContextLimitError(errMsg: String?): Boolean {
+        if (errMsg.isNullOrBlank()) return false
+        val l = errMsg.lowercase(java.util.Locale.ROOT)
+        return l.contains("context") ||
+            l.contains("too large") ||
+            l.contains("payload") ||
+            l.contains("max_tokens") ||
+            l.contains("token limit") ||
+            l.contains("413")
+    }
+
+    private fun isSessionRejectedError(errMsg: String?): Boolean {
+        if (errMsg.isNullOrBlank()) return false
+        val l = errMsg.lowercase(java.util.Locale.ROOT)
+        return l.contains("invalid session") ||
+            l.contains("session not found") ||
+            l.contains("sessionid") ||
+            l.contains("session_id") ||
+            (l.contains("session") && (l.contains("not found") || l.contains("expired") || l.contains("404") || l.contains("410"))) ||
+            (l.contains("notfound") && !l.contains("model"))
     }
 
     private fun extractCooldownSecondsFromError(errMsg: String?): Long {
@@ -566,6 +644,10 @@ class OpenCodeClient(private val context: Context) {
             state.subtitle
         ).firstOrNull { !it.isNullOrBlank() }?.trim().orEmpty()
 
+        val formattedCodeModeTitle = com.tom.rv2ide.artificial.hermes.AcpAgentClient
+            .describeCodeModeToolCall(effectiveToolName, rawInputText)
+            .takeIf { it.isNotBlank() && !it.equals(effectiveToolName, ignoreCase = true) }
+
         val metaMap = mutableMapOf("openCodeTool" to "true")
         val lower = effectiveToolName.lowercase()
         val isListToolName = lower == "ls" || lower == "list" || lower == "list_directory" ||
@@ -575,7 +657,14 @@ class OpenCodeClient(private val context: Context) {
             metaObj?.optString("type", "").equals("directory", ignoreCase = true) ||
             state.outputBuf.toString().trimStart().startsWith("<directory>", ignoreCase = true)
 
-        var evType = mapToolEventType(effectiveToolName)
+        var evType = when {
+            formattedCodeModeTitle != null && formattedCodeModeTitle.startsWith("Read ") -> ActivityEventType.FILE_READ
+            formattedCodeModeTitle != null && formattedCodeModeTitle.startsWith("Edit ") -> ActivityEventType.FILE_WRITE
+            formattedCodeModeTitle != null && formattedCodeModeTitle.startsWith("Search ") -> ActivityEventType.SEARCH
+            formattedCodeModeTitle != null && formattedCodeModeTitle.startsWith("Ran ") -> ActivityEventType.TERMINAL_COMMAND
+            formattedCodeModeTitle != null -> ActivityEventType.TOOL_CALL
+            else -> mapToolEventType(effectiveToolName)
+        }
         if (evType == ActivityEventType.TERMINAL_COMMAND && !rawCommand.isNullOrBlank()) {
             val shellInspection = parseShellFileInspection(
                 command = rawCommand,
@@ -713,6 +802,7 @@ class OpenCodeClient(private val context: Context) {
             }
         }
         val displayTitle = when {
+            !formattedCodeModeTitle.isNullOrBlank() -> formattedCodeModeTitle
             metaMap["canonicalTool"] == "list_directory" -> {
                 val dirName = resolvedAbsFilePath?.let { File(it).name.ifBlank { it } }
                     ?: rawFilePath?.let { File(it).name.ifBlank { it } }
@@ -961,6 +1051,35 @@ class OpenCodeClient(private val context: Context) {
         runCatching { activeStreamCall?.cancel() }
     }
 
+    @Volatile private var lastStreamEventAtMs: Long = System.currentTimeMillis()
+
+    fun getLastStreamActivityMs(): Long = lastStreamEventAtMs
+
+    fun probeOrRecoverAfterResume(): Boolean {
+        if (cancelled.get()) return true
+        val activeCall = activeStreamCall
+        val sid = activeSessionId
+        val srv = OpenCodeEngineManager.getInstance(appContext).getRunningServerIfAlive()
+        if (srv == null) {
+            activeCall?.cancel()
+            return false
+        }
+        val alive = runCatching {
+            val probeUrl = if (!sid.isNullOrBlank()) "${srv.baseUrl}/api/session/$sid" else "${srv.baseUrl}/global/health"
+            val req = Request.Builder()
+                .url(probeUrl)
+                .header("Authorization", Credentials.basic("opencode", srv.password))
+                .get()
+                .build()
+            client.newCall(req).execute().use { it.isSuccessful }
+        }.getOrDefault(false)
+        if (!alive) {
+            activeCall?.cancel()
+            return false
+        }
+        return true
+    }
+
     fun cancelAndAbortSync(timeoutMs: Long = 700L) {
         cancelled.set(true)
         markSessionInterrupted(activeChatSessionId, activeProjectRoot, true)
@@ -988,9 +1107,7 @@ class OpenCodeClient(private val context: Context) {
         imageBase64: String? = null,
         imageMimeType: String? = null
     ): OpenCodeTurnResult = withContext(Dispatchers.IO) {
-        val isOpenCodeProvider = providerId.equals("opencode", ignoreCase = true) ||
-            providerId.equals("opencode_zen", ignoreCase = true) ||
-            providerId.equals("opencode-zen", ignoreCase = true)
+        val isOpenCodeProvider = OpenCodeAuthClient.isOpenCodeProviderOrModel(providerId, modelId)
 
         if (!isOpenCodeProvider) {
             return@withContext executeSinglePromptAttempt(
@@ -1009,89 +1126,189 @@ class OpenCodeClient(private val context: Context) {
 
         val authClient = OpenCodeAuthClient.getInstance(appContext)
         val excludedCredIds = mutableSetOf<String>()
+        val triedFreeModels = mutableSetOf<String>()
+        val triedProxyForKeys = mutableSetOf<String>()
+        var currentModelId = modelId
+        var useLegacyProxyForCurrentModel = false
         var useBuiltinFreeFallback = false
+        var forceFreshSessionRecovery = false
+        var compactSessionNext = false
+        var retriedRejectedSessionOnce = false
+        var compactedOnce = false
+        val autoSwitchEnabled = runCatching {
+            com.tom.rv2ide.artificial.dialogs.ProviderSwitchDialog(appContext).isAutoSwitchEnabled()
+        }.getOrDefault(true)
+        val poolSize = authClient.getOpenCodePoolSize().coerceAtLeast(1)
+        val maxAttempts = (poolSize * 2 + 10).coerceIn(10, 24)
 
-        for (attempt in 0 until 4) {
+        for (attempt in 0 until maxAttempts) {
             val res = executeSinglePromptAttempt(
                 userPrompt = userPrompt,
                 attachmentContext = attachmentContext,
                 projectRoot = projectRoot,
                 chatSessionId = chatSessionId,
                 providerId = providerId,
-                modelId = modelId,
+                modelId = currentModelId,
                 callback = callback,
                 imageBase64 = imageBase64,
                 imageMimeType = imageMimeType,
-                forceBuiltinFreeProxy = useBuiltinFreeFallback
+                forceBuiltinFreeProxy = useBuiltinFreeFallback,
+                forceLegacyProxy = useLegacyProxyForCurrentModel,
+                forceCreateFreshSession = forceFreshSessionRecovery,
+                compactSessionMode = compactSessionNext
             )
+            forceFreshSessionRecovery = false
+            compactSessionNext = false
             if (res.success || cancelled.get() || res.modifiedFiles.isNotEmpty() || res.finalText.isNotBlank()) {
                 return@withContext res
             }
             val errMsg = res.errorMessage
-            if (!isOpenCodeRotatableError(errMsg) || useBuiltinFreeFallback) {
-                return@withContext res
+            if (isSessionRejectedError(errMsg) && !retriedRejectedSessionOnce) {
+                retriedRejectedSessionOnce = true
+                clearMappedServerSessionId(chatSessionId, projectRoot)
+                engineMgr.refreshConfigAndReloadIfAlive(modelId = currentModelId, workspaceDir = projectRoot, providerId = providerId)
+                forceFreshSessionRecovery = true
+                callback.onProcessing("Session reset detected — recreating OpenCode session with project rules...")
+                continue
             }
 
-            val lowerErr = errMsg.orEmpty().lowercase()
-            val isAuthErr = lowerErr.contains("401") || lowerErr.contains("403") ||
-                lowerErr.contains("unauthorized") || lowerErr.contains("token expired") ||
-                lowerErr.contains("invalid api key")
-            val isExhausted = lowerErr.contains("402") || lowerErr.contains("insufficient_quota") ||
-                lowerErr.contains("credits exhausted") || lowerErr.contains("quota exhausted")
-            val cooldownSec = extractCooldownSecondsFromError(errMsg)
+            // Smart session compaction only on explicit payload/context-length refusals (> 20k chars)
+            if (!compactedOnce && res.promptCharCount > 20_000 && isPayloadOrContextLimitError(errMsg)) {
+                compactedOnce = true
+                clearMappedServerSessionId(chatSessionId, projectRoot)
+                engineMgr.refreshConfigAndReloadIfAlive(modelId = currentModelId, workspaceDir = projectRoot, providerId = providerId)
+                forceFreshSessionRecovery = true
+                compactSessionNext = true
+                callback.onProcessing("Large session detected (${res.promptCharCount} chars) — compacting session & retrying...")
+                continue
+            }
 
-            val (prevCred, nextCred) = authClient.rotateToNextHealthyCredential(
-                failingCredId = null,
-                isExhausted = isExhausted,
-                isAuthError = isAuthErr,
-                cooldownSeconds = cooldownSec,
-                summary = when {
-                    isAuthErr -> "Session expired"
-                    isExhausted -> "Quota exhausted"
-                    else -> "429 Cooldown (${cooldownSec}s)"
-                },
-                excludedIds = excludedCredIds
-            )
-            if (prevCred != null) excludedCredIds.add(prevCred.id)
-
-            if (nextCred != null) {
-                val prevLabel = prevCred?.email?.ifBlank { prevCred.label } ?: "OpenCode account"
-                val nextLabel = nextCred.email.ifBlank { nextCred.label }
-                val rotTitle = "OpenCode rotated to $nextLabel ($prevLabel rate-limited)"
-                callback.onProcessing(rotTitle)
+            // Automatic fallback from Direct Native Bun (`opencode/<model>`) to legacy `cursed-proxy/<model>`
+            val normModelKey = normalizeOpenCodeModelSlug(currentModelId).lowercase(java.util.Locale.ROOT)
+            val proxyTryKey = "${if (useBuiltinFreeFallback) "free" else "auth"}:$normModelKey"
+            if (!useLegacyProxyForCurrentModel &&
+                proxyTryKey !in triedProxyForKeys &&
+                isDirectNativeFallbackEligibleError(errMsg, res.nativeImageFailed)
+            ) {
+                triedProxyForKeys.add(proxyTryKey)
+                useLegacyProxyForCurrentModel = true
+                clearMappedServerSessionId(chatSessionId, projectRoot)
+                engineMgr.refreshConfigAndReloadIfAlive(modelId = currentModelId, workspaceDir = projectRoot, providerId = providerId)
+                forceFreshSessionRecovery = true
+                val proxyFallbackTitle = "Direct OpenCode failed · falling back to ACS Proxy…"
+                callback.onProcessing(proxyFallbackTitle)
                 callback.onActivityEvent(
                     AgentActivityEvent(
-                        id = "oc_rotate_${System.currentTimeMillis()}",
+                        id = "oc_proxy_fallback_${System.currentTimeMillis()}",
                         eventType = ActivityEventType.TASK_PROGRESS,
-                        title = rotTitle,
-                        subtitle = "OpenCode Auto-Failover",
+                        title = proxyFallbackTitle,
+                        subtitle = errMsg?.take(120),
                         status = ActivityEventStatus.COMPLETED
                     )
                 )
-                clearMappedServerSessionId(chatSessionId, projectRoot)
                 continue
             }
 
-            if (isFreeOpenCodeModel(modelId)) {
-                useBuiltinFreeFallback = true
-                callback.onProcessing("All OpenCode accounts on cooldown — switching to Built-in Free Models...")
-                clearMappedServerSessionId(chatSessionId, projectRoot)
-                continue
+            if (!isOpenCodeRotatableError(errMsg)) {
+                return@withContext res
             }
 
-            val cachedCreds = authClient.getCachedCredentials()
-                .filter { it.integrationId.equals("opencode", ignoreCase = true) }
-            val nextResetText = cachedCreds
-                .map { authClient.getCredentialQuotaInfo(it.id) }
-                .filter { it.isRateLimited && it.cooldownUntilMs > System.currentTimeMillis() }
-                .minByOrNull { it.cooldownUntilMs }
-                ?.statusText
-            val finalErr = if (!nextResetText.isNullOrBlank()) {
-                "All OpenCode accounts are currently on cooldown ($nextResetText). Try again shortly or switch to a Built-in Free Model."
-            } else {
-                errMsg
+            val lowerErr = errMsg.orEmpty().lowercase(java.util.Locale.ROOT)
+            val isPureAuthErr = (
+                lowerErr.contains("401") || lowerErr.contains("403") ||
+                    lowerErr.contains("unauthorized") || lowerErr.contains("token expired") ||
+                    lowerErr.contains("invalid api key")
+                ) && !lowerErr.contains("429") && !lowerErr.contains("limit") && !lowerErr.contains("quota")
+
+            if (!useBuiltinFreeFallback) {
+                val (prevCred, nextCred) = authClient.rotateToNextHealthyCredential(
+                    failingCredId = null,
+                    isExhausted = false,
+                    isAuthError = isPureAuthErr,
+                    cooldownSeconds = 0L,
+                    summary = if (isPureAuthErr) "Session expired" else null,
+                    resetAtMs = 0L,
+                    excludedIds = excludedCredIds,
+                    modelId = currentModelId,
+                    workspaceDir = projectRoot
+                )
+                if (prevCred != null) excludedCredIds.add(prevCred.id)
+
+                if (nextCred != null) {
+                    val prevLabel = prevCred?.email?.ifBlank { prevCred.label } ?: "OpenCode account"
+                    val rawNextEmail = nextCred.email.ifBlank { nextCred.label }
+                    val maskedNext = if (rawNextEmail.contains("@")) {
+                        com.tom.rv2ide.artificial.auth.EmailMasker.maskEmail(rawNextEmail, hidden = true)
+                    } else {
+                        rawNextEmail
+                    }
+                    val rotTitle = "Switched OpenCode account to $maskedNext"
+                    android.os.Handler(android.os.Looper.getMainLooper()).post {
+                        runCatching {
+                            android.widget.Toast.makeText(appContext, rotTitle, android.widget.Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                    callback.onProcessing(rotTitle)
+                    callback.onActivityEvent(
+                        AgentActivityEvent(
+                            id = "oc_rotate_${System.currentTimeMillis()}",
+                            eventType = ActivityEventType.TASK_PROGRESS,
+                            title = rotTitle,
+                            subtitle = "Failover from $prevLabel",
+                            status = ActivityEventStatus.COMPLETED
+                        )
+                    )
+                    useLegacyProxyForCurrentModel = false
+                    triedProxyForKeys.remove("auth:$normModelKey")
+                    clearMappedServerSessionId(chatSessionId, projectRoot)
+                    engineMgr.refreshConfigAndReloadIfAlive(modelId = currentModelId, workspaceDir = projectRoot, providerId = providerId)
+                    forceFreshSessionRecovery = true
+                    continue
+                }
+
+                val hasConfiguredOpenCodeAuth = authClient.getOpenCodePoolSize() > 0 ||
+                    runCatching {
+                        com.tom.rv2ide.artificial.auth.OAuthAccountRegistry.getInstance(appContext).getAccounts("opencode").isNotEmpty() ||
+                            com.tom.rv2ide.artificial.providers.ProviderKeyPoolManager.getInstance(appContext).getKeys("opencode").isNotEmpty()
+                    }.getOrDefault(false)
+                if (isFreeOpenCodeModel(currentModelId) && hasConfiguredOpenCodeAuth) {
+                    useBuiltinFreeFallback = true
+                    useLegacyProxyForCurrentModel = false
+                    callback.onProcessing("Trying keyless OpenCode Free mode...")
+                    clearMappedServerSessionId(chatSessionId, projectRoot)
+                    forceFreshSessionRecovery = true
+                    continue
+                }
             }
-            return@withContext res.copy(errorMessage = finalErr)
+
+            // Only after BOTH Direct Native Bun AND legacy cursed-proxy fail, attempt free-model failover
+            if (autoSwitchEnabled && isFreeOpenCodeModel(currentModelId)) {
+                triedFreeModels.add(normModelKey)
+                val nextFreeModel = buildFreeOpenCodeFallbackModels(currentModelId).firstOrNull { cand ->
+                    cand.lowercase(java.util.Locale.ROOT) !in triedFreeModels
+                }
+                if (nextFreeModel != null) {
+                    val switchMsg = "Model busy · switching to $nextFreeModel…"
+                    currentModelId = nextFreeModel
+                    useLegacyProxyForCurrentModel = false
+                    callback.onProcessing(switchMsg)
+                    callback.onActivityEvent(
+                        AgentActivityEvent(
+                            id = "oc_modelfailover_${System.currentTimeMillis()}",
+                            eventType = ActivityEventType.TASK_PROGRESS,
+                            title = switchMsg,
+                            subtitle = "OpenCode Free Model Failover",
+                            status = ActivityEventStatus.COMPLETED
+                        )
+                    )
+                    clearMappedServerSessionId(chatSessionId, projectRoot)
+                    engineMgr.refreshConfigAndReloadIfAlive(modelId = currentModelId, workspaceDir = projectRoot, providerId = providerId)
+                    forceFreshSessionRecovery = true
+                    continue
+                }
+            }
+
+            return@withContext res.copy(errorMessage = errMsg)
         }
 
         return@withContext OpenCodeTurnResult(
@@ -1099,7 +1316,7 @@ class OpenCodeClient(private val context: Context) {
             finalText = "",
             modifiedFiles = emptyList(),
             rollbackSessionId = null,
-            errorMessage = "All OpenCode accounts failed or are on cooldown."
+            errorMessage = "OpenCode request failed across available credentials."
         )
     }
 
@@ -1113,7 +1330,10 @@ class OpenCodeClient(private val context: Context) {
         callback: AIAgentManager.AIAgentCallback,
         imageBase64: String? = null,
         imageMimeType: String? = null,
-        forceBuiltinFreeProxy: Boolean = false
+        forceBuiltinFreeProxy: Boolean = false,
+        forceLegacyProxy: Boolean = false,
+        forceCreateFreshSession: Boolean = false,
+        compactSessionMode: Boolean = false
     ): OpenCodeTurnResult = withContext(Dispatchers.IO) {
         cancelled.set(false)
         val rollbackSessionId = "oc_${UUID.randomUUID().toString().take(12)}"
@@ -1121,27 +1341,40 @@ class OpenCodeClient(private val context: Context) {
             runCatching { AutonomousRollbackManager.startSession(rollbackSessionId, projectRoot) }
         }
 
-        val hasIncomingImage = !imageBase64.isNullOrBlank()
-        val (optimizedImgB64, optimizedImgMime) = if (hasIncomingImage) {
-            com.tom.rv2ide.artificial.chat.ImageShrinker.optimizeForVision(
-                base64 = imageBase64!!,
-                mimeType = imageMimeType,
-                maxDimensionPx = 1024,
-                initialQuality = 78,
-                targetMaxBytes = 175 * 1024
-            )
+        val incomingImages = com.tom.rv2ide.artificial.vision.VisionBridgeManager
+            .decodeMultiImagePayload(imageBase64, imageMimeType)
+        val hasIncomingImage = incomingImages.isNotEmpty()
+        val perImageMaxBytes = if (incomingImages.size > 3) 120 * 1024 else 175 * 1024
+        val optimizedImages = if (hasIncomingImage) {
+            incomingImages.map { part ->
+                val (b64, mime) = com.tom.rv2ide.artificial.chat.ImageShrinker.optimizeForVision(
+                    base64 = part.base64,
+                    mimeType = part.mimeType,
+                    maxDimensionPx = 1024,
+                    initialQuality = 78,
+                    targetMaxBytes = perImageMaxBytes
+                )
+                com.tom.rv2ide.artificial.vision.VisionBridgeManager.EncodedImagePart(b64, mime)
+            }
         } else {
-            null to null
+            emptyList()
         }
+        val (optimizedImgB64, optimizedImgMime) = com.tom.rv2ide.artificial.vision.VisionBridgeManager
+            .encodeMultiImagePayload(optimizedImages)
+
+        val isOpenCodeProv = OpenCodeAuthClient.isOpenCodeProviderOrModel(providerId, modelId)
+        val proxyRouteModelId = if (isOpenCodeProv) normalizeOpenCodeModelSlug(modelId) else modelId.trim().removePrefix("cursed-proxy/")
 
         val llmProxy = LocalAgentLlmProxy.getInstance(appContext)
         llmProxy.activeProjectRoot = projectRoot
         llmProxy.setActiveTurnRoute(
             providerId = providerId,
-            modelId = modelId,
+            modelId = proxyRouteModelId,
             chatSessionId = chatSessionId,
             imageBase64 = optimizedImgB64,
-            imageMimeType = optimizedImgMime
+            imageMimeType = optimizedImgMime,
+            forceAnonymousFree = forceBuiltinFreeProxy,
+            isOpenCodeEngine = true
         )
 
         val preSnapshot = if (projectRoot != null && projectRoot.exists()) snapshotFileTimestamps(projectRoot) else emptyMap()
@@ -1149,15 +1382,28 @@ class OpenCodeClient(private val context: Context) {
         val hookWarnings = mutableListOf<String>()
         var toolCount = 0
         val accumulatedText = StringBuilder()
+        var composedPromptLen = 0
 
         try {
             activeChatSessionId = chatSessionId
             activeProjectRoot = projectRoot
-            callback.onProcessing("Starting native OpenCode server...")
+            if (isOpenCodeProv) {
+                runCatching {
+                    OpenCodeAuthClient.getInstance(appContext).syncAuthStoreForActiveTarget(
+                        forceAnonymousFree = forceBuiltinFreeProxy,
+                        modelId = modelId,
+                        workspaceDir = projectRoot
+                    )
+                }
+            }
+            val (ocProviderId, ocModelId) = resolveOpenCodeTargetModel(providerId, modelId, forceLegacyProxy)
+            callback.onProcessing(
+                if (forceLegacyProxy) "Starting OpenCode via ACS Proxy ($ocModelId)..."
+                else "Starting native OpenCode server..."
+            )
             val srv = engineMgr.ensureServerRunning(modelId = modelId, workspaceDir = projectRoot, providerId = providerId)
             activeServer = srv
             val auth = Credentials.basic("opencode", srv.password)
-            val (ocProviderId, ocModelId) = resolveOpenCodeTargetModel(providerId, modelId, forceBuiltinFreeProxy)
 
             val wasInterruptedBefore = wasSessionInterrupted(chatSessionId, projectRoot)
             var (sessionId, createdFreshSession) = ensureOpenCodeSession(
@@ -1167,20 +1413,21 @@ class OpenCodeClient(private val context: Context) {
                 ocProviderId = ocProviderId,
                 ocModelId = ocModelId,
                 projectRoot = projectRoot,
-                forceCreate = false
+                forceCreate = forceCreateFreshSession
             )
             activeSessionId = sessionId
             markSessionInterrupted(chatSessionId, projectRoot, true)
 
             val recoveryContextBlock = if (createdFreshSession || wasInterruptedBefore) {
-                buildSessionRecoveryContextBlock(chatSessionId, userPrompt)
+                buildSessionRecoveryContextBlock(chatSessionId, userPrompt, compact = compactSessionMode)
             } else ""
 
-            // Expand /skill-name trigger if used + expose available skills index (including REA skills)
+            // Expand /skill-name trigger if used in composer; enforce explicit-only skills otherwise
             val skillMgr = SkillManager.getInstance(appContext)
             val skillRes = skillMgr.resolveSlashSkillInvocation(userPrompt, projectRoot)
             val effectiveUserPrompt = skillRes?.cleanedUserPrompt ?: userPrompt
-            val skillsIndexBlock = if (skillRes == null) {
+            val explicitSkillAsk = com.tom.rv2ide.artificial.hermes.AcpAgentClient.isExplicitSkillQuestion(userPrompt)
+            val skillsIndexBlock = if (skillRes == null && explicitSkillAsk) {
                 skillMgr.buildAvailableSkillsPromptBlock(projectRoot)
             } else ""
 
@@ -1206,15 +1453,37 @@ class OpenCodeClient(private val context: Context) {
                     appendLine(rulesPrompt)
                     appendLine()
                 }
+                if (createdFreshSession) {
+                    val activeRulesFile = engineMgr.getActiveRulesFile()
+                    val fileRules = if (activeRulesFile.isFile) {
+                        runCatching { activeRulesFile.readText(Charsets.UTF_8).trim() }.getOrDefault("")
+                    } else ""
+                    if (fileRules.isNotBlank() && rulesPrompt.isBlank()) {
+                        appendLine(fileRules)
+                        appendLine()
+                    } else {
+                        appendLine("[Android Execution & Persistence Policy]")
+                        appendLine(com.tom.rv2ide.artificial.mcp.BuiltInMcpServerBridge.ANDROID_EXECUTION_PERSISTENCE_POLICY)
+                        appendLine()
+                    }
+                }
                 if (!skillRes?.systemDirective.isNullOrBlank()) {
                     appendLine(skillRes!!.systemDirective)
                     appendLine()
                 } else if (skillsIndexBlock.isNotBlank()) {
                     appendLine(skillsIndexBlock)
                     appendLine()
+                } else {
+                    appendLine("[EXPLICIT-ONLY SKILLS]: No `/<skill>` command was invoked. NEVER call `skill`, `skill_view`, `skills_list`, or read any skill file on this turn.")
+                    appendLine()
                 }
                 if (!sanitizedAttachmentCtx.isNullOrBlank()) {
-                    appendLine(sanitizedAttachmentCtx)
+                    val effectiveAttach = if (compactSessionMode && sanitizedAttachmentCtx.length > 4_000) {
+                        sanitizedAttachmentCtx.take(4_000) + "\n...[compacted]"
+                    } else {
+                        sanitizedAttachmentCtx
+                    }
+                    appendLine(effectiveAttach)
                     appendLine()
                 }
                 if (recoveryContextBlock.isNotBlank()) {
@@ -1222,11 +1491,13 @@ class OpenCodeClient(private val context: Context) {
                     appendLine()
                 }
                 if (hasIncomingImage && isVerifiedVisionForPrompt(providerId, modelId)) {
-                    appendLine("[Image Attachment: An image is attached directly in this message. Inspect the visual content directly; do NOT call read, ls, or bash to look for image files on disk.]")
+                    val imgCountNote = if (optimizedImages.size > 1) "${optimizedImages.size} images are" else "An image is"
+                    appendLine("[Image Attachment: $imgCountNote attached directly in this message. Inspect the visual content directly; do NOT call read, ls, or bash to look for image files on disk.]")
                     appendLine()
                 }
                 append(sanitizedPrompt)
             }
+            composedPromptLen = composedPrompt.length
 
             // Open SSE event stream before sending prompt so we never miss fast tokens/tool calls
             val promptMsgId = "msg_${UUID.randomUUID().toString().replace("-", "").take(12)}"
@@ -1252,6 +1523,9 @@ class OpenCodeClient(private val context: Context) {
             val textParts = LinkedHashMap<String, StringBuilder>()
             val reasoningParts = LinkedHashMap<String, StringBuilder>()
             val reasoningStartMs = HashMap<String, Long>()
+            val lastReasoningEmitMs = HashMap<String, Long>()
+            var lastTextEmitMs = 0L
+            val pendingTextDeltaBuf = StringBuilder()
             val toolStates = LinkedHashMap<String, OpenCodeToolCallState>()
             val seenToolIds = HashSet<String>()
             val anonymousToolSeq = java.util.concurrent.atomic.AtomicInteger(0)
@@ -1261,10 +1535,22 @@ class OpenCodeClient(private val context: Context) {
             var lastStepError: String? = null
             var turnDone = false
 
+            fun flushTextDeltaIfPending(force: Boolean = false) {
+                if (pendingTextDeltaBuf.isEmpty()) return
+                val now = System.currentTimeMillis()
+                if (!force && accumulatedText.length > 512 && (now - lastTextEmitMs) < 90L) return
+                val deltaOut = pendingTextDeltaBuf.toString()
+                pendingTextDeltaBuf.setLength(0)
+                lastTextEmitMs = now
+                val safe = RawToolCallFallbackParser.stripRawToolMarkupForDisplay(accumulatedText.toString())
+                callback.onStreamTextDelta(deltaOut, safe)
+            }
+
             fun finalizeRunningEvents(
                 terminalStatus: ActivityEventStatus = ActivityEventStatus.COMPLETED,
                 errorReason: String? = null
             ) {
+                flushTextDeltaIfPending(force = true)
                 val now = System.currentTimeMillis()
                 for ((rKey, rBuf) in reasoningParts) {
                     val txt = rBuf.toString().trim()
@@ -1322,13 +1608,23 @@ class OpenCodeClient(private val context: Context) {
                 }
             }
 
-            fun appendTextDeltaForKey(partKey: String, deltaChunk: String) {
-                if (deltaChunk.isEmpty()) return
-                val partBuf = textParts.getOrPut(partKey) { StringBuilder() }
-                partBuf.append(deltaChunk)
-                rebuildAccumulatedFromParts()
-                val safe = RawToolCallFallbackParser.stripRawToolMarkupForDisplay(accumulatedText.toString())
-                callback.onStreamTextDelta(deltaChunk, safe)
+            fun appendTextDeltaForKey(partKey: String, deltaChunk: String, flushNow: Boolean = false) {
+                lastStreamEventAtMs = System.currentTimeMillis()
+                if (deltaChunk.isEmpty()) {
+                    if (flushNow) flushTextDeltaIfPending(force = true)
+                    return
+                }
+                val existed = textParts[partKey]
+                val partBuf = existed ?: StringBuilder().also { textParts[partKey] = it }
+                if (textParts.size == 1 && existed != null) {
+                    partBuf.append(deltaChunk)
+                    accumulatedText.append(deltaChunk)
+                } else {
+                    partBuf.append(deltaChunk)
+                    rebuildAccumulatedFromParts()
+                }
+                pendingTextDeltaBuf.append(deltaChunk)
+                flushTextDeltaIfPending(force = flushNow)
             }
 
             try {
@@ -1360,10 +1656,7 @@ class OpenCodeClient(private val context: Context) {
                             var attemptSessionId = sessionId
                             var retriedSession = false
                             while (true) {
-                                val hasImage = !optimizedImgB64.isNullOrBlank() && isVerifiedVisionForPrompt(providerId, modelId)
-                                val imgMime = optimizedImgMime ?: "image/jpeg"
-                                val imgExt = if (imgMime.contains("png", ignoreCase = true)) "png" else "jpg"
-                                val dataUrl = if (hasImage) "data:$imgMime;base64,$optimizedImgB64" else null
+                                val hasImage = optimizedImages.isNotEmpty() && isVerifiedVisionForPrompt(providerId, modelId)
 
                                 fun postPromptJson(urlPath: String, jsonBody: String): Pair<Int, String> {
                                     val pReq = Request.Builder()
@@ -1376,18 +1669,26 @@ class OpenCodeClient(private val context: Context) {
                                     }
                                 }
 
-                                val (respCode, respBody) = if (hasImage && dataUrl != null) {
-                                    val filePart = JSONObject().apply {
-                                        put("type", "file")
-                                        put("mime", imgMime)
-                                        put("filename", "attached_image.$imgExt")
-                                        put("url", dataUrl)
+                                val (respCode, respBody) = if (hasImage) {
+                                    val partsArray = JSONArray()
+                                    optimizedImages.forEachIndexed { imgIdx, imgPart ->
+                                        val imgMime = imgPart.mimeType.ifBlank { "image/jpeg" }
+                                        val imgExt = if (imgMime.contains("png", ignoreCase = true)) "png" else "jpg"
+                                        val dataUrl = "data:$imgMime;base64,${imgPart.base64}"
+                                        partsArray.put(
+                                            JSONObject().apply {
+                                                put("type", "file")
+                                                put("mime", imgMime)
+                                                put("filename", if (optimizedImages.size == 1) "attached_image.$imgExt" else "attached_image_${imgIdx + 1}.$imgExt")
+                                                put("url", dataUrl)
+                                            }
+                                        )
                                     }
-                                    // Primary: exact OpenCode /api/session/{id}/prompt with FilePartInput in parts[]
+                                    // Primary: exact OpenCode /api/session/{id}/prompt with FilePartInput array in parts[]
                                     val promptWithParts = JSONObject().apply {
                                         put("id", promptMsgId)
                                         put("text", composedPrompt)
-                                        put("parts", JSONArray().put(filePart))
+                                        put("parts", partsArray)
                                     }.toString()
                                     val primaryRes = postPromptJson("/api/session/$attemptSessionId/prompt", promptWithParts)
                                     if (primaryRes.first in 200..299) {
@@ -1397,7 +1698,7 @@ class OpenCodeClient(private val context: Context) {
                                         val promptWithFiles = JSONObject().apply {
                                             put("id", promptMsgId)
                                             put("text", composedPrompt)
-                                            put("files", JSONArray().put(filePart))
+                                            put("files", partsArray)
                                         }.toString()
                                         postPromptJson("/api/session/$attemptSessionId/prompt", promptWithFiles)
                                     }
@@ -1419,7 +1720,7 @@ class OpenCodeClient(private val context: Context) {
                                     if (isInvalidSession && !retriedSession) {
                                         "retry" to ""
                                     } else {
-                                        "err" to "OpenCode prompt rejected (HTTP $respCode): ${respBody.take(220)}"
+                                        "err" to "OpenCode prompt rejected (HTTP $respCode): ${respBody.take(600)}"
                                     }
                                 }
                                 when (outcome.first) {
@@ -1461,7 +1762,7 @@ class OpenCodeClient(private val context: Context) {
                         start()
                     }
 
-                    callback.onProcessing("OpenCode working...")
+                    callback.onProcessing(if (forceLegacyProxy) "OpenCode working (ACS Proxy)..." else "OpenCode working...")
                     val reader = BufferedReader(InputStreamReader(resp.body!!.byteStream()))
                     val dataBuf = StringBuilder()
 
@@ -1506,7 +1807,7 @@ class OpenCodeClient(private val context: Context) {
 
                                     when {
                                         evType == "session.execution.started" -> {
-                                            callback.onProcessing("OpenCode working...")
+                                            callback.onProcessing(if (forceLegacyProxy) "OpenCode working (ACS Proxy)..." else "OpenCode working...")
                                         }
                                         evType == "session.step.started" -> {
                                             finalizeStaleReadToolsBeforeNextStep("Previous tool step did not complete")
@@ -1533,7 +1834,9 @@ class OpenCodeClient(private val context: Context) {
                                             val fullPart = props.optString("text", "")
                                             val curLen = textParts[key]?.length ?: 0
                                             if (fullPart.length > curLen) {
-                                                appendTextDeltaForKey(key, fullPart.substring(curLen))
+                                                appendTextDeltaForKey(key, fullPart.substring(curLen), flushNow = true)
+                                            } else {
+                                                flushTextDeltaIfPending(force = true)
                                             }
                                         }
                                         evType == "session.reasoning.started" ||
@@ -1554,19 +1857,29 @@ class OpenCodeClient(private val context: Context) {
                                                     }
                                                 }
                                             }
-                                            val thinkStr = rBuf.toString()
-                                            val dur = (System.currentTimeMillis() - startTs).coerceAtLeast(0L)
-                                            if (thinkStr.isNotBlank() || evType.endsWith(".ended")) {
-                                                callback.onActivityEvent(
-                                                    AgentActivityEvent(
-                                                        id = "oc_think_$rKey",
-                                                        eventType = ActivityEventType.THINKING,
-                                                        title = if (evType.endsWith(".ended")) "Thought" else "Thinking...",
-                                                        content = thinkStr,
-                                                        durationMs = dur,
-                                                        status = if (evType.endsWith(".ended")) ActivityEventStatus.COMPLETED else ActivityEventStatus.RUNNING
+                                            val isEnded = evType.endsWith(".ended")
+                                            val nowTs = System.currentTimeMillis()
+                                            val lastEmit = lastReasoningEmitMs[rKey] ?: 0L
+                                            val shouldEmit = isEnded ||
+                                                evType.endsWith(".started") ||
+                                                rBuf.length <= 512 ||
+                                                (nowTs - lastEmit) >= 120L
+                                            if (shouldEmit) {
+                                                val thinkStr = rBuf.toString()
+                                                if (thinkStr.isNotBlank() || isEnded) {
+                                                    lastReasoningEmitMs[rKey] = nowTs
+                                                    val dur = (nowTs - startTs).coerceAtLeast(0L)
+                                                    callback.onActivityEvent(
+                                                        AgentActivityEvent(
+                                                            id = "oc_think_$rKey",
+                                                            eventType = ActivityEventType.THINKING,
+                                                            title = if (isEnded) "Thought" else "Thinking...",
+                                                            content = thinkStr,
+                                                            durationMs = dur,
+                                                            status = if (isEnded) ActivityEventStatus.COMPLETED else ActivityEventStatus.RUNNING
+                                                        )
                                                     )
-                                                )
+                                                }
                                             }
                                         }
                                         evType == "session.step.ended" || evType == "session.step.completed" -> {
@@ -1738,10 +2051,20 @@ class OpenCodeClient(private val context: Context) {
                                                     )
                                                 }
                                             }
-                                            val statusBanner = if (!actEv.subtitle.isNullOrBlank()) {
-                                                "OpenCode · ${actEv.toolName ?: actEv.title} (${actEv.subtitle})"
+                                            val liveBannerTitle =
+                                                if (!actEv.toolName.isNullOrBlank() &&
+                                                    actEv.toolName.lowercase() !in setOf("execute", "execute_code", "code_execution", "run_code") &&
+                                                    !actEv.toolName.startsWith("functions.", ignoreCase = true) &&
+                                                    !actEv.toolName.startsWith("mcp__", ignoreCase = true)
+                                                ) {
+                                                    actEv.toolName
+                                                } else {
+                                                    actEv.title
+                                                }
+                                            val statusBanner = if (!actEv.subtitle.isNullOrBlank() && actEv.subtitle != liveBannerTitle) {
+                                                "OpenCode · $liveBannerTitle (${actEv.subtitle})"
                                             } else {
-                                                "OpenCode · ${actEv.toolName ?: actEv.title}"
+                                                "OpenCode · $liveBannerTitle"
                                             }
                                             callback.onToolStatus(statusBanner)
                                             callback.onActivityEvent(actEv)
@@ -1749,6 +2072,19 @@ class OpenCodeClient(private val context: Context) {
                                         evType == "session.retry.scheduled" -> {
                                             val attempt = props.optLong("attempt", 2L).toInt()
                                             val why = extractOpenCodeErrorMessage(props).ifBlank { "Provider busy, retrying..." }
+                                            if (accumulatedText.isEmpty() && (isOpenCodeRotatableError(why) || (!forceLegacyProxy && isOpenCodeProv && isDirectNativeFallbackEligibleError(why, false)))) {
+                                                abortServerSession(srv, auth, sessionId)
+                                                finalizeRunningEvents(ActivityEventStatus.FAILED, why)
+                                                return@withContext OpenCodeTurnResult(
+                                                    success = false,
+                                                    finalText = "",
+                                                    modifiedFiles = modifiedFiles,
+                                                    rollbackSessionId = if (modifiedFiles.isNotEmpty()) rollbackSessionId else null,
+                                                    errorMessage = why,
+                                                    nativeImageFailed = hasIncomingImage,
+                                                    promptCharCount = composedPromptLen
+                                                )
+                                            }
                                             callback.onRetry(attempt, why)
                                             callback.onProcessing("OpenCode retrying (#$attempt): ${why.take(60)}")
                                         }
@@ -1756,6 +2092,40 @@ class OpenCodeClient(private val context: Context) {
                                             val msg = extractOpenCodeErrorMessage(props)
                                             if (msg.isNotBlank()) lastStepError = msg
                                             finalizeStaleReadToolsBeforeNextStep(msg.ifBlank { "Step failed" })
+                                            if (accumulatedText.isEmpty() && (isOpenCodeRotatableError(msg) || (!forceLegacyProxy && isOpenCodeProv && isDirectNativeFallbackEligibleError(msg, false)))) {
+                                                abortServerSession(srv, auth, sessionId)
+                                                finalizeRunningEvents(ActivityEventStatus.FAILED, msg)
+                                                return@withContext OpenCodeTurnResult(
+                                                    success = false,
+                                                    finalText = "",
+                                                    modifiedFiles = modifiedFiles,
+                                                    rollbackSessionId = if (modifiedFiles.isNotEmpty()) rollbackSessionId else null,
+                                                    errorMessage = msg,
+                                                    nativeImageFailed = hasIncomingImage,
+                                                    promptCharCount = composedPromptLen
+                                                )
+                                            }
+                                        }
+                                        evType == "message.updated" -> {
+                                            val infoObj = props.optJSONObject("info") ?: props
+                                            val errMsg = extractOpenCodeErrorMessage(infoObj)
+                                                .ifBlank { extractOpenCodeErrorMessage(props) }
+                                            if (errMsg.isNotBlank()) {
+                                                lastStepError = errMsg
+                                                if (accumulatedText.isEmpty() && (isOpenCodeRotatableError(errMsg) || (!forceLegacyProxy && isOpenCodeProv && isDirectNativeFallbackEligibleError(errMsg, false)))) {
+                                                    abortServerSession(srv, auth, sessionId)
+                                                    finalizeRunningEvents(ActivityEventStatus.FAILED, errMsg)
+                                                    return@withContext OpenCodeTurnResult(
+                                                        success = false,
+                                                        finalText = "",
+                                                        modifiedFiles = modifiedFiles,
+                                                        rollbackSessionId = if (modifiedFiles.isNotEmpty()) rollbackSessionId else null,
+                                                        errorMessage = errMsg,
+                                                        nativeImageFailed = hasIncomingImage,
+                                                        promptCharCount = composedPromptLen
+                                                    )
+                                                }
+                                            }
                                         }
                                         evType == "session.execution.failed" || evType == "session.error" -> {
                                             val errMsg = extractOpenCodeErrorMessage(props)
@@ -1768,7 +2138,8 @@ class OpenCodeClient(private val context: Context) {
                                                 modifiedFiles = modifiedFiles,
                                                 rollbackSessionId = if (modifiedFiles.isNotEmpty()) rollbackSessionId else null,
                                                 errorMessage = errMsg,
-                                                nativeImageFailed = hasIncomingImage && accumulatedText.isEmpty()
+                                                nativeImageFailed = hasIncomingImage && accumulatedText.isEmpty(),
+                                                promptCharCount = composedPromptLen
                                             )
                                         }
                                         evType == "session.execution.succeeded" ||
@@ -1881,7 +2252,17 @@ class OpenCodeClient(private val context: Context) {
                                                     if (seenToolIds.add(tid)) toolCount++
                                                     val durMs = if (st.status == ActivityEventStatus.RUNNING) 0L else (System.currentTimeMillis() - st.startedAtMs).coerceAtLeast(0L)
                                                     val actEv = buildOpenCodeActivityEvent(st, stateObj ?: part, projectRoot, durMs)
-                                                    callback.onToolStatus("OpenCode · ${actEv.toolName ?: actEv.title}")
+                                                    val liveBannerTitle =
+                                                        if (!actEv.toolName.isNullOrBlank() &&
+                                                            actEv.toolName.lowercase() !in setOf("execute", "execute_code", "code_execution", "run_code") &&
+                                                            !actEv.toolName.startsWith("functions.", ignoreCase = true) &&
+                                                            !actEv.toolName.startsWith("mcp__", ignoreCase = true)
+                                                        ) {
+                                                            actEv.toolName
+                                                        } else {
+                                                            actEv.title
+                                                        }
+                                                    callback.onToolStatus("OpenCode · $liveBannerTitle")
                                                     callback.onActivityEvent(actEv)
                                                 }
                                             }
@@ -1974,9 +2355,11 @@ class OpenCodeClient(private val context: Context) {
                     if (oldMtime == null || newMtime > oldMtime) {
                         val f = File(path)
                         if (com.tom.rv2ide.artificial.rollback.ShadowGitCheckpointManager.isIgnoredBuildArtifact(f.absolutePath)) continue
-                        val rel = f.relativeToOrNull(projectRoot)?.path?.replace('\\', '/') ?: f.name
-                        runCatching {
-                            AutonomousRollbackManager.recordFilePostWrite(rollbackSessionId, projectRoot, f, rel, f.readText())
+                        if (f.length() <= 262_144L) {
+                            val rel = f.relativeToOrNull(projectRoot)?.path?.replace('\\', '/') ?: f.name
+                            runCatching {
+                                AutonomousRollbackManager.recordFilePostWrite(rollbackSessionId, projectRoot, f, rel, f.readText())
+                            }
                         }
                         EditorSyncManager.notifyFileModified(f)
                         callback.onFileModified(f.absolutePath, f.name, true)
@@ -1999,6 +2382,19 @@ class OpenCodeClient(private val context: Context) {
             }
 
             val cleanedFinal = RawToolCallFallbackParser.stripRawToolMarkupForDisplay(accumulatedText.toString()).trim()
+            if (isOpenCodeProv && !cancelled.get() && cleanedFinal.isBlank() && modifiedFiles.isEmpty() && toolCount == 0) {
+                val emptyErr = lastStepError?.takeIf { it.isNotBlank() }
+                    ?: "Empty response stream from OpenCode ($ocProviderId/$ocModelId)"
+                return@withContext OpenCodeTurnResult(
+                    success = false,
+                    finalText = "",
+                    modifiedFiles = modifiedFiles,
+                    rollbackSessionId = null,
+                    errorMessage = emptyErr,
+                    nativeImageFailed = hasIncomingImage,
+                    promptCharCount = composedPromptLen
+                )
+            }
             val finalText = cleanedFinal.ifBlank {
                 when {
                     modifiedFiles.isNotEmpty() -> {
@@ -2013,13 +2409,11 @@ class OpenCodeClient(private val context: Context) {
 
             if (!cancelled.get() && turnDone) {
                 markSessionInterrupted(chatSessionId, projectRoot, false)
-                if (providerId.equals("opencode", ignoreCase = true) ||
-                    providerId.equals("opencode_zen", ignoreCase = true) ||
-                    providerId.equals("opencode-zen", ignoreCase = true)
-                ) {
+                if (isOpenCodeProv) {
                     runCatching {
-                        val credId = if (forceBuiltinFreeProxy) "builtin_free" else null
-                        OpenCodeAuthClient.getInstance(appContext).recordCredentialTurnUsage(
+                        val ocAuth = OpenCodeAuthClient.getInstance(appContext)
+                        val credId = if (forceBuiltinFreeProxy) "builtin_free" else ocAuth.resolveActiveCredentialId()
+                        ocAuth.recordCredentialTurnUsage(
                             credId = credId,
                             requestsDelta = 1,
                             tokensDelta = turnTokensAccum
@@ -2042,7 +2436,8 @@ class OpenCodeClient(private val context: Context) {
                 modifiedFiles = modifiedFiles,
                 rollbackSessionId = if (modifiedFiles.isNotEmpty()) rollbackSessionId else null,
                 errorMessage = if (cancelled.get()) "Cancelled" else (t.message ?: t.javaClass.simpleName),
-                nativeImageFailed = hasIncomingImage && !cancelled.get() && accumulatedText.isEmpty()
+                nativeImageFailed = hasIncomingImage && !cancelled.get() && accumulatedText.isEmpty(),
+                promptCharCount = composedPromptLen
             )
         } finally {
             activeStreamCall = null
@@ -2067,7 +2462,11 @@ class OpenCodeClient(private val context: Context) {
         }.getOrDefault(false)
     }
 
-    private fun buildSessionRecoveryContextBlock(chatSessionId: String, currentPrompt: String): String {
+    private fun buildSessionRecoveryContextBlock(
+        chatSessionId: String,
+        currentPrompt: String,
+        compact: Boolean = false
+    ): String {
         val conv = runCatching {
             com.tom.rv2ide.artificial.chat.ConversationSessionManager.getInstance(appContext)
                 .getConversation(chatSessionId)
@@ -2085,27 +2484,29 @@ class OpenCodeClient(private val context: Context) {
         }
         if (priorMsgs.isEmpty()) return ""
 
-        val recent = priorMsgs.takeLast(6)
+        val recent = priorMsgs.takeLast(if (compact) 3 else 6)
+        val userLimit = if (compact) 600 else 1200
+        val bodyLimit = if (compact) 700 else 1500
         val hasInterruptedTurn = recent.any { it.role == com.tom.rv2ide.artificial.transport.ChatRole.ASSISTANT && it.isCancelled }
-        return buildString {
+        val built = buildString {
             appendLine("[Recovered Conversation Context — New Server Session]")
             if (hasInterruptedTurn) {
                 appendLine("The previous turn was interrupted before finishing. Continue seamlessly from the partial progress below.")
             }
             for (m in recent) {
                 if (m.role == com.tom.rv2ide.artificial.transport.ChatRole.USER) {
-                    appendLine("User: ${m.content.trim().take(1200)}")
+                    appendLine("User: ${m.content.trim().take(userLimit)}")
                 } else if (m.role == com.tom.rv2ide.artificial.transport.ChatRole.ASSISTANT && !m.isError) {
                     val cleanBody = m.content
                         .replace("*(⏹️ Generation stopped by user)*", "")
                         .trim()
-                        .take(1500)
+                        .take(bodyLimit)
                     val thought = m.activityTimeline
                         .lastOrNull { it.eventType == ActivityEventType.THINKING && !it.content.isNullOrBlank() }
-                        ?.content?.trim()?.takeLast(500).orEmpty()
+                        ?.content?.trim()?.takeLast(if (compact) 250 else 500).orEmpty()
                     val toolSteps = m.activityTimeline
                         .filter { it.eventType != ActivityEventType.THINKING }
-                        .takeLast(10)
+                        .takeLast(if (compact) 5 else 10)
                         .joinToString("; ") { "${it.title} [${it.status.name.lowercase()}]" }
                     val mods = m.fileModifications.joinToString(", ") { it.fileName }
                     append("Assistant")
@@ -2127,6 +2528,7 @@ class OpenCodeClient(private val context: Context) {
             }
             append("[/Recovered Conversation Context]")
         }.trim()
+        return if (compact && built.length > 4_000) built.take(4_000) + "\n[/Recovered Conversation Context]" else built
     }
 
     private fun ensureOpenCodeSession(
@@ -2301,12 +2703,12 @@ class OpenCodeClient(private val context: Context) {
         try {
             if (cancelled.get()) {
                 approved = false
+            } else if (isTurbo) {
+                // #1 short-circuit: Turbo mode never triggers any permission prompts anywhere
+                approved = true
             } else if (isBinaryImagePath(candidatePath) && !isVerifiedVisionForPrompt(providerId, modelId)) {
                 // Text-only models cannot inspect binary images via Read; fail fast instead of blocking/hanging
                 approved = false
-            } else if (isTurbo) {
-                // Turbo mode: completely bypass external-access & tool permission prompts without touching UI/Fragment lifecycle
-                approved = true
             } else if (candidatePath != null && ActionPolicyGate.isExemptUserAttachmentPath(File(candidatePath))) {
                 approved = true
             } else {
@@ -2408,14 +2810,16 @@ class OpenCodeClient(private val context: Context) {
 
     private fun snapshotFileTimestamps(root: File): Map<String, Long> {
         val out = HashMap<String, Long>()
+        val deadlineMs = System.currentTimeMillis() + 1_200L
         fun walk(dir: File, depth: Int) {
-            if (depth > 6 || out.size > 800) return
+            if (depth > 5 || out.size > 400 || System.currentTimeMillis() > deadlineMs) return
             val children = dir.listFiles() ?: return
             for (c in children) {
+                if (System.currentTimeMillis() > deadlineMs || out.size > 400) return
                 if (c.isDirectory) {
                     if (com.tom.rv2ide.artificial.rollback.ShadowGitCheckpointManager.isIgnoredArtifactDirName(c.name)) continue
                     walk(c, depth + 1)
-                } else if (c.isFile) {
+                } else if (c.isFile && c.length() <= 262_144L) {
                     if (com.tom.rv2ide.artificial.rollback.ShadowGitCheckpointManager.isIgnoredBuildArtifact(c.absolutePath)) continue
                     out[c.absolutePath] = c.lastModified()
                 }

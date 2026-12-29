@@ -300,6 +300,7 @@ class CommandPaletteDialog(private val activity: EditorHandlerActivity) {
                 } else {
                     val nextMode = if (current) com.tom.rv2ide.preferences.internal.BuildPreferences.BUILD_MODE_GRADLE else com.tom.rv2ide.preferences.internal.BuildPreferences.BUILD_MODE_OFFLINE_NDK
                     com.tom.rv2ide.preferences.internal.BuildPreferences.buildMode = nextMode
+                    com.tom.rv2ide.lifecycle.ToolchainLifecycleManager.onBuildModeChanged(it)
                     val label = if (!current) "Offline NDK Builder" else "Standard Gradle"
                     it.flashInfo("Switched build pipeline to: $label")
                 }

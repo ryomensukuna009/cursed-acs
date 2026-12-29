@@ -28,6 +28,7 @@ import androidx.appcompat.view.menu.MenuBuilder
 import androidx.collection.MutableIntObjectMap
 import androidx.core.content.res.ResourcesCompat
 import androidx.core.view.GravityCompat
+import androidx.lifecycle.lifecycleScope
 import com.blankj.utilcode.util.ImageUtils
 import com.tom.rv2ide.R.string
 import com.tom.rv2ide.actions.ActionData
@@ -122,10 +123,11 @@ open class EditorHandlerActivity : ProjectHandlerActivity(), IEditorHandler {
 
     editorViewModel._displayedFile.observe(this) {
       this.content.editorContainer.displayedChild = it
-      val currentEd = (this.content.editorContainer.getChildAt(it) as? CodeEditorView)?.editor
-          ?: getCurrentEditor()?.editor
-      breadcrumbCoordinator?.attachEditor(currentEd)
-      stickyScrollCoordinator?.attachEditor(currentEd)
+      val editorView =
+          (this.content.editorContainer.getChildAt(it) as? CodeEditorView) ?: getCurrentEditor()
+      val attachEd = if (shouldAttachStructureCoordinators(editorView)) editorView?.editor else null
+      breadcrumbCoordinator?.attachEditor(attachEd)
+      stickyScrollCoordinator?.attachEditor(attachEd)
     }
     editorViewModel._startDrawerOpened.observe(this) { opened ->
       this.binding.editorDrawerLayout.apply {
@@ -382,10 +384,17 @@ open class EditorHandlerActivity : ProjectHandlerActivity(), IEditorHandler {
       updateTabs()
   
       onFileLoaded(editor, file)
-      breadcrumbCoordinator?.attachEditor(editor.editor)
-      stickyScrollCoordinator?.attachEditor(editor.editor)
+      val attachEd = if (shouldAttachStructureCoordinators(editor)) editor.editor else null
+      breadcrumbCoordinator?.attachEditor(attachEd)
+      stickyScrollCoordinator?.attachEditor(attachEd)
   
       return position
+  }
+
+  internal fun shouldAttachStructureCoordinators(editorView: CodeEditorView?): Boolean {
+    if (editorView == null || editorView.isVirtualizedOrLargeFile()) return false
+    val ext = editorView.file?.extension?.lowercase() ?: return true
+    return ext !in setOf("txt", "log", "dump", "csv", "tsv")
   }
 
 
@@ -429,12 +438,10 @@ open class EditorHandlerActivity : ProjectHandlerActivity(), IEditorHandler {
         return true
       }
 
-      // Use runBlocking since this method isn't suspend but editor.save() is
-      kotlinx.coroutines.runBlocking {
-        val result = editor.save()
-
+      lifecycleScope.launch(Dispatchers.IO) {
+        val result = runCatching { editor.save() }.getOrDefault(false)
         if (result) {
-          runOnUiThread {
+          withContext(Dispatchers.Main) {
             editor.file?.let { f -> refreshTabModifiedState(f) } ?: run {
               val tab = content.tabs.getTabAt(index)
               val cur = tab?.text?.toString()
@@ -445,9 +452,8 @@ open class EditorHandlerActivity : ProjectHandlerActivity(), IEditorHandler {
             }
           }
         }
-
-        result
       }
+      true
     } catch (e: Exception) {
       log.error("Error saving file: ${editor.file?.absolutePath}", e)
       false
@@ -488,10 +494,8 @@ open class EditorHandlerActivity : ProjectHandlerActivity(), IEditorHandler {
       }
     }
 
-    if (processResources) {
-      ProjectManagerImpl.getInstance().generateSources()
-    }
-
+    // Never trigger automatic resource generation / Gradle build tasks on file save.
+    // Builds run ONLY when explicitly invoked by the user or an AI build tool.
     return result.gradleSaved
   }
 
@@ -531,14 +535,11 @@ open class EditorHandlerActivity : ProjectHandlerActivity(), IEditorHandler {
       }
 
       val isGradle = fileName.endsWith(".gradle") || fileName.endsWith(".gradle.kts")
-      val isXml: Boolean = fileName.endsWith(".xml")
       if (!result.gradleSaved) {
         result.gradleSaved = modified && isGradle
       }
-
-      if (!result.xmlSaved) {
-        result.xmlSaved = modified && isXml
-      }
+      // Keep xmlSaved false so Ctrl+S / Save never auto-runs Gradle generateSources() on XML edits.
+      result.xmlSaved = false
     }
 
     val hasUnsaved = hasUnsavedFiles()
@@ -604,6 +605,11 @@ open class EditorHandlerActivity : ProjectHandlerActivity(), IEditorHandler {
       tabs.removeTabAt(index)
       editorContainer.removeViewAt(index)
     }
+
+    com.tom.rv2ide.lifecycle.ToolchainLifecycleManager.onFileTabClosed(
+        closedFile = opened,
+        remainingOpenFiles = editorViewModel.getOpenedFiles(),
+    )
 
     editorViewModel.areFilesModified = hasUnsavedFiles()
 
@@ -674,6 +680,7 @@ open class EditorHandlerActivity : ProjectHandlerActivity(), IEditorHandler {
     }
 
     editorViewModel.removeAllFiles()
+    com.tom.rv2ide.lifecycle.ToolchainLifecycleManager.onAllFileTabsClosed()
     content.apply {
       tabs.removeAllTabs()
       tabs.requestLayout()

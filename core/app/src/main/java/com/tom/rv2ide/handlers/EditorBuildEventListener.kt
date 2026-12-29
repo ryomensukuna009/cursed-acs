@@ -78,8 +78,12 @@ class EditorBuildEventListener : GradleBuildService.EventListener {
     synchronized(buildOutputBuffer) { buildOutputBuffer.setLength(0) }
   }
 
+  @Volatile private var buildStartedAtMs: Long = 0L
+
   override fun prepareBuild(buildInfo: BuildInfo) {
     checkActivity("prepareBuild") ?: return
+    buildStartedAtMs = System.currentTimeMillis()
+    activity.terminalBuildStatusLocked = false
 
     if (com.tom.rv2ide.actions.build.QuickRunWithCancellationAction.isCancellationRequested ||
         com.tom.rv2ide.builder.SharedBuildOrchestrator.isCancellationRequested()) {
@@ -162,11 +166,26 @@ class EditorBuildEventListener : GradleBuildService.EventListener {
 
     val isSyncOnly = activity.editorViewModel.isInitializing || tasks.filterNotNull().none { it.isNotBlank() }
 
+    val outputSnapshot = synchronized(buildOutputBuffer) { buildOutputBuffer.toString() }
+    val projectDir = try { com.tom.rv2ide.projects.IProjectManager.getInstance()?.projectDir } catch (_: Throwable) { null }
     try {
-      val output = synchronized(buildOutputBuffer) { buildOutputBuffer.toString() }
-      val projectDir = com.tom.rv2ide.projects.IProjectManager.getInstance()?.projectDir
-      com.tom.rv2ide.problems.ProjectProblemRegistry.getInstance().recordBuildOutput(output, projectDir, "GRADLE")
+      com.tom.rv2ide.problems.ProjectProblemRegistry.getInstance().recordBuildOutput(outputSnapshot, projectDir, "GRADLE")
     } catch (_: Throwable) {}
+    if (projectDir != null && outputSnapshot.isNotBlank()) {
+      if (isSyncOnly) {
+        com.tom.rv2ide.utils.BuildLogErrorExtractor.writeInitLogAsync(
+            projectDir,
+            outputSnapshot,
+            "Event: GradleBuildService.onBuildSuccessful (syncOnly=true)"
+        )
+      } else {
+        com.tom.rv2ide.utils.BuildLogErrorExtractor.writeBuildLogAsync(
+            projectDir,
+            outputSnapshot,
+            "Tasks: ${tasks.filterNotNull().joinToString(" ")} | Status: SUCCESS"
+        )
+      }
+    }
 
     analyzeCurrentFile()
 
@@ -176,14 +195,25 @@ class EditorBuildEventListener : GradleBuildService.EventListener {
     activity.hideProgressIndicator()
 
     if (isSyncOnly) {
-      log.info("Project sync/initialization completed successfully")
-      activity.setStatus("Project Ready")
-      activity.content.bottomSheet.appendBuildOut("[Project Initialization Completed Successfully]")
-      com.tom.rv2ide.problems.ProjectProblemRegistry.getInstance().setBuildState(
-          com.tom.rv2ide.fragments.sidebar.BuildState.IDLE,
-          "Project Ready"
-      )
+      val autoFixRunning = com.tom.rv2ide.toolchain.ProjectAutoFixOrchestrator.liveState.value.isRunning
+      val workspaceValid =
+          (try { com.tom.rv2ide.projects.IProjectManager.getInstance() } catch (_: Throwable) { null }
+              as? com.tom.rv2ide.projects.internal.ProjectManagerImpl)?.hasValidWorkspaceLoaded() == true
+      log.info("Project sync completed (autoFixRunning={}, workspaceValid={})", autoFixRunning, workspaceValid)
+      activity.content.bottomSheet.appendBuildOut("[Gradle Sync Completed]")
+      if (!autoFixRunning && workspaceValid) {
+        activity.unlockAndSetStatus("Project Ready", android.view.Gravity.CENTER)
+        com.tom.rv2ide.problems.ProjectProblemRegistry.getInstance().setBuildState(
+            com.tom.rv2ide.fragments.sidebar.BuildState.IDLE,
+            "Project Ready"
+        )
+      } else if (!autoFixRunning) {
+        activity.unlockAndSetStatus("Verifying project structure...", android.view.Gravity.CENTER)
+      }
     } else {
+      val elapsedSec = if (buildStartedAtMs > 0L) ((System.currentTimeMillis() - buildStartedAtMs) / 1000L).coerceAtLeast(1L) else 0L
+      val statusLabel = if (elapsedSec > 0L) "Build Successful · ${elapsedSec}s" else "Build Successful"
+      activity.setTerminalBuildStatus(statusLabel)
       activity.flashSuccess(R.string.build_status_sucess)
     }
   }
@@ -219,11 +249,26 @@ class EditorBuildEventListener : GradleBuildService.EventListener {
 
     val isSyncOnly = activity.editorViewModel.isInitializing || tasks.filterNotNull().none { it.isNotBlank() }
 
+    val outputSnapshot = synchronized(buildOutputBuffer) { buildOutputBuffer.toString() }
+    val projectDir = try { com.tom.rv2ide.projects.IProjectManager.getInstance()?.projectDir } catch (_: Throwable) { null }
     try {
-      val output = synchronized(buildOutputBuffer) { buildOutputBuffer.toString() }
-      val projectDir = com.tom.rv2ide.projects.IProjectManager.getInstance()?.projectDir
-      com.tom.rv2ide.problems.ProjectProblemRegistry.getInstance().recordBuildOutput(output, projectDir, "GRADLE")
+      com.tom.rv2ide.problems.ProjectProblemRegistry.getInstance().recordBuildOutput(outputSnapshot, projectDir, "GRADLE")
     } catch (_: Throwable) {}
+    if (projectDir != null) {
+      if (isSyncOnly) {
+        com.tom.rv2ide.utils.BuildLogErrorExtractor.writeInitLogAsync(
+            projectDir,
+            outputSnapshot.ifBlank { "Gradle project sync failed (no build output captured)." },
+            "Event: GradleBuildService.onBuildFailed (syncOnly=true)"
+        )
+      } else {
+        com.tom.rv2ide.utils.BuildLogErrorExtractor.writeBuildLogAsync(
+            projectDir,
+            outputSnapshot.ifBlank { "Gradle task execution failed: ${tasks.filterNotNull().joinToString(" ")}" },
+            "Tasks: ${tasks.filterNotNull().joinToString(" ")} | Status: FAILED"
+        )
+      }
+    }
 
     analyzeCurrentFile()
 
@@ -232,15 +277,20 @@ class EditorBuildEventListener : GradleBuildService.EventListener {
     activity.editorViewModel.isInitializing = false
     activity.hideProgressIndicator()
 
+    val autoFixRunning = com.tom.rv2ide.toolchain.ProjectAutoFixOrchestrator.liveState.value.isRunning
     if (isSyncOnly) {
-      log.warn("Project sync/initialization completed with warnings")
-      activity.setStatus("Project Ready")
-      activity.content.bottomSheet.appendBuildOut("[Project Initialization Finished with Warnings/Errors]")
-      com.tom.rv2ide.problems.ProjectProblemRegistry.getInstance().setBuildState(
-          com.tom.rv2ide.fragments.sidebar.BuildState.IDLE,
-          "Project Ready (with warnings)"
-      )
-    } else {
+      log.warn("Project sync/initialization failed (autoFixRunning={})", autoFixRunning)
+      if (autoFixRunning) {
+        activity.content.bottomSheet.appendBuildOut("[Auto-Fix] Sync attempt failed; evaluating auto-recovery...")
+      } else {
+        activity.setStatus("Project initialization failed")
+        activity.content.bottomSheet.appendBuildOut("[Project Initialization / Sync Failed]")
+        com.tom.rv2ide.problems.ProjectProblemRegistry.getInstance().setBuildState(
+            com.tom.rv2ide.fragments.sidebar.BuildState.BUILD_FAILED,
+            "Project initialization failed"
+        )
+      }
+    } else if (!autoFixRunning) {
       activity.flashError(R.string.build_status_failed)
     }
   }
@@ -253,9 +303,6 @@ class EditorBuildEventListener : GradleBuildService.EventListener {
       activity.appendBuildOutput(formatted)
       synchronized(buildOutputBuffer) {
         buildOutputBuffer.appendLine(formatted)
-      }
-      if (it.contains("BUILD SUCCESSFUL") || it.contains("BUILD FAILED")) {
-        activity.setStatus(formatted)
       }
     }
   }

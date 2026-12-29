@@ -307,6 +307,29 @@ internal object EditorSidebarActions {
     navigationRecycler.adapter = adapter
     adapter.submitList(navigationItems)
 
+    val autoConfigBtn =
+        binding.navigation.findViewById<com.google.android.material.button.MaterialButton>(
+            com.tom.rv2ide.R.id.btn_sidebar_auto_config
+        )
+    autoConfigBtn?.apply {
+      iconTint =
+          android.content.res.ColorStateList.valueOf(
+              com.tom.rv2ide.ui.design.DesignTokens.textSecondary(context)
+          )
+      com.tom.rv2ide.ui.design.MotionHelper.attachPressSpring(this)
+      setOnClickListener {
+        val hostAct =
+            (sidebarFragment.activity as? com.tom.rv2ide.activities.editor.BaseEditorActivity)
+                ?: (com.blankj.utilcode.util.ActivityUtils.getTopActivity()
+                    as? com.tom.rv2ide.activities.editor.BaseEditorActivity)
+        hostAct?.openAutoFixConfigSheet(autoStart = true)
+            ?: com.tom.rv2ide.toolchain.AutoFixConfigBottomSheet.show(
+                sidebarFragment.requireActivity(),
+                autoStart = true,
+            )
+      }
+    }
+
     val fragmentManager = sidebarFragment.childFragmentManager
     val firstItem = navigationItems.first()
     val existingFirst = fragmentManager.findFragmentByTag(firstItem.id)

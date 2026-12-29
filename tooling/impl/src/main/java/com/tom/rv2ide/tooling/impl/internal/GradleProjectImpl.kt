@@ -39,7 +39,7 @@ internal open class GradleProjectImpl(protected val gradleProject: GradleProject
           gradleProject.projectDirectory,
           gradleProject.buildDirectory,
           gradleProject.description,
-          gradleProject.buildScript.sourceFile,
+          gradleProject.buildScript?.sourceFile ?: java.io.File(gradleProject.projectDirectory, "build.gradle"),
           ProjectType.Gradle,
       )
     }

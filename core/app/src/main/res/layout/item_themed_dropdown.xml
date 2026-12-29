@@ -7,7 +7,7 @@
     android:gravity="center_vertical|start"
     android:paddingHorizontal="14dp"
     android:paddingVertical="10dp"
-    android:textColor="@color/ai_text_primary"
+    android:textColor="?attr/dsTextPrimary"
     android:textSize="13sp"
     android:background="?attr/selectableItemBackground"
     android:fontFamily="sans-serif-medium"

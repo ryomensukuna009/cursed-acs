@@ -207,7 +207,7 @@ object ProviderOAuthManager {
                         usedPercent = activeAcc.usedPercent,
                         isExhausted = activeAcc.isQuotaExhausted || activeAcc.status == OAuthAccountStatus.EXHAUSTED || activeAcc.status == OAuthAccountStatus.EXPIRED,
                         isRateLimited = activeAcc.status == OAuthAccountStatus.RATE_LIMITED,
-                        isHealthyUnknown = activeAcc.usedPercent == null && !activeAcc.isQuotaExhausted && activeAcc.status == OAuthAccountStatus.HEALTHY
+                        isHealthyUnknown = acc.id != "antigravity" && activeAcc.usedPercent == null && !activeAcc.isQuotaExhausted && activeAcc.status == OAuthAccountStatus.HEALTHY
                     )
                 }
                 cardContent.addView(ringView)

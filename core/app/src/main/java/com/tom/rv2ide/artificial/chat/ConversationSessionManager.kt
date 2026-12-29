@@ -31,7 +31,8 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 class ConversationSessionManager(
-    private val storageDir: File
+    private val storageDir: File,
+    private val legacyStorageDirs: List<File> = emptyList()
 ) {
 
     fun interface ConversationListener {
@@ -40,14 +41,26 @@ class ConversationSessionManager(
 
     interface SessionListener : ConversationListener
 
+    private data class StreamCleanCacheEntry(
+        val rawText: String,
+        val untrimmedClean: String,
+        val hasOpenThought: Boolean,
+        val hasFileDirective: Boolean
+    )
+
     private val conversationsById = LinkedHashMap<String, ChatConversation>()
     private val activeConversationIdByProject = mutableMapOf<String, String>()
     private val draftByProject = mutableMapOf<String, String>()
     private val compactedMessagesByConvId = java.util.concurrent.ConcurrentHashMap<String, List<UnifiedChatMessage>>()
     private val runningSessionIds = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
     private val listeners = CopyOnWriteArrayList<ConversationListener>()
+    private val streamCleanCache = java.util.concurrent.ConcurrentHashMap<String, StreamCleanCacheEntry>()
+    private val lastProjectSyncVersionByConvId = java.util.concurrent.ConcurrentHashMap<String, Pair<Long, Int>>()
+    private val ignoreCheckedProjectRoots = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+    private val mergedProjectDirs = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+    private val normalizedPathCache = java.util.concurrent.ConcurrentHashMap<String, String>()
     private var lastStreamNotifyTime: Long = 0L
-    private val STREAM_NOTIFY_INTERVAL_MS = 65L
+    private val STREAM_NOTIFY_INTERVAL_MS = 80L
 
     private val _activeConversationFlow = MutableStateFlow(ChatConversation())
     val activeConversationFlow: StateFlow<ChatConversation> = _activeConversationFlow.asStateFlow()
@@ -108,6 +121,12 @@ class ConversationSessionManager(
         val norm = normalizeProjectKey(projectPath)
         if (norm.isNotEmpty()) {
             currentProjectKey = norm
+            val projectDir = File(norm)
+            if (projectDir.isDirectory && mergedProjectDirs.add(norm)) {
+                diskWriteExecutor.execute {
+                    mergeProjectBackupChatsFromDisk(norm)
+                }
+            }
         }
     }
 
@@ -229,11 +248,28 @@ class ConversationSessionManager(
         lastTurnPromptTokens: Int = promptTokens
     ) {
         val conv = conversationsById[conversationId] ?: return
+        val safePrompt = promptTokens.coerceAtLeast(0)
+        val safeCached = cachedTokens.coerceAtLeast(0)
+        val safeCompletion = completionTokens.coerceAtLeast(0)
+        var updatedMessages = conv.messages
+        val lastAssistantIdx = conv.messages.indexOfLast { it.role == ChatRole.ASSISTANT }
+        if (lastAssistantIdx >= 0) {
+            val lastMsg = conv.messages[lastAssistantIdx]
+            val patched = lastMsg.copy(
+                promptTokens = if (safePrompt > 0) safePrompt else lastMsg.promptTokens,
+                cachedTokens = if (safeCached > 0) safeCached else lastMsg.cachedTokens,
+                outputTokens = if (lastMsg.outputTokens <= 0 && safeCompletion > 0) safeCompletion else lastMsg.outputTokens
+            )
+            if (patched != lastMsg) {
+                updatedMessages = conv.messages.toMutableList().apply { set(lastAssistantIdx, patched) }
+            }
+        }
         val updated = conv.copy(
+            messages = updatedMessages,
             sessionRequests = conv.sessionRequests + 1,
-            sessionPromptTokens = conv.sessionPromptTokens + promptTokens.coerceAtLeast(0),
-            sessionCachedTokens = conv.sessionCachedTokens + cachedTokens.coerceAtLeast(0),
-            sessionCompletionTokens = conv.sessionCompletionTokens + completionTokens.coerceAtLeast(0),
+            sessionPromptTokens = conv.sessionPromptTokens + safePrompt,
+            sessionCachedTokens = conv.sessionCachedTokens + safeCached,
+            sessionCompletionTokens = conv.sessionCompletionTokens + safeCompletion,
             lastPromptTokens = if (lastTurnPromptTokens > 0) lastTurnPromptTokens else conv.lastPromptTokens
         )
         conversationsById[conversationId] = updated
@@ -428,11 +464,13 @@ class ConversationSessionManager(
 
     @Synchronized
     fun deleteConversation(conversationId: String, projectPath: String = currentProjectKey): ChatConversation {
-        conversationsById.remove(conversationId)
+        val removed = conversationsById.remove(conversationId)
+        lastProjectSyncVersionByConvId.remove(conversationId)
         val normKey = normalizeProjectKey(projectPath).ifEmpty { currentProjectKey }
         if (activeConversationIdByProject[normKey] == conversationId) {
             activeConversationIdByProject.remove(normKey)
         }
+        scheduleDeleteProjectBackupChats(listOf(conversationId), listOfNotNull(removed?.projectPath, normKey))
         persistToDiskLocked()
         val nextActive = getActiveConversation(normKey)
         notifyListenersLocked(nextActive)
@@ -442,16 +480,395 @@ class ConversationSessionManager(
     @Synchronized
     fun deleteConversations(conversationIds: Collection<String>, projectPath: String = currentProjectKey): ChatConversation {
         val normKey = normalizeProjectKey(projectPath).ifEmpty { currentProjectKey }
+        val projectHints = LinkedHashSet<String>()
+        if (normKey.isNotEmpty()) projectHints.add(normKey)
         for (id in conversationIds) {
-            conversationsById.remove(id)
+            val removed = conversationsById.remove(id)
+            lastProjectSyncVersionByConvId.remove(id)
+            removed?.projectPath?.takeIf { it.isNotBlank() }?.let { projectHints.add(it) }
             if (activeConversationIdByProject[normKey] == id) {
                 activeConversationIdByProject.remove(normKey)
             }
         }
+        scheduleDeleteProjectBackupChats(conversationIds.toList(), projectHints.toList())
         persistToDiskLocked()
         val nextActive = getActiveConversation(normKey)
         notifyListenersLocked(nextActive)
         return nextActive
+    }
+
+    fun exportConversationToFullMarkdown(conversation: ChatConversation, projectRoot: File? = null): File? {
+        val projDir: File? = projectRoot?.takeIf { it.exists() && it.isDirectory }
+            ?: runCatching { com.tom.rv2ide.utils.ProjectHelper.getProjectRoot() }.getOrNull()
+            ?: runCatching { com.tom.rv2ide.builder.SharedBuildOrchestrator.getActiveProjectDir() }.getOrNull()
+            ?: conversation.projectPath.takeIf { it.isNotBlank() }?.let { File(it).takeIf { f -> f.exists() } }
+
+        val exportDirs = listOfNotNull(
+            File("/sdcard/Download/CURSED_ACS_Exports"),
+            runCatching {
+                File(
+                    android.os.Environment.getExternalStoragePublicDirectory(
+                        android.os.Environment.DIRECTORY_DOWNLOADS
+                    ),
+                    "CURSED_ACS_Exports"
+                )
+            }.getOrNull(),
+            projDir?.let { File(it, ".acs/exports") }
+        )
+
+        val baseTitle = conversation.title.trim().ifEmpty { "chat_transcript" }
+        val safeTitle = baseTitle
+            .replace(Regex("""[\\/:*?"<>|\s]+"""), "_")
+            .trim('_')
+            .take(64)
+            .ifEmpty { "chat_transcript" }
+        val timestamp = java.text.SimpleDateFormat("yyyyMMdd_HHmmss", java.util.Locale.US)
+            .format(java.util.Date())
+        val fileName = "${safeTitle}_$timestamp.md"
+
+        val markdown = buildFullMarkdownExport(conversation, projDir)
+        for (dir in exportDirs) {
+            val written = runCatching {
+                if (!dir.exists()) dir.mkdirs()
+                var outFile = File(dir, fileName)
+                var suffix = 1
+                while (outFile.exists()) {
+                    outFile = File(dir, "${safeTitle}_${timestamp}_$suffix.md")
+                    suffix++
+                }
+                outFile.writeText(markdown, Charsets.UTF_8)
+                outFile
+            }.getOrNull()
+            if (written != null) return written
+        }
+        return null
+    }
+
+    private fun buildFullMarkdownExport(conversation: ChatConversation, projectRoot: File?): String {
+        val dateFmt = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss", java.util.Locale.getDefault())
+        val timeFmt = java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.getDefault())
+        val msgs = conversation.messages
+        val assistantMsgs = msgs.filter { it.role == ChatRole.ASSISTANT }
+        val totalPromptTokens = maxOf(
+            conversation.sessionPromptTokens,
+            assistantMsgs.sumOf { it.promptTokens.toLong() }
+        )
+        val totalCachedTokens = maxOf(
+            conversation.sessionCachedTokens,
+            assistantMsgs.sumOf { it.cachedTokens.toLong() }
+        )
+        val totalCompletionTokens = maxOf(
+            conversation.sessionCompletionTokens,
+            assistantMsgs.sumOf { it.outputTokens.toLong() }
+        )
+        val totalTokens = totalPromptTokens + totalCompletionTokens
+        val tpsValues = assistantMsgs.mapNotNull { m -> m.tokensPerSecond.takeIf { it > 0.0 } }
+        val avgTps = if (tpsValues.isNotEmpty()) tpsValues.average() else 0.0
+        val models = assistantMsgs
+            .mapNotNull { m -> m.modelId?.takeIf { it.isNotBlank() } ?: m.providerName?.takeIf { it.isNotBlank() } }
+            .distinct()
+            .ifEmpty { listOf("Unknown") }
+        val projDisplay = conversation.projectPath.ifBlank { projectRoot?.absolutePath ?: "(No project)" }
+
+        fun pickSafeFence(body: String): String {
+            var fence = "~~~~"
+            while (body.contains(fence)) {
+                fence += "~"
+            }
+            return fence
+        }
+
+        fun formatDur(ms: Long): String = when {
+            ms <= 0L -> ""
+            ms < 1000L -> "${ms}ms"
+            else -> String.format(java.util.Locale.US, "%.2fs", ms / 1000.0)
+        }
+
+        fun extractThoughtsFromRaw(raw: String?): List<String> {
+            if (raw.isNullOrBlank()) return emptyList()
+            val out = mutableListOf<String>()
+            val regexes = listOf(
+                Regex("""(?s)<(thought|think|thinking|reasoning|analysis|reflection|scratchpad|internal_monologue)>(.*?)</\1>"""),
+                Regex("""(?s)<\|thought\|>(.*?)<\|/thought\|>"""),
+                Regex("""(?s)<\|begin_of_thought\|>(.*?)<\|end_of_thought\|>""")
+            )
+            regexes[0].findAll(raw).forEach { m ->
+                m.groupValues.getOrNull(2)?.trim()?.takeIf { it.isNotEmpty() }?.let(out::add)
+            }
+            regexes[1].findAll(raw).forEach { m ->
+                m.groupValues.getOrNull(1)?.trim()?.takeIf { it.isNotEmpty() }?.let(out::add)
+            }
+            regexes[2].findAll(raw).forEach { m ->
+                m.groupValues.getOrNull(1)?.trim()?.takeIf { it.isNotEmpty() }?.let(out::add)
+            }
+            return out
+        }
+
+        fun appendActivityEventMd(sb: StringBuilder, act: AgentActivityEvent) {
+            val durStr = formatDur(act.durationMs)
+            val exitStr = act.exitCode?.let { " | exit=$it" } ?: ""
+            val metaParts = buildList {
+                add(act.status.name)
+                if (!act.toolName.isNullOrBlank()) add("tool=${act.toolName}")
+                if (durStr.isNotEmpty()) add(durStr)
+            }.joinToString(" · ")
+            sb.appendLine("##### Tool: ${act.title} ($metaParts$exitStr)")
+            if (!act.subtitle.isNullOrBlank()) {
+                sb.appendLine("- **Target:** `${act.subtitle.trim()}`")
+            }
+            if (!act.filePath.isNullOrBlank() && act.filePath != act.subtitle) {
+                val diffStats = if (act.linesAdded > 0 || act.linesRemoved > 0) {
+                    " (+${act.linesAdded} / -${act.linesRemoved})"
+                } else ""
+                sb.appendLine("- **File:** `${act.filePath.trim()}`$diffStats")
+            }
+            val cmdOrArg = act.command?.takeIf { it.isNotBlank() } ?: act.input?.takeIf { it.isNotBlank() }
+            if (!cmdOrArg.isNullOrBlank()) {
+                val fence = pickSafeFence(cmdOrArg)
+                sb.appendLine()
+                sb.appendLine("**Command / Arguments:**")
+                sb.appendLine("${fence}bash")
+                sb.appendLine(cmdOrArg.trimEnd())
+                sb.appendLine(fence)
+            }
+            if (!act.command.isNullOrBlank() && !act.input.isNullOrBlank() && act.input != act.command) {
+                val argsText = act.input.trimEnd()
+                val fence = pickSafeFence(argsText)
+                sb.appendLine()
+                sb.appendLine("**Input / Arguments:**")
+                sb.appendLine("${fence}json")
+                sb.appendLine(argsText)
+                sb.appendLine(fence)
+            }
+            val bodyOut = listOfNotNull(
+                act.output?.takeIf { it.isNotBlank() },
+                act.content?.takeIf { it.isNotBlank() && it != act.output },
+                act.summary?.takeIf { it.isNotBlank() && it != act.output && it != act.content }
+            ).joinToString("\n\n").trimEnd()
+            if (bodyOut.isNotEmpty()) {
+                val fence = pickSafeFence(bodyOut)
+                sb.appendLine()
+                sb.appendLine("**Output:**")
+                sb.appendLine("${fence}text")
+                sb.appendLine(bodyOut)
+                sb.appendLine(fence)
+            }
+            if (!act.error.isNullOrBlank()) {
+                val errText = act.error.trimEnd()
+                val fence = pickSafeFence(errText)
+                sb.appendLine()
+                sb.appendLine("**Error:**")
+                sb.appendLine("${fence}text")
+                sb.appendLine(errText)
+                sb.appendLine(fence)
+            }
+            sb.appendLine()
+        }
+
+        return buildString {
+            appendLine("# ${conversation.title}")
+            appendLine()
+            appendLine("- **Project:** `$projDisplay`")
+            appendLine("- **Date:** ${dateFmt.format(java.util.Date(conversation.updatedAt))} (created ${dateFmt.format(java.util.Date(conversation.createdAt))})")
+            appendLine("- **Engine:** ${conversation.engineType.name}")
+            appendLine("- **Model(s):** ${models.joinToString(", ")}")
+            appendLine("- **Messages:** ${msgs.size}")
+            val cachedSuffix = if (totalCachedTokens > 0L) " | Cached: $totalCachedTokens" else ""
+            appendLine("- **Total Tokens:** $totalTokens (Prompt: $totalPromptTokens | Completion: $totalCompletionTokens$cachedSuffix)")
+            appendLine("- **Average Speed:** ${if (avgTps > 0.0) String.format(java.util.Locale.US, "%.1f tok/s", avgTps) else "N/A"}")
+            appendLine()
+            appendLine("---")
+            appendLine()
+
+            for ((msgIdx, msg) in msgs.withIndex()) {
+                val timeStr = timeFmt.format(java.util.Date(msg.timestamp))
+                when (msg.role) {
+                    ChatRole.USER -> {
+                        appendLine("## Turn ${msgIdx + 1} · User ($timeStr)")
+                        if (msg.attachedMentions.isNotEmpty()) {
+                            val refs = msg.attachedMentions.joinToString(", ") { "`${it.label}`" }
+                            appendLine("- **Attached:** $refs")
+                        }
+                        appendLine()
+                        appendLine(msg.content.trim())
+                        appendLine()
+                    }
+                    ChatRole.SYSTEM -> {
+                        appendLine("## System ($timeStr)")
+                        appendLine()
+                        appendLine(msg.content.trim())
+                        appendLine()
+                    }
+                    ChatRole.ASSISTANT, ChatRole.TOOL -> {
+                        val modelLabel = msg.modelId?.takeIf { it.isNotBlank() }
+                            ?: msg.providerName?.takeIf { it.isNotBlank() }
+                            ?: conversation.engineType.name
+                        val statusTag = when {
+                            msg.isCancelled -> " [CANCELLED]"
+                            msg.isError -> " [ERROR]"
+                            else -> ""
+                        }
+                        appendLine("## Turn ${msgIdx + 1} · Assistant ($modelLabel)$statusTag · $timeStr")
+
+                        val metrics = buildList {
+                            msg.modelId?.takeIf { it.isNotBlank() }?.let { add("Model: `$it`") }
+                            if (msg.requestStartMs > 0L && msg.firstTokenMs > msg.requestStartMs) {
+                                add("TTFT: ${formatDur(msg.firstTokenMs - msg.requestStartMs)}")
+                            }
+                            if (msg.requestStartMs > 0L && msg.completionMs > msg.requestStartMs) {
+                                add("Total: ${formatDur(msg.completionMs - msg.requestStartMs)}")
+                            }
+                            if (msg.tokensPerSecond > 0.0) {
+                                add("Speed: ${String.format(java.util.Locale.US, "%.1f tok/s", msg.tokensPerSecond)}")
+                            }
+                            val tokParts = buildList {
+                                if (msg.promptTokens > 0) add("prompt=${msg.promptTokens}")
+                                if (msg.outputTokens > 0) add("completion=${msg.outputTokens}")
+                                if (msg.cachedTokens > 0) add("cached=${msg.cachedTokens}")
+                            }
+                            if (tokParts.isNotEmpty()) {
+                                add("Tokens: ${tokParts.joinToString(", ")}")
+                            }
+                        }
+                        if (metrics.isNotEmpty()) {
+                            appendLine("> ${metrics.joinToString(" | ")}")
+                        }
+                        appendLine()
+
+                        val renderedActivityIds = HashSet<String>()
+                        var wroteMarkdownBlock = false
+                        var wroteThinkingBlock = false
+
+                        if (msg.blocks.isNotEmpty()) {
+                            for (block in msg.blocks) {
+                                when (block) {
+                                    is AssistantBlock.ThinkingSegment -> {
+                                        if (block.text.isNotBlank()) {
+                                            wroteThinkingBlock = true
+                                            val dur = formatDur(block.durationMs)
+                                            val durTag = if (dur.isNotEmpty()) " ($dur)" else ""
+                                            val fence = pickSafeFence(block.text)
+                                            appendLine("#### Thinking / Reasoning$durTag")
+                                            appendLine("${fence}text")
+                                            appendLine(block.text.trimEnd())
+                                            appendLine(fence)
+                                            appendLine()
+                                        }
+                                    }
+                                    is AssistantBlock.TimelineGroup -> {
+                                        if (block.steps.isNotEmpty()) {
+                                            appendLine("#### Activity & Tool Calls (${block.steps.size})")
+                                            appendLine()
+                                            for (step in block.steps) {
+                                                renderedActivityIds.add(step.id)
+                                                appendActivityEventMd(this, step)
+                                            }
+                                        }
+                                    }
+                                    is AssistantBlock.MarkdownSegment -> {
+                                        if (block.text.isNotBlank()) {
+                                            wroteMarkdownBlock = true
+                                            appendLine(block.text.trimEnd())
+                                            appendLine()
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // Include any activityTimeline events not already inside blocks (e.g. legacy messages)
+                        val remainingEvents = msg.activityTimeline.filter { it.id !in renderedActivityIds }
+                        if (remainingEvents.isNotEmpty()) {
+                            val remainingThoughts = remainingEvents.filter { it.eventType == ActivityEventType.THINKING }
+                            if (remainingThoughts.isNotEmpty()) {
+                                for (t in remainingThoughts) {
+                                    val body = t.content?.takeIf { it.isNotBlank() } ?: t.output ?: t.summary
+                                    if (!body.isNullOrBlank()) {
+                                        wroteThinkingBlock = true
+                                        val dur = formatDur(t.durationMs)
+                                        val durTag = if (dur.isNotEmpty()) " ($dur)" else ""
+                                        val fence = pickSafeFence(body)
+                                        appendLine("#### Thinking / Reasoning$durTag")
+                                        appendLine("${fence}text")
+                                        appendLine(body.trimEnd())
+                                        appendLine(fence)
+                                        appendLine()
+                                    }
+                                }
+                            }
+                            val remainingTools = remainingEvents.filter { it.eventType != ActivityEventType.THINKING }
+                            if (remainingTools.isNotEmpty()) {
+                                appendLine("#### Tool Calls (${remainingTools.size})")
+                                appendLine()
+                                for (step in remainingTools) {
+                                    appendActivityEventMd(this, step)
+                                }
+                            }
+                        }
+
+                        if (!wroteThinkingBlock) {
+                            val rawThoughts = extractThoughtsFromRaw(msg.rawModelResponse)
+                            for ((tIdx, tBody) in rawThoughts.withIndex()) {
+                                val fence = pickSafeFence(tBody)
+                                val label = if (rawThoughts.size > 1) "Thinking / Reasoning #${tIdx + 1}" else "Thinking / Reasoning"
+                                appendLine("#### $label")
+                                appendLine("${fence}text")
+                                appendLine(tBody)
+                                appendLine(fence)
+                                appendLine()
+                            }
+                        }
+
+                        if (msg.toolCalls.isNotEmpty()) {
+                            appendLine("#### Invoked Tool Calls")
+                            for (tc in msg.toolCalls) {
+                                appendLine("- **${tc.name}** (`${tc.id}`)")
+                                if (tc.argumentsJson.isNotBlank()) {
+                                    val fence = pickSafeFence(tc.argumentsJson)
+                                    appendLine("  ${fence}json")
+                                    appendLine(tc.argumentsJson.trimEnd())
+                                    appendLine("  $fence")
+                                }
+                            }
+                            appendLine()
+                        }
+
+                        if (!wroteMarkdownBlock && msg.content.isNotBlank()) {
+                            appendLine(msg.content.trim())
+                            appendLine()
+                        }
+
+                        val fileMods = msg.fileModifications
+                        val report = msg.completionReport
+                        if (fileMods.isNotEmpty() || (report != null && report.filesModified.isNotEmpty())) {
+                            appendLine("#### File Changes")
+                            val seenPaths = HashSet<String>()
+                            for (fm in fileMods) {
+                                seenPaths.add(fm.filePath)
+                                val statusStr = if (fm.success) "OK" else "FAILED"
+                                val kindLabel = if (fm.isNewFile) "Created" else "Modified"
+                                val stats = if (fm.linesAdded > 0 || fm.linesRemoved > 0) " (+${fm.linesAdded} / -${fm.linesRemoved})" else ""
+                                val msgNote = fm.statusMessage.takeIf { it.isNotBlank() }?.let { " — $it" } ?: ""
+                                appendLine("- [$statusStr] `${fm.filePath}` ($kindLabel)$stats$msgNote")
+                            }
+                            if (report != null) {
+                                for (rf in report.filesModified) {
+                                    if (rf !in seenPaths) {
+                                        appendLine("- `$rf`")
+                                    }
+                                }
+                                if (report.mainChangesSummary.isNotBlank()) {
+                                    appendLine("- **Summary:** ${report.mainChangesSummary}")
+                                }
+                            }
+                            appendLine()
+                        }
+                    }
+                }
+                appendLine("---")
+                appendLine()
+            }
+        }
     }
 
     fun exportConversationToTxt(conversation: ChatConversation, projectRoot: File? = null): File? {
@@ -637,7 +1054,7 @@ class ConversationSessionManager(
     ): ChatMessageItem? {
         val (conv, idx, existing) = findMessageLocked(messageId) ?: return null
         val displayContent = if (fullTextSoFar != null) {
-            formatDisplayContentFromModelStream(fullTextSoFar)
+            formatDisplayContentStreaming(messageId, fullTextSoFar)
         } else {
             existing.content
         }
@@ -730,6 +1147,10 @@ class ConversationSessionManager(
         outputTokens: Int = 0,
         tokensPerSecond: Double = 0.0
     ): ChatMessageItem? {
+        streamCleanCache.remove(messageId)
+        pendingStreamPersistFuture?.cancel(false)
+        pendingStreamPersistFuture = null
+        lastStreamPersistMs = System.currentTimeMillis()
         val (conv, idx, existing) = findMessageLocked(messageId) ?: return null
         val cleanVisibleText = formatDisplayContentFromModelStream(finalModelText).ifBlank {
             if (fileModifications.isNotEmpty()) {
@@ -807,6 +1228,10 @@ class ConversationSessionManager(
         outputTokens: Int = 0,
         tokensPerSecond: Double = 0.0
     ): ChatMessageItem? {
+        streamCleanCache.remove(messageId)
+        pendingStreamPersistFuture?.cancel(false)
+        pendingStreamPersistFuture = null
+        lastStreamPersistMs = System.currentTimeMillis()
         val (conv, idx, existing) = findMessageLocked(messageId) ?: return null
         val partialContent = existing.content.trim()
         val cleanMsg = errorMessage.removePrefix("❌").removePrefix("⚠️").trim()
@@ -842,6 +1267,7 @@ class ConversationSessionManager(
     fun cancelAssistantMessage(
         messageId: String
     ): ChatMessageItem? {
+        streamCleanCache.remove(messageId)
         val (conv, idx, existing) = findMessageLocked(messageId) ?: return null
         if (!existing.isStreaming && existing.isCancelled) {
             return existing
@@ -1331,6 +1757,66 @@ class ConversationSessionManager(
         return handoffByConvId[convId]?.takeIf { !it.isEmpty() }
     }
 
+    fun formatDisplayContentStreaming(messageId: String, rawText: String): String {
+        val prev = streamCleanCache[messageId]
+        if (prev != null && rawText.length >= prev.rawText.length && rawText.length > 512) {
+            if (rawText.length == prev.rawText.length && rawText == prev.rawText) {
+                return prev.untrimmedClean.trim()
+            }
+            val prevLen = prev.rawText.length
+            val checkStart = (prevLen - 32).coerceAtLeast(0)
+            if (!prev.hasFileDirective &&
+                rawText.regionMatches(0, prev.rawText, 0, prevLen)
+            ) {
+                val boundaryAndDelta = rawText.substring(checkStart)
+                val hasSpecial = boundaryAndDelta.indexOf('<') >= 0 ||
+                    boundaryAndDelta.indexOf('[') >= 0 ||
+                    boundaryAndDelta.contains("FILE_TO_")
+                if (!hasSpecial) {
+                    if (prev.hasOpenThought) {
+                        streamCleanCache[messageId] = prev.copy(rawText = rawText)
+                        return prev.untrimmedClean.trim()
+                    }
+                    val delta = rawText.substring(prevLen)
+                    val combinedClean = prev.untrimmedClean + delta
+                    streamCleanCache[messageId] = prev.copy(
+                        rawText = rawText,
+                        untrimmedClean = combinedClean
+                    )
+                    return combinedClean.trim()
+                }
+            }
+        }
+        val clean = formatDisplayContentFromModelStream(rawText)
+        val hasOpenThought = hasUnclosedThoughtTag(rawText)
+        val hasFileDir = rawText.contains("FILE_TO_MODIFY:") ||
+            rawText.contains("FILE_TO_CREATE:") ||
+            rawText.contains("FILE_TO_PATCH:")
+        streamCleanCache[messageId] = StreamCleanCacheEntry(
+            rawText = rawText,
+            untrimmedClean = clean,
+            hasOpenThought = hasOpenThought,
+            hasFileDirective = hasFileDir
+        )
+        return clean
+    }
+
+    private fun hasUnclosedThoughtTag(rawText: String): Boolean {
+        val tagNames = listOf("thought", "think", "thinking", "reasoning", "analysis", "reflection", "scratchpad", "internal_monologue")
+        for (tag in tagNames) {
+            val openIdx = rawText.lastIndexOf("<$tag>")
+            if (openIdx >= 0) {
+                val closeIdx = rawText.lastIndexOf("</$tag>")
+                if (closeIdx < openIdx) return true
+            }
+        }
+        val specialOpen = rawText.lastIndexOf("<|thought|>")
+        if (specialOpen >= 0 && rawText.lastIndexOf("<|/thought|>") < specialOpen) return true
+        val beginOpen = rawText.lastIndexOf("<|begin_of_thought|>")
+        if (beginOpen >= 0 && rawText.lastIndexOf("<|end_of_thought|>") < beginOpen) return true
+        return false
+    }
+
     fun formatDisplayContentFromModelStream(rawText: String): String {
         val updatedTagRegex = Regex("""\[(?:MAHI|MAIN)[_-]UPDATED\]""", RegexOption.IGNORE_CASE)
         var clean = rawText
@@ -1579,11 +2065,23 @@ class ConversationSessionManager(
     fun normalizeProjectKey(projectPath: String?): String {
         val trimmed = projectPath?.trim().orEmpty()
         if (trimmed.isEmpty()) return ""
-        return try {
+        normalizedPathCache[trimmed]?.let { return it }
+        if (isMainThread()) {
+            // Avoid blocking Main Thread on FUSE canonicalPath stat syscalls; lexically normalize and
+            // let background disk jobs upgrade the cache when off Main Thread.
+            return try {
+                java.io.File(trimmed).toPath().normalize().toString().trimEnd('/').ifEmpty { "/" }
+            } catch (_: Exception) {
+                trimmed.trimEnd('/')
+            }
+        }
+        val resolved = try {
             File(trimmed).canonicalPath
         } catch (_: Exception) {
             trimmed
         }
+        normalizedPathCache[trimmed] = resolved
+        return resolved
     }
 
     private fun estimateTokens(text: String): Int {
@@ -1608,20 +2106,34 @@ class ConversationSessionManager(
         }
     }
 
-    fun flushToDisk() {
-        try {
-            diskWriteExecutor.submit {}.get(2, java.util.concurrent.TimeUnit.SECONDS)
-        } catch (_: Throwable) {}
-    }
-
-    fun persistAndFlushSync() {
+    /**
+     * Takes a fast in-memory snapshot and persists to `filesDir/chat_history/` +
+     * `<project_root>/.acs/chats/` asynchronously on [diskWriteExecutor], never blocking Main Thread.
+     */
+    fun flushNow() {
         synchronized(this) {
             pendingStreamPersistFuture?.cancel(false)
             pendingStreamPersistFuture = null
             lastStreamPersistMs = System.currentTimeMillis()
             persistToDiskLocked()
         }
-        flushToDisk()
+    }
+
+    fun flushToDisk() {
+        if (isMainThread()) {
+            flushNow()
+            return
+        }
+        try {
+            diskWriteExecutor.submit {}.get(2, java.util.concurrent.TimeUnit.SECONDS)
+        } catch (_: Throwable) {}
+    }
+
+    fun persistAndFlushSync() {
+        flushNow()
+        if (!isMainThread()) {
+            flushToDisk()
+        }
     }
 
     private fun persistStreamingDebouncedLocked() {
@@ -1665,7 +2177,7 @@ class ConversationSessionManager(
                         targetDir.mkdirs()
                     }
                     val root = JSONObject()
-                    root.put("version", 1)
+                    root.put("version", 2)
                     root.put("currentProjectKey", projectKeySnapshot)
 
                     val activeMapObj = JSONObject()
@@ -1685,11 +2197,17 @@ class ConversationSessionManager(
                     if (persistGeneration.get() != gen) return@execute
                     val file = File(targetDir, STORAGE_FILE_NAME)
                     val tmpFile = File(targetDir, "$STORAGE_FILE_NAME.tmp")
+                    val bakFile = File(targetDir, "$STORAGE_FILE_NAME.bak")
                     tmpFile.writeText(jsonString)
+                    if (file.exists()) {
+                        runCatching { file.copyTo(bakFile, overwrite = true) }
+                    }
                     if (!tmpFile.renameTo(file)) {
                         file.writeText(jsonString)
                         tmpFile.delete()
                     }
+
+                    syncProjectBackupChatsOnExecutor(conversationsSnapshot, activeMapSnapshot, gen)
                 } catch (_: Exception) {
                 }
             }
@@ -1697,80 +2215,267 @@ class ConversationSessionManager(
         }
     }
 
+    private fun ensureAcsChatsIgnored(projectDir: File) {
+        val normKey = projectDir.absolutePath
+        if (!ignoreCheckedProjectRoots.add(normKey)) return
+        val ignoreNames = listOf(".gitignore", ".acsignore")
+        for (name in ignoreNames) {
+            val ignoreFile = File(projectDir, name)
+            if (!ignoreFile.exists() || !ignoreFile.isFile) continue
+            runCatching {
+                val content = ignoreFile.readText(Charsets.UTF_8)
+                val alreadyIgnored = content.lineSequence().any { raw ->
+                    val line = raw.trim()
+                    line == ".acs/chats/" ||
+                        line == ".acs/chats" ||
+                        line == "/.acs/chats/" ||
+                        line == "/.acs/chats" ||
+                        line == ".acs/" ||
+                        line == ".acs" ||
+                        line == "/.acs/"
+                }
+                if (!alreadyIgnored) {
+                    val prefix = if (content.isEmpty() || content.endsWith("\n")) "" else "\n"
+                    ignoreFile.appendText("$prefix.acs/chats/\n", Charsets.UTF_8)
+                }
+            }
+        }
+    }
+
+    private fun syncProjectBackupChatsOnExecutor(
+        conversationsSnapshot: List<ChatConversation>,
+        activeMapSnapshot: Map<String, String>,
+        gen: Long
+    ) {
+        val byProject = conversationsSnapshot
+            .filter { it.projectPath.isNotBlank() }
+            .groupBy { normalizeProjectKey(it.projectPath) }
+
+        for ((projPath, convs) in byProject) {
+            if (persistGeneration.get() != gen) return
+            if (projPath.isEmpty()) continue
+            val projDir = File(projPath)
+            if (!projDir.exists() || !projDir.isDirectory) continue
+
+            val nonEmptyConvs = convs.filter { it.messages.isNotEmpty() || it.isTitleUserEdited }
+            if (nonEmptyConvs.isEmpty()) continue
+
+            ensureAcsChatsIgnored(projDir)
+            val chatsDir = File(File(projDir, ".acs"), "chats")
+            if (!chatsDir.exists() && !chatsDir.mkdirs()) continue
+
+            for (conv in nonEmptyConvs) {
+                if (persistGeneration.get() != gen) return
+                val versionKey = conv.updatedAt to conv.messages.size
+                val targetFile = File(chatsDir, "${conv.id}.json")
+                if (lastProjectSyncVersionByConvId[conv.id] == versionKey && targetFile.exists()) {
+                    continue
+                }
+                runCatching {
+                    val tmp = File(chatsDir, "${conv.id}.json.tmp")
+                    tmp.writeText(conv.toJson().toString(), Charsets.UTF_8)
+                    if (!tmp.renameTo(targetFile)) {
+                        targetFile.writeText(conv.toJson().toString(), Charsets.UTF_8)
+                        tmp.delete()
+                    }
+                    lastProjectSyncVersionByConvId[conv.id] = versionKey
+                }
+            }
+
+            val activeId = activeMapSnapshot[projPath]
+            if (!activeId.isNullOrBlank()) {
+                runCatching {
+                    val activeFile = File(chatsDir, "active_session.json")
+                    val activeJson = JSONObject().apply {
+                        put("activeConversationId", activeId)
+                        put("updatedAt", System.currentTimeMillis())
+                    }.toString()
+                    if (!activeFile.exists() || activeFile.readText(Charsets.UTF_8) != activeJson) {
+                        activeFile.writeText(activeJson, Charsets.UTF_8)
+                    }
+                }
+            }
+        }
+    }
+
+    private fun scheduleDeleteProjectBackupChats(
+        conversationIds: List<String>,
+        projectHints: List<String>
+    ) {
+        if (conversationIds.isEmpty()) return
+        val normalizedRoots = projectHints
+            .mapNotNull { normalizeProjectKey(it).takeIf { n -> n.isNotEmpty() } }
+            .distinct()
+        diskWriteExecutor.execute {
+            for (projPath in normalizedRoots) {
+                val chatsDir = File(File(projPath, ".acs"), "chats")
+                if (!chatsDir.isDirectory) continue
+                for (id in conversationIds) {
+                    runCatching { File(chatsDir, "$id.json").delete() }
+                    runCatching { File(chatsDir, "$id.json.tmp").delete() }
+                }
+            }
+        }
+    }
+
+    private fun mergeProjectBackupChatsFromDisk(normProjectPath: String) {
+        val projDir = File(normProjectPath)
+        if (!projDir.isDirectory) return
+        val chatsDir = File(File(projDir, ".acs"), "chats")
+        if (!chatsDir.isDirectory) return
+
+        ensureAcsChatsIgnored(projDir)
+        val loadedConvs = mutableListOf<ChatConversation>()
+        chatsDir.listFiles { f -> f.isFile && f.name.endsWith(".json") && f.name != "active_session.json" }
+            ?.forEach { file ->
+                runCatching {
+                    val obj = JSONObject(file.readText(Charsets.UTF_8))
+                    val conv = ChatConversation.fromJson(obj)
+                    val fixed = if (conv.projectPath.isBlank()) conv.copy(projectPath = normProjectPath) else conv
+                    loadedConvs.add(fixed)
+                }
+            }
+        val activeBackupId = runCatching {
+            val activeFile = File(chatsDir, "active_session.json")
+            if (activeFile.isFile) {
+                JSONObject(activeFile.readText(Charsets.UTF_8)).optString("activeConversationId", "")
+            } else ""
+        }.getOrDefault("")
+
+        if (loadedConvs.isEmpty() && activeBackupId.isBlank()) return
+
+        synchronized(this) {
+            var changed = false
+            for (rawConv in loadedConvs) {
+                val sanitized = sanitizeInterruptedStreaming(rawConv)
+                if (mergeConversationLocked(sanitized)) {
+                    lastProjectSyncVersionByConvId[sanitized.id] = sanitized.updatedAt to sanitized.messages.size
+                    changed = true
+                }
+            }
+            if (activeBackupId.isNotBlank() && conversationsById.containsKey(activeBackupId)) {
+                val existingActiveId = activeConversationIdByProject[normProjectPath]
+                val existingActive = existingActiveId?.let { conversationsById[it] }
+                if (existingActive == null || existingActive.messages.isEmpty()) {
+                    if (existingActive != null && existingActive.messages.isEmpty() && existingActive.id != activeBackupId) {
+                        conversationsById.remove(existingActive.id)
+                    }
+                    activeConversationIdByProject[normProjectPath] = activeBackupId
+                    changed = true
+                }
+            }
+            if (changed) {
+                persistToDiskLocked()
+                notifyListenersLocked(getActiveConversation(normProjectPath))
+            }
+        }
+    }
+
+    private fun sanitizeInterruptedStreaming(rawConv: ChatConversation): ChatConversation {
+        if (!rawConv.messages.any { it.role == ChatRole.ASSISTANT && it.isStreaming } || isSessionRunning(rawConv.id)) {
+            return rawConv
+        }
+        val fixedMsgs = rawConv.messages.map { m ->
+            if (m.role == ChatRole.ASSISTANT && m.isStreaming) {
+                val partial = m.content.trim()
+                val stopped = when {
+                    partial.isNotEmpty() && partial.contains("Generation stopped by user") -> partial
+                    partial.isNotEmpty() -> "$partial\n\n*(⏹️ Generation stopped by user)*"
+                    else -> "*(⏹️ Generation stopped by user)*"
+                }
+                val tl = m.activityTimeline.map { act ->
+                    if (act.status == ActivityEventStatus.RUNNING) act.copy(status = ActivityEventStatus.CANCELLED) else act
+                }
+                val blks = finalizeBlocks(applyStreamingTextToBlocks(m.blocks, stopped), ActivityEventStatus.CANCELLED)
+                m.copy(
+                    content = stopped,
+                    isStreaming = false,
+                    isCancelled = true,
+                    activeToolStatus = null,
+                    activityTimeline = tl,
+                    blocks = blks
+                )
+            } else m
+        }
+        return rawConv.copy(messages = fixedMsgs)
+    }
+
+    private fun mergeConversationLocked(candidate: ChatConversation): Boolean {
+        if (isSessionRunning(candidate.id)) return false
+        val existing = conversationsById[candidate.id]
+        val shouldReplace = when {
+            existing == null -> true
+            existing.messages.isEmpty() && candidate.messages.isNotEmpty() -> true
+            candidate.updatedAt > existing.updatedAt && (candidate.messages.isNotEmpty() || existing.messages.isEmpty()) -> true
+            candidate.updatedAt == existing.updatedAt && candidate.messages.size > existing.messages.size -> true
+            else -> false
+        }
+        if (shouldReplace) {
+            conversationsById[candidate.id] = candidate
+        }
+        return shouldReplace
+    }
+
+    private fun parseStoreRootSafely(file: File): JSONObject? {
+        if (!file.exists() || !file.isFile) return null
+        return runCatching { JSONObject(file.readText(Charsets.UTF_8)) }.getOrNull()
+    }
+
     private fun loadFromDiskAsync() {
         try {
             if (!storageDir.exists()) {
                 storageDir.mkdirs()
             }
-            val file = File(storageDir, STORAGE_FILE_NAME)
-            val parsedRoot = if (file.exists()) {
-                JSONObject(file.readText())
-            } else {
-                null
-            }
-            val diskProjectKey = parsedRoot?.optString("currentProjectKey", "").orEmpty()
-            val diskActiveMap = LinkedHashMap<String, String>()
-            val activeObj = parsedRoot?.optJSONObject("activeByProject")
-            if (activeObj != null) {
-                val keys = activeObj.keys()
-                while (keys.hasNext()) {
-                    val k = keys.next()
-                    val v = activeObj.optString(k, "")
-                    if (v.isNotEmpty()) {
-                        diskActiveMap[k] = v
+
+            val candidateDirs = listOf(storageDir) + legacyStorageDirs
+            var primaryProjectKey = ""
+            val mergedActiveMap = LinkedHashMap<String, String>()
+            val loadedConversations = mutableListOf<ChatConversation>()
+
+            for (dir in candidateDirs) {
+                val primaryFile = File(dir, STORAGE_FILE_NAME)
+                val backupFile = File(dir, "$STORAGE_FILE_NAME.bak")
+                val parsedRoot = parseStoreRootSafely(primaryFile) ?: parseStoreRootSafely(backupFile) ?: continue
+
+                if (primaryProjectKey.isEmpty()) {
+                    primaryProjectKey = parsedRoot.optString("currentProjectKey", "")
+                }
+                val activeObj = parsedRoot.optJSONObject("activeByProject")
+                if (activeObj != null) {
+                    val keys = activeObj.keys()
+                    while (keys.hasNext()) {
+                        val k = keys.next()
+                        val v = activeObj.optString(k, "")
+                        if (v.isNotEmpty() && !mergedActiveMap.containsKey(k)) {
+                            mergedActiveMap[k] = v
+                        }
                     }
                 }
-            }
-            val loadedConversations = mutableListOf<ChatConversation>()
-            val convArr = parsedRoot?.optJSONArray("conversations")
-            if (convArr != null) {
-                for (i in 0 until convArr.length()) {
-                    val obj = convArr.optJSONObject(i) ?: continue
-                    loadedConversations.add(ChatConversation.fromJson(obj))
+                val convArr = parsedRoot.optJSONArray("conversations")
+                if (convArr != null) {
+                    for (i in 0 until convArr.length()) {
+                        val obj = convArr.optJSONObject(i) ?: continue
+                        runCatching { ChatConversation.fromJson(obj) }.getOrNull()?.let {
+                            loadedConversations.add(it)
+                        }
+                    }
                 }
             }
 
             synchronized(this) {
-                if (currentProjectKey.isEmpty() && diskProjectKey.isNotEmpty()) {
-                    currentProjectKey = diskProjectKey
+                if (currentProjectKey.isEmpty() && primaryProjectKey.isNotEmpty()) {
+                    currentProjectKey = primaryProjectKey
                 }
                 var sanitizedAnyInterrupted = false
                 for (rawConv in loadedConversations) {
-                    val conv = if (rawConv.messages.any { it.role == ChatRole.ASSISTANT && it.isStreaming } && !isSessionRunning(rawConv.id)) {
-                        sanitizedAnyInterrupted = true
-                        val fixedMsgs = rawConv.messages.map { m ->
-                            if (m.role == ChatRole.ASSISTANT && m.isStreaming) {
-                                val partial = m.content.trim()
-                                val stopped = when {
-                                    partial.isNotEmpty() && partial.contains("Generation stopped by user") -> partial
-                                    partial.isNotEmpty() -> "$partial\n\n*(⏹️ Generation stopped by user)*"
-                                    else -> "*(⏹️ Generation stopped by user)*"
-                                }
-                                val tl = m.activityTimeline.map { act ->
-                                    if (act.status == ActivityEventStatus.RUNNING) act.copy(status = ActivityEventStatus.CANCELLED) else act
-                                }
-                                val blks = finalizeBlocks(applyStreamingTextToBlocks(m.blocks, stopped), ActivityEventStatus.CANCELLED)
-                                m.copy(
-                                    content = stopped,
-                                    isStreaming = false,
-                                    isCancelled = true,
-                                    activeToolStatus = null,
-                                    activityTimeline = tl,
-                                    blocks = blks
-                                )
-                            } else m
-                        }
-                        rawConv.copy(messages = fixedMsgs)
-                    } else rawConv
-                    val existing = conversationsById[conv.id]
-                    if (existing == null || existing.messages.isEmpty()) {
-                        conversationsById[conv.id] = conv
-                    }
+                    val sanitized = sanitizeInterruptedStreaming(rawConv)
+                    if (sanitized !== rawConv) sanitizedAnyInterrupted = true
+                    mergeConversationLocked(sanitized)
                 }
-                for ((projKey, convId) in diskActiveMap) {
+                for ((projKey, convId) in mergedActiveMap) {
                     val existingActiveId = activeConversationIdByProject[projKey]
                     val existingActive = existingActiveId?.let { conversationsById[it] }
-                    if (existingActive == null || existingActive.messages.isEmpty()) {
+                    if ((existingActive == null || existingActive.messages.isEmpty()) && conversationsById.containsKey(convId)) {
                         if (existingActive != null && existingActive.messages.isEmpty() && existingActive.id != convId) {
                             conversationsById.remove(existingActive.id)
                         }
@@ -1778,11 +2483,16 @@ class ConversationSessionManager(
                     }
                 }
                 diskLoaded = true
-                if (sanitizedAnyInterrupted) {
+                if (sanitizedAnyInterrupted || (legacyStorageDirs.isNotEmpty() && loadedConversations.isNotEmpty() && !File(storageDir, STORAGE_FILE_NAME).exists())) {
                     persistToDiskLocked()
                 }
                 val active = getActiveConversation(currentProjectKey)
                 notifyListenersLocked(active)
+            }
+
+            val projToMerge = synchronized(this) { currentProjectKey }
+            if (projToMerge.isNotBlank() && File(projToMerge).isDirectory && mergedProjectDirs.add(projToMerge)) {
+                mergeProjectBackupChatsFromDisk(projToMerge)
             }
         } catch (_: Exception) {
             synchronized(this) {
@@ -1793,8 +2503,8 @@ class ConversationSessionManager(
 
     companion object {
         private const val STORAGE_FILE_NAME = "conversations_v1.json"
-        private const val MAX_STORED_CONVERSATIONS = 40
-        private const val STREAM_PERSIST_DEBOUNCE_MS = 2_000L
+        private const val MAX_STORED_CONVERSATIONS = 500
+        private const val STREAM_PERSIST_DEBOUNCE_MS = 2_500L
         private const val DEFAULT_CONTEXT_TOKEN_BUDGET = 28_000
         private const val MIN_HISTORY_TOKEN_BUDGET = 2_000
         private const val CHARS_PER_TOKEN = 4
@@ -1805,8 +2515,10 @@ class ConversationSessionManager(
 
         fun getInstance(context: Context): ConversationSessionManager {
             return instance ?: synchronized(this) {
+                val appCtx = context.applicationContext
                 instance ?: ConversationSessionManager(
-                    File(context.applicationContext.filesDir, "ai_conversations")
+                    storageDir = File(appCtx.filesDir, "chat_history"),
+                    legacyStorageDirs = listOf(File(appCtx.filesDir, "ai_conversations"))
                 ).also { instance = it }
             }
         }

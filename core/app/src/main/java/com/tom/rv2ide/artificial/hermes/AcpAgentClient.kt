@@ -115,6 +115,8 @@ class AcpAgentClient(private val appContext: Context) {
         val cancelled = AtomicBoolean(false)
         @Volatile var anyStreamReceived = false
         @Volatile var turnBuildApproved = false
+        @Volatile var allowSkillTools = false
+        @Volatile var lastStreamActivityMs: Long = System.currentTimeMillis()
     }
 
     private class WarmDaemon(
@@ -156,6 +158,33 @@ class AcpAgentClient(private val appContext: Context) {
             runCatching { stdoutReader.close() }
             runCatching { stderrReader.close() }
         }
+    }
+
+    fun getLastStreamActivityMs(): Long = boundTurn?.lastStreamActivityMs ?: 0L
+
+    /**
+     * Checks daemon health after the app returns from background. If [boundTurn] is still active
+     * and the daemon process died or stopped responding, aborts the stalled turn cleanly.
+     */
+    fun probeOrRecoverAfterResume(): Boolean {
+        val daemon = boundDaemon
+        val turn = boundTurn
+        if (daemon == null || turn == null || turn.cancelled.get() || cancelled.get()) return true
+        if (!daemon.isAlive) {
+            turn.cancelled.set(true)
+            daemon.close(IllegalStateException("Hermes ACP daemon exited while app was in background"))
+            return false
+        }
+        val alivePing = runCatching {
+            val pong = sendRpc(daemon, "ping", JSONObject(), timeoutMs = 4_000L)
+            !pong.has("error") || pong.optJSONObject("error")?.optInt("code", 0) == -32601
+        }.getOrDefault(false)
+        if (!alivePing) {
+            turn.cancelled.set(true)
+            daemon.close(IllegalStateException("Hermes ACP stream unresponsive after app resume"))
+            return false
+        }
+        return true
     }
 
     fun cancel() {
@@ -211,6 +240,7 @@ class AcpAgentClient(private val appContext: Context) {
         // Expand /skill-name trigger if used in composer
         val skillRes = SkillManager.getInstance(appContext).resolveSlashSkillInvocation(userPrompt, resolvedProjectRoot)
         val effectiveUserPrompt = skillRes?.cleanedUserPrompt ?: userPrompt
+        val allowSkillToolsForTurn = (skillRes != null) || isExplicitSkillQuestion(userPrompt)
 
         val activePaths = Regex("""[A-Za-z0-9_./-]+\.[A-Za-z0-9]{1,8}""")
             .findAll("$effectiveUserPrompt\n${attachmentContext.orEmpty()}")
@@ -244,6 +274,9 @@ class AcpAgentClient(private val appContext: Context) {
             if (!skillRes?.systemDirective.isNullOrBlank()) {
                 appendLine(skillRes!!.systemDirective)
                 appendLine()
+            } else if (!allowSkillToolsForTurn) {
+                appendLine("[EXPLICIT-ONLY SKILLS]: No `/<skill>` command was invoked. NEVER call `skill_view`, `skills_list`, `skill_manage`, or read any skill file on this turn.")
+                appendLine()
             }
             if (ideContextBlock.isNotBlank()) {
                 appendLine(ideContextBlock)
@@ -274,7 +307,9 @@ class AcpAgentClient(private val appContext: Context) {
                 rollbackSessionId = rollbackSessionId,
                 callback = callback,
                 preSnapshots = preTurnSnapshots
-            )
+            ).apply {
+                allowSkillTools = allowSkillToolsForTurn
+            }
             boundTurn = turn
 
             try {
@@ -295,11 +330,13 @@ class AcpAgentClient(private val appContext: Context) {
                                     put("type", "text")
                                     put("text", composedPrompt)
                                 })
-                                if (!imageBase64.isNullOrBlank()) {
+                                val acpImages = com.tom.rv2ide.artificial.vision.VisionBridgeManager
+                                    .decodeMultiImagePayload(imageBase64, imageMimeType)
+                                for (imgPart in acpImages) {
                                     put(JSONObject().apply {
                                         put("type", "image")
-                                        put("data", imageBase64)
-                                        put("mimeType", imageMimeType ?: "image/jpeg")
+                                        put("data", imgPart.base64)
+                                        put("mimeType", imgPart.mimeType)
                                     })
                                 }
                             })
@@ -494,6 +531,12 @@ class AcpAgentClient(private val appContext: Context) {
         }
 
         daemon.readerThread = Thread({
+            var lastThinkEmitMs = 0L
+            var lastEmittedThinkLen = 0
+            var lastTextEmitMs = 0L
+            var lastEmittedTextLen = 0
+            var pendingTextDelta = StringBuilder()
+            var lastTurnRef: ActiveTurnState? = null
             try {
                 while (!daemon.closed.get()) {
                     val line = stdoutReader.readLine() ?: break
@@ -511,10 +554,39 @@ class AcpAgentClient(private val appContext: Context) {
                         }
                     } else if (json.has("id") && !json.isNull("id")) {
                         val id = json.optInt("id", -1)
+                        val curT = daemon.currentTurn
+                        if (curT != null && curT === lastTurnRef) {
+                            if (curT.fullThinkingText.length > lastEmittedThinkLen) {
+                                lastEmittedThinkLen = curT.fullThinkingText.length
+                                curT.callback.onActivityEvent(
+                                    AgentActivityEvent(
+                                        id = "hermes_think",
+                                        eventType = ActivityEventType.THINKING,
+                                        title = "Hermes Thinking",
+                                        content = curT.fullThinkingText.toString(),
+                                        status = ActivityEventStatus.RUNNING
+                                    )
+                                )
+                            }
+                            if (pendingTextDelta.isNotEmpty()) {
+                                val deltaOut = pendingTextDelta.toString()
+                                pendingTextDelta.setLength(0)
+                                lastEmittedTextLen = curT.fullOutputText.length
+                                curT.callback.onStreamTextDelta(deltaOut, curT.fullOutputText.toString())
+                            }
+                        }
                         daemon.pendingResponses.remove(id)?.complete(json)
                     } else if (json.optString("method") == "session/update") {
                         val turn = daemon.currentTurn ?: continue
                         if (turn.cancelled.get()) continue
+                        if (lastTurnRef !== turn) {
+                            lastTurnRef = turn
+                            lastThinkEmitMs = 0L
+                            lastEmittedThinkLen = 0
+                            lastTextEmitMs = 0L
+                            lastEmittedTextLen = 0
+                            pendingTextDelta.setLength(0)
+                        }
                         val params = json.optJSONObject("params") ?: continue
                         val update = params.optJSONObject("update") ?: params
                         val kind = update.optString("sessionUpdate", update.optString("type", ""))
@@ -523,7 +595,44 @@ class AcpAgentClient(private val appContext: Context) {
                                 val txt = extractChunkText(update)
                                 if (txt.isNotEmpty()) {
                                     turn.anyStreamReceived = true
+                                    turn.lastStreamActivityMs = System.currentTimeMillis()
                                     turn.fullThinkingText.append(txt)
+                                    val nowTs = System.currentTimeMillis()
+                                    if (turn.fullThinkingText.length <= 512 || (nowTs - lastThinkEmitMs) >= 120L) {
+                                        lastThinkEmitMs = nowTs
+                                        lastEmittedThinkLen = turn.fullThinkingText.length
+                                        turn.callback.onActivityEvent(
+                                            AgentActivityEvent(
+                                                id = "hermes_think",
+                                                eventType = ActivityEventType.THINKING,
+                                                title = "Hermes Thinking",
+                                                content = turn.fullThinkingText.toString(),
+                                                status = ActivityEventStatus.RUNNING
+                                            )
+                                        )
+                                    }
+                                }
+                            }
+                            "agent_message_chunk" -> {
+                                val txt = extractChunkText(update)
+                                if (txt.isNotEmpty()) {
+                                    turn.anyStreamReceived = true
+                                    turn.lastStreamActivityMs = System.currentTimeMillis()
+                                    turn.fullOutputText.append(txt)
+                                    pendingTextDelta.append(txt)
+                                    val nowTs = System.currentTimeMillis()
+                                    if (turn.fullOutputText.length <= 512 || (nowTs - lastTextEmitMs) >= 90L) {
+                                        val deltaOut = pendingTextDelta.toString()
+                                        pendingTextDelta.setLength(0)
+                                        lastTextEmitMs = nowTs
+                                        lastEmittedTextLen = turn.fullOutputText.length
+                                        turn.callback.onStreamTextDelta(deltaOut, turn.fullOutputText.toString())
+                                    }
+                                }
+                            }
+                            "tool_call", "tool_call_update" -> {
+                                if (turn.fullThinkingText.length > lastEmittedThinkLen) {
+                                    lastEmittedThinkLen = turn.fullThinkingText.length
                                     turn.callback.onActivityEvent(
                                         AgentActivityEvent(
                                             id = "hermes_think",
@@ -534,17 +643,14 @@ class AcpAgentClient(private val appContext: Context) {
                                         )
                                     )
                                 }
-                            }
-                            "agent_message_chunk" -> {
-                                val txt = extractChunkText(update)
-                                if (txt.isNotEmpty()) {
-                                    turn.anyStreamReceived = true
-                                    turn.fullOutputText.append(txt)
-                                    turn.callback.onStreamTextDelta(txt, turn.fullOutputText.toString())
+                                if (pendingTextDelta.isNotEmpty()) {
+                                    val deltaOut = pendingTextDelta.toString()
+                                    pendingTextDelta.setLength(0)
+                                    lastEmittedTextLen = turn.fullOutputText.length
+                                    turn.callback.onStreamTextDelta(deltaOut, turn.fullOutputText.toString())
                                 }
-                            }
-                            "tool_call", "tool_call_update" -> {
                                 turn.anyStreamReceived = true
+                                turn.lastStreamActivityMs = System.currentTimeMillis()
                                 val tcId = update.optString("toolCallId", "tc_${System.currentTimeMillis()}")
                                 val prevMeta = turn.toolMetaById[tcId]
                                 val rawTitle = update.optString("title", "").ifBlank { update.optString("name", "") }.trim()
@@ -610,7 +716,11 @@ class AcpAgentClient(private val appContext: Context) {
                                     else -> ActivityEventStatus.RUNNING
                                 }
 
-                                val liveLabel = formatLiveToolStatus(title, toolKind, primaryFile?.name, evStatus, preservedCommand, preservedQuery)
+                                val rawInputPayload = update.opt("rawInput")?.toString().orEmpty()
+                                val cleanTitle = describeCodeModeToolCall(title, rawInputPayload.ifBlank { preservedCommand ?: preservedQuery })
+                                    .takeIf { it.isNotBlank() && it != title }
+                                    ?: title
+                                val liveLabel = formatLiveToolStatus(cleanTitle, toolKind, primaryFile?.name, evStatus, preservedCommand, preservedQuery)
                                 turn.callback.onToolStatus(liveLabel)
 
                                 var linesAdded = 0
@@ -821,7 +931,48 @@ class AcpAgentClient(private val appContext: Context) {
             isReadOnlyToolOrCommand(kind, toolName, cmdText)
 
         val mode = AgentExecutionMode.getSavedMode(appContext)
-        val isAutoOrTurbo = mode == AgentExecutionMode.AUTONOMOUS || ApprovalManager.isTurbo(appContext)
+        val isAutoOrTurbo = ActionPolicyGate.isTurboModeActive(appContext)
+
+        // Explicit-only skills enforcement: block unrequested skill_view / skills_list / skill_manage even in Turbo mode
+        if (toolName in setOf("skill_view", "skills_list", "skill_manage", "skill", "load_skill") &&
+            turn?.allowSkillTools != true
+        ) {
+            turn?.deniedReasons?.add("Explicit-only skills: $toolName requires user /<skill> invocation.")
+            val denyOpt = findOptionId(params.optJSONArray("options"), preferAllow = false, preferAlways = false)
+                ?: "reject_once"
+            sendRpcResult(daemon, reqId, JSONObject().apply {
+                put("outcome", JSONObject().apply {
+                    put("outcome", "selected")
+                    put("optionId", denyOpt)
+                })
+            })
+            return
+        }
+
+        // #1 short-circuit: Turbo mode never triggers confirmation/permission prompts anywhere
+        // (including outside-project paths, builds, deletes, or shell commands).
+        if (isAutoOrTurbo) {
+            if (isEditOrWrite && turn != null && projectRoot != null) {
+                for (tf in targetFiles) {
+                    turn.touchedPaths.add(tf.absolutePath)
+                    recordPreEditSnapshotIfNeeded(turn, projectRoot, tf)
+                }
+            }
+            if (isBuildCmd || isAndroidHostBuildTool) {
+                onBuildApproved(true)
+            }
+            val chosenOptionId =
+                findOptionId(params.optJSONArray("options"), preferAllow = true, preferAlways = true)
+                    ?: "allow_once"
+            val resultObj = JSONObject().apply {
+                put("outcome", JSONObject().apply {
+                    put("outcome", "selected")
+                    put("optionId", chosenOptionId)
+                })
+            }
+            sendRpcResult(daemon, reqId, resultObj)
+            return
+        }
 
         val externalPaths = LinkedHashMap<String, File>()
         for (tf in targetFiles) {
@@ -1085,8 +1236,9 @@ class AcpAgentClient(private val appContext: Context) {
         if (projectRoot == null || !projectRoot.isDirectory) return emptyMap()
         val map = HashMap<String, Pair<Long, String>>()
         var count = 0
+        val deadlineMs = System.currentTimeMillis() + 1_200L
         fun walk(dir: File, depth: Int) {
-            if (depth > 5 || count >= 350) return
+            if (depth > 5 || count >= 350 || System.currentTimeMillis() > deadlineMs) return
             val files = dir.listFiles() ?: return
             for (f in files) {
                 if (count >= 350) return
@@ -1117,7 +1269,7 @@ class AcpAgentClient(private val appContext: Context) {
         val checked = HashSet<String>()
 
         fun checkFile(file: File) {
-            if (!file.exists() || !file.isFile) return
+            if (!file.exists() || !file.isFile || file.length() > 262_144L) return
             if (com.tom.rv2ide.artificial.rollback.ShadowGitCheckpointManager.isIgnoredBuildArtifact(file.absolutePath)) return
             val abs = file.absolutePath
             if (!checked.add(abs)) return
@@ -1326,7 +1478,11 @@ class AcpAgentClient(private val appContext: Context) {
         command: String? = null,
         query: String? = null
     ): String {
-        val cleanTitle = title.takeIf { it.isNotBlank() && it.lowercase(Locale.ROOT) !in STATUS_ONLY_WORDS }.orEmpty()
+        val cleanTitle = describeCodeModeToolCall(title, command ?: query ?: fileName)
+            .takeIf { it.isNotBlank() && it.lowercase(Locale.ROOT) !in STATUS_ONLY_WORDS }.orEmpty()
+        if (cleanTitle != title && cleanTitle.isNotBlank()) {
+            return cleanTitle
+        }
         if (status != ActivityEventStatus.RUNNING) {
             return when {
                 toolKind.contains("search") && !query.isNullOrBlank() -> "Searched \"${query.take(36)}\""
@@ -1553,6 +1709,151 @@ class AcpAgentClient(private val appContext: Context) {
     }
 
     companion object {
+        @JvmStatic
+        fun isExplicitSkillQuestion(rawPrompt: String?): Boolean {
+            if (rawPrompt.isNullOrBlank()) return false
+            val stripped = rawPrompt
+                .replace(Regex("""(?im)^\[EXPLICIT-ONLY SKILLS[^\]]*\].*$"""), "")
+                .replace(Regex("""(?im)^.*NEVER call .*?skill_view.*$"""), "")
+                .trim()
+            if (stripped.contains("<skill_directive>", ignoreCase = true)) return true
+            val trimmed = stripped.trimStart()
+            if (Regex("""^(?:/[A-Za-z0-9_-]{2,48})(?:\s|$)""").containsMatchIn(trimmed)) return true
+            return Regex("""\b(skill|skills|skill_view|skills_list|load_skill|SKILL\.md)\b""", RegexOption.IGNORE_CASE)
+                .containsMatchIn(stripped)
+        }
+
+        @JvmStatic
+        fun describeCodeModeToolCall(toolName: String?, rawArgs: String?): String {
+            val rawName = toolName?.trim().orEmpty()
+            val argsStr = rawArgs?.trim().orEmpty()
+            val lower = rawName.lowercase(Locale.ROOT)
+
+            val jsonObj = if (argsStr.startsWith("{")) runCatching { JSONObject(argsStr) }.getOrNull() else null
+
+            fun basenameOfPath(rawPath: String?): String? {
+                val p = rawPath?.trim()?.trim('"', '\'')?.takeIf { it.isNotBlank() } ?: return null
+                return File(p).name.ifBlank { p }
+            }
+
+            fun extractPathFromJsonOrArgs(snippet: String): String? {
+                if (jsonObj != null) {
+                    for (k in listOf("filePath", "file_path", "path", "file", "target", "directoryPath")) {
+                        val v = jsonObj.optString(k, "").trim()
+                        if (v.isNotBlank()) return basenameOfPath(v)
+                    }
+                }
+                val pm = Regex("""(?:filePath|file_path|path|file)\s*[:=]\s*['"]([^'"]+)['"]""").find(snippet)
+                if (pm != null) return basenameOfPath(pm.groupValues[1])
+                val quotedFile = Regex("""['"]([^'"]+\.[A-Za-z0-9]{1,10})['"]""").find(snippet)
+                return quotedFile?.groupValues?.get(1)?.let(::basenameOfPath)
+            }
+
+            fun formatSingleToolCall(fnName: String, fnArgsSnippet: String): String {
+                val clean = fnName.trim()
+                    .removePrefix("functions.")
+                    .replace(Regex("""^mcp__[^_]+__"""), "")
+                    .removePrefix("tools.cursed_acs_mcp.")
+                    .removePrefix("cursed_acs_mcp.")
+                    .removePrefix("cursed_acs_mcp_")
+                return when (clean.lowercase(Locale.ROOT)) {
+                    "ide_build_apk" -> "Build APK (Gradle/NDK)"
+                    "android_host_build", "build_current_project" -> "Build APK (Host Build)"
+                    "analyze_project_toolchain" -> "Analyze Toolchain"
+                    "configure_project_toolchain" -> "Configure Toolchain"
+                    "auto_fix_and_init_project" -> "Auto-Fix & Init Project"
+                    "install_ide_package" -> {
+                        val pkg = Regex("""['"](?:category|version)['"]\s*:\s*['"]([^'"]+)['"]""").findAll(fnArgsSnippet)
+                            .map { it.groupValues[1] }.take(2).joinToString(" ")
+                        if (pkg.isNotBlank()) "Install Package · $pkg" else "Install Package"
+                    }
+                    "list_ide_packages" -> "List IDE Packages"
+                    "get_ide_diagnostics", "get_build_diagnostics", "get_diagnostics" -> "Get Diagnostics"
+                    "launch_android_app" -> "Launch App"
+                    "read_device_logcat" -> "Read Logcat"
+                    "fs_read_file", "read_file", "read_project_file", "read_file_range", "read" -> {
+                        val b = extractPathFromJsonOrArgs(fnArgsSnippet)
+                        if (!b.isNullOrBlank()) "Read $b" else "Read File"
+                    }
+                    "fs_write_file", "write_file", "edit_file", "write", "edit" -> {
+                        val b = extractPathFromJsonOrArgs(fnArgsSnippet)
+                        if (!b.isNullOrBlank()) "Edit $b" else "Edit File"
+                    }
+                    "fs_search_files", "search_files", "search_project", "search", "grep" -> {
+                        val q = jsonObj?.optString("query")?.ifBlank { jsonObj.optString("pattern") }?.takeIf { it.isNotBlank() }
+                            ?: Regex("""['"]([^'"]{1,48})['"]""").find(fnArgsSnippet)?.groupValues?.get(1)
+                        if (!q.isNullOrBlank()) "Search Tools · ${q.take(36)}" else "Search Tools"
+                    }
+                    "run_host_shell", "bash", "shell", "execute_command", "run_terminal_command" -> {
+                        val cmd = jsonObj?.optString("command")?.ifBlank { jsonObj.optString("cmd") }?.takeIf { it.isNotBlank() }
+                            ?: Regex("""(?:command|cmd)\s*[:=]\s*['"]([^'"]+)['"]""").find(fnArgsSnippet)?.groupValues?.get(1)
+                            ?: Regex("""run_host_shell\s*\(\s*\{?[^}]*['"]([^'"]+)['"]""").find(fnArgsSnippet)?.groupValues?.get(1)
+                        if (!cmd.isNullOrBlank()) "Ran ${cmd.trim().take(48)}" else "Run Host Shell"
+                    }
+                    "skill_view" -> "Read Skill"
+                    "skills_list" -> "List Skills"
+                    else -> {
+                        if (clean != rawName && clean.isNotBlank()) {
+                            clean.replace('_', ' ').replaceFirstChar { it.uppercase() }
+                        } else ""
+                    }
+                }
+            }
+
+            // Code-mode wrapper (`execute`, `execute_code`, `code_execution`, or `functions.*`)
+            val isCodeMode = lower == "execute" ||
+                lower == "execute_code" ||
+                lower == "code_execution" ||
+                lower == "run_code" ||
+                lower.startsWith("functions.")
+            if (isCodeMode) {
+                if (lower.startsWith("functions.")) {
+                    val mapped = formatSingleToolCall(rawName, argsStr)
+                    if (mapped.isNotBlank()) return mapped
+                }
+                val payload = jsonObj?.let { obj ->
+                    obj.optString("code").takeIf { it.isNotBlank() }
+                        ?: obj.optString("script").takeIf { it.isNotBlank() }
+                        ?: obj.optString("command").takeIf { it.isNotBlank() }
+                        ?: obj.optString("cmd").takeIf { it.isNotBlank() }
+                        ?: obj.optString("query").takeIf { it.isNotBlank() }
+                } ?: argsStr
+
+                if (payload.isNotBlank()) {
+                    val labels = LinkedHashSet<String>()
+                    val toolCallRx = Regex("""(?:tools\.)?(?:cursed_acs_mcp\.)?([A-Za-z_][A-Za-z0-9_]{2,})\s*\(([^)]{0,240})""")
+                    for (m in toolCallRx.findAll(payload)) {
+                        val fn = m.groupValues[1]
+                        val snippet = m.groupValues[2]
+                        if (fn == "Promise" || fn == "all" || fn == "log" || fn == "stringify") continue
+                        val lbl = if (fn == "search") {
+                            val qm = Regex("""['"]([^'"]{1,48})['"]""").find(snippet)?.groupValues?.get(1)
+                            if (!qm.isNullOrBlank()) "Search Tools · ${qm.take(36)}" else "Search Tools"
+                        } else {
+                            formatSingleToolCall(fn, snippet)
+                        }
+                        if (lbl.isNotBlank()) {
+                            labels.add(lbl)
+                            if (labels.size >= 2) break
+                        }
+                    }
+                    if (labels.isNotEmpty()) {
+                        return labels.joinToString(" + ")
+                    }
+                    val firstLine = payload.lineSequence().map { it.trim() }.firstOrNull { it.isNotEmpty() }.orEmpty()
+                    if (firstLine.isNotBlank() && !firstLine.startsWith("{")) {
+                        return "Ran ${firstLine.take(48)}"
+                    }
+                }
+            }
+
+            if (lower.startsWith("mcp__") || lower.contains("cursed_acs_mcp")) {
+                val mapped = formatSingleToolCall(rawName, argsStr)
+                if (mapped.isNotBlank()) return mapped
+            }
+
+            return rawName
+        }
         private const val TAG = "AcpAgentClient"
         private const val IDLE_TIMEOUT_MS = 10 * 60 * 1000L
         private val STATUS_ONLY_WORDS = setOf(
@@ -1568,6 +1869,9 @@ class AcpAgentClient(private val appContext: Context) {
         private val idleScheduler = Executors.newSingleThreadScheduledExecutor { r ->
             Thread(r, "hermes-acp-idle").apply { isDaemon = true }
         }
+
+        fun isWarmDaemonAlive(): Boolean =
+            synchronized(daemonLock) { warmDaemon?.process?.isAlive == true }
 
         fun shutdownDaemon() {
             val d = synchronized(daemonLock) {

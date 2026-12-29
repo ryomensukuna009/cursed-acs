@@ -2,6 +2,9 @@ package com.tom.rv2ide.ui
 
 import android.app.Activity
 import android.content.Context
+import android.content.res.ColorStateList
+import android.graphics.Color
+import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.util.AttributeSet
 import android.util.Log
@@ -16,7 +19,18 @@ import androidx.core.graphics.Insets
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
+import com.google.android.material.button.MaterialButton
 import com.tom.rv2ide.R
+import com.tom.rv2ide.toolchain.AutoFixLiveState
+import com.tom.rv2ide.toolchain.AutoFixPhase
+import com.tom.rv2ide.toolchain.ProjectAutoFixOrchestrator
+import com.tom.rv2ide.ui.design.DesignTokens
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.launch
 
 /**
  * Custom [FrameLayout] that wraps the entire side panel drawer.
@@ -53,6 +67,59 @@ class SidePanelNavView @JvmOverloads constructor(
             }
         }
     private var lastDismissTimestamp = 0L
+    private var autoConfigObserverScope: CoroutineScope? = null
+    private var autoConfigObserverJob: Job? = null
+
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        autoConfigObserverJob?.cancel()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+        autoConfigObserverScope = scope
+        autoConfigObserverJob = scope.launch {
+            ProjectAutoFixOrchestrator.liveState.collectLatest { state ->
+                refreshAutoConfigStatusDot(state)
+            }
+        }
+    }
+
+    override fun onDetachedFromWindow() {
+        autoConfigObserverJob?.cancel()
+        autoConfigObserverJob = null
+        autoConfigObserverScope = null
+        super.onDetachedFromWindow()
+    }
+
+    fun refreshAutoConfigStatusDot(state: AutoFixLiveState = ProjectAutoFixOrchestrator.liveState.value) {
+        val btn = findViewById<MaterialButton>(R.id.btn_sidebar_auto_config) ?: return
+        val dot = findViewById<View>(R.id.view_auto_config_status_dot)
+
+        if (state.isRunning) {
+            btn.backgroundTintList = ColorStateList.valueOf(DesignTokens.accentTint(context))
+            btn.iconTint = ColorStateList.valueOf(DesignTokens.accent(context))
+        } else {
+            btn.backgroundTintList = ColorStateList.valueOf(Color.TRANSPARENT)
+            btn.iconTint = ColorStateList.valueOf(DesignTokens.textSecondary(context))
+        }
+
+        if (dot != null) {
+            val dotColor = when {
+                state.isRunning -> DesignTokens.accent(context)
+                state.phase == AutoFixPhase.FAILED -> DesignTokens.error(context)
+                state.needsAttention -> DesignTokens.warning(context)
+                else -> null
+            }
+            if (dotColor != null) {
+                dot.visibility = View.VISIBLE
+                dot.background = GradientDrawable().apply {
+                    shape = GradientDrawable.OVAL
+                    setColor(dotColor)
+                    setStroke(DesignTokens.dp(context, 1).coerceAtLeast(1), DesignTokens.surface(context))
+                }
+            } else {
+                dot.visibility = View.GONE
+            }
+        }
+    }
 
     override fun dispatchApplyWindowInsets(insets: WindowInsets): WindowInsets {
         // ContentTranslatingDrawerLayout (fitsSystemWindows=true) already offsets startNav above the
@@ -87,6 +154,7 @@ class SidePanelNavView @JvmOverloads constructor(
 
     override fun onLayout(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) {
         super.onLayout(changed, left, top, right, bottom)
+        ensureAutoConfigInspectOnlyClick()
         val navBar = findViewById<View>(R.id.navigation) ?: return
         val rootInsets = ViewCompat.getRootWindowInsets(this)
         val navBottomInset = rootInsets?.getInsets(WindowInsetsCompat.Type.navigationBars())?.bottom ?: 0
@@ -100,6 +168,21 @@ class SidePanelNavView @JvmOverloads constructor(
         val desiredBottomPad = if (alreadyClearedNavBar) 0 else navBottomInset
         if (navBar.paddingBottom != desiredBottomPad) {
             navBar.setPadding(navBar.paddingLeft, navBar.paddingTop, navBar.paddingRight, desiredBottomPad)
+        }
+    }
+
+    private fun ensureAutoConfigInspectOnlyClick() {
+        val btn = findViewById<MaterialButton>(R.id.btn_sidebar_auto_config) ?: return
+        if (btn.getTag(R.id.btn_sidebar_auto_config) == "inspect_only_v420e") return
+        btn.setTag(R.id.btn_sidebar_auto_config, "inspect_only_v420e")
+        btn.post {
+            btn.setOnClickListener {
+                var ctx: Context? = context
+                while (ctx is android.content.ContextWrapper && ctx !is com.tom.rv2ide.activities.editor.BaseEditorActivity) {
+                    ctx = ctx.baseContext
+                }
+                (ctx as? com.tom.rv2ide.activities.editor.BaseEditorActivity)?.openAutoFixConfigSheet(autoStart = false)
+            }
         }
     }
 

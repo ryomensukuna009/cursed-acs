@@ -9,10 +9,10 @@
     android:clickable="true"
     android:focusable="true"
     android:foreground="?attr/selectableItemBackground"
-    app:cardBackgroundColor="@color/ai_surface_elevated"
+    app:cardBackgroundColor="?attr/dsSurface"
     app:cardCornerRadius="8dp"
     app:cardElevation="0dp"
-    app:strokeColor="@color/ai_stroke_hairline"
+    app:strokeColor="?attr/dsBorder"
     app:strokeWidth="1dp">
 
     <LinearLayout
@@ -54,7 +54,7 @@
                 android:layout_weight="1"
                 android:ellipsize="middle"
                 android:singleLine="true"
-                android:textColor="@color/ai_text_primary"
+                android:textColor="?attr/dsTextPrimary"
                 android:textSize="13sp"
                 android:textStyle="bold" />
 
@@ -67,7 +67,7 @@
                 android:paddingHorizontal="6dp"
                 android:paddingVertical="2dp"
                 android:text="ACTIVE"
-                android:textColor="@color/ai_accent_indigo"
+                android:textColor="?attr/dsAccent"
                 android:textSize="9.5sp"
                 android:textStyle="bold"
                 android:visibility="gone" />
@@ -80,7 +80,7 @@
                 android:background="@drawable/bg_ai_chip_6dp"
                 android:paddingHorizontal="6dp"
                 android:paddingVertical="2dp"
-                android:textColor="@color/ai_text_secondary"
+                android:textColor="?attr/dsTextSecondary"
                 android:textSize="10sp"
                 android:visibility="gone" />
 
@@ -95,7 +95,7 @@
                 android:focusable="true"
                 android:gravity="center"
                 android:text="ⓘ"
-                android:textColor="@color/ai_text_secondary"
+                android:textColor="?attr/dsTextSecondary"
                 android:textSize="12sp"
                 android:visibility="gone" />
         </LinearLayout>
@@ -107,7 +107,7 @@
             android:layout_marginTop="3dp"
             android:ellipsize="end"
             android:maxLines="2"
-            android:textColor="@color/ai_text_secondary"
+            android:textColor="?attr/dsTextSecondary"
             android:textSize="11sp"
             android:visibility="gone" />
 
@@ -128,7 +128,7 @@
                 android:fontFamily="monospace"
                 android:paddingHorizontal="6dp"
                 android:paddingVertical="2dp"
-                android:textColor="@color/ai_accent_indigo"
+                android:textColor="?attr/dsAccent"
                 android:textSize="10sp"
                 android:textStyle="bold"
                 android:visibility="gone" />

@@ -1,0 +1,4 @@
+-keep class com.tom.rv2ide.editor.language.FastRegexSyntaxLanguage { *; }
+-keep class com.tom.rv2ide.editor.language.FastRegexSyntaxLanguage$** { *; }
+-keep class com.tom.rv2ide.editor.ui.EditorCompletionWindow { *; }
+-keep class com.tom.rv2ide.editor.ui.EditorCompletionWindow$** { *; }

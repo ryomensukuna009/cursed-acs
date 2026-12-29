@@ -69,7 +69,7 @@ dependencyResolutionManagement {
 }
 
 gradle.rootProject {
-    val appMainVersion = System.getenv("MAIN_VERSION") ?: "4.1.0"
+    val appMainVersion = System.getenv("MAIN_VERSION") ?: "5.0.0"
     val envRevision = System.getenv("REVISION_NUM")?.takeIf { it.isNotBlank() }
     val baseVersion = if (envRevision != null) "$appMainVersion+gh.r$envRevision" else appMainVersion
     println("Android code studio version: $baseVersion")

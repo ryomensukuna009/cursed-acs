@@ -185,19 +185,76 @@ class ChatFragment : Fragment() {
 
     private lateinit var aiAgent: AIAgentManager
 
-    private var currentPendingImageBase64: String? = null
-    private var currentPendingImageMime: String? = null
+    private data class PendingAttachment(
+        val base64: String,
+        val mimeType: String,
+        val previewBitmap: android.graphics.Bitmap?,
+        val cachedFilePath: String? = null
+    )
+
+    private val pendingImageAttachments = mutableListOf<PendingAttachment>()
+    private var attachedImagesSection: View? = null
+    private var attachedImagesContainer: LinearLayout? = null
+    private var tvAttachedImagesCount: TextView? = null
     private var currentAttachedFile: File? = null
     private var attachedFileContainer: View? = null
     private var attachedFileIcon: ImageView? = null
     private var attachedFileName: TextView? = null
     private var btnRemoveAttachedFile: View? = null
 
-    private val pickImageLauncher = registerForActivityResult(
-        androidx.activity.result.contract.ActivityResultContracts.GetContent()
-    ) { uri: android.net.Uri? ->
-        if (uri != null) {
-            handleImagePicked(uri)
+    private val pickMultiImageLauncher = registerForActivityResult(
+        androidx.activity.result.contract.ActivityResultContracts.PickMultipleVisualMedia(
+            com.tom.rv2ide.artificial.vision.VisionBridgeManager.MAX_MULTI_IMAGES
+        )
+    ) { uris: List<android.net.Uri> ->
+        if (uris.isNotEmpty()) {
+            handleImagesPicked(uris)
+        }
+    }
+
+    private val pickMultiImageFallbackLauncher = registerForActivityResult(
+        androidx.activity.result.contract.ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        if (result.resultCode != android.app.Activity.RESULT_OK) return@registerForActivityResult
+        val dataIntent = result.data ?: return@registerForActivityResult
+        val uris = buildList {
+            val clip = dataIntent.clipData
+            if (clip != null) {
+                for (i in 0 until clip.itemCount) {
+                    clip.getItemAt(i)?.uri?.let { add(it) }
+                }
+            } else {
+                dataIntent.data?.let { add(it) }
+            }
+        }
+        if (uris.isNotEmpty()) {
+            handleImagesPicked(uris)
+        }
+    }
+
+    private fun launchMultiImagePicker() {
+        val maxImgs = com.tom.rv2ide.artificial.vision.VisionBridgeManager.MAX_MULTI_IMAGES
+        if (pendingImageAttachments.size >= maxImgs) {
+            showSnackbar("Maximum $maxImgs images can be attached per message")
+            return
+        }
+        try {
+            pickMultiImageLauncher.launch(
+                androidx.activity.result.PickVisualMediaRequest(
+                    androidx.activity.result.contract.ActivityResultContracts.PickVisualMedia.ImageOnly
+                )
+            )
+        } catch (_: Throwable) {
+            try {
+                val intent = android.content.Intent(android.content.Intent.ACTION_OPEN_DOCUMENT).apply {
+                    addCategory(android.content.Intent.CATEGORY_OPENABLE)
+                    type = "image/*"
+                    putExtra(android.content.Intent.EXTRA_ALLOW_MULTIPLE, true)
+                }
+                pickMultiImageFallbackLauncher.launch(intent)
+            } catch (_: Throwable) {
+                showSnackbar("Unable to open image picker")
+            }
         }
     }
 
@@ -519,6 +576,7 @@ class ChatFragment : Fragment() {
     private var visibleMessageLimit: Int = CHAT_PAGE_SIZE
     private var isLoadingEarlierMessages: Boolean = false
     private var lastUiStreamApplyMs: Long = 0L
+    private var lastTokenBadgeRefreshMs: Long = 0L
 
     private val conversationUpdateRunnable = Runnable {
         if (!isAdded || view == null) return@Runnable
@@ -539,8 +597,14 @@ class ChatFragment : Fragment() {
             // layout update may look like a user-requested jump to the newest item.
             val shouldFollowStream = !chatRecyclerView.canScrollVertically(1) &&
                 !userScrolledUp && !isUserDragging
-            chatMessageAdapter.updateSingleMessage(lastMsg)
-            if (::liveTokenBadge.isInitialized) {
+            chatMessageAdapter.updateSingleMessage(lastMsg) {
+                if (shouldFollowStream && isAdded && view != null) {
+                    scrollToLatest(smooth = false)
+                }
+            }
+            val nowBadge = System.currentTimeMillis()
+            if (::liveTokenBadge.isInitialized && (nowBadge - lastTokenBadgeRefreshMs) >= 400L) {
+                lastTokenBadgeRefreshMs = nowBadge
                 val providerId = agentsHelper.getProvider()
                 val modelId = agentsHelper.getAgent()
                 val caps = registryManager.getEffectiveModelCapabilities(providerId, modelId)
@@ -549,9 +613,6 @@ class ChatFragment : Fragment() {
                 val estStr = if (estTokens >= 1000) String.format(Locale.US, "%.1fk", estTokens / 1000.0) else "$estTokens"
                 val limitStr = if (limit >= 1000) String.format(Locale.US, "%dk", limit / 1000) else "$limit"
                 liveTokenBadge.text = "$estStr / $limitStr"
-            }
-            if (shouldFollowStream) {
-                scrollToLatest(smooth = false)
             }
             updateJumpToPromptVisibility(conversation.messages)
         } else {
@@ -609,6 +670,7 @@ class ChatFragment : Fragment() {
         private const val STREAM_UI_COALESCE_MS = 65L
         private const val KEY_AGENT_KEEP_SCREEN_ON = "KEY_AGENT_KEEP_SCREEN_ON"
         private const val ACTION_KEEP_SCREEN_ON = -1001
+        private const val ACTION_EXPORT_FULL_MD = -1002
 
         @Volatile
         private var lastLazyVerifiedProviderId: String? = null
@@ -853,14 +915,21 @@ class ChatFragment : Fragment() {
         }
 
         renderConversationState(sessionManager.getActiveConversation(userRootProject))
+        aiRequestHandler.repaintActiveRunToUi()
+        applyComposerSendStopState(aiRequestHandler.isGenerating())
+        aiRequestHandler.notifyAppResumedWatchdog()
 
-        viewLifecycleOwner.lifecycleScope.launch {
-            sessionManager.activeConversationFlow.collect { activeConv ->
-                if (!isAdded || view == null) return@collect
-                if (activeConv.id != currentDisplayedSessionId) {
-                    renderConversationState(activeConv)
-                    refreshHeaderBar()
-                }
+        // Evict stale half-open OkHttp sockets after wake/idle asynchronously on Dispatchers.IO ONLY when idle
+        viewLifecycleOwner.lifecycleScope.launch(Dispatchers.IO) {
+            val ctx = context?.applicationContext ?: return@launch
+            val isActiveTurn =
+                aiRequestHandler.isGenerating() ||
+                    com.tom.rv2ide.lifecycle.ToolchainLifecycleManager.hasActiveAgentTurn() ||
+                    com.tom.rv2ide.artificial.hermes.LocalAgentLlmProxy.getInstance(ctx).hasActiveTurns()
+            if (!isActiveTurn) {
+                runCatching { com.tom.rv2ide.artificial.opencode.OpenCodeEngineManager.getInstance(ctx).evictConnectionPoolAsync() }
+                runCatching { com.tom.rv2ide.artificial.hermes.HermesEngineManager.getInstance(ctx).evictConnectionPoolAsync() }
+                runCatching { com.tom.rv2ide.artificial.hermes.LocalAgentLlmProxy.getInstance(ctx).evictIdlePoolsAsync() }
             }
         }
 
@@ -937,7 +1006,7 @@ class ChatFragment : Fragment() {
     }
 
     private fun updateAttachmentStripVisibility() {
-        val hasImg = view?.findViewById<View>(R.id.attachedImageContainer)?.visibility == View.VISIBLE
+        val hasImg = pendingImageAttachments.isNotEmpty()
         val hasFile = attachedFileContainer?.visibility == View.VISIBLE
         attachmentStrip?.visibility = if (hasImg || hasFile) View.VISIBLE else View.GONE
     }
@@ -1022,6 +1091,7 @@ class ChatFragment : Fragment() {
                 sessionManager.saveDraftText(promptInput.text?.toString() ?: "", userRootProject)
             }
         }
+        runCatching { sessionManager.flushNow() }
 
         stopFileMonitoring()
 
@@ -1032,6 +1102,9 @@ class ChatFragment : Fragment() {
 
 
     private fun initializeViews(view: View) {
+        attachedImagesSection = view.findViewById(R.id.attachedImagesSection)
+        attachedImagesContainer = view.findViewById(R.id.attachedImagesContainer)
+        tvAttachedImagesCount = view.findViewById(R.id.tvAttachedImagesCount)
         composerCard = view.findViewById(R.id.composerCard)
         attachmentStrip = view.findViewById(R.id.attachmentStrip)
         visionWarningBanner = view.findViewById(R.id.visionWarningBanner)
@@ -1439,9 +1512,29 @@ class ChatFragment : Fragment() {
 
 
 
+        aiRequestHandler.onMessageDiffCardUpdated = { sid, _ ->
+            if (isAdded && view != null) {
+                val activeConv = sessionManager.getActiveConversation(userRootProject)
+                if (activeConv.id == sid) {
+                    renderConversationState(activeConv)
+                }
+            }
+        }
+
         aiRequestHandler.onGenerationStateChanged = { isRunning ->
 
             updateStopButtonState(isRunning)
+            context?.let { c ->
+                val activeId = currentDisplayedSessionId.ifBlank {
+                    sessionManager.getActiveConversation(userRootProject).id
+                }
+                val eng = sessionManager.getConversationEngine(activeId)
+                if (isRunning) {
+                    com.tom.rv2ide.lifecycle.ToolchainLifecycleManager.onAgentTurnStarted(eng)
+                } else {
+                    com.tom.rv2ide.lifecycle.ToolchainLifecycleManager.onAgentTurnFinished(c, eng)
+                }
+            }
 
         }
 
@@ -1524,6 +1617,10 @@ class ChatFragment : Fragment() {
                 updateVisionButtonState()
                 updateReasoningEffortButton()
                 refreshHeaderBar()
+                val activeId = currentDisplayedSessionId.ifBlank {
+                    sessionManager.getActiveConversation(userRootProject).id
+                }
+                updateAgentSwitcherPillUi(sessionManager.getConversationEngine(activeId))
             },
             onPerformManualCompaction = { onDone ->
                 performManualContextCompaction { onDone() }
@@ -1746,7 +1843,7 @@ class ChatFragment : Fragment() {
                     return@setOnClickListener
                 }
                 val armed = armedSkillRecord
-                if (rawRequest.isBlank() && armed == null && attachedMentions.isEmpty() && currentAttachedFile == null && currentPendingImageBase64 == null) {
+                if (rawRequest.isBlank() && armed == null && attachedMentions.isEmpty() && currentAttachedFile == null && pendingImageAttachments.isEmpty()) {
                     showSnackbar("Please enter a message")
                     return@setOnClickListener
                 }
@@ -1764,11 +1861,9 @@ class ChatFragment : Fragment() {
             }
         }
 
-        view?.findViewById<android.view.View>(R.id.btnRemoveAttachedImage)?.setOnClickListener {
-            clearAttachedImage()
-        }
         updateReasoningEffortButton()
         updateVisionButtonState()
+        renderPendingImagesStrip()
     }
 
 
@@ -3086,17 +3181,16 @@ class ChatFragment : Fragment() {
 
         val rows = listOf(
             OverflowRow(ACTION_KEEP_SCREEN_ON, com.tom.rv2ide.resources.R.drawable.ic_lucide_sun, "Keep Screen On", isToggle = true, isChecked = isKeepScreenOn),
-            OverflowRow(R.id.action_plan_mode, R.drawable.ic_search, "Execution Mode"),
             OverflowRow(R.id.action_activity_style, R.drawable.ic_ai_agent, if (isInline) "Activity: Inline Stream" else "Activity: Compact Bar"),
             OverflowRow(R.id.action_rollback_edits, R.drawable.ic_undo_checkpoint, "Rollback Last Run"),
             OverflowRow(R.id.action_checkpoints_timetravel, R.drawable.ic_undo_checkpoint, "Checkpoints / Time-Travel"),
             OverflowRow(R.id.action_project_rules, R.drawable.ic_edit, "Project Rules (agent.md)"),
             OverflowRow(R.id.action_import_rules_file, R.drawable.ic_file, "Import Rules from File"),
             OverflowRow(R.id.action_compact_context, R.drawable.ic_clear, "Compact Context"),
+            OverflowRow(ACTION_EXPORT_FULL_MD, R.drawable.ic_copy, "Export Full Chat (.md)"),
             OverflowRow(R.id.action_export_transcript, R.drawable.ic_copy, "Export Transcript"),
             OverflowRow(R.id.action_export_debug_bundle, R.drawable.ic_copy, "Export Debug Bundle"),
             OverflowRow(R.id.action_developer_stats, R.drawable.ic_ai_agent, "Agent Diagnostics"),
-            OverflowRow(R.id.action_dismiss_keyboard, R.drawable.ic_keyboard_hide, "Hide Keyboard"),
             OverflowRow(R.id.action_clear_chat, R.drawable.ic_delete, "Clear Conversation", isDanger = true)
         )
 
@@ -3189,7 +3283,7 @@ class ChatFragment : Fragment() {
                         setKeepScreenOnEnabled(next)
                         showSnackbar(if (next) "Keep Screen On enabled" else "Keep Screen On disabled")
                     }
-                    R.id.action_plan_mode -> showAgentModePickerDialog()
+                    ACTION_EXPORT_FULL_MD -> exportFullConversationMarkdown()
                     R.id.action_activity_style -> showActivityStyleDialog()
                     R.id.action_rollback_edits -> triggerLastSessionRollback()
                     R.id.action_checkpoints_timetravel -> showCheckpointsTimeTravelDialog()
@@ -3199,7 +3293,6 @@ class ChatFragment : Fragment() {
                     R.id.action_export_transcript -> exportCurrentTranscript()
                     R.id.action_export_debug_bundle -> exportRedactedDebugBundle()
                     R.id.action_developer_stats -> com.tom.rv2ide.artificial.stats.TokenTelemetryTracker.getInstance(ctx).showTelemetryDialog(ctx)
-                    R.id.action_dismiss_keyboard -> hideKeyboardKeepChatOpen()
                     R.id.action_clear_chat -> confirmClearConversation()
                 }
             }
@@ -3207,6 +3300,59 @@ class ChatFragment : Fragment() {
         }
 
         popup.showAsDropDown(anchorView, -px(180), px(4))
+    }
+
+    private fun exportFullConversationMarkdown() {
+        val ctx = context ?: return
+        val convId = currentDisplayedSessionId.ifBlank { sessionManager.getActiveConversation(userRootProject).id }
+        val conv = sessionManager.getConversation(convId) ?: sessionManager.getActiveConversation(userRootProject)
+        val projectRootFile = userRootProject.takeIf { it.isNotBlank() }?.let { File(it) }
+        viewLifecycleOwner.lifecycleScope.launch(Dispatchers.IO) {
+            val outFile = sessionManager.exportConversationToFullMarkdown(conv, projectRootFile)
+            withContext(Dispatchers.Main) {
+                if (!isAdded) return@withContext
+                val safeCtx = context ?: return@withContext
+                if (outFile != null && outFile.exists()) {
+                    com.tom.rv2ide.ui.design.CursedToast.show(
+                        context = safeCtx,
+                        message = "Exported ${outFile.name}",
+                        type = com.tom.rv2ide.ui.design.CursedToast.Type.SUCCESS,
+                        durationMs = 5000L,
+                        actionLabel = "Share"
+                    ) {
+                        shareExportedMarkdownFile(safeCtx, outFile)
+                    }
+                } else {
+                    com.tom.rv2ide.ui.design.CursedToast.error(safeCtx, "Failed to export Markdown chat")
+                }
+            }
+        }
+    }
+
+    private fun shareExportedMarkdownFile(ctx: Context, outFile: File) {
+        try {
+            val uri = androidx.core.content.FileProvider.getUriForFile(
+                ctx,
+                "${ctx.packageName}.providers.fileprovider",
+                outFile
+            )
+            val sendIntent = android.content.Intent(android.content.Intent.ACTION_SEND).apply {
+                type = "text/markdown"
+                putExtra(android.content.Intent.EXTRA_STREAM, uri)
+                putExtra(android.content.Intent.EXTRA_SUBJECT, outFile.nameWithoutExtension)
+                addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            val viewIntent = android.content.Intent(android.content.Intent.ACTION_VIEW).apply {
+                setDataAndType(uri, "text/markdown")
+                addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            val chooser = android.content.Intent.createChooser(sendIntent, "Open or Share Chat Markdown").apply {
+                putExtra(android.content.Intent.EXTRA_INITIAL_INTENTS, arrayOf(viewIntent))
+            }
+            startActivity(chooser)
+        } catch (e: Throwable) {
+            showSnackbar("Saved to ${outFile.absolutePath}")
+        }
     }
 
     private fun exportCurrentTranscript() {
@@ -3470,28 +3616,23 @@ class ChatFragment : Fragment() {
 
     private fun updateModeSwitcherButton(mode: com.tom.rv2ide.artificial.policy.AgentExecutionMode) {
         val ctx = context ?: return
-        val (label, dotColorRes) = when (mode) {
+        val (label, dotColor) = when (mode) {
             com.tom.rv2ide.artificial.policy.AgentExecutionMode.AUTONOMOUS ->
-                "Turbo" to R.color.ai_accent_indigo
+                "Turbo" to com.tom.rv2ide.ui.design.DesignTokens.accent(ctx)
             com.tom.rv2ide.artificial.policy.AgentExecutionMode.SIDE_AGENT ->
-                "Approve" to R.color.ai_status_warning
+                "Approve" to com.tom.rv2ide.ui.design.DesignTokens.warning(ctx)
             com.tom.rv2ide.artificial.policy.AgentExecutionMode.PLAN_MODE ->
-                "Plan" to R.color.ai_text_secondary
+                "Plan" to com.tom.rv2ide.ui.design.DesignTokens.textSecondary(ctx)
         }
         tvModeName.text = label
-        modeStatusDot.backgroundTintList = android.content.res.ColorStateList.valueOf(
-            androidx.core.content.ContextCompat.getColor(ctx, dotColorRes)
-        )
+        modeStatusDot.backgroundTintList = android.content.res.ColorStateList.valueOf(dotColor)
         promptInput.hint = "Ask anything, edit files, or run builds..."
     }
 
     fun refreshActivityDisplayStyle() {
         if (!isAdded || view == null) return
         lastKnownActivityStyle = com.tom.rv2ide.artificial.preferences.AIAgentPreferences.getActivityDisplayStyle(requireContext())
-        val count = chatMessageAdapter.itemCount
-        if (count > 0) {
-            chatMessageAdapter.notifyItemRangeChanged(0, count)
-        }
+        chatMessageAdapter.refreshDisplayStyle()
     }
 
     private fun showActivityStyleDialog() {
@@ -4044,20 +4185,31 @@ class ChatFragment : Fragment() {
 
 
     
-    private fun handleImagePicked(uri: android.net.Uri) {
+    private fun handleImagesPicked(uris: List<android.net.Uri>) {
         val ctx = context ?: return
+        val maxImgs = com.tom.rv2ide.artificial.vision.VisionBridgeManager.MAX_MULTI_IMAGES
+        val slotsLeft = (maxImgs - pendingImageAttachments.size).coerceAtLeast(0)
+        if (slotsLeft <= 0) {
+            showSnackbar("Maximum $maxImgs images can be attached per message")
+            return
+        }
+        val toDecode = uris.take(slotsLeft)
+        val skippedOverflow = (uris.size - toDecode.size).coerceAtLeast(0)
         viewLifecycleOwner.lifecycleScope.launch {
             try {
-                val (allowed, blockReason, shrunk) = withContext(Dispatchers.IO) {
+                val (allowed, blockReason, decodedList) = withContext(Dispatchers.IO) {
                     val (ok, reason) = evaluateImageAttachmentAvailability()
                     if (!ok) {
-                        Triple(false, reason, null)
+                        Triple(false, reason, emptyList())
                     } else {
-                        val s = com.tom.rv2ide.artificial.chat.ImageShrinker.shrinkUri(ctx, uri)
-                        s?.cachedFilePath?.let { p ->
-                            com.tom.rv2ide.artificial.policy.ActionPolicyGate.registerUserAttachmentPath(File(p))
+                        val list = toDecode.mapNotNull { u ->
+                            val s = com.tom.rv2ide.artificial.chat.ImageShrinker.shrinkUri(ctx, u)
+                            s?.cachedFilePath?.let { p ->
+                                com.tom.rv2ide.artificial.policy.ActionPolicyGate.registerUserAttachmentPath(File(p))
+                            }
+                            s
                         }
-                        Triple(true, null, s)
+                        Triple(true, null, list)
                     }
                 }
                 if (!isAdded || view == null) return@launch
@@ -4065,34 +4217,116 @@ class ChatFragment : Fragment() {
                     showSnackbar(blockReason ?: "Selected model (${agentsHelper.getAgent()}) does not support images")
                     return@launch
                 }
-                if (shrunk != null) {
-                    currentPendingImageBase64 = shrunk.base64
-                    currentPendingImageMime = shrunk.mimeType
-
-                    val container = view?.findViewById<android.view.View>(R.id.attachedImageContainer)
-                    val preview = view?.findViewById<android.widget.ImageView>(R.id.attachedImagePreview)
-                    container?.visibility = android.view.View.VISIBLE
-                    attachmentStrip?.visibility = android.view.View.VISIBLE
-                    preview?.setImageBitmap(shrunk.previewBitmap)
+                if (decodedList.isNotEmpty()) {
+                    var added = 0
+                    for (s in decodedList) {
+                        if (pendingImageAttachments.size >= maxImgs) break
+                        if (pendingImageAttachments.none { it.base64 == s.base64 }) {
+                            pendingImageAttachments.add(
+                                PendingAttachment(
+                                    base64 = s.base64,
+                                    mimeType = s.mimeType,
+                                    previewBitmap = s.previewBitmap,
+                                    cachedFilePath = s.cachedFilePath
+                                )
+                            )
+                            added++
+                        }
+                    }
+                    renderPendingImagesStrip()
                     applyComposerSendStopState(aiRequestHandler.isGenerating())
                     updateVisionAttachmentWarning()
-                    showSnackbar(shrunk.feedbackMessage)
+                    val count = pendingImageAttachments.size
+                    val msg = if (skippedOverflow > 0) {
+                        "Attached $count images (max $maxImgs reached)"
+                    } else if (added == 1 && count == 1) {
+                        decodedList.first().feedbackMessage
+                    } else {
+                        "$count images attached"
+                    }
+                    showSnackbar(msg)
                 } else {
-                    showSnackbar("Unable to decode selected image")
+                    showSnackbar("Unable to decode selected image(s)")
                 }
             } catch (e: Exception) {
-                if (isAdded) showSnackbar("Failed to attach image: ${e.message}")
+                if (isAdded) showSnackbar("Failed to attach image(s): ${e.message}")
             }
         }
     }
 
+    private fun renderPendingImagesStrip() {
+        val rootView = view ?: return
+        val section = attachedImagesSection ?: rootView.findViewById<View>(R.id.attachedImagesSection).also { attachedImagesSection = it }
+        val container = attachedImagesContainer ?: rootView.findViewById<LinearLayout>(R.id.attachedImagesContainer).also { attachedImagesContainer = it }
+        val countTv = tvAttachedImagesCount ?: rootView.findViewById<TextView>(R.id.tvAttachedImagesCount).also { tvAttachedImagesCount = it }
+        if (section == null || container == null) return
+
+        container.removeAllViews()
+        if (pendingImageAttachments.isEmpty()) {
+            section.visibility = View.GONE
+            countTv?.visibility = View.GONE
+            updateAttachmentStripVisibility()
+            return
+        }
+
+        val ctx = requireContext()
+        val d = resources.displayMetrics.density
+        fun px(v: Int) = (v * d).toInt()
+
+        countTv?.visibility = View.VISIBLE
+        val cnt = pendingImageAttachments.size
+        countTv?.text = if (cnt == 1) "1 image attached" else "$cnt images attached"
+
+        pendingImageAttachments.forEachIndexed { idx, att ->
+            val card = FrameLayout(ctx).apply {
+                layoutParams = LinearLayout.LayoutParams(px(54), px(54)).apply {
+                    marginEnd = px(8)
+                }
+            }
+            val iv = com.google.android.material.imageview.ShapeableImageView(ctx).apply {
+                layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+                scaleType = ImageView.ScaleType.CENTER_CROP
+                shapeAppearanceModel = shapeAppearanceModel.toBuilder()
+                    .setAllCornerSizes(px(6).toFloat())
+                    .build()
+                setImageBitmap(att.previewBitmap)
+            }
+            val rmBtn = FrameLayout(ctx).apply {
+                layoutParams = FrameLayout.LayoutParams(px(18), px(18), Gravity.TOP or Gravity.END)
+                setBackgroundResource(R.drawable.bg_ai_chip_6dp)
+                isClickable = true
+                isFocusable = true
+                contentDescription = "Remove image ${idx + 1}"
+                setOnClickListener {
+                    if (idx in pendingImageAttachments.indices) {
+                        pendingImageAttachments.removeAt(idx)
+                        renderPendingImagesStrip()
+                        updateVisionAttachmentWarning()
+                        if (::aiRequestHandler.isInitialized) {
+                            applyComposerSendStopState(aiRequestHandler.isGenerating())
+                        }
+                    }
+                }
+                addView(ImageView(ctx).apply {
+                    layoutParams = FrameLayout.LayoutParams(px(11), px(11), Gravity.CENTER)
+                    setImageResource(com.tom.rv2ide.resources.R.drawable.ic_lucide_x)
+                    imageTintList = android.content.res.ColorStateList.valueOf(com.tom.rv2ide.ui.design.DesignTokens.textPrimary(ctx))
+                })
+            }
+            card.addView(iv)
+            card.addView(rmBtn)
+            container.addView(card)
+        }
+
+        section.visibility = View.VISIBLE
+        attachmentStrip?.visibility = View.VISIBLE
+    }
+
     private fun clearAttachedImage() {
-        currentPendingImageBase64 = null
-        currentPendingImageMime = null
-        val container = view?.findViewById<android.view.View>(R.id.attachedImageContainer)
-        val preview = view?.findViewById<android.widget.ImageView>(R.id.attachedImagePreview)
-        container?.visibility = android.view.View.GONE
-        preview?.setImageDrawable(null)
+        pendingImageAttachments.clear()
+        attachedImagesContainer?.removeAllViews()
+        attachedImagesSection?.visibility = View.GONE
+        tvAttachedImagesCount?.visibility = View.GONE
         updateAttachmentStripVisibility()
         updateVisionAttachmentWarning()
         if (::aiRequestHandler.isInitialized) {
@@ -4110,7 +4344,7 @@ class ChatFragment : Fragment() {
     }
 
     private fun updateVisionAttachmentWarning() {
-        val hasImage = !currentPendingImageBase64.isNullOrBlank()
+        val hasImage = pendingImageAttachments.isNotEmpty()
         if (!hasImage) {
             visionWarningBanner?.visibility = View.GONE
             return
@@ -4137,7 +4371,7 @@ class ChatFragment : Fragment() {
                 } else null
                 listOf(visionSupported, autoBridge, forceBridgeOnVision, needsBridge, candidate)
             }
-            if (!isAdded || view == null || currentPendingImageBase64.isNullOrBlank()) return@launch
+            if (!isAdded || view == null || pendingImageAttachments.isEmpty()) return@launch
             val visionSupported = state[0] as Boolean
             val autoBridge = state[1] as Boolean
             val forceBridgeOnVision = state[2] as Boolean
@@ -4247,7 +4481,7 @@ class ChatFragment : Fragment() {
                 }
                 if (!isAdded || view == null) return@launch
                 if (chip == null) {
-                    handleImagePicked(uri)
+                    handleImagesPicked(listOf(uri))
                     return@launch
                 }
                 addMentionChip(chip)
@@ -4309,11 +4543,17 @@ class ChatFragment : Fragment() {
             val onClick: () -> Unit
         )
 
+        val imgSlotsRemaining = com.tom.rv2ide.artificial.vision.VisionBridgeManager.MAX_MULTI_IMAGES - pendingImageAttachments.size
+        val imgOptionSub = if (pendingImageAttachments.isEmpty()) {
+            "Select up to 6 images (Vision or Vision Bridge)"
+        } else {
+            "${pendingImageAttachments.size}/6 attached · tap to add up to $imgSlotsRemaining more"
+        }
         val items = mutableListOf(
-            AttachOption(R.drawable.ic_search, "Attach Image / Screenshot", "Vision input or Vision Bridge analysis") {
+            AttachOption(R.drawable.ic_search, "Attach Images / Screenshots", imgOptionSub) {
                 val lifecycleOwner = viewLifecycleOwnerOrNull()
                 if (lifecycleOwner == null) {
-                    pickImageLauncher.launch("image/*")
+                    launchMultiImagePicker()
                 } else {
                     lifecycleOwner.lifecycleScope.launch {
                         val (allowed, reason) = withContext(Dispatchers.IO) {
@@ -4321,7 +4561,7 @@ class ChatFragment : Fragment() {
                         }
                         if (!isAdded) return@launch
                         if (allowed) {
-                            pickImageLauncher.launch("image/*")
+                            launchMultiImagePicker()
                         } else {
                             showSnackbar(reason ?: "Selected model (${agentsHelper.getAgent()}) does not support images")
                         }
@@ -4341,7 +4581,7 @@ class ChatFragment : Fragment() {
                 attachActiveEditorFile()
             }
         )
-        if (currentPendingImageBase64 != null || currentAttachedFile != null || attachedMentions.isNotEmpty()) {
+        if (pendingImageAttachments.isNotEmpty() || currentAttachedFile != null || attachedMentions.isNotEmpty()) {
             items.add(
                 AttachOption(R.drawable.ic_delete, "Clear Attachments", "Remove all currently attached items", isDanger = true) {
                     clearAttachedImage()
@@ -4494,8 +4734,11 @@ class ChatFragment : Fragment() {
 
         jumpToLatestBtn.visibility = View.GONE
 
-        val imgBase64 = currentPendingImageBase64
-        val imgMime = currentPendingImageMime
+        val (imgBase64, imgMime) = com.tom.rv2ide.artificial.vision.VisionBridgeManager.encodeMultiImagePayload(
+            pendingImageAttachments.map {
+                com.tom.rv2ide.artificial.vision.VisionBridgeManager.EncodedImagePart(it.base64, it.mimeType)
+            }
+        )
         clearAttachedImage()
 
         val attached = currentAttachedFile
@@ -4597,7 +4840,7 @@ class ChatFragment : Fragment() {
         if (attached == null || !attached.exists()) return ""
         val root = rootDir ?: (attached.parentFile ?: attached)
         val relPath = try { attached.relativeTo(root).path.replace('\\', '/') } catch (_: Exception) { attached.absolutePath }
-        if (com.tom.rv2ide.artificial.secrets.AcsIgnoreManager.isIgnored(rootDir, attached, context)) {
+        if (com.tom.rv2ide.artificial.secrets.AcsIgnoreManager.isSensitiveSecretFile(rootDir, attached, context)) {
             return com.tom.rv2ide.artificial.secrets.AcsIgnoreManager.blockedMessage(relPath)
         }
         val detail = if (attached.isDirectory) {
@@ -4648,6 +4891,14 @@ $detail
 
         val targetSessionId = currentDisplayedSessionId.ifBlank {
             sessionManager.getActiveConversation(userRootProject).id
+        }
+        val activeModelNow = agentsHelper.getAgent()
+        if (com.tom.rv2ide.artificial.opencode.OpenCodeAuthClient.isOpenCodeProviderOrModel(activeProv, activeModelNow)) {
+            sessionManager.setConversationEngine(
+                targetSessionId,
+                com.tom.rv2ide.artificial.chat.AgentEngineType.OPENCODE
+            )
+            updateAgentSwitcherPillUi(com.tom.rv2ide.artificial.chat.AgentEngineType.OPENCODE)
         }
         currentDisplayedSessionId = targetSessionId
 
@@ -4719,7 +4970,7 @@ $detail
                             val rel = projectRoot?.let {
                                 try { f.relativeTo(it).path.replace('\\', '/') } catch (_: Throwable) { f.name }
                             } ?: f.name
-                            if (com.tom.rv2ide.artificial.secrets.AcsIgnoreManager.isIgnored(projectRoot, f, context)) {
+                            if (com.tom.rv2ide.artificial.secrets.AcsIgnoreManager.isSensitiveSecretFile(projectRoot, f, context)) {
                                 "[Mention @active: ${com.tom.rv2ide.artificial.secrets.AcsIgnoreManager.blockedMessage(rel)}]"
                             } else {
                                 val ext = f.extension.ifBlank { "txt" }
@@ -4750,7 +5001,7 @@ $detail
                             else -> null
                         }
                         if (target != null && target.isFile) {
-                            if (com.tom.rv2ide.artificial.secrets.AcsIgnoreManager.isIgnored(projectRoot, target, context)) {
+                            if (com.tom.rv2ide.artificial.secrets.AcsIgnoreManager.isSensitiveSecretFile(projectRoot, target, context)) {
                                 "[Mention @$rel: ${com.tom.rv2ide.artificial.secrets.AcsIgnoreManager.blockedMessage(rel)}]"
                             } else {
                                 val ext = target.extension.ifBlank { "txt" }
@@ -5012,7 +5263,12 @@ $detail
                 }
             }
         }
-        chatMessageAdapter.submitMessages(displayedSlice, remainingEarlier)
+        val shouldAutoFollow = hasMessages && !userScrolledUp && !isUserDragging
+        chatMessageAdapter.submitMessages(displayedSlice, remainingEarlier) {
+            if (shouldAutoFollow && isAdded && view != null) {
+                scrollToLatest(smooth = false)
+            }
+        }
 
         if (::liveTokenBadge.isInitialized) {
             val providerId = agentsHelper.getProvider()
@@ -5030,9 +5286,6 @@ $detail
         }
         updateAgentSwitcherPillUi(conversation.engineType)
 
-        if (hasMessages && !userScrolledUp) {
-            scrollToLatest(smooth = false)
-        }
         updateJumpToPromptVisibility(allMessages)
     }
 
@@ -5218,9 +5471,8 @@ $detail
                 chatMessageAdapter.prewarmMarkdownCache(appCtx, sliced)
             }
         }
-        chatMessageAdapter.submitMessages(sliced, remaining)
-        chatRecyclerView.post {
-            if (!isAdded) return@post
+        chatMessageAdapter.submitMessages(sliced, remaining) {
+            if (!isAdded) return@submitMessages
             val pos = chatMessageAdapter.findAdapterPositionByMessageId(targetMsg.id)
             if (pos >= 0) {
                 val isLast = pos >= chatMessageAdapter.itemCount - 1
@@ -5271,7 +5523,7 @@ $detail
 
         queueAndEditController?.updateComposerQueueButtons(isRunning = false, hasTextInput = false)
         val hasInput = hasText ||
-            currentPendingImageBase64 != null ||
+            pendingImageAttachments.isNotEmpty() ||
             currentAttachedFile != null ||
             attachedMentions.isNotEmpty()
 
@@ -5787,6 +6039,7 @@ $detail
         updateModeSwitcherButton(mode)
 
         val activeConv = sessionManager.getActiveConversation(userRootProject)
+        updateAgentSwitcherPillUi(activeConv.engineType)
         val estTokens = sessionManager.getEffectiveContextTokens(activeConv)
         val limit = caps.contextLength ?: com.tom.rv2ide.artificial.chat.ConversationCompactor.DEFAULT_CONSERVATIVE_CONTEXT_LIMIT
         val estStr = if (estTokens >= 1000) String.format(Locale.US, "%.1fk", estTokens / 1000.0) else "$estTokens"
@@ -5802,19 +6055,19 @@ $detail
             WebSearchStatus.READY -> {
                 webSearchToggleBtn.setBackgroundResource(R.drawable.bg_ai_chip_indigo_6dp)
                 ivWebSearchIcon.imageTintList = android.content.res.ColorStateList.valueOf(
-                    androidx.core.content.ContextCompat.getColor(ctx, R.color.ai_accent_indigo)
+                    com.tom.rv2ide.ui.design.DesignTokens.accent(ctx)
                 )
             }
             WebSearchStatus.NEEDS_CONFIG -> {
                 webSearchToggleBtn.setBackgroundResource(R.drawable.bg_ai_hold_banner_8dp)
                 ivWebSearchIcon.imageTintList = android.content.res.ColorStateList.valueOf(
-                    androidx.core.content.ContextCompat.getColor(ctx, R.color.ai_status_warning)
+                    com.tom.rv2ide.ui.design.DesignTokens.warning(ctx)
                 )
             }
             WebSearchStatus.DISABLED -> {
                 webSearchToggleBtn.setBackgroundResource(R.drawable.bg_ai_chip_6dp)
                 ivWebSearchIcon.imageTintList = android.content.res.ColorStateList.valueOf(
-                    androidx.core.content.ContextCompat.getColor(ctx, R.color.ai_text_muted)
+                    com.tom.rv2ide.ui.design.DesignTokens.textSecondary(ctx)
                 )
             }
         }

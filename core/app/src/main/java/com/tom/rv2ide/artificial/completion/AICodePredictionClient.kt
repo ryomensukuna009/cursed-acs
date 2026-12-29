@@ -328,6 +328,324 @@ object AICodePredictionClient {
   }
 
   /**
+   * Streams inline AI completions one suggestion line at a time over SSE (`"stream": true`),
+   * invoking [onSuggestionReady] live on each completed suggestion line (~300–500 ms for #1).
+   * Cleanly falls back to non-streaming [requestPredictions] if the endpoint rejects `stream: true`.
+   */
+  fun requestPredictionsStreaming(
+      config: AICodePredictionConfig,
+      apiKey: String,
+      language: String,
+      fileName: String,
+      prefix: String,
+      suffix: String,
+      maxSuggestions: Int = 10,
+      onCallCreated: (Call) -> Unit,
+      onSuggestionReady: (List<String>) -> Unit,
+      context: Context? = null,
+  ): List<String> {
+    val boundedMax = maxSuggestions.coerceIn(1, 50)
+    if (boundedMax == 1) {
+      val single =
+          requestPredictions(
+              config = config,
+              apiKey = apiKey,
+              language = language,
+              fileName = fileName,
+              prefix = prefix,
+              suffix = suffix,
+              maxSuggestions = 1,
+              onCallCreated = onCallCreated,
+              context = context,
+          )
+      if (single.isNotEmpty()) {
+        onSuggestionReady(single)
+      }
+      return single
+    }
+
+    val startMs = SystemClock.elapsedRealtime()
+    val openRouter = isOpenRouterEndpoint(config)
+    val gemini = isGeminiEndpoint(config)
+    val geminiModelKey = normalizeGeminiModelKey(config.modelId)
+    val state =
+        RequestAttemptState(
+            forceExcludeOnlyReasoning = openRouter && modelsRejectingEffortNone.contains(config.modelId),
+            omitGeminiThinkingConfig = gemini && modelsRejectingThinkingConfig.contains(geminiModelKey),
+        )
+    var activeCall: Call? = null
+    var activeTracker: CallPhaseTracker? = null
+
+    try {
+      val tracker = CallPhaseTracker()
+      activeTracker = tracker
+      val request =
+          buildPredictionRequest(
+              config = config,
+              apiKey = apiKey,
+              language = language,
+              fileName = fileName,
+              prefix = prefix,
+              suffix = suffix,
+              maxSuggestions = boundedMax,
+              forceExcludeOnlyReasoning = state.forceExcludeOnlyReasoning,
+              omitGeminiThinkingConfig = state.omitGeminiThinkingConfig,
+              phaseTracker = tracker,
+              stream = true,
+          ) ?: return emptyList()
+
+      val call = httpClient.newCall(request)
+      activeCall = call
+      onCallCreated(call)
+
+      call.execute().use { response ->
+        val headerQuota = extractRateLimitSummary(response.headers)
+        val contentType = response.header("Content-Type").orEmpty().lowercase(Locale.ROOT)
+        if (!response.isSuccessful) {
+          if ((response.code == 400 || response.code == 404 || response.code == 422 || response.code == 501) &&
+              !call.isCanceled()) {
+            // Custom endpoint rejected stream=true or :streamGenerateContent; cleanly fall back
+            response.close()
+            val fallback =
+                requestPredictions(
+                    config = config,
+                    apiKey = apiKey,
+                    language = language,
+                    fileName = fileName,
+                    prefix = prefix,
+                    suffix = suffix,
+                    maxSuggestions = boundedMax,
+                    onCallCreated = onCallCreated,
+                    context = context,
+                )
+            if (fallback.isNotEmpty()) {
+              onSuggestionReady(fallback)
+            }
+            return fallback
+          }
+          val errBody = runCatching { response.body?.string().orEmpty() }.getOrDefault("")
+          val elapsed = (SystemClock.elapsedRealtime() - startMs).coerceAtLeast(1L)
+          if (response.code == 429 && context != null) {
+            AICodePredictionStore.recordRateLimit429(
+                context,
+                parseRetryAfterSeconds(response.headers),
+                headerQuota,
+            )
+          }
+          if (context != null) {
+            val errSummary = parseErrorMessage(errBody).take(36)
+            val diag =
+                if (errSummary.isNotBlank()) "Last: HTTP ${response.code} ($errSummary)"
+                else "Last: HTTP ${response.code} in ${elapsed}ms"
+            AICodePredictionStore.saveLastDiagnostic(context, diag, ok = false)
+          }
+          return emptyList()
+        }
+
+        val isSse = contentType.contains("text/event-stream")
+        val isNdjson = contentType.contains("ndjson") || contentType.contains("stream+json")
+        if (!isSse && !isNdjson && contentType.contains("json")) {
+          // Server ignored stream=true and returned a regular JSON response
+          val bodyStr = response.body?.string().orEmpty()
+          val elapsed = (SystemClock.elapsedRealtime() - startMs).coerceAtLeast(1L)
+          val parsed =
+              parsePredictionSnapshotList(
+                  snapshot =
+                      HttpResponseSnapshot(
+                          code = response.code,
+                          message = response.message,
+                          isSuccessful = true,
+                          headers = response.headers,
+                          body = bodyStr,
+                      ),
+                  prefix = prefix,
+                  suffix = suffix,
+                  elapsed = elapsed,
+                  maxSuggestions = boundedMax,
+                  context = context,
+              )
+          if (parsed.isNotEmpty()) {
+            onSuggestionReady(parsed)
+          }
+          return parsed
+        }
+
+        val collected = LinkedHashSet<String>()
+        val rawFullText = StringBuilder()
+        val lineBuf = StringBuilder()
+        var streamTotalTokens: Long? = null
+        val source = response.body?.source() ?: return emptyList()
+
+        fun processCompletedCandidateLine(rawLine: String) {
+          if (collected.size >= boundedMax) return
+          var cand = rawLine.trim()
+          if (cand.isEmpty() || cand == "[" || cand == "]" || cand.startsWith("```")) return
+          if (cand.startsWith("\"") && (cand.endsWith("\",") || cand.endsWith("\""))) {
+            val trimmedQ = cand.trimEnd(',').trim()
+            if (trimmedQ.length >= 2) {
+              cand = trimmedQ.substring(1, trimmedQ.length - 1)
+                  .replace("\\n", "\n")
+                  .replace("\\t", "\t")
+                  .replace("\\\"", "\"")
+                  .replace("\\\\", "\\")
+            }
+          }
+          val listMatch = Regex("""^(?:\d+[.)]|[-*•])\s+(.+)$""").find(cand)
+          if (listMatch != null) {
+            cand = listMatch.groupValues[1].trim()
+          }
+          val cleaned = cleanPredictionOutput(cand, prefix, suffix)
+          if (!cleaned.isNullOrBlank() && collected.add(cleaned)) {
+            onSuggestionReady(collected.toList())
+          }
+        }
+
+        fun appendDeltaText(delta: String) {
+          if (delta.isEmpty()) return
+          rawFullText.append(delta)
+          val normalized = delta.replace("\r\n", "\n")
+          for (ch in normalized) {
+            if (ch == '\n') {
+              val completed = lineBuf.toString()
+              lineBuf.setLength(0)
+              processCompletedCandidateLine(completed)
+            } else {
+              lineBuf.append(ch)
+            }
+          }
+        }
+
+        while (!call.isCanceled()) {
+          val line = source.readUtf8Line() ?: break
+          val trimmed = line.trim()
+          if (trimmed.isEmpty() || trimmed.startsWith(":")) continue
+
+          val payload =
+              when {
+                trimmed.startsWith("data:") -> trimmed.removePrefix("data:").trim()
+                trimmed.startsWith("{") -> trimmed
+                else -> continue
+              }
+          if (payload == "[DONE]") break
+          if (!payload.startsWith("{")) continue
+
+          val obj =
+              runCatching { JsonParser.parseString(payload).asJsonObject }.getOrNull() ?: continue
+          extractTotalTokensObj(obj)?.let { streamTotalTokens = it }
+          val deltaText = extractStreamDeltaText(obj)
+          if (!deltaText.isNullOrEmpty()) {
+            appendDeltaText(deltaText)
+          }
+        }
+
+        if (lineBuf.isNotEmpty() && collected.size < boundedMax) {
+          val tail = lineBuf.toString()
+          lineBuf.setLength(0)
+          processCompletedCandidateLine(tail)
+        }
+
+        if (collected.isEmpty() && rawFullText.isNotBlank()) {
+          val parsedFallback =
+              parseMultipleSuggestions(rawFullText.toString(), prefix, suffix, boundedMax)
+          for (item in parsedFallback) {
+            if (collected.size < boundedMax && collected.add(item)) {
+              onSuggestionReady(collected.toList())
+            }
+          }
+        }
+
+        val elapsed = (SystemClock.elapsedRealtime() - startMs).coerceAtLeast(1L)
+        if (context != null) {
+          AICodePredictionStore.recordPredictionCall(context, (streamTotalTokens ?: 0L).toInt(), headerQuota)
+          if (collected.isNotEmpty()) {
+            AICodePredictionStore.saveLastDiagnostic(
+                context,
+                "Last: HTTP 200 stream (${collected.size} items in ${elapsed}ms)",
+                ok = true,
+            )
+          } else {
+            AICodePredictionStore.saveLastDiagnostic(
+                context,
+                "Last: empty stream in ${elapsed}ms",
+                ok = false,
+            )
+          }
+        }
+        return collected.toList()
+      }
+    } catch (e: IOException) {
+      if (context != null && activeCall?.isCanceled() != true) {
+        val elapsed = (SystemClock.elapsedRealtime() - startMs).coerceAtLeast(1L)
+        AICodePredictionStore.saveLastDiagnostic(
+            context,
+            formatDiagnosticIoError(e, activeTracker, elapsed),
+            ok = false,
+        )
+      }
+      throw e
+    } catch (t: Throwable) {
+      if (context != null && activeCall?.isCanceled() != true) {
+        val msg = t.message?.take(42)?.ifBlank { "error" } ?: "error"
+        AICodePredictionStore.saveLastDiagnostic(context, "Last: $msg", ok = false)
+      }
+      throw t
+    }
+  }
+
+  private fun extractTotalTokensObj(root: JsonObject): Long? {
+    val usage = root.getAsJsonObject("usage")
+    if (usage != null) {
+      val total = usage.get("total_tokens")?.takeIf { !it.isJsonNull && it.isJsonPrimitive }?.asLong
+      if (total != null && total > 0L) return total
+      val p = usage.get("prompt_tokens")?.takeIf { !it.isJsonNull && it.isJsonPrimitive }?.asLong ?: 0L
+      val c = usage.get("completion_tokens")?.takeIf { !it.isJsonNull && it.isJsonPrimitive }?.asLong ?: 0L
+      if (p + c > 0L) return p + c
+    }
+    val gm = root.getAsJsonObject("usageMetadata")
+    if (gm != null) {
+      val total = gm.get("totalTokenCount")?.takeIf { !it.isJsonNull && it.isJsonPrimitive }?.asLong
+      if (total != null && total > 0L) return total
+    }
+    return null
+  }
+
+  private fun extractStreamDeltaText(root: JsonObject): String? {
+    // 1. OpenAI / OpenRouter Chat delta or Native FIM choices[0].text
+    val choice = root.getAsJsonArray("choices")?.firstOrNull()?.asJsonObject
+    if (choice != null) {
+      val delta = choice.getAsJsonObject("delta")
+      if (delta != null) {
+        val content = extractJsonTextValue(delta.get("content"))
+        if (!content.isNullOrEmpty()) return content
+      }
+      val txt = extractJsonTextValue(choice.get("text"))
+      if (!txt.isNullOrEmpty()) return txt
+    }
+    // 2. Gemini streamGenerateContent
+    val parts =
+        root.getAsJsonArray("candidates")?.firstOrNull()?.asJsonObject
+            ?.getAsJsonObject("content")?.getAsJsonArray("parts")
+    if (parts != null && parts.size() > 0) {
+      val sb = StringBuilder()
+      for (partEl in parts) {
+        if (!partEl.isJsonObject) continue
+        val partObj = partEl.asJsonObject
+        val isThought = partObj.get("thought")?.takeIf { !it.isJsonNull }?.asBoolean == true
+        val txt = partObj.get("text")?.takeIf { !it.isJsonNull && it.isJsonPrimitive }?.asString.orEmpty()
+        if (!isThought && txt.isNotEmpty()) {
+          sb.append(txt)
+        }
+      }
+      if (sb.isNotEmpty()) return sb.toString()
+    }
+    // 3. Ollama NDJSON /api/generate
+    root.get("response")?.takeIf { !it.isJsonNull && it.isJsonPrimitive }?.asString
+        ?.takeIf { it.isNotEmpty() }
+        ?.let { return it }
+    return null
+  }
+
+  /**
    * Executes a synchronous cancellable prediction call returning up to [maxSuggestions] distinct,
    * ranked code completions (always invoke on [kotlinx.coroutines.Dispatchers.IO]).
    */
@@ -345,7 +663,7 @@ object AICodePredictionClient {
     val startMs = SystemClock.elapsedRealtime()
     var activeCall: Call? = null
     var activeTracker: CallPhaseTracker? = null
-    val boundedMax = maxSuggestions.coerceIn(1, 10)
+    val boundedMax = maxSuggestions.coerceIn(1, 50)
 
     try {
       val snapshot =
@@ -1061,6 +1379,7 @@ object AICodePredictionClient {
       forceExcludeOnlyReasoning: Boolean = false,
       omitGeminiThinkingConfig: Boolean = false,
       phaseTracker: CallPhaseTracker? = null,
+      stream: Boolean = false,
   ): Request? {
     val base = config.baseUrl.trim().trimEnd('/')
     if (base.isEmpty() || config.modelId.isBlank()) return null
@@ -1077,7 +1396,7 @@ object AICodePredictionClient {
     val systemPromptText =
         if (useMultiPrompt) buildMultiSuggestionSystemPrompt(maxSuggestions)
         else CHAT_FIM_SYSTEM_PROMPT
-    val multiTokenFloor = if (useMultiPrompt) (maxSuggestions * 28).coerceAtMost(512) else 0
+    val multiTokenFloor = if (useMultiPrompt) (maxSuggestions * 28).coerceIn(96, 1536) else 0
 
     val url: String
     val payloadJson: String
@@ -1085,7 +1404,9 @@ object AICodePredictionClient {
     if (isGemini) {
       val modelPath =
           if (config.modelId.startsWith("models/")) config.modelId else "models/${config.modelId}"
-      url = "$base/$modelPath:generateContent"
+      url =
+          if (stream) "$base/$modelPath:streamGenerateContent?alt=sse"
+          else "$base/$modelPath:generateContent"
       val promptText = buildChatFimUserPrompt(language, fileName, prefix, suffix)
       val geminiMaxTokens =
           if (config.modelId.contains("2.5") || config.modelId.contains("thinking", ignoreCase = true)) {
@@ -1123,9 +1444,9 @@ object AICodePredictionClient {
         addProperty("model", config.modelId)
         addProperty("prompt", prefix)
         if (suffix.isNotEmpty()) addProperty("suffix", suffix)
-        addProperty("stream", false)
+        addProperty("stream", stream)
         add("options", JsonObject().apply {
-          addProperty("num_predict", config.maxTokens)
+          addProperty("num_predict", maxOf(config.maxTokens, multiTokenFloor))
           addProperty("temperature", 0.1)
         })
       }
@@ -1136,9 +1457,9 @@ object AICodePredictionClient {
         addProperty("model", config.modelId)
         addProperty("prompt", prefix)
         if (suffix.isNotEmpty()) addProperty("suffix", suffix)
-        addProperty("max_tokens", config.maxTokens)
+        addProperty("max_tokens", maxOf(config.maxTokens, multiTokenFloor))
         addProperty("temperature", 0.1)
-        addProperty("stream", false)
+        addProperty("stream", stream)
         add("stop", JsonArray().apply {
           add("\n\n\n")
           add("```")
@@ -1157,7 +1478,7 @@ object AICodePredictionClient {
         addProperty("model", config.modelId)
         addProperty("max_tokens", effectiveMaxTokens)
         addProperty("temperature", if (useMultiPrompt) 0.2 else 0.1)
-        addProperty("stream", false)
+        addProperty("stream", stream)
         if (openRouter) {
           add("reasoning", JsonObject().apply {
             if (!forceExcludeOnlyReasoning && !modelsRejectingEffortNone.contains(config.modelId)) {
@@ -1185,6 +1506,10 @@ object AICodePredictionClient {
             .url(url)
             .post(payloadJson.toRequestBody(JSON_MEDIA))
             .header("Content-Type", "application/json")
+
+    if (stream) {
+      builder.header("Accept", "text/event-stream")
+    }
 
     if (apiKey.isNotBlank()) {
       if (isGemini) {
@@ -1480,10 +1805,10 @@ object AICodePredictionClient {
       if (results.isNotEmpty()) return results.toList()
     }
 
-    // 2. Numbered or bulleted list fallback
+    // 2. Plain text one-per-line / numbered / bulleted multi-suggestion streaming output
     val listLines = stripped.lines().map { it.trim() }.filter { it.isNotEmpty() }
     val numberedRegex = Regex("""^(?:\d+[.)]|[-*•])\s+(.+)$""")
-    val matchedList = listLines.mapNotNull { numberedRegex.find(it)?.groupValues?.get(1)?.trim() }
+    val matchedList = listLines.map { line -> numberedRegex.find(line)?.groupValues?.get(1)?.trim() ?: line }
     if (matchedList.size >= 2) {
       for (entry in matchedList) {
         val unquoted =
@@ -1506,10 +1831,10 @@ object AICodePredictionClient {
 
   private fun buildMultiSuggestionSystemPrompt(maxCount: Int): String =
       "You are an inline code autocomplete engine (Fill-In-The-Middle). " +
-          "Output ONLY a valid JSON array of up to $maxCount distinct, ranked code continuations, " +
-          "identifiers, or lines that belong at <MID> between <PRE> and <SUF>, ordered best-first. " +
-          "Example: [\"firstOption\", \"secondOption\"]. " +
-          "No markdown code blocks, no explanations, no repeating <PRE> or <SUF>."
+          "Output up to $maxCount distinct, ranked code continuations, identifiers, or single-line completions " +
+          "that belong at <MID> between <PRE> and <SUF>, ordered best-first. " +
+          "Output EXACTLY ONE concise completion per line in plain text. " +
+          "No JSON arrays, no numbering, no markdown code blocks, no explanations, no repeating <PRE> or <SUF>."
 
   private const val CHAT_FIM_SYSTEM_PROMPT =
       "You are an inline code autocomplete engine (Fill-In-The-Middle). " +

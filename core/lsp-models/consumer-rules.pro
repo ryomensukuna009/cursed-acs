@@ -1,2 +1,4 @@
 -keep class com.tom.rv2ide.lsp.models.** { *; }
 -keep class com.tom.rv2ide.lsp.edits.** { *; }
+-keep class com.tom.rv2ide.lsp.internal.model.** { *; }
+-keep class com.tom.rv2ide.lsp.snippets.** { *; }

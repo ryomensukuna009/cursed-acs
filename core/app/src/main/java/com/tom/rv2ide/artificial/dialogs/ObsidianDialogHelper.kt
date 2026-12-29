@@ -130,7 +130,6 @@ object ObsidianDialogHelper {
       )
 
   private fun adaptLegacyDarkColor(ctx: Context, color: Int): Int {
-    if (DesignTokens.isDarkTheme(ctx)) return color
     return when (color) {
       BG_CANVAS -> DesignTokens.bg(ctx)
       BG_SURFACE -> DesignTokens.surface(ctx)

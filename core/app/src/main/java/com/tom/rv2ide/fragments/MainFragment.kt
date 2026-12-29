@@ -571,10 +571,14 @@ class MainFragment : BaseFragment() {
     row.addView(
         CursedDialogHelper.createPillButton(ctx, getString(string.rename), role = CursedDialogHelper.ButtonRole.PRIMARY) {
           val newName = input.text?.toString()?.trim()
+          val invalidFolderName = newName.isNullOrBlank() ||
+              newName == "." ||
+              newName == ".." ||
+              newName.any { it == '/' || it == '\\' || it == '\u0000' }
           when {
             newName.isNullOrBlank() -> CursedToast.error(ctx, getString(string.error))
             newName == project.name -> dialogRef?.dismiss()
-            !newName.matches(Regex("^[a-zA-Z][a-zA-Z0-9_]*$")) ->
+            invalidFolderName ->
                 CursedToast.error(ctx, getString(string.invalid_project_name_message))
             else -> {
               val newProjectDir = File(project.parentFile, newName)
@@ -789,25 +793,200 @@ class MainFragment : BaseFragment() {
     val dialog = builder.show()
 
     coroutineScope.launch(Dispatchers.IO) {
+      var deleted = false
+      var failureDetail: String? = null
       try {
-        val deleted = project.deleteRecursively()
-        withContext(Dispatchers.Main) {
-          dialog.dismiss()
-          if (deleted) {
-            flashSuccess(string.project_deleted_success)
-            onDeleted()
+        deleted =
+            kotlinx.coroutines.withTimeoutOrNull(45_000L) {
+              deleteProjectSafelyOnIo(project)
+            } ?: run {
+              failureDetail = "Timed out while deleting ${project.name}"
+              false
+            }
+      } catch (e: Exception) {
+        if (e is CancellationException) throw e
+        log.error("Error deleting project: ${project.absolutePath}", e)
+        failureDetail = e.message
+      } finally {
+        withContext(kotlinx.coroutines.NonCancellable + Dispatchers.Main) {
+          runCatching {
+            if (dialog.isShowing) {
+              dialog.dismiss()
+            }
+          }
+        }
+      }
+
+      withContext(Dispatchers.Main) {
+        if (!isAdded) return@withContext
+        if (deleted) {
+          flashSuccess(string.project_deleted_success)
+          onDeleted()
+        } else {
+          if (!failureDetail.isNullOrBlank()) {
+            flashError(failureDetail!!)
           } else {
             flashError(string.project_delete_failed)
           }
         }
-      } catch (e: Exception) {
-        log.error("Error deleting project: ${project.absolutePath}", e)
-        withContext(Dispatchers.Main) {
-          dialog.dismiss()
-          flashError(string.project_delete_failed)
+      }
+    }
+  }
+
+  private suspend fun deleteProjectSafelyOnIo(project: File): Boolean {
+    val targetPath = project.toPath()
+    if (!project.exists() && !java.nio.file.Files.isSymbolicLink(targetPath)) {
+      return true
+    }
+
+    val canonTarget = runCatching { project.canonicalFile }.getOrDefault(project.absoluteFile)
+    val activePmDir =
+        runCatching {
+          com.tom.rv2ide.projects.IProjectManager.getInstance().projectDir?.canonicalFile
+        }.getOrNull()
+    val activeBuildDir =
+        runCatching {
+          com.tom.rv2ide.builder.SharedBuildOrchestrator.getActiveProjectDir()?.canonicalFile
+        }.getOrNull()
+
+    val isCurrentlyOpenProject =
+        canonTarget == activePmDir ||
+            canonTarget == activeBuildDir ||
+            project.absolutePath == activePmDir?.absolutePath ||
+            project.absolutePath == activeBuildDir?.absolutePath
+
+    // 1. Stop Gradle daemons & cancel active LSP/watchers if deleting the currently open/cached project
+    if (isCurrentlyOpenProject) {
+      runCatching { com.tom.rv2ide.lifecycle.ToolchainLifecycleManager.cancelPendingLspOperations() }
+      runCatching { com.tom.rv2ide.lifecycle.ToolchainLifecycleManager.onAllFileTabsClosed() }
+      runCatching {
+        val gradlew = File(project, "gradlew").takeIf { it.isFile }
+        val cmd =
+            if (gradlew != null && gradlew.canExecute()) {
+              listOf(gradlew.absolutePath, "--stop")
+            } else {
+              listOf("gradle", "--stop")
+            }
+        val pb = ProcessBuilder(cmd).directory(project).redirectErrorStream(true)
+        val proc = pb.start()
+        proc.waitFor(4, java.util.concurrent.TimeUnit.SECONDS)
+        runCatching { proc.destroyForcibly() }
+      }
+    }
+
+    // 2. Remove any internal ~/.acs/safe_links/ symlinks pointing into the project directory
+    runCatching {
+      val safeLinksDir = File(Environment.HOME, ".acs/safe_links")
+      if (safeLinksDir.isDirectory) {
+        val canonPrefix = canonTarget.absolutePath.trimEnd('/') + "/"
+        safeLinksDir.listFiles()?.forEach { child ->
+          val childPath = child.toPath()
+          if (java.nio.file.Files.isSymbolicLink(childPath)) {
+            val linkTarget =
+                runCatching {
+                  val raw = java.nio.file.Files.readSymbolicLink(childPath)
+                  val resolved =
+                      if (raw.isAbsolute) raw.toFile() else File(safeLinksDir, raw.toString())
+                  resolved.canonicalPath
+                }.getOrNull()
+            if (linkTarget != null &&
+                (linkTarget == canonTarget.absolutePath ||
+                    linkTarget.startsWith(canonPrefix) ||
+                    linkTarget == project.absolutePath)
+            ) {
+              runCatching { java.nio.file.Files.deleteIfExists(childPath) }
+            }
+          }
         }
       }
     }
+
+    // 3. If project root itself is a symlink, unlink without descending into target
+    if (java.nio.file.Files.isSymbolicLink(targetPath)) {
+      return runCatching { java.nio.file.Files.deleteIfExists(targetPath) }.getOrDefault(false)
+    }
+
+    // 4. Fast rm -rf -- <single_quoted_path> attempt for non-symlink tree
+    val quotedPath = "'" + project.absolutePath.replace("'", "'\"'\"'") + "'"
+    runCatching {
+      val proc =
+          ProcessBuilder("/system/bin/sh", "-c", "rm -rf -- $quotedPath")
+              .redirectErrorStream(true)
+              .start()
+      val finished = proc.waitFor(15, java.util.concurrent.TimeUnit.SECONDS)
+      if (!finished) {
+        runCatching { proc.destroyForcibly() }
+      }
+    }
+
+    if (!project.exists() && !java.nio.file.Files.isSymbolicLink(targetPath)) {
+      return true
+    }
+
+    // 5. Fallback / cleanup: non-following Files.walkFileTree clearing read-only attributes
+    runCatching {
+      java.nio.file.Files.walkFileTree(
+          targetPath,
+          java.util.EnumSet.noneOf(java.nio.file.FileVisitOption::class.java),
+          Int.MAX_VALUE,
+          object : java.nio.file.SimpleFileVisitor<java.nio.file.Path>() {
+            override fun preVisitDirectory(
+                dir: java.nio.file.Path,
+                attrs: java.nio.file.attribute.BasicFileAttributes,
+            ): java.nio.file.FileVisitResult {
+              if (java.nio.file.Files.isSymbolicLink(dir)) {
+                runCatching { java.nio.file.Files.deleteIfExists(dir) }
+                return java.nio.file.FileVisitResult.SKIP_SUBTREE
+              }
+              runCatching { dir.toFile().setWritable(true, false) }
+              return java.nio.file.FileVisitResult.CONTINUE
+            }
+
+            override fun visitFile(
+                file: java.nio.file.Path,
+                attrs: java.nio.file.attribute.BasicFileAttributes,
+            ): java.nio.file.FileVisitResult {
+              runCatching {
+                file.toFile().setWritable(true, false)
+                java.nio.file.Files.deleteIfExists(file)
+              }
+              return java.nio.file.FileVisitResult.CONTINUE
+            }
+
+            override fun postVisitDirectory(
+                dir: java.nio.file.Path,
+                exc: java.io.IOException?,
+            ): java.nio.file.FileVisitResult {
+              runCatching {
+                dir.toFile().setWritable(true, false)
+                java.nio.file.Files.deleteIfExists(dir)
+              }
+              return java.nio.file.FileVisitResult.CONTINUE
+            }
+
+            override fun visitFileFailed(
+                file: java.nio.file.Path,
+                exc: java.io.IOException,
+            ): java.nio.file.FileVisitResult {
+              runCatching {
+                file.toFile().setWritable(true, false)
+                java.nio.file.Files.deleteIfExists(file)
+              }
+              return java.nio.file.FileVisitResult.CONTINUE
+            }
+          },
+      )
+    }
+
+    if (project.exists()) {
+      runCatching {
+        if (!java.nio.file.Files.isSymbolicLink(targetPath)) {
+          project.deleteRecursively()
+        }
+      }
+    }
+
+    return !project.exists() && !java.nio.file.Files.isSymbolicLink(targetPath)
   }
 
   private fun showCreateProject() {

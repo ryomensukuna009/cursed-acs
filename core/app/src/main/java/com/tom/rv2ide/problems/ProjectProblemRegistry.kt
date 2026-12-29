@@ -609,6 +609,11 @@ class ProjectProblemRegistry private constructor() {
                     }
                 }
             }
+            val effectiveRoot = resolveEffectiveProjectRoot()
+            val logCtx = com.tom.rv2ide.utils.BuildLogErrorExtractor.buildFixWithAiLogContext(effectiveRoot)
+            if (logCtx.isNotBlank()) {
+                append(logCtx)
+            }
             appendLine("Please inspect the code, modify the file safely to resolve this error, and verify that the fix compiles properly.")
         }
     }
@@ -648,12 +653,29 @@ class ProjectProblemRegistry private constructor() {
                 }
                 appendLine()
             }
+            val effectiveRoot = resolveEffectiveProjectRoot()
+            val logCtx = com.tom.rv2ide.utils.BuildLogErrorExtractor.buildFixWithAiLogContext(effectiveRoot)
+            if (logCtx.isNotBlank()) {
+                append(logCtx)
+            }
             appendLine("CRITICAL INSTRUCTION:")
             if (isProjectBuild) {
                 appendLine("Analyze the above project build issues, resolve the root cause across the build configuration or affected source files, and ensure the build succeeds.")
             } else {
                 appendLine("Carefully inspect all the reported issues in `$filePath`. Resolve all of them cleanly together in this file (and related files if needed) without introducing new errors. Make sure the code compiles cleanly.")
             }
+        }
+    }
+
+    private fun resolveEffectiveProjectRoot(): File? {
+        return activeProjectRoot ?: try {
+            com.tom.rv2ide.projects.IProjectManager.getInstance()?.projectDir
+        } catch (_: Throwable) {
+            null
+        } ?: try {
+            com.tom.rv2ide.preferences.internal.GeneralPreferences.lastOpenedProject?.let { File(it) }
+        } catch (_: Throwable) {
+            null
         }
     }
 
@@ -699,12 +721,22 @@ class ProjectProblemRegistry private constructor() {
      */
     fun formatDiagnosticsForAgent(): String {
         val groups = getAllProblemFileGroups()
+        val effectiveRoot = resolveEffectiveProjectRoot()
+        val logCtx = com.tom.rv2ide.utils.BuildLogErrorExtractor.buildFixWithAiLogContext(effectiveRoot)
         if (groups.isEmpty()) {
-            return if (hasBuildRun) {
-                "No errors or warnings currently detected in the active project."
-            } else {
-                "No project diagnostics available yet (build has not been executed and no active LSP diagnostics)."
-            }
+            return buildString {
+                append(
+                    if (hasBuildRun) {
+                        "No errors or warnings currently detected in the active project."
+                    } else {
+                        "No project diagnostics available yet (build has not been executed and no active LSP diagnostics)."
+                    }
+                )
+                if (logCtx.isNotBlank()) {
+                    appendLine()
+                    append(logCtx.trim())
+                }
+            }.trim()
         }
 
         val totalErrors = groups.sumOf { it.errorCount }
@@ -736,6 +768,10 @@ class ProjectProblemRegistry private constructor() {
             if (nativeHints.isNotEmpty()) {
                 appendLine("Native JNI / ABI Hints:")
                 nativeHints.forEach { appendLine("  • $it") }
+            }
+            if (logCtx.isNotBlank()) {
+                appendLine()
+                append(logCtx.trim())
             }
         }
     }

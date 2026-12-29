@@ -17,7 +17,14 @@
 
 package com.tom.rv2ide.preferences
 
+import android.app.Activity
+import android.content.Context
+import android.content.Intent
 import android.view.LayoutInflater
+import android.widget.LinearLayout
+import android.widget.SeekBar
+import android.widget.TextView
+import android.widget.Toast
 import androidx.preference.Preference
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.tom.rv2ide.R
@@ -33,6 +40,7 @@ import com.tom.rv2ide.preferences.internal.EditorPreferences.COMPLETIONS_MATCH_L
 import com.tom.rv2ide.preferences.internal.EditorPreferences.DEFAULT_COLOR_SCHEME
 import com.tom.rv2ide.preferences.internal.EditorPreferences.DELETE_EMPTY_LINES
 import com.tom.rv2ide.preferences.internal.EditorPreferences.DELETE_TABS_ON_BACKSPACE
+import com.tom.rv2ide.preferences.internal.EditorPreferences.ENABLE_INTELLISENSE
 import com.tom.rv2ide.preferences.internal.EditorPreferences.FLAG_PASSWORD
 import com.tom.rv2ide.preferences.internal.EditorPreferences.FONT_LIGATURES
 import com.tom.rv2ide.preferences.internal.EditorPreferences.FONT_SIZE
@@ -52,9 +60,6 @@ import com.tom.rv2ide.utils.Environment
 import kotlin.reflect.KMutableProperty0
 import kotlinx.parcelize.IgnoredOnParcel
 import kotlinx.parcelize.Parcelize
-import android.content.Intent
-import android.app.Activity
-import android.widget.Toast
 import java.io.File
 
 @Parcelize
@@ -81,6 +86,8 @@ private class CommonConfigurations(
 ) : IPreferenceGroup() {
 
   init {
+    addPreference(EnableIntelliSense())
+    addPreference(MaxAiSuggestions())
     addPreference(TextSize())
     addPreference(TabSize())
     addPreference(ColorSchemePreference())
@@ -492,3 +499,106 @@ private class PinLineNumbersEnabled(
         setValue = EditorPreferences::pinLineNumbers::set,
         getValue = EditorPreferences::pinLineNumbers::get,
     )
+
+@Parcelize
+private class EnableIntelliSense(
+    override val key: String = ENABLE_INTELLISENSE,
+    override val title: Int = string.idepref_editor_enableIntelliSense_title,
+    override val summary: Int? = string.idepref_editor_enableIntelliSense_summary,
+    override val icon: Int? = drawable.ic_text_lower,
+) :
+    SwitchPreference(
+        setValue = EditorPreferences::enableIntelliSense::set,
+        getValue = EditorPreferences::enableIntelliSense::get,
+    )
+
+@Parcelize
+private class MaxAiSuggestions(
+    override val key: String = "pred_max_suggestions",
+    override val title: Int = string.idepref_editor_enableIntelliSense_title,
+    override val summary: Int? = string.idepref_editor_enableIntelliSense_summary,
+    override val icon: Int? = drawable.ic_text_lower,
+) : DialogPreference() {
+
+  override fun onCreateView(context: Context): Preference {
+    val pref = super.onCreateView(context)
+    pref.title = "Max AI Suggestions"
+    val current = readMaxAiSuggestions(context)
+    pref.summary = "Maximum AI completion suggestions shown ($current, range 1–50)"
+    return pref
+  }
+
+  override fun onConfigureDialog(preference: Preference, dialog: MaterialAlertDialogBuilder) {
+    val ctx = preference.context
+    val d = ctx.resources.displayMetrics.density
+    val initial = readMaxAiSuggestions(ctx)
+    var selected = initial
+
+    val root = LinearLayout(ctx).apply {
+      orientation = LinearLayout.VERTICAL
+      setPadding((22 * d).toInt(), (14 * d).toInt(), (22 * d).toInt(), (8 * d).toInt())
+    }
+    val valueTv = TextView(ctx).apply {
+      text = "Suggestions: $selected (range 1–50)"
+      textSize = 15f
+    }
+    val seekBar = SeekBar(ctx).apply {
+      max = 49
+      progress = (selected - 1).coerceIn(0, 49)
+      setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+        override fun onProgressChanged(sb: SeekBar?, progress: Int, fromUser: Boolean) {
+          selected = (progress + 1).coerceIn(1, 50)
+          valueTv.text = "Suggestions: $selected (range 1–50)"
+        }
+        override fun onStartTrackingTouch(sb: SeekBar?) {}
+        override fun onStopTrackingTouch(sb: SeekBar?) {}
+      })
+    }
+    root.addView(valueTv)
+    root.addView(seekBar, LinearLayout.LayoutParams(
+        LinearLayout.LayoutParams.MATCH_PARENT,
+        LinearLayout.LayoutParams.WRAP_CONTENT,
+    ).apply { topMargin = (12 * d).toInt() })
+
+    dialog.setTitle("Max AI Suggestions")
+    dialog.setMessage("Choose how many AI completion suggestions to fetch and display (1 to 50).")
+    dialog.setView(root)
+    dialog.setPositiveButton(android.R.string.ok) { iface, _ ->
+      iface.dismiss()
+      val clamped = selected.coerceIn(1, 50)
+      saveMaxAiSuggestions(ctx, clamped)
+      preference.summary = "Maximum AI completion suggestions shown ($clamped, range 1–50)"
+    }
+    dialog.setNegativeButton(android.R.string.cancel) { iface, _ -> iface.dismiss() }
+  }
+
+  private fun readMaxAiSuggestions(ctx: Context): Int {
+    return try {
+      ctx.applicationContext
+          .getSharedPreferences("ai_preferences", Context.MODE_PRIVATE)
+          .getInt("pred_max_suggestions", 10)
+          .coerceIn(1, 50)
+    } catch (_: Throwable) {
+      10
+    }
+  }
+
+  private fun saveMaxAiSuggestions(ctx: Context, value: Int) {
+    val clamped = value.coerceIn(1, 50)
+    try {
+      ctx.applicationContext
+          .getSharedPreferences("ai_preferences", Context.MODE_PRIVATE)
+          .edit()
+          .putInt("pred_max_suggestions", clamped)
+          .apply()
+      val cur = com.tom.rv2ide.artificial.completion.AICodePredictionStore.loadConfig(ctx)
+      if (cur.maxAiSuggestions != clamped) {
+        com.tom.rv2ide.artificial.completion.AICodePredictionStore.saveConfig(
+            ctx,
+            cur.copy(maxAiSuggestions = clamped),
+        )
+      }
+      com.tom.rv2ide.app.BaseApplication.getBaseInstance().prefManager.putInt("pred_max_suggestions", clamped)
+    } catch (_: Throwable) {}
+  }
+}

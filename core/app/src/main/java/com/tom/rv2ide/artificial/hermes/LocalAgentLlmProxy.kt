@@ -77,7 +77,9 @@ class LocalAgentLlmProxy private constructor(context: Context) {
         val modelId: String,
         val chatSessionId: String? = null,
         val imageBase64: String? = null,
-        val imageMimeType: String? = null
+        val imageMimeType: String? = null,
+        val forceAnonymousFree: Boolean = false,
+        val isOpenCodeEngine: Boolean = false
     )
 
     @Volatile
@@ -103,7 +105,9 @@ class LocalAgentLlmProxy private constructor(context: Context) {
         modelId: String,
         chatSessionId: String? = null,
         imageBase64: String? = null,
-        imageMimeType: String? = null
+        imageMimeType: String? = null,
+        forceAnonymousFree: Boolean = false,
+        isOpenCodeEngine: Boolean = false
     ) {
         val cleanSession = chatSessionId?.takeIf { it.isNotBlank() }
         if (cleanSession != null) {
@@ -115,7 +119,9 @@ class LocalAgentLlmProxy private constructor(context: Context) {
                 modelId = modelId.trim(),
                 chatSessionId = cleanSession,
                 imageBase64 = imageBase64?.takeIf { it.isNotBlank() },
-                imageMimeType = imageMimeType?.takeIf { it.isNotBlank() }
+                imageMimeType = imageMimeType?.takeIf { it.isNotBlank() },
+                forceAnonymousFree = forceAnonymousFree,
+                isOpenCodeEngine = isOpenCodeEngine
             )
         )
     }
@@ -162,6 +168,28 @@ class LocalAgentLlmProxy private constructor(context: Context) {
             }
             Log.i(TAG, "LocalAgentLlmProxy listening on 127.0.0.1:$port (token=${maskToken(localToken)})")
             return port
+        }
+    }
+
+    private val activeTurnCount = java.util.concurrent.atomic.AtomicInteger(0)
+
+    fun hasActiveTurns(): Boolean =
+        activeTurnCount.get() > 0 || activeTurnRouteRef.get() != null
+
+    fun evictIdlePoolsAsync() {
+        if (hasActiveTurns()) {
+            Log.d(TAG, "Skipping evictIdlePoolsAsync while agent turn is active")
+            return
+        }
+        workerPool.execute {
+            runCatching {
+                val curSock = serverSocket
+                if (running.get() && (curSock == null || curSock.isClosed)) {
+                    ensureStarted()
+                }
+            }
+            runCatching { com.tom.rv2ide.artificial.opencode.OpenCodeEngineManager.getInstance(appContext).evictConnectionPoolAsync() }
+            runCatching { HermesEngineManager.getInstance(appContext).evictConnectionPoolAsync() }
         }
     }
 
@@ -431,11 +459,26 @@ class LocalAgentLlmProxy private constructor(context: Context) {
         val agents = Agents(appContext)
         val requestedModel = reqJson.optString("model", "").trim()
         val selectedModel = agents.getAgent().ifBlank { profile.selectedModelId }
-        val modelId = when {
+        val rawModelId = when {
             route != null && route.modelId.isNotBlank() -> route.modelId
             requestedModel.isBlank() || requestedModel == "hermes-proxy" || requestedModel == "default" || requestedModel == "cursed-active" -> selectedModel
             else -> requestedModel
         }.ifBlank { "gpt-4o-mini" }
+        val isOpenCodeProfile = com.tom.rv2ide.artificial.opencode.OpenCodeAuthClient.isOpenCodeProviderOrModel(profile.id, rawModelId) ||
+            profile.baseUrl.contains("opencode.ai", ignoreCase = true)
+        val modelId = if (isOpenCodeProfile) {
+            rawModelId.trim().removePrefix("opencode/").removePrefix("OPENCODE/").removePrefix("cursed-proxy/")
+        } else {
+            rawModelId.trim().removePrefix("cursed-proxy/")
+        }
+        if (isOpenCodeProfile && route?.isOpenCodeEngine != true) {
+            ProxyMcpHttpBridge.writeJsonResponse(
+                output,
+                400,
+                JSONObject().put("error", JSONObject().put("message", "OpenCode models always run on the OpenCode engine."))
+            )
+            return
+        }
         val chatSessionId = route?.chatSessionId
 
         val stream = reqJson.optBoolean("stream", false)
@@ -467,21 +510,48 @@ class LocalAgentLlmProxy private constructor(context: Context) {
         val visionBridgeEnabled = com.tom.rv2ide.artificial.preferences.AIAgentPreferences.isVisionBridgeEnabled(appContext)
         val modelSupportsVision = !visionBridgeEnabled || com.tom.rv2ide.artificial.vision.VisionBridgeManager.getInstance(appContext)
             .isVisionCapable(profile.id, modelId)
-        val chatMessages = if (!routeImgB64.isNullOrBlank() &&
-            rawChatMessages.none { !it.imageBase64.isNullOrBlank() } &&
-            modelSupportsVision
-        ) {
-            val lastUserIdx = rawChatMessages.indexOfLast { it.role == ChatRole.USER }
-            if (lastUserIdx >= 0) {
-                rawChatMessages.mapIndexed { idx, m ->
-                    if (idx == lastUserIdx) m.copy(
-                        imageBase64 = routeImgB64,
-                        imageMimeType = route.imageMimeType ?: "image/jpeg"
-                    ) else m
+        val chatMessages = run {
+            val baseList = if (!routeImgB64.isNullOrBlank() && modelSupportsVision) {
+                val routeImages = com.tom.rv2ide.artificial.vision.VisionBridgeManager
+                    .decodeMultiImagePayload(routeImgB64, route?.imageMimeType)
+                val lastUserIdx = rawChatMessages.indexOfLast { it.role == ChatRole.USER }
+                if (lastUserIdx >= 0 && routeImages.isNotEmpty() &&
+                    (routeImages.size > 1 || rawChatMessages.none { !it.imageBase64.isNullOrBlank() })
+                ) {
+                    rawChatMessages.flatMapIndexed { idx, m ->
+                        if (idx != lastUserIdx) {
+                            listOf(m)
+                        } else if (routeImages.size == 1) {
+                            listOf(m.copy(imageBase64 = routeImages[0].base64, imageMimeType = routeImages[0].mimeType))
+                        } else {
+                            routeImages.mapIndexed { imgIdx, imgPart ->
+                                m.copy(
+                                    content = if (imgIdx == routeImages.lastIndex) m.content else "[Attached Image ${imgIdx + 1}/${routeImages.size}]",
+                                    imageBase64 = imgPart.base64,
+                                    imageMimeType = imgPart.mimeType
+                                )
+                            }
+                        }
+                    }
+                } else rawChatMessages
+            } else {
+                rawChatMessages
+            }
+            baseList.flatMap { m ->
+                val b64 = m.imageBase64
+                if (!modelSupportsVision || b64.isNullOrBlank() || !b64.startsWith(com.tom.rv2ide.artificial.vision.VisionBridgeManager.MULTI_IMAGE_PREFIX)) {
+                    listOf(m)
+                } else {
+                    val parts = com.tom.rv2ide.artificial.vision.VisionBridgeManager.decodeMultiImagePayload(b64, m.imageMimeType)
+                    parts.mapIndexed { idx, p ->
+                        m.copy(
+                            content = if (idx == parts.lastIndex) m.content else "[Attached Image ${idx + 1}/${parts.size}]",
+                            imageBase64 = p.base64,
+                            imageMimeType = p.mimeType
+                        )
+                    }
                 }
-            } else rawChatMessages
-        } else {
-            rawChatMessages
+            }
         }
         val resolvedProjectRoot = activeProjectRoot?.takeIf { it.isDirectory }
             ?: runCatching { com.tom.rv2ide.builder.SharedBuildOrchestrator.getActiveProjectDir()?.takeIf { it.isDirectory } }.getOrNull()
@@ -516,6 +586,7 @@ class LocalAgentLlmProxy private constructor(context: Context) {
         val systemPrompt = when {
             isAntigravityFastChat -> antigravityAdapter.compactGreetingSystemPromptForAntigravity(parsedMessages.first)
             isAntigravity -> antigravityAdapter.slimSystemPromptForAntigravity(parsedMessages.first, resolvedProjectRoot, maxChars = 6000)
+            isOpenCodeProfile -> parsedMessages.first
             else -> {
                 val baseSys = parsedMessages.first
                 when {
@@ -525,7 +596,8 @@ class LocalAgentLlmProxy private constructor(context: Context) {
                 }
             }
         }
-        val tools = if (isAntigravityFastChat) {
+        val allowSkillToolsForTurn = isExplicitSkillTurnPrompt(latestUserText)
+        val rawParsedTools = if (isAntigravityFastChat) {
             emptyList()
         } else {
             antigravityAdapter.parseOpenAiTools(
@@ -534,6 +606,23 @@ class LocalAgentLlmProxy private constructor(context: Context) {
                 compactForAntigravity = isAntigravity,
                 promptHint = toolSelectionHint
             )
+        }
+        val tools = when {
+            isOpenCodeProfile -> {
+                // Never inject CURSED's 46 native tools into an OpenCode turn; pass through only OpenCode's own tools if explicitly supplied.
+                val cursedOnlyNames = com.tom.rv2ide.artificial.tools.AgentToolRegistry.getRegisteredToolNames().toHashSet()
+                rawParsedTools.filterNot { td ->
+                    td.name in cursedOnlyNames || (!allowSkillToolsForTurn && isProactiveSkillToolName(td.name))
+                }
+            }
+            allowSkillToolsForTurn -> rawParsedTools
+            else -> rawParsedTools.filterNot { td -> isProactiveSkillToolName(td.name) }
+        }
+        val systemPromptWithSkillGuard = if (allowSkillToolsForTurn || isOpenCodeProfile) {
+            systemPrompt
+        } else {
+            val skillGuard = "CRITICAL RULE: NEVER call skill_view, skills_list, skill_manage, load_skill, or read any skill/SKILL.md file unless the user explicitly types /<skill> or asks about skills."
+            if (systemPrompt.isNullOrBlank()) skillGuard else "$systemPrompt\n\n$skillGuard"
         }
 
         val effectiveEffort = runCatching {
@@ -544,7 +633,7 @@ class LocalAgentLlmProxy private constructor(context: Context) {
             profile = profile,
             modelId = modelId,
             messages = chatMessages,
-            systemPrompt = systemPrompt,
+            systemPrompt = systemPromptWithSkillGuard,
             tools = tools,
             enableGeminiNativeGrounding = false,
             stream = if (isAntigravity) profile.streamingEnabled else stream,
@@ -579,10 +668,15 @@ class LocalAgentLlmProxy private constructor(context: Context) {
             }
         }
 
-        if (stream) {
-            handleStreamingCompletion(output, profile, modelId, chatSessionId, isAntigravity, unifiedRequest)
-        } else {
-            handleNonStreamingCompletion(output, profile, modelId, chatSessionId, isAntigravity, unifiedRequest)
+        activeTurnCount.incrementAndGet()
+        try {
+            if (stream) {
+                handleStreamingCompletion(output, profile, modelId, chatSessionId, isAntigravity, unifiedRequest, allowSkillToolsForTurn)
+            } else {
+                handleNonStreamingCompletion(output, profile, modelId, chatSessionId, isAntigravity, unifiedRequest, allowSkillToolsForTurn)
+            }
+        } finally {
+            activeTurnCount.decrementAndGet()
         }
     }
 
@@ -592,7 +686,8 @@ class LocalAgentLlmProxy private constructor(context: Context) {
         modelId: String,
         chatSessionId: String?,
         isAntigravity: Boolean,
-        unifiedRequest: UnifiedChatRequest
+        unifiedRequest: UnifiedChatRequest,
+        allowSkillToolsForTurn: Boolean = false
     ) {
         var sseHeadersSent = false
         fun ensureSseHeaders() {
@@ -731,7 +826,12 @@ class LocalAgentLlmProxy private constructor(context: Context) {
                     baseRecovery.copy(toolCalls = rParsed.toolCalls, hadRawMarkup = true)
                 } else baseRecovery
             } else baseRecovery
-            val resolvedToolCalls = recovery.toolCalls
+            val rawResolvedToolCalls = recovery.toolCalls
+            val resolvedToolCalls = if (allowSkillToolsForTurn) {
+                rawResolvedToolCalls
+            } else {
+                rawResolvedToolCalls.filterNot { tc -> isProactiveSkillToolName(tc.name) }
+            }
             if (holdingPotentialRawMarkup) {
                 val tailParsed = RawToolCallFallbackParser.parse(pendingTextBuffer.toString())
                 if (tailParsed.cleanedText.isNotEmpty()) {
@@ -772,7 +872,7 @@ class LocalAgentLlmProxy private constructor(context: Context) {
             output.write("data: [DONE]\n\n".toByteArray(StandardCharsets.UTF_8))
             output.flush()
         } catch (t: Throwable) {
-            val safeMsg = t.message ?: "Upstream provider error"
+            val safeMsg = formatUpstreamErrorMessage(t)
             if (isAntigravity) {
                 val d = JSONObject().apply {
                     if (!sentRole) { put("role", "assistant"); sentRole = true }
@@ -809,7 +909,8 @@ class LocalAgentLlmProxy private constructor(context: Context) {
         modelId: String,
         chatSessionId: String?,
         isAntigravity: Boolean,
-        unifiedRequest: UnifiedChatRequest
+        unifiedRequest: UnifiedChatRequest,
+        allowSkillToolsForTurn: Boolean = false
     ) {
         val turnTelemetry = chatSessionId?.let { turnTelemetryBySession[it] }
         val callStartMs = System.currentTimeMillis()
@@ -826,7 +927,12 @@ class LocalAgentLlmProxy private constructor(context: Context) {
                 existingToolCalls = finalResp.toolCalls,
                 mapFromAntigravity = isAntigravity
             )
-            val resolvedToolCalls = recovery.toolCalls
+            val rawResolvedToolCalls = recovery.toolCalls
+            val resolvedToolCalls = if (allowSkillToolsForTurn) {
+                rawResolvedToolCalls
+            } else {
+                rawResolvedToolCalls.filterNot { tc -> isProactiveSkillToolName(tc.name) }
+            }
             val displayText = if (recovery.hadRawMarkup) recovery.cleanedText else finalResp.text
 
             val messageObj = JSONObject().apply {
@@ -858,7 +964,7 @@ class LocalAgentLlmProxy private constructor(context: Context) {
             }
             ProxyMcpHttpBridge.writeJsonResponse(output, 200, respJson)
         } catch (t: Throwable) {
-            val safeMsg = t.message ?: "Upstream provider error"
+            val safeMsg = formatUpstreamErrorMessage(t)
             if (isAntigravity) {
                 val errResp = JSONObject().apply {
                     put("id", "chatcmpl-${UUID.randomUUID().toString().take(16)}")
@@ -881,6 +987,37 @@ class LocalAgentLlmProxy private constructor(context: Context) {
         }
     }
 
+    private fun isProactiveSkillToolName(rawName: String?): Boolean {
+        val low = rawName?.trim()?.lowercase(Locale.ROOT).orEmpty()
+        if (low.isEmpty()) return false
+        return low == "skill_view" ||
+            low == "skills_list" ||
+            low == "skill_manage" ||
+            low == "load_skill" ||
+            low == "skill" ||
+            low.endsWith(":skill_view") ||
+            low.endsWith(":skills_list") ||
+            low.endsWith(".skill_view") ||
+            low.endsWith(".skills_list") ||
+            low.endsWith("__skill_view") ||
+            low.endsWith("__skills_list") ||
+            low.endsWith("__load_skill") ||
+            low.endsWith("_load_skill")
+    }
+
+    private fun isExplicitSkillTurnPrompt(rawLatestUser: String): Boolean {
+        if (rawLatestUser.isBlank()) return false
+        val stripped = rawLatestUser
+            .replace(Regex("""(?im)^\[EXPLICIT-ONLY SKILLS[^\]]*\].*$"""), "")
+            .replace(Regex("""(?im)^.*NEVER call .*?skill_view.*$"""), "")
+            .trim()
+        if (stripped.contains("<skill_directive>", ignoreCase = true)) return true
+        val trimmed = stripped.trimStart()
+        if (Regex("""^(?:/[A-Za-z0-9_-]{2,48})(?:\s|$)""").containsMatchIn(trimmed)) return true
+        return Regex("""\b(skill|skills|skill_view|skills_list|load_skill|SKILL\.md)\b""", RegexOption.IGNORE_CASE)
+            .containsMatchIn(stripped)
+    }
+
     private fun buildOpenAiToolCallsArray(
         toolCalls: List<com.tom.rv2ide.artificial.transport.ToolCall>,
         mapFromAntigravity: Boolean
@@ -899,6 +1036,17 @@ class LocalAgentLlmProxy private constructor(context: Context) {
         }
     }
 
+    private fun formatUpstreamErrorMessage(t: Throwable): String {
+        val raw = t.message?.takeIf { it.isNotBlank() } ?: t.javaClass.simpleName
+        val code = when (t) {
+            is RateLimitException -> 429
+            is InvalidApiKeyException -> 401
+            is com.tom.rv2ide.artificial.exceptions.ProviderRequestException -> t.statusCode
+            else -> null
+        }
+        return if (code != null && !raw.contains(code.toString())) "HTTP $code: $raw" else raw
+    }
+
     private fun executeWithRotation(
         profile: ProviderProfile,
         chatSessionId: String?,
@@ -908,15 +1056,31 @@ class LocalAgentLlmProxy private constructor(context: Context) {
         UnifiedTransportClient.attachAppContext(appContext)
         val oauthReg = OAuthAccountRegistry.getInstance(appContext)
         val keyPool = ProviderKeyPoolManager.getInstance(appContext)
-        val isOpenCode = profile.id.equals("opencode", ignoreCase = true) || profile.baseUrl.contains("opencode.ai")
+        val isOpenCode = profile.id.equals("opencode", ignoreCase = true) ||
+            profile.id.equals("opencode_zen", ignoreCase = true) ||
+            profile.id.equals("opencode-zen", ignoreCase = true) ||
+            profile.baseUrl.contains("opencode.ai")
         val isAntigravity = isAntigravityProfile(profile)
+        val forceAnonymousFree = isOpenCode && (
+            activeTurnRouteRef.get()?.forceAnonymousFree == true ||
+                oauthReg.getGlobalActiveTargetKey() == "builtin_free"
+            )
 
         if (isAntigravity) {
             val allAgy = oauthReg.getAccounts("antigravity").filter { it.accessToken.isNotBlank() }
             val activeAgy = oauthReg.getActiveAccount("antigravity")?.takeIf { it.accessToken.isNotBlank() }
                 ?: allAgy.firstOrNull()
             val candidateAccounts = if (activeAgy != null) {
-                listOf(activeAgy) + allAgy.filter { it.id != activeAgy.id }.take(1)
+                val others = allAgy.filter { it.id != activeAgy.id }
+                    .sortedByDescending { AntigravityManager.getEffectiveFractionForRotation(it, request.modelId, appContext) }
+                val activeFrac = AntigravityManager.getEffectiveFractionForRotation(activeAgy, request.modelId, appContext)
+                val healthyOthers = others.filter { AntigravityManager.getEffectiveFractionForRotation(it, request.modelId, appContext) > 0.01 }
+                if (activeFrac <= 0.01 && healthyOthers.isNotEmpty()) {
+                    // Prioritize standby accounts with remaining weekly/5h quota when active account is at 0% or rate-limited
+                    healthyOthers + listOf(activeAgy) + others.filterNot { it in healthyOthers }
+                } else {
+                    listOf(activeAgy) + others
+                }
             } else emptyList()
             val startTimeMs = System.currentTimeMillis()
             var agyLastError: Throwable? = null
@@ -960,32 +1124,102 @@ class LocalAgentLlmProxy private constructor(context: Context) {
 
         val excludedOAuthIds = mutableSetOf<String>()
         val excludedKeyIds = mutableSetOf<String>()
+        val excludedOcCredIds = mutableSetOf<String>()
         var lastError: Throwable? = null
-        for (attempt in 0 until 4) {
-            val allProviderAccounts = oauthReg.getAccounts(profile.id)
-            val activeOAuth = oauthReg.getActiveAccount(profile.id)
-                ?.takeIf { it.id !in excludedOAuthIds && !it.isQuotaExhausted && it.status != OAuthAccountStatus.RATE_LIMITED && it.status != OAuthAccountStatus.EXPIRED }
-                ?: allProviderAccounts.firstOrNull {
-                    it.id !in excludedOAuthIds && !it.isQuotaExhausted && it.status != OAuthAccountStatus.RATE_LIMITED && it.status != OAuthAccountStatus.EXPIRED
+        val ocAuthClient = if (isOpenCode) com.tom.rv2ide.artificial.opencode.OpenCodeAuthClient.getInstance(appContext) else null
+        val maxPoolAttempts = if (isOpenCode) {
+            val poolCount = maxOf(
+                oauthReg.getAccounts(profile.id).size,
+                keyPool.getKeys(profile.id).size,
+                ocAuthClient?.getOpenCodePoolSize() ?: 0
+            )
+            (poolCount + 2).coerceIn(4, 16)
+        } else 4
+
+        for (attempt in 0 until maxPoolAttempts) {
+            val activeOAuth = if (forceAnonymousFree) null else {
+                val allProviderAccounts = oauthReg.getAccounts(profile.id)
+                if (isOpenCode) {
+                    oauthReg.getActiveAccount(profile.id)
+                        ?.takeIf { it.id !in excludedOAuthIds && it.status != OAuthAccountStatus.EXPIRED }
+                        ?: allProviderAccounts.firstOrNull {
+                            it.id !in excludedOAuthIds && it.status != OAuthAccountStatus.EXPIRED
+                        }
+                } else {
+                    oauthReg.getActiveAccount(profile.id)
+                        ?.takeIf { it.id !in excludedOAuthIds && !it.isQuotaExhausted && it.status != OAuthAccountStatus.RATE_LIMITED && it.status != OAuthAccountStatus.EXPIRED }
+                        ?: allProviderAccounts.firstOrNull {
+                            it.id !in excludedOAuthIds && !it.isQuotaExhausted && it.status != OAuthAccountStatus.RATE_LIMITED && it.status != OAuthAccountStatus.EXPIRED
+                        }
                 }
-            val poolPair = if (activeOAuth == null) {
-                keyPool.getActiveHealthyKey(profile.id, excludedKeyIds)
-                    ?: if (isOpenCode && attempt == 0) {
-                        // Avoid instant 0.1s local cooldown reject on OpenCode: fall back to least-recently-failed entry
-                        keyPool.getKeys(profile.id)
-                            .filter { it.id !in excludedKeyIds && it.status != KeyEntryStatus.INVALID }
-                            .minByOrNull { it.cooldownUntilMs }
-                            ?.let { e -> keyPool.getPlaintextKey(profile.id, e.id)?.let { k -> e to k } }
-                    } else null
+            }
+            val poolPair = if (!forceAnonymousFree && activeOAuth == null) {
+                if (isOpenCode) {
+                    keyPool.getKeys(profile.id)
+                        .filter { it.id !in excludedKeyIds && it.status != KeyEntryStatus.INVALID }
+                        .let { keys -> keys.firstOrNull { it.isActive } ?: keys.firstOrNull() }
+                        ?.let { e -> keyPool.getPlaintextKey(profile.id, e.id)?.let { k -> e to k } }
+                } else {
+                    keyPool.getActiveHealthyKey(profile.id, excludedKeyIds)
+                }
             } else null
-            val rawKey = activeOAuth?.accessToken?.takeIf { it.isNotBlank() }
-                ?: poolPair?.second?.takeIf { it.isNotBlank() }
-                ?: SecureKeyStore.getProviderApiKey(appContext, profile.id)?.takeIf { it.isNotBlank() }
-                ?: if (isOpenCode) "public" else if (profile.authStyle == AuthStyle.NONE) "" else ""
+            val ocPoolToken = if (isOpenCode && !forceAnonymousFree && activeOAuth == null && poolPair == null && ocAuthClient != null) {
+                val allOcCreds = ocAuthClient.getCachedCredentials()
+                    .filter { it.integrationId.equals("opencode", ignoreCase = true) && it.id !in excludedOcCredIds }
+                val activeOc = allOcCreds.firstOrNull { it.active }
+                val orderedOc = if (activeOc != null) listOf(activeOc) + allOcCreds.filter { it.id != activeOc.id } else allOcCreds
+                orderedOc.firstNotNullOfOrNull { cred ->
+                    val info = ocAuthClient.getCredentialQuotaInfo(cred.id)
+                    if (info.isAuthError) {
+                        null
+                    } else {
+                        ocAuthClient.readOpenCodeAuthToken(cred.id)
+                            ?.takeIf { it.isNotBlank() }
+                            ?.let { tok -> cred to tok }
+                    }
+                }
+            } else null
+            val hasOpenCodePoolEntries = isOpenCode && (
+                oauthReg.getAccounts(profile.id).isNotEmpty() ||
+                    keyPool.getKeys(profile.id).isNotEmpty() ||
+                    (ocAuthClient?.getOpenCodePoolSize() ?: 0) > 0
+                )
+            val fallbackSingleKey = if (forceAnonymousFree || (isOpenCode && hasOpenCodePoolEntries)) {
+                null
+            } else {
+                SecureKeyStore.getProviderApiKey(appContext, profile.id)?.takeIf { it.isNotBlank() }
+            }
+            val rawKey = if (forceAnonymousFree && isOpenCode) {
+                "public"
+            } else {
+                activeOAuth?.accessToken?.takeIf { it.isNotBlank() }
+                    ?: poolPair?.second?.takeIf { it.isNotBlank() }
+                    ?: ocPoolToken?.second
+                    ?: fallbackSingleKey
+                    ?: if (isOpenCode) "public" else if (profile.authStyle == AuthStyle.NONE) "" else ""
+            }
             try {
                 if (poolPair != null) runCatching { keyPool.recordRequestAttempt(profile.id, rawKey) }
-                val resp = transportClient.executeChat(request, rawKey, maxRetries = if (isOpenCode) 0 else 2) { ev ->
-                    if (request.stream || ev !is StreamEvent.Completed) onEvent(ev)
+                val resp = try {
+                    transportClient.executeChat(request, rawKey, maxRetries = if (isOpenCode) 0 else 2) { ev ->
+                        if (request.stream || ev !is StreamEvent.Completed) onEvent(ev)
+                    }
+                } catch (firstErr: Throwable) {
+                    val status404 = (firstErr as? com.tom.rv2ide.artificial.exceptions.ProviderRequestException)?.statusCode == 404 ||
+                        firstErr.message.orEmpty().contains("404", ignoreCase = true)
+                    if (isOpenCode && status404) {
+                        val altBase = when {
+                            request.profile.baseUrl.contains("opencode.ai/inference/v1", ignoreCase = true) -> "https://opencode.ai/zen/v1"
+                            request.profile.baseUrl.contains("opencode.ai/zen/v1", ignoreCase = true) -> "https://opencode.ai/inference/v1"
+                            else -> null
+                        }
+                        if (altBase != null) {
+                            val altReq = request.copy(profile = request.profile.copy(baseUrl = altBase))
+                            transportClient.executeChat(altReq, rawKey, maxRetries = 0) { ev ->
+                                if (request.stream || ev !is StreamEvent.Completed) onEvent(ev)
+                            }
+                        } else throw firstErr
+                    } else throw firstErr
                 }
                 antigravityAdapter.recordThoughtSignatures(resp.toolCalls, resp.thoughtSignature)
                 recordUsageTelemetry(chatSessionId, resp.usage, profile.id, poolPair, rawKey, keyPool)
@@ -998,51 +1232,112 @@ class LocalAgentLlmProxy private constructor(context: Context) {
                 val msg = e.message.orEmpty().lowercase(Locale.ROOT)
                 val statusCode = (e as? com.tom.rv2ide.artificial.exceptions.ProviderRequestException)?.statusCode
                 val isReal429 = e is RateLimitException || statusCode == 429 ||
-                    msg.contains("http 429") || msg.contains("freeusagelimiterror") ||
-                    msg.contains("rate limit exceeded") || msg.contains("too many requests")
-                val isAuthInvalid = e is InvalidApiKeyException || statusCode == 401 || statusCode == 403
-                val isRealQuota = statusCode == 402 || msg.contains("insufficient_quota") || msg.contains("credits exhausted")
-                // For OpenCode, NEVER trap keys in local cooldown on 400/404/transient errors — rotate only on 429/401/402
+                    msg.contains("http 429") || msg.contains("freeusagelimit") ||
+                    msg.contains("free usage limit reached") || msg.contains("freetiererror") ||
+                    msg.contains("subscribe to opencode go") || msg.contains("usage limit reached") ||
+                    msg.contains("rate limit") || msg.contains("too many requests")
+                val isAuthInvalid = e is InvalidApiKeyException || statusCode == 401 || statusCode == 403 ||
+                    (isOpenCode && msg.contains("invalid credential"))
+                val isRealQuota = statusCode == 402 || msg.contains("insufficient_quota") ||
+                    msg.contains("credits exhausted") || msg.contains("quota exceeded") ||
+                    (isOpenCode && com.tom.rv2ide.artificial.opencode.OpenCodeAuthClient.isFreeTierExhaustionError(e.message, isOpenCodeHostedModel = true))
                 val isRateOrAuth = if (isOpenCode) {
-                    isReal429 || isAuthInvalid || isRealQuota
+                    isReal429 || isAuthInvalid || isRealQuota ||
+                        com.tom.rv2ide.artificial.opencode.OpenCodeAuthClient.isFreeTierOrQuotaLimitError(e.message, isOpenCodeContext = true)
                 } else {
                     isReal429 || isAuthInvalid || isRealQuota || msg.contains("quota") || msg.contains("rate limit")
                 }
                 if (!isRateOrAuth) throw e
 
-                val isConfirmedExhausted = isRealQuota || (!isOpenCode && OAuthAccountRegistry.isConfirmedQuotaExhaustion(e.message))
-                val cooldownSec = if (isOpenCode) ((e as? RateLimitException)?.retryAfterSeconds ?: 45L).coerceIn(15L, 120L) else 60L
+                val nowMs = System.currentTimeMillis()
+                val isConfirmedExhausted = !isOpenCode && (isRealQuota || isReal429 || OAuthAccountRegistry.isConfirmedQuotaExhaustion(e.message))
+                val cooldownSec = if (isOpenCode) 0L else 60L
+
+                var rotatedNextLabel: String? = null
                 if (activeOAuth != null) {
                     excludedOAuthIds.add(activeOAuth.id)
-                    val (_, nextAcc) = oauthReg.rotateToNextHealthyAccount(
-                        provider = profile.id,
-                        failingAccountId = activeOAuth.id,
-                        isExhausted = isConfirmedExhausted,
-                        isExpired = isAuthInvalid,
-                        cooldownSeconds = cooldownSec,
-                        summary = when {
-                            isAuthInvalid -> "Session expired"
-                            isConfirmedExhausted -> "Quota exhausted"
-                            else -> "429 Cooldown"
-                        },
-                        excludedAccountIds = excludedOAuthIds,
-                        confirmedExhaustion = isConfirmedExhausted
-                    )
+                    val nextAcc = if (isOpenCode) {
+                        oauthReg.getAccounts(profile.id).firstOrNull { it.id !in excludedOAuthIds && it.status != OAuthAccountStatus.EXPIRED }
+                    } else {
+                        oauthReg.rotateToNextHealthyAccount(
+                            provider = profile.id,
+                            failingAccountId = activeOAuth.id,
+                            isExhausted = isConfirmedExhausted,
+                            isExpired = isAuthInvalid && !isConfirmedExhausted,
+                            cooldownSeconds = cooldownSec,
+                            summary = when {
+                                isConfirmedExhausted -> "Limit Reached"
+                                isAuthInvalid -> "Session expired"
+                                else -> "429 Cooldown"
+                            },
+                            excludedAccountIds = excludedOAuthIds,
+                            confirmedExhaustion = isConfirmedExhausted
+                        ).second
+                    }
                     if (nextAcc != null && nextAcc.id !in excludedOAuthIds) {
-                        SecureKeyStore.putProviderApiKey(appContext, profile.id, nextAcc.accessToken)
-                        continue
+                        if (!isOpenCode) {
+                            SecureKeyStore.putProviderApiKey(appContext, profile.id, nextAcc.accessToken)
+                        }
+                        rotatedNextLabel = nextAcc.email.ifBlank { nextAcc.plan.ifBlank { nextAcc.id } }
                     }
                 } else if (poolPair != null) {
                     excludedKeyIds.add(poolPair.first.id)
-                    val status = when {
-                        isAuthInvalid -> KeyEntryStatus.INVALID
-                        !isOpenCode && ProviderKeyPoolManager.isConfirmedQuotaExhaustion(null, e.message) -> KeyEntryStatus.EXHAUSTED
-                        isRealQuota -> KeyEntryStatus.EXHAUSTED
-                        else -> KeyEntryStatus.RATE_LIMITED
+                    if (isOpenCode) {
+                        val nextKey = keyPool.getKeys(profile.id).firstOrNull {
+                            it.id !in excludedKeyIds && it.status != KeyEntryStatus.INVALID
+                        }
+                        if (nextKey != null) {
+                            keyPool.setActiveKey(profile.id, nextKey.id)
+                            rotatedNextLabel = nextKey.label
+                        }
+                    } else {
+                        val status = when {
+                            isConfirmedExhausted -> KeyEntryStatus.EXHAUSTED
+                            isAuthInvalid -> KeyEntryStatus.INVALID
+                            ProviderKeyPoolManager.isConfirmedQuotaExhaustion(null, e.message) -> KeyEntryStatus.EXHAUSTED
+                            else -> KeyEntryStatus.RATE_LIMITED
+                        }
+                        val rot = keyPool.rotateToNextHealthyKey(profile.id, rawKey, status, cooldownSec, e.message?.take(80), excludedKeyIds)
+                        if (rot.nextEntry != null) {
+                            rotatedNextLabel = rot.nextEntry.label
+                        }
                     }
-                    if (keyPool.rotateToNextHealthyKey(profile.id, rawKey, status, cooldownSec, e.message?.take(80), excludedKeyIds).nextEntry != null) {
-                        continue
+                } else if (isOpenCode && ocAuthClient != null) {
+                    ocPoolToken?.first?.let { excludedOcCredIds.add(it.id) }
+                    val (_, nextOc) = ocAuthClient.rotateToNextHealthyCredential(
+                        failingCredId = ocPoolToken?.first?.id,
+                        isExhausted = false,
+                        isAuthError = isAuthInvalid,
+                        cooldownSeconds = 0L,
+                        resetAtMs = 0L,
+                        excludedIds = excludedOcCredIds,
+                        modelId = request.modelId,
+                        workspaceDir = activeProjectRoot,
+                        reloadServer = false
+                    )
+                    if (nextOc != null) {
+                        rotatedNextLabel = nextOc.email.ifBlank { nextOc.label }
                     }
+                }
+
+                if (rotatedNextLabel != null) {
+                    if (isOpenCode) {
+                        val masked = if (rotatedNextLabel.contains("@")) {
+                            com.tom.rv2ide.artificial.auth.EmailMasker.maskEmail(rotatedNextLabel, hidden = true)
+                        } else {
+                            rotatedNextLabel
+                        }
+                        android.os.Handler(android.os.Looper.getMainLooper()).post {
+                            runCatching {
+                                android.widget.Toast.makeText(
+                                    appContext,
+                                    "Switched OpenCode account to $masked",
+                                    android.widget.Toast.LENGTH_SHORT
+                                ).show()
+                            }
+                        }
+                    }
+                    continue
                 }
                 throw e
             }

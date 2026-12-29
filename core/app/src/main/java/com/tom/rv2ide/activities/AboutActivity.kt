@@ -382,7 +382,10 @@ class AboutActivity : EdgeToEdgeIDEActivity() {
         }
 
     builder.append("/")
-    appendForegroundSpan(builder, BuildInfoUtils.getBuildType(this).lowercase(), color)
+    val buildTypeLabel =
+        if (isOfficialBuild) "Official"
+        else BuildInfoUtils.getBuildType(this).lowercase().replaceFirstChar { it.uppercase() }
+    appendForegroundSpan(builder, buildTypeLabel, colorPositive)
 
     builder.append(")")
   }

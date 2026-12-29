@@ -40,7 +40,7 @@ public class AnalyzeTimer {
    * @param timerCallback The callback that will be invoked after the timer has ended.
    */
   public AnalyzeTimer(@NonNull Runnable timerCallback) {
-    this.timerHandler = new Handler();
+    this.timerHandler = new Handler(android.os.Looper.getMainLooper());
     this.interval = DEFAULT_INTERVAL;
     this.timerCallback = timerCallback;
 

@@ -39,6 +39,7 @@ constructor(
   private val accentPaint = Paint().apply { style = Paint.Style.FILL }
 
   private var lastThemeDark: Boolean? = null
+  private var lastAccentColor: Int = 0
 
   var onSwipeRename: (() -> Unit)? = null
   var onSwipeDelete: (() -> Unit)? = null
@@ -86,13 +87,15 @@ constructor(
 
   private fun syncPaints() {
     val dark = DesignTokens.isDarkTheme(context)
-    if (lastThemeDark == dark) return
+    val accentCol = DesignTokens.accent(context)
+    if (lastThemeDark == dark && lastAccentColor == accentCol) return
     lastThemeDark = dark
+    lastAccentColor = accentCol
     guidePaint.color = DesignTokens.border(context)
     activeBgPaint.color = DesignTokens.accentTint(context)
     selectedBgPaint.color = DesignTokens.surfaceRaised(context)
     multiSelectedBgPaint.color = DesignTokens.accentTint(context)
-    accentPaint.color = DesignTokens.accent(context)
+    accentPaint.color = accentCol
   }
 
   override fun onTouchEvent(event: MotionEvent): Boolean {

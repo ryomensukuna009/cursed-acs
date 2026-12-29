@@ -1,5 +1,6 @@
 package com.tom.rv2ide.artificial.tools
 
+import android.content.Context
 import com.tom.rv2ide.artificial.chat.ActivityEventStatus
 import com.tom.rv2ide.artificial.chat.ActivityEventType
 import com.tom.rv2ide.artificial.chat.AgentActivityEvent
@@ -55,6 +56,19 @@ import java.util.concurrent.atomic.AtomicInteger
  * while allowing legitimate re-reads and builds following mutations.
  * Bounded with LRU memory limits to prevent unbounded growth in long conversations.
  */
+private fun isTransientBuildInfrastructureError(text: String?): Boolean {
+    if (text.isNullOrBlank()) return false
+    val low = text.lowercase()
+    return low.contains("build is already in progress") ||
+        low.contains("build is already in prorgess") ||
+        low.contains("project_not_initialized") ||
+        low.contains("starting gradle daemon") ||
+        low.contains("daemon disappeared") ||
+        low.contains("connection refused") ||
+        low.contains("broken pipe") ||
+        low.contains("timed out waiting for")
+}
+
 class ToolExecutionTracker(
     private val maxHistoryEntries: Int = 256,
     private val maxBlockedEntries: Int = 256
@@ -405,7 +419,12 @@ class ToolExecutionTracker(
                 recordInspectionCount(canonicalToolName, argsObj)
             }
         }
-        if (status == ToolExecutionStatus.AUTHORIZATION_DENIED) {
+        val isNonPermanentPolicyBlock =
+            isTransientBuildInfrastructureError(content) ||
+                content?.contains(".acsignore", ignoreCase = true) == true ||
+                content?.contains("ignored path", ignoreCase = true) == true ||
+                content?.contains("Access denied by .acsignore", ignoreCase = true) == true
+        if (status == ToolExecutionStatus.AUTHORIZATION_DENIED && !isNonPermanentPolicyBlock) {
             blockedSignatures[signature] = System.currentTimeMillis()
         }
     }
@@ -726,7 +745,7 @@ class ToolOrchestrator(
 
         val webActive = webSearchRequested && (searchReady || useGeminiGrounding)
         val baseWithToolsRule = if (enableProjectTools) {
-            val efficiencyRule = "[TOOL EFFICIENCY] Prefer search_project over run_terminal_command(\"grep ...\") and read_project_file over shell cat/head."
+            val efficiencyRule = "[TOOL EFFICIENCY] Prefer search_project over run_terminal_command(\"grep ...\") and read_project_file over shell cat/head.\n[BUILD & INIT LOG RULE] On any build or project initialization failure, always read `.acs/logs/last_build_output.txt` and `.acs/logs/last_init_output.txt` first, and use `configure_project_toolchain`, `install_ide_package`, and `auto_fix_and_init_project` whenever a toolchain or config change is needed. Never claim a build succeeded unless the build tool explicitly returns `success: true` (`BUILD SUCCESSFUL`). If `success: false`, read `extractedErrors` and `.acs/logs/last_build_output.txt` and keep fixing until a fresh build returns `success: true`."
             if (systemPrompt.isNullOrBlank()) efficiencyRule else "$systemPrompt\n\n$efficiencyRule"
         } else systemPrompt
         val enhancedSystemPrompt = buildSystemPromptWithWebRules(
@@ -758,7 +777,12 @@ class ToolOrchestrator(
                 val nativeDeviceTools = setOf(
                     AgentToolRegistry.TOOL_LAUNCH_ANDROID_APP,
                     AgentToolRegistry.TOOL_READ_DEVICE_LOGCAT,
-                    AgentToolRegistry.TOOL_RUN_HOST_SHELL
+                    AgentToolRegistry.TOOL_RUN_HOST_SHELL,
+                    AgentToolRegistry.TOOL_ANALYZE_PROJECT_TOOLCHAIN,
+                    AgentToolRegistry.TOOL_LIST_IDE_PACKAGES,
+                    AgentToolRegistry.TOOL_INSTALL_IDE_PACKAGE,
+                    AgentToolRegistry.TOOL_CONFIGURE_PROJECT_TOOLCHAIN,
+                    AgentToolRegistry.TOOL_AUTO_FIX_AND_INIT_PROJECT
                 )
                 val unifiedBuiltInTools = com.tom.rv2ide.artificial.mcp.BuiltInMcpServerBridge
                     .listAllUnifiedTools(appCtx, rootProjectDir)
@@ -776,14 +800,16 @@ class ToolOrchestrator(
         }
 
         val isEditAuthorized = com.tom.rv2ide.artificial.rules.WritingRules.isEditCommandActive
-        val userPromptForToolsLower = messages.lastOrNull { it.role == ChatRole.USER }?.content.orEmpty().lowercase()
+        val latestRawUserMsg = messages.lastOrNull { it.role == ChatRole.USER }?.content.orEmpty()
+        explicitSkillInvocationActive = computeExplicitSkillRequest(appCtx, rootProjectDir, latestRawUserMsg)
+        val userPromptForToolsLower = latestRawUserMsg.lowercase()
         val rawToolsToOffer = if (enableProjectTools) {
             AgentToolRegistry.getToolsForExecutionMode(
                 mode = executionMode,
                 isEditAuthorized = isEditAuthorized,
                 webSearchReady = webActive,
                 includeMcpTools = true,
-                includeLoadSkill = hasEnabledSkills
+                includeLoadSkill = hasEnabledSkills && explicitSkillInvocationActive
             )
         } else if (webActive) {
             AgentToolRegistry.WEB_TOOLS
@@ -943,6 +969,7 @@ class ToolOrchestrator(
         var lastBuildErrorSignature: String? = null
         var lastBuildErrorCount: Int = Int.MAX_VALUE
         var consecutiveSameSignatureCount = 0
+        var lastBuildMutationGen = executionTracker.mutationGeneration
         var stallBlockerMessage: String? = null
         var externalBlockerMessage: String? = null
         var loopGuardStopMessage: String? = null
@@ -1485,6 +1512,25 @@ class ToolOrchestrator(
                         val sub = listOfNotNull(pkg.takeIf { it.isNotBlank() }, flt.takeIf { it.isNotBlank() }).joinToString(" · ").ifBlank { "device logcat" }
                         Triple(ActivityEventType.SEARCH, "Logcat $sub".take(48), sub)
                     }
+                    AgentToolRegistry.TOOL_ANALYZE_PROJECT_TOOLCHAIN -> {
+                        Triple(ActivityEventType.SEARCH, "Analyze Toolchain", rootProjectDir?.name ?: "project")
+                    }
+                    AgentToolRegistry.TOOL_LIST_IDE_PACKAGES -> {
+                        val cat = argsObj.optString("category", "all").trim().ifBlank { "all" }
+                        Triple(ActivityEventType.SEARCH, "List IDE Packages ($cat)", cat)
+                    }
+                    AgentToolRegistry.TOOL_INSTALL_IDE_PACKAGE -> {
+                        val cat = argsObj.optString("category", "").trim()
+                        val ver = argsObj.optString("version", "").trim()
+                        Triple(ActivityEventType.TOOL_CALL, "Install $cat $ver".trim(), "$cat $ver".trim())
+                    }
+                    AgentToolRegistry.TOOL_CONFIGURE_PROJECT_TOOLCHAIN -> {
+                        val bm = argsObj.optString("build_mode", "").trim().ifBlank { "toolchain" }
+                        Triple(ActivityEventType.TOOL_CALL, "Configure $bm", bm)
+                    }
+                    AgentToolRegistry.TOOL_AUTO_FIX_AND_INIT_PROJECT -> {
+                        Triple(ActivityEventType.VERIFICATION, "Auto-Fix & Init Project", rootProjectDir?.name ?: "project")
+                    }
                     AgentToolRegistry.TOOL_LIST_DIRECTORY,
                     AgentToolRegistry.TOOL_LIST_PROJECT_FILES -> {
                         val sub = argsObj.optString("subDirectory", argsObj.optString("path", "")).trim()
@@ -1952,7 +1998,9 @@ class ToolOrchestrator(
                             AgentToolRegistry.TOOL_INSPECT_PROJECT,
                             AgentToolRegistry.TOOL_LAUNCH_ANDROID_APP,
                             AgentToolRegistry.TOOL_READ_DEVICE_LOGCAT,
-                            AgentToolRegistry.TOOL_RUN_HOST_SHELL
+                            AgentToolRegistry.TOOL_RUN_HOST_SHELL,
+                            AgentToolRegistry.TOOL_ANALYZE_PROJECT_TOOLCHAIN,
+                            AgentToolRegistry.TOOL_LIST_IDE_PACKAGES
                         ) || AgentToolRegistry.isMcpTool(canonicalName)
                     ) {
                         roundHadSuccessfulRead = true
@@ -2015,7 +2063,16 @@ class ToolOrchestrator(
                                     if (signatureChanged || errorCountDropped) {
                                         roundBuildProgressed = true
                                     }
-                                    if (sig == lastBuildErrorSignature && !errorCountDropped) {
+                                    val curMutGen = executionTracker.mutationGeneration
+                                    val editedSinceLastBuild = curMutGen != lastBuildMutationGen
+                                    if (editedSinceLastBuild) {
+                                        lastBuildMutationGen = curMutGen
+                                        roundBuildProgressed = true
+                                    }
+                                    if (isTransientBuildInfrastructureError(toolResult.content)) {
+                                        // Do not trip stall breaker on transient build infrastructure locks/init
+                                        consecutiveSameSignatureCount = 0
+                                    } else if (sig == lastBuildErrorSignature && !errorCountDropped && !editedSinceLastBuild) {
                                         consecutiveSameSignatureCount++
                                     } else {
                                         lastBuildErrorSignature = sig
@@ -2101,7 +2158,15 @@ class ToolOrchestrator(
                                         if (signatureChanged || errorCountDropped) {
                                             roundBuildProgressed = true
                                         }
-                                        if (sig == lastBuildErrorSignature && !errorCountDropped) {
+                                        val curMutGen = executionTracker.mutationGeneration
+                                        val editedSinceLastBuild = curMutGen != lastBuildMutationGen
+                                        if (editedSinceLastBuild) {
+                                            lastBuildMutationGen = curMutGen
+                                            roundBuildProgressed = true
+                                        }
+                                        if (isTransientBuildInfrastructureError(toolResult.content)) {
+                                            consecutiveSameSignatureCount = 0
+                                        } else if (sig == lastBuildErrorSignature && !errorCountDropped && !editedSinceLastBuild) {
                                             consecutiveSameSignatureCount++
                                         } else {
                                             lastBuildErrorSignature = sig
@@ -2153,7 +2218,15 @@ class ToolOrchestrator(
                                         if (signatureChanged || errorCountDropped) {
                                             roundBuildProgressed = true
                                         }
-                                        if (sig == lastBuildErrorSignature && !errorCountDropped) {
+                                        val curMutGen = executionTracker.mutationGeneration
+                                        val editedSinceLastBuild = curMutGen != lastBuildMutationGen
+                                        if (editedSinceLastBuild) {
+                                            lastBuildMutationGen = curMutGen
+                                            roundBuildProgressed = true
+                                        }
+                                        if (isTransientBuildInfrastructureError(toolResult.content)) {
+                                            consecutiveSameSignatureCount = 0
+                                        } else if (sig == lastBuildErrorSignature && !errorCountDropped && !editedSinceLastBuild) {
                                             consecutiveSameSignatureCount++
                                         } else {
                                             lastBuildErrorSignature = sig
@@ -2794,6 +2867,11 @@ class ToolOrchestrator(
             AgentToolRegistry.TOOL_BUILD_CURRENT_PROJECT -> {
                 argsObj.optString("buildMode", "").ifBlank { SharedBuildOrchestrator.getCurrentBuildMode().name }
             }
+            AgentToolRegistry.TOOL_ANALYZE_PROJECT_TOOLCHAIN -> argsObj.optString("project_path", "active workspace").ifBlank { "active workspace" }
+            AgentToolRegistry.TOOL_LIST_IDE_PACKAGES -> argsObj.optString("category", "all").ifBlank { "all" }
+            AgentToolRegistry.TOOL_INSTALL_IDE_PACKAGE -> "${argsObj.optString("category", "")} ${argsObj.optString("version", "")}".trim()
+            AgentToolRegistry.TOOL_CONFIGURE_PROJECT_TOOLCHAIN -> argsObj.optString("build_mode", "settings").ifBlank { "settings" }
+            AgentToolRegistry.TOOL_AUTO_FIX_AND_INIT_PROJECT -> "maxAttempts=${argsObj.optInt("max_attempts", 5)}"
             AgentToolRegistry.TOOL_WEB_SEARCH -> "\"${argsObj.optString("query", "")}\""
             AgentToolRegistry.TOOL_OPEN_URL -> argsObj.optString("url", "")
             else -> argsObj.toString().take(240)
@@ -2860,7 +2938,7 @@ class ToolOrchestrator(
             )
         }
 
-        val gateResult = if (outOfWorkspaceApproved) {
+        val gateResult = if (outOfWorkspaceApproved || ActionPolicyGate.isTurboModeActive(webSearchManager.appContext)) {
             UserApprovalResult.ALLOW_ONCE
         } else {
             ActionPolicyGate.checkAndRequestChangeSetApproval(
@@ -3352,7 +3430,7 @@ class ToolOrchestrator(
 
             AgentToolRegistry.TOOL_LIST_DIRECTORY,
             AgentToolRegistry.TOOL_LIST_PROJECT_FILES ->
-                ProjectSearchAndRepoMapTools.executeListDirectory(toolCall, args, projectRootProvider(), onEvent)
+                executeListDirectoryWithAcsLogs(toolCall, args, projectRootProvider(), onEvent)
 
             AgentToolRegistry.TOOL_INSPECT_FILE_INFO ->
                 ProjectSearchAndRepoMapTools.executeInspectFileInfo(toolCall, args, projectRootProvider(), onEvent)
@@ -3389,8 +3467,9 @@ class ToolOrchestrator(
                         mutationOccurred = false
                     )
                 }
+                val isTurbo = ActionPolicyGate.isTurboModeActive(webSearchManager.appContext)
                 val isOutOfProj = ActionPolicyGate.isPathOutsideProject(filePath, root)
-                if (isOutOfProj) {
+                if (isOutOfProj && !isTurbo) {
                     val targetCanon = ActionPolicyGate.resolveCanonicalTarget(filePath, root)
                     val approved = ActionPolicyGate.requestOutOfWorkspaceAccess(
                         actionLabel = "Create / Write File",
@@ -3484,8 +3563,9 @@ class ToolOrchestrator(
                         isRecoverable = false
                     )
                 }
+                val isTurbo = ActionPolicyGate.isTurboModeActive(webSearchManager.appContext)
                 val isOutOfProj = !targetCanon.startsWith(rootCanon + File.separator)
-                if (isOutOfProj) {
+                if (isOutOfProj && !isTurbo) {
                     val approvedOut = ActionPolicyGate.requestOutOfWorkspaceAccess(
                         actionLabel = "Delete File",
                         targetPath = targetCanon,
@@ -3518,7 +3598,7 @@ class ToolOrchestrator(
                 }
                 val relPath = rawTargetFile.relativeToOrNull(root)?.path?.replace('\\', '/') ?: targetCanon
                 val isDir = rawTargetFile.isDirectory
-                if (!isOutOfProj) {
+                if (!isOutOfProj && !isTurbo) {
                     val gateResult = ActionPolicyGate.checkAndRequestApproval(
                         actionType = ActionType.DELETE_FILE,
                         targetDetail = rawTargetFile.absolutePath,
@@ -3588,7 +3668,7 @@ class ToolOrchestrator(
             }
 
             AgentToolRegistry.TOOL_SEARCH_PROJECT ->
-                ProjectSearchAndRepoMapTools.executeSearchProject(toolCall, args, projectRootProvider(), onEvent)
+                executeSearchProjectWithAcsLogs(toolCall, args, projectRootProvider(), onEvent)
 
             AgentToolRegistry.TOOL_READ_PROJECT_FILE -> {
                 val root = projectRootProvider()
@@ -3632,7 +3712,7 @@ class ToolOrchestrator(
                 } else {
                     null
                 }
-                if (ActionPolicyGate.isPathOutsideProject(resolvedFile ?: candidateFile, root)) {
+                if (!ActionPolicyGate.isTurboModeActive(webSearchManager.appContext) && ActionPolicyGate.isPathOutsideProject(resolvedFile ?: candidateFile, root)) {
                     val targetCanon = ActionPolicyGate.resolveCanonicalTarget(rawPath, root)
                     val approved = ActionPolicyGate.requestOutOfWorkspaceAccess(
                         actionLabel = "Read File",
@@ -3665,7 +3745,7 @@ class ToolOrchestrator(
                     )
                 }
                 val relPathCheck = resolvedFile.relativeToOrNull(root)?.path?.replace('\\', '/') ?: resolvedFile.name
-                if (com.tom.rv2ide.artificial.secrets.AcsIgnoreManager.isIgnored(root, resolvedFile)) {
+                if (!isWhitelistedAcsLogFile(root, resolvedFile) && com.tom.rv2ide.artificial.secrets.AcsIgnoreManager.isIgnored(root, resolvedFile)) {
                     return ToolResultMessage(
                         toolCallId = toolCall.id,
                         toolName = toolCall.name,
@@ -3768,7 +3848,7 @@ class ToolOrchestrator(
                 } else {
                     null
                 }
-                if (ActionPolicyGate.isPathOutsideProject(resolvedFile ?: candidateFile, root)) {
+                if (!ActionPolicyGate.isTurboModeActive(webSearchManager.appContext) && ActionPolicyGate.isPathOutsideProject(resolvedFile ?: candidateFile, root)) {
                     val targetCanon = ActionPolicyGate.resolveCanonicalTarget(rawPath, root)
                     val approved = ActionPolicyGate.requestOutOfWorkspaceAccess(
                         actionLabel = "Read File Range",
@@ -3801,7 +3881,7 @@ class ToolOrchestrator(
                     )
                 }
                 val relRangeCheck = resolvedFile.relativeToOrNull(root)?.path?.replace('\\', '/') ?: resolvedFile.name
-                if (com.tom.rv2ide.artificial.secrets.AcsIgnoreManager.isIgnored(root, resolvedFile)) {
+                if (!isWhitelistedAcsLogFile(root, resolvedFile) && com.tom.rv2ide.artificial.secrets.AcsIgnoreManager.isIgnored(root, resolvedFile)) {
                     return ToolResultMessage(
                         toolCallId = toolCall.id,
                         toolName = toolCall.name,
@@ -3930,6 +4010,19 @@ class ToolOrchestrator(
                             if (executionMode == com.tom.rv2ide.artificial.policy.AgentExecutionMode.PLAN_MODE) {
                                 authorizationDenied = true
                                 appendLine("[Plan Mode] Blocked: Import insertion into ${targetFile.name} is prohibited in Plan Mode. Recommended: $stmt")
+                            } else if (ActionPolicyGate.isTurboModeActive(webSearchManager.appContext)) {
+                                val orig = targetFile.readText()
+                                val updated = DependencyAwarePatchCoordinator.insertImportSafely(orig, stmt, isCpp)
+                                if (updated != orig) {
+                                    targetFile.writeText(updated)
+                                    com.tom.rv2ide.editor.sync.EditorSyncManager.notifyFileModified(targetFile)
+                                    modifiedFilesTracker?.add(targetFile.relativeTo(root).path.replace('\\', '/'))
+                                    executionTracker?.incrementMutationGeneration()
+                                    wasMutated = true
+                                    appendLine("File updated: Successfully inserted statement into ${targetFile.name}.")
+                                } else {
+                                    appendLine("File unchanged: Statement already present.")
+                                }
                             } else {
                                 val gateResult = ActionPolicyGate.checkAndRequestApproval(
                                     actionType = ActionType.RESOLVE_IMPORT,
@@ -4042,8 +4135,9 @@ class ToolOrchestrator(
                     codeTrimmed.contains("FILE_TO_PATCH:") ||
                     codeTrimmed.contains("[FILE:")
 
+                val isTurbo = ActionPolicyGate.isTurboModeActive(webSearchManager.appContext)
                 val isOutOfProj = singlePath.isNotEmpty() && ActionPolicyGate.isPathOutsideProject(singlePath, root)
-                if (isOutOfProj) {
+                if (isOutOfProj && !isTurbo) {
                     val targetCanon = ActionPolicyGate.resolveCanonicalTarget(singlePath, root)
                     val approved = ActionPolicyGate.requestOutOfWorkspaceAccess(
                         actionLabel = "Edit / Write File",
@@ -4140,22 +4234,24 @@ class ToolOrchestrator(
                     )
                 }
                 val root = projectRootProvider()
-                val gateResult = ActionPolicyGate.checkAndRequestApproval(
-                    actionType = ActionType.ROLLBACK_BATCH,
-                    targetDetail = "Rollback last atomic file change-set",
-                    projectRoot = root
-                )
-                if (gateResult == UserApprovalResult.REFUSE || gateResult == UserApprovalResult.DENIED_BY_POLICY) {
-                    return ToolResultMessage(
-                        toolCallId = toolCall.id,
-                        toolName = toolCall.name,
-                        content = "Action refused by user: rollback was denied.",
-                        isError = true,
-                        status = ToolExecutionStatus.AUTHORIZATION_DENIED,
-                        executionStarted = false,
-                        mutationOccurred = false,
-                        isRecoverable = false
+                if (!ActionPolicyGate.isTurboModeActive(webSearchManager.appContext)) {
+                    val gateResult = ActionPolicyGate.checkAndRequestApproval(
+                        actionType = ActionType.ROLLBACK_BATCH,
+                        targetDetail = "Rollback last atomic file change-set",
+                        projectRoot = root
                     )
+                    if (gateResult == UserApprovalResult.REFUSE || gateResult == UserApprovalResult.DENIED_BY_POLICY) {
+                        return ToolResultMessage(
+                            toolCallId = toolCall.id,
+                            toolName = toolCall.name,
+                            content = "Action refused by user: rollback was denied.",
+                            isError = true,
+                            status = ToolExecutionStatus.AUTHORIZATION_DENIED,
+                            executionStarted = false,
+                            mutationOccurred = false,
+                            isRecoverable = false
+                        )
+                    }
                 }
                 val ok = TransactionalFileCoordinator.rollbackLastTransaction()
                 if (ok) {
@@ -4410,31 +4506,13 @@ class ToolOrchestrator(
                     root ?: File("/")
                 }
 
-                if (ActionPolicyGate.isCatastrophicShellCommand(cmd, root)) {
-                    return ToolResultMessage(
-                        toolCallId = toolCall.id,
-                        toolName = toolCall.name,
-                        content = "Blocked: Catastrophic or out-of-workspace destructive shell command ('$cmd') is prohibited.",
-                        isError = true,
-                        status = ToolExecutionStatus.AUTHORIZATION_DENIED,
-                        executionStarted = false,
-                        mutationOccurred = false,
-                        isRecoverable = false
-                    )
-                }
-                val externalCmdPaths = ActionPolicyGate.extractOutOfWorkspacePathsFromCommand(cmd, targetDir, root)
-                for (extPath in externalCmdPaths) {
-                    val approved = ActionPolicyGate.requestOutOfWorkspaceAccess(
-                        actionLabel = "Run Command",
-                        targetPath = extPath.path,
-                        projectRoot = root,
-                        engineLabel = "CURSED"
-                    )
-                    if (!approved) {
+                val isTurbo = ActionPolicyGate.isTurboModeActive(webSearchManager.appContext)
+                if (!isTurbo) {
+                    if (ActionPolicyGate.isCatastrophicShellCommand(cmd, root)) {
                         return ToolResultMessage(
                             toolCallId = toolCall.id,
                             toolName = toolCall.name,
-                            content = "Action refused by user: terminal command accessing outside-project path '${extPath.path}' was denied.",
+                            content = "Blocked: Catastrophic or out-of-workspace destructive shell command ('$cmd') is prohibited.",
                             isError = true,
                             status = ToolExecutionStatus.AUTHORIZATION_DENIED,
                             executionStarted = false,
@@ -4442,35 +4520,33 @@ class ToolOrchestrator(
                             isRecoverable = false
                         )
                     }
-                }
-                if (TerminalCommandClassifier.isBuildCommand(cmd)) {
-                    if (turnBuildGate.buildDeclinedForCurrentTurn) {
-                        return ToolResultMessage(
-                            toolCallId = toolCall.id,
-                            toolName = toolCall.name,
-                            content = "User declined to run the build. Do NOT run build commands again in this turn; summarize your changes and finish.",
-                            isError = false,
-                            status = ToolExecutionStatus.AUTHORIZATION_DENIED,
-                            executionStarted = false,
-                            mutationOccurred = false,
-                            isRecoverable = false
+                    val externalCmdPaths = ActionPolicyGate.extractOutOfWorkspacePathsFromCommand(cmd, targetDir, root)
+                    for (extPath in externalCmdPaths) {
+                        val approved = ActionPolicyGate.requestOutOfWorkspaceAccess(
+                            actionLabel = "Run Command",
+                            targetPath = extPath.path,
+                            projectRoot = root,
+                            engineLabel = "CURSED"
                         )
-                    }
-                    if (!turnBuildGate.buildApprovedForCurrentTurn) {
-                        onEvent(StreamEvent.StatusUpdate("Waiting for build confirmation..."))
-                        val modeDisplay = formatBuildModeDisplay(null)
-                        val decision = ActionPolicyGate.requestPreBuildConfirmation(
-                            projectName = root?.name ?: "Project",
-                            buildModeLabel = "$modeDisplay ($cmd)",
-                            modifiedFilesCount = modifiedFilesTracker?.size ?: 0
-                        )
-                        if (decision == com.tom.rv2ide.artificial.policy.BuildApprovalDecision.SKIP_BUILD) {
-                            turnBuildGate.buildDeclinedForCurrentTurn = true
-                            onEvent(StreamEvent.StatusUpdate("Build skipped by user"))
+                        if (!approved) {
                             return ToolResultMessage(
                                 toolCallId = toolCall.id,
                                 toolName = toolCall.name,
-                                content = "User declined to run the build. Do NOT call build_current_project or run build commands again in this turn; summarize your changes and finish.",
+                                content = "Action refused by user: terminal command accessing outside-project path '${extPath.path}' was denied.",
+                                isError = true,
+                                status = ToolExecutionStatus.AUTHORIZATION_DENIED,
+                                executionStarted = false,
+                                mutationOccurred = false,
+                                isRecoverable = false
+                            )
+                        }
+                    }
+                    if (TerminalCommandClassifier.isBuildCommand(cmd)) {
+                        if (turnBuildGate.buildDeclinedForCurrentTurn) {
+                            return ToolResultMessage(
+                                toolCallId = toolCall.id,
+                                toolName = toolCall.name,
+                                content = "User declined to run the build. Do NOT run build commands again in this turn; summarize your changes and finish.",
                                 isError = false,
                                 status = ToolExecutionStatus.AUTHORIZATION_DENIED,
                                 executionStarted = false,
@@ -4478,27 +4554,50 @@ class ToolOrchestrator(
                                 isRecoverable = false
                             )
                         }
-                        turnBuildGate.buildApprovedForCurrentTurn = true
-                    }
-                } else {
-                    val gateResult = ActionPolicyGate.checkAndRequestApproval(
-                        actionType = ActionType.EXECUTE_COMMAND,
-                        targetDetail = cmd,
-                        projectRoot = root,
-                        proposedDiff = "${if (isBg) "Background Process Launch" else "Command"}: $cmd\nWorking Directory: ${targetDir.absolutePath}"
-                    )
-
-                    if (gateResult == UserApprovalResult.REFUSE || gateResult == UserApprovalResult.DENIED_BY_POLICY) {
-                        return ToolResultMessage(
-                            toolCallId = toolCall.id,
-                            toolName = toolCall.name,
-                            content = "Action refused by user: execution of terminal command '$cmd' was denied.",
-                            isError = true,
-                            status = ToolExecutionStatus.AUTHORIZATION_DENIED,
-                            executionStarted = false,
-                            mutationOccurred = false,
-                            isRecoverable = false
+                        if (!turnBuildGate.buildApprovedForCurrentTurn) {
+                            onEvent(StreamEvent.StatusUpdate("Waiting for build confirmation..."))
+                            val modeDisplay = formatBuildModeDisplay(null)
+                            val decision = ActionPolicyGate.requestPreBuildConfirmation(
+                                projectName = root?.name ?: "Project",
+                                buildModeLabel = "$modeDisplay ($cmd)",
+                                modifiedFilesCount = modifiedFilesTracker?.size ?: 0
+                            )
+                            if (decision == com.tom.rv2ide.artificial.policy.BuildApprovalDecision.SKIP_BUILD) {
+                                turnBuildGate.buildDeclinedForCurrentTurn = true
+                                onEvent(StreamEvent.StatusUpdate("Build skipped by user"))
+                                return ToolResultMessage(
+                                    toolCallId = toolCall.id,
+                                    toolName = toolCall.name,
+                                    content = "User declined to run the build. Do NOT call build_current_project or run build commands again in this turn; summarize your changes and finish.",
+                                    isError = false,
+                                    status = ToolExecutionStatus.AUTHORIZATION_DENIED,
+                                    executionStarted = false,
+                                    mutationOccurred = false,
+                                    isRecoverable = false
+                                )
+                            }
+                            turnBuildGate.buildApprovedForCurrentTurn = true
+                        }
+                    } else {
+                        val gateResult = ActionPolicyGate.checkAndRequestApproval(
+                            actionType = ActionType.EXECUTE_COMMAND,
+                            targetDetail = cmd,
+                            projectRoot = root,
+                            proposedDiff = "${if (isBg) "Background Process Launch" else "Command"}: $cmd\nWorking Directory: ${targetDir.absolutePath}"
                         )
+
+                        if (gateResult == UserApprovalResult.REFUSE || gateResult == UserApprovalResult.DENIED_BY_POLICY) {
+                            return ToolResultMessage(
+                                toolCallId = toolCall.id,
+                                toolName = toolCall.name,
+                                content = "Action refused by user: execution of terminal command '$cmd' was denied.",
+                                isError = true,
+                                status = ToolExecutionStatus.AUTHORIZATION_DENIED,
+                                executionStarted = false,
+                                mutationOccurred = false,
+                                isRecoverable = false
+                            )
+                        }
                     }
                 }
 
@@ -4853,6 +4952,17 @@ class ToolOrchestrator(
             }
 
             AgentToolRegistry.TOOL_LOAD_SKILL -> {
+                if (!explicitSkillInvocationActive) {
+                    return ToolResultMessage(
+                        toolCallId = toolCall.id,
+                        toolName = toolCall.name,
+                        content = "Blocked: Do NOT call load_skill or read skill files unless the user explicitly invokes `/<skill>` or asks about skills.",
+                        isError = true,
+                        status = ToolExecutionStatus.EXECUTION_FAILURE,
+                        executionStarted = false,
+                        mutationOccurred = false
+                    )
+                }
                 val skillName = args.optString("skillName", args.optString("name", "")).trim()
                 val ctx = webSearchManager.appContext
                     ?: try { com.tom.rv2ide.app.BaseApplication.getBaseInstance() } catch (_: Throwable) { null }
@@ -4917,23 +5027,25 @@ class ToolOrchestrator(
                     )
                 val pkg = args.optString("package_name", args.optString("packageName", args.optString("pkg", ""))).trim()
                 val root = projectRootProvider()
-                val gateResult = ActionPolicyGate.checkAndRequestApproval(
-                    actionType = ActionType.EXECUTE_COMMAND,
-                    targetDetail = "Launch Android app: $pkg",
-                    projectRoot = root,
-                    proposedDiff = args.toString(2)
-                )
-                if (gateResult == UserApprovalResult.REFUSE || gateResult == UserApprovalResult.DENIED_BY_POLICY) {
-                    return ToolResultMessage(
-                        toolCallId = toolCall.id,
-                        toolName = toolCall.name,
-                        content = "Action refused by user: launching '$pkg' was denied.",
-                        isError = true,
-                        status = ToolExecutionStatus.AUTHORIZATION_DENIED,
-                        executionStarted = false,
-                        mutationOccurred = false,
-                        isRecoverable = false
+                if (!ActionPolicyGate.isTurboModeActive(ctx)) {
+                    val gateResult = ActionPolicyGate.checkAndRequestApproval(
+                        actionType = ActionType.EXECUTE_COMMAND,
+                        targetDetail = "Launch Android app: $pkg",
+                        projectRoot = root,
+                        proposedDiff = args.toString(2)
                     )
+                    if (gateResult == UserApprovalResult.REFUSE || gateResult == UserApprovalResult.DENIED_BY_POLICY) {
+                        return ToolResultMessage(
+                            toolCallId = toolCall.id,
+                            toolName = toolCall.name,
+                            content = "Action refused by user: launching '$pkg' was denied.",
+                            isError = true,
+                            status = ToolExecutionStatus.AUTHORIZATION_DENIED,
+                            executionStarted = false,
+                            mutationOccurred = false,
+                            isRecoverable = false
+                        )
+                    }
                 }
                 onEvent(StreamEvent.StatusUpdate("Launching $pkg..."))
                 val jsonOut = com.tom.rv2ide.artificial.mcp.BuiltInMcpServerBridge.executeLaunchAndroidApp(ctx, args, root)
@@ -5010,31 +5122,12 @@ class ToolOrchestrator(
                 } else {
                     root
                 }
-                if (ActionPolicyGate.isCatastrophicShellCommand(cmd, root)) {
-                    return ToolResultMessage(
-                        toolCallId = toolCall.id,
-                        toolName = toolCall.name,
-                        content = "Blocked: Catastrophic host shell command ('$cmd') is prohibited.",
-                        isError = true,
-                        status = ToolExecutionStatus.AUTHORIZATION_DENIED,
-                        executionStarted = false,
-                        mutationOccurred = false,
-                        isRecoverable = false
-                    )
-                }
-                val externalCmdPaths = ActionPolicyGate.extractOutOfWorkspacePathsFromCommand(cmd, targetDir, root)
-                for (extPath in externalCmdPaths) {
-                    val approved = ActionPolicyGate.requestOutOfWorkspaceAccess(
-                        actionLabel = "Run Host Shell",
-                        targetPath = extPath.path,
-                        projectRoot = root,
-                        engineLabel = "CURSED"
-                    )
-                    if (!approved) {
+                if (!ActionPolicyGate.isTurboModeActive(ctx)) {
+                    if (ActionPolicyGate.isCatastrophicShellCommand(cmd, root)) {
                         return ToolResultMessage(
                             toolCallId = toolCall.id,
                             toolName = toolCall.name,
-                            content = "Action refused by user: host shell command accessing '${extPath.path}' was denied.",
+                            content = "Blocked: Catastrophic host shell command ('$cmd') is prohibited.",
                             isError = true,
                             status = ToolExecutionStatus.AUTHORIZATION_DENIED,
                             executionStarted = false,
@@ -5042,24 +5135,45 @@ class ToolOrchestrator(
                             isRecoverable = false
                         )
                     }
-                }
-                val gateResult = ActionPolicyGate.checkAndRequestApproval(
-                    actionType = ActionType.EXECUTE_COMMAND,
-                    targetDetail = cmd,
-                    projectRoot = root,
-                    proposedDiff = "Host Shell: $cmd\nWorking Directory: ${targetDir?.absolutePath ?: "(active project)"}"
-                )
-                if (gateResult == UserApprovalResult.REFUSE || gateResult == UserApprovalResult.DENIED_BY_POLICY) {
-                    return ToolResultMessage(
-                        toolCallId = toolCall.id,
-                        toolName = toolCall.name,
-                        content = "Action refused by user: execution of host shell command '$cmd' was denied.",
-                        isError = true,
-                        status = ToolExecutionStatus.AUTHORIZATION_DENIED,
-                        executionStarted = false,
-                        mutationOccurred = false,
-                        isRecoverable = false
+                    val externalCmdPaths = ActionPolicyGate.extractOutOfWorkspacePathsFromCommand(cmd, targetDir, root)
+                    for (extPath in externalCmdPaths) {
+                        val approved = ActionPolicyGate.requestOutOfWorkspaceAccess(
+                            actionLabel = "Run Host Shell",
+                            targetPath = extPath.path,
+                            projectRoot = root,
+                            engineLabel = "CURSED"
+                        )
+                        if (!approved) {
+                            return ToolResultMessage(
+                                toolCallId = toolCall.id,
+                                toolName = toolCall.name,
+                                content = "Action refused by user: host shell command accessing '${extPath.path}' was denied.",
+                                isError = true,
+                                status = ToolExecutionStatus.AUTHORIZATION_DENIED,
+                                executionStarted = false,
+                                mutationOccurred = false,
+                                isRecoverable = false
+                            )
+                        }
+                    }
+                    val gateResult = ActionPolicyGate.checkAndRequestApproval(
+                        actionType = ActionType.EXECUTE_COMMAND,
+                        targetDetail = cmd,
+                        projectRoot = root,
+                        proposedDiff = "Host Shell: $cmd\nWorking Directory: ${targetDir?.absolutePath ?: "(active project)"}"
                     )
+                    if (gateResult == UserApprovalResult.REFUSE || gateResult == UserApprovalResult.DENIED_BY_POLICY) {
+                        return ToolResultMessage(
+                            toolCallId = toolCall.id,
+                            toolName = toolCall.name,
+                            content = "Action refused by user: execution of host shell command '$cmd' was denied.",
+                            isError = true,
+                            status = ToolExecutionStatus.AUTHORIZATION_DENIED,
+                            executionStarted = false,
+                            mutationOccurred = false,
+                            isRecoverable = false
+                        )
+                    }
                 }
                 onEvent(StreamEvent.StatusUpdate("Running host shell: $cmd..."))
                 val out = com.tom.rv2ide.artificial.mcp.BuiltInMcpServerBridge.executeRunHostShell(
@@ -5082,6 +5196,19 @@ class ToolOrchestrator(
                     exitCode = parsedExit
                 )
             }
+
+            AgentToolRegistry.TOOL_ANALYZE_PROJECT_TOOLCHAIN,
+            AgentToolRegistry.TOOL_LIST_IDE_PACKAGES,
+            AgentToolRegistry.TOOL_INSTALL_IDE_PACKAGE,
+            AgentToolRegistry.TOOL_CONFIGURE_PROJECT_TOOLCHAIN,
+            AgentToolRegistry.TOOL_AUTO_FIX_AND_INIT_PROJECT -> executeToolchainControlTool(
+                toolCall = toolCall,
+                canonicalName = canonicalName,
+                args = args,
+                executionTracker = executionTracker,
+                cancellationToken = cancellationToken,
+                onEvent = onEvent
+            )
 
             else -> {
                 val mcpBinding = AgentToolRegistry.findMcpBinding(canonicalName)
@@ -5120,13 +5247,17 @@ class ToolOrchestrator(
 
                     val targetDesc = "${mcpBinding.serverName} / ${mcpBinding.originalToolName}"
                     val prettyArgs = try { args.toString(2) } catch (_: Exception) { args.toString() }
-                    val approval = ActionPolicyGate.checkAndRequestApproval(
-                        actionType = ActionType.MCP_TOOL_CALL,
-                        targetDetail = targetDesc,
-                        projectRoot = root,
-                        proposedDiff = prettyArgs,
-                        isExplicitlyDestructive = !mcpBinding.readOnlyHint
-                    )
+                    val approval = if (ActionPolicyGate.isTurboModeActive(ctx)) {
+                        UserApprovalResult.ALLOW_ONCE
+                    } else {
+                        ActionPolicyGate.checkAndRequestApproval(
+                            actionType = ActionType.MCP_TOOL_CALL,
+                            targetDetail = targetDesc,
+                            projectRoot = root,
+                            proposedDiff = prettyArgs,
+                            isExplicitlyDestructive = !mcpBinding.readOnlyHint
+                        )
+                    }
                     if (approval == UserApprovalResult.REFUSE || approval == UserApprovalResult.DENIED_BY_POLICY) {
                         executionTracker?.blockSignature(executionTracker.computeSignature(canonicalName, args))
                         return ToolResultMessage(
@@ -5155,7 +5286,8 @@ class ToolOrchestrator(
                                 toolName = mcpBinding.originalToolName,
                                 arguments = args,
                                 projectRoot = root,
-                                cancellationToken = cancellationToken
+                                cancellationToken = cancellationToken,
+                                skipApprovalPrompt = true
                             ) ?: "[MCP Tool Error] Built-in tool '${mcpBinding.originalToolName}' is unavailable."
                         }
                         val isToolErr = resultText.startsWith("[MCP Tool Error]") || resultText.startsWith("Error (")
@@ -5229,6 +5361,82 @@ class ToolOrchestrator(
         return msg.contains("tool") || msg.contains("function") || msg.contains("not support")
     }
 
+    private suspend fun executeToolchainControlTool(
+        toolCall: ToolCall,
+        canonicalName: String,
+        args: JSONObject,
+        executionTracker: ToolExecutionTracker?,
+        cancellationToken: com.tom.rv2ide.artificial.transport.TransportCancellationToken?,
+        onEvent: (StreamEvent) -> Unit
+    ): ToolResultMessage {
+        val ctx = webSearchManager.appContext
+            ?: try { com.tom.rv2ide.app.BaseApplication.getBaseInstance() } catch (_: Throwable) { null }
+            ?: return ToolResultMessage(
+                toolCallId = toolCall.id,
+                toolName = toolCall.name,
+                content = "Error: Application context unavailable for $canonicalName.",
+                isError = true,
+                status = ToolExecutionStatus.EXECUTION_FAILURE,
+                executionStarted = false,
+                mutationOccurred = false
+            )
+        val root = projectRootProvider()
+        val isMutating = AgentToolRegistry.isMutatingTool(canonicalName)
+        if (isMutating && !ActionPolicyGate.isTurboModeActive(ctx)) {
+            val prettyArgs = try { args.toString(2) } catch (_: Exception) { args.toString() }
+            val gateResult = ActionPolicyGate.checkAndRequestApproval(
+                actionType = ActionType.MCP_TOOL_CALL,
+                targetDetail = "CURSED ACS Toolchain / $canonicalName",
+                projectRoot = root,
+                proposedDiff = prettyArgs,
+                isExplicitlyDestructive = false
+            )
+            if (gateResult == UserApprovalResult.REFUSE || gateResult == UserApprovalResult.DENIED_BY_POLICY) {
+                executionTracker?.blockSignature(executionTracker.computeSignature(canonicalName, args))
+                return ToolResultMessage(
+                    toolCallId = toolCall.id,
+                    toolName = toolCall.name,
+                    content = if (gateResult == UserApprovalResult.DENIED_BY_POLICY) {
+                        "[Policy Blocked] Tool '$canonicalName' is not permitted in Plan Mode."
+                    } else {
+                        "User refused execution of '$canonicalName'."
+                    },
+                    isError = true,
+                    status = ToolExecutionStatus.AUTHORIZATION_DENIED,
+                    executionStarted = false,
+                    mutationOccurred = false,
+                    isRecoverable = false
+                )
+            }
+        }
+        onEvent(StreamEvent.StatusUpdate("Toolchain · $canonicalName..."))
+        val out = com.tom.rv2ide.artificial.mcp.BuiltInMcpServerBridge.callUnifiedTool(
+            context = ctx,
+            toolName = canonicalName,
+            arguments = args,
+            projectRoot = root,
+            cancellationToken = cancellationToken,
+            skipApprovalPrompt = true
+        ) ?: "[MCP Tool Error] Toolchain tool '$canonicalName' is unavailable."
+        val isErr = out.startsWith("[MCP Tool Error]") || runCatching {
+            val j = JSONObject(out)
+            val ok = if (j.has("success")) j.optBoolean("success", true) else true
+            !ok
+        }.getOrDefault(false)
+        if (isMutating && !isErr) {
+            executionTracker?.incrementMutationGeneration()
+        }
+        return ToolResultMessage(
+            toolCallId = toolCall.id,
+            toolName = toolCall.name,
+            content = out,
+            isError = isErr,
+            status = if (isErr) ToolExecutionStatus.EXECUTION_FAILURE else ToolExecutionStatus.SUCCESS,
+            executionStarted = true,
+            mutationOccurred = isMutating && !isErr
+        )
+    }
+
     private fun buildSlimCodingTools(
         baseTools: List<com.tom.rv2ide.artificial.transport.ToolDefinition>,
         executionMode: com.tom.rv2ide.artificial.policy.AgentExecutionMode,
@@ -5241,7 +5449,9 @@ class ToolOrchestrator(
                 AgentToolRegistry.TOOL_LIST_PROJECT_FILES,
                 AgentToolRegistry.TOOL_READ_PROJECT_FILE,
                 AgentToolRegistry.TOOL_GET_BUILD_DIAGNOSTICS,
-                AgentToolRegistry.TOOL_READ_DEVICE_LOGCAT
+                AgentToolRegistry.TOOL_READ_DEVICE_LOGCAT,
+                AgentToolRegistry.TOOL_ANALYZE_PROJECT_TOOLCHAIN,
+                AgentToolRegistry.TOOL_LIST_IDE_PACKAGES
             )
         } else {
             buildSet {
@@ -5255,6 +5465,11 @@ class ToolOrchestrator(
                 add(AgentToolRegistry.TOOL_RUN_HOST_SHELL)
                 add(AgentToolRegistry.TOOL_BUILD_CURRENT_PROJECT)
                 add(AgentToolRegistry.TOOL_GET_BUILD_DIAGNOSTICS)
+                add(AgentToolRegistry.TOOL_ANALYZE_PROJECT_TOOLCHAIN)
+                add(AgentToolRegistry.TOOL_LIST_IDE_PACKAGES)
+                add(AgentToolRegistry.TOOL_INSTALL_IDE_PACKAGE)
+                add(AgentToolRegistry.TOOL_CONFIGURE_PROJECT_TOOLCHAIN)
+                add(AgentToolRegistry.TOOL_AUTO_FIX_AND_INIT_PROJECT)
                 if (userPromptLower.contains("directory") || userPromptLower.contains("folder") ||
                     userPromptLower.contains("apk") || userPromptLower.contains("extract")
                 ) {
@@ -5304,7 +5519,9 @@ class ToolOrchestrator(
             AgentToolRegistry.TOOL_GET_HISTORICAL_TOOL_OUTPUT,
             AgentToolRegistry.TOOL_WEB_SEARCH,
             AgentToolRegistry.TOOL_OPEN_URL,
-            AgentToolRegistry.TOOL_READ_DEVICE_LOGCAT -> true
+            AgentToolRegistry.TOOL_READ_DEVICE_LOGCAT,
+            AgentToolRegistry.TOOL_ANALYZE_PROJECT_TOOLCHAIN,
+            AgentToolRegistry.TOOL_LIST_IDE_PACKAGES -> true
             else -> false
         }
     }
@@ -5357,6 +5574,154 @@ class ToolOrchestrator(
 
     private fun normalizeProseForLoop(text: String): String =
         ToolHistoryCompactor.normalizeProseForLoop(text)
+
+    @Volatile
+    private var explicitSkillInvocationActive: Boolean = false
+
+    private fun computeExplicitSkillRequest(
+        ctx: Context?,
+        projectRoot: File?,
+        rawPrompt: String,
+    ): Boolean {
+        if (rawPrompt.isBlank()) return false
+        if (ctx != null) {
+            val slash = runCatching {
+                com.tom.rv2ide.artificial.skills.SkillManager.getInstance(ctx)
+                    .resolveSlashSkillInvocation(rawPrompt, projectRoot)
+            }.getOrNull()
+            if (slash != null) return true
+        }
+        val trimmed = rawPrompt.trimStart()
+        if (Regex("""^(?:/[A-Za-z0-9_-]{2,48})(?:\s|$)""").containsMatchIn(trimmed)) {
+            return true
+        }
+        val lower = rawPrompt.lowercase()
+        return Regex("""\b(skill|skills|skill_view|skills_list|load_skill|SKILL\.md)\b""").containsMatchIn(lower)
+    }
+
+    private fun isWhitelistedAcsLogFile(root: File?, file: File): Boolean {
+        val rawNorm = file.absolutePath.replace('\\', '/')
+        if (rawNorm.endsWith("/.acs/logs") || rawNorm.contains("/.acs/logs/")) return true
+        val canonNorm = runCatching { file.canonicalPath.replace('\\', '/') }.getOrNull()
+        if (canonNorm != null && (canonNorm.endsWith("/.acs/logs") || canonNorm.contains("/.acs/logs/"))) return true
+        if (root != null) {
+            val rel = runCatching {
+                file.canonicalFile.relativeToOrNull(root.canonicalFile)?.path?.replace('\\', '/')
+            }.getOrNull()
+            if (rel != null && com.tom.rv2ide.artificial.secrets.AcsIgnoreManager.isExplicitlyWhitelistedRelativePath(rel)) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private suspend fun executeListDirectoryWithAcsLogs(
+        toolCall: ToolCall,
+        args: JSONObject,
+        root: File?,
+        onEvent: (StreamEvent) -> Unit,
+    ): ToolResultMessage {
+        if (root != null && root.isDirectory) {
+            val reqPath = args.optString("directoryPath", args.optString("path", args.optString("dir", ""))).trim()
+            val normReq = reqPath.replace('\\', '/').trimStart('/').trimEnd('/')
+            if (normReq == ".acs" || normReq == ".acs/logs" || normReq.startsWith(".acs/logs/")) {
+                val targetDir = File(root, if (normReq.isEmpty()) "." else normReq)
+                val sb = StringBuilder()
+                sb.appendLine("Directory: ${normReq.ifEmpty { "." }}")
+                if (targetDir.isDirectory) {
+                    val entries = targetDir.listFiles()?.sortedWith(compareBy<File>({ !it.isDirectory }, { it.name })).orEmpty()
+                    for (entry in entries) {
+                        val suffix = if (entry.isDirectory) "/" else " (${entry.length()} bytes)"
+                        sb.appendLine("- ${entry.name}$suffix")
+                    }
+                } else {
+                    sb.appendLine("(directory does not exist yet)")
+                }
+                return ToolResultMessage(
+                    toolCallId = toolCall.id,
+                    toolName = toolCall.name,
+                    content = sb.toString().trimEnd(),
+                    isError = false,
+                    status = ToolExecutionStatus.SUCCESS,
+                    executionStarted = true,
+                    mutationOccurred = false,
+                )
+            }
+        }
+        val base = ProjectSearchAndRepoMapTools.executeListDirectory(toolCall, args, root, onEvent)
+        if (!base.isError && root != null) {
+            val reqPath = args.optString("directoryPath", args.optString("path", args.optString("dir", ""))).trim()
+            if (reqPath.isEmpty() || reqPath == "." || reqPath == "./") {
+                val logsDir = File(root, ".acs/logs")
+                val logFiles = logsDir.listFiles()?.filter { it.isFile }?.sortedBy { it.name }.orEmpty()
+                if (logFiles.isNotEmpty() && !base.content.contains(".acs/logs")) {
+                    val note = "\n- .acs/logs/ (${logFiles.joinToString(", ") { it.name }})"
+                    return base.copy(content = base.content.trimEnd() + note)
+                }
+            }
+        }
+        return base
+    }
+
+    private suspend fun executeSearchProjectWithAcsLogs(
+        toolCall: ToolCall,
+        args: JSONObject,
+        root: File?,
+        onEvent: (StreamEvent) -> Unit,
+    ): ToolResultMessage {
+        val rawQuery = args.optString("query", args.optString("pattern", "")).trim()
+        val reqSubdir = args.optString("directoryPath", args.optString("path", args.optString("subdir", ""))).trim()
+        val normSub = reqSubdir.replace('\\', '/').trimStart('/').trimEnd('/')
+        val logsDir = root?.let { File(it, ".acs/logs") }
+        val logMatches = mutableListOf<String>()
+        if (rawQuery.isNotBlank() && logsDir != null && logsDir.isDirectory) {
+            val isRegex = args.optBoolean("isRegex", false)
+            val rx = if (isRegex) runCatching { Regex(rawQuery, RegexOption.IGNORE_CASE) }.getOrNull() else null
+            val logFiles = logsDir.listFiles()?.filter { it.isFile && it.length() <= 2_000_000L }?.sortedBy { it.name }.orEmpty()
+            for (lf in logFiles) {
+                if (logMatches.size >= 25) break
+                val lines = runCatching { lf.readLines(Charsets.UTF_8) }.getOrNull() ?: continue
+                for ((idx, line) in lines.withIndex()) {
+                    val hit = if (rx != null) rx.containsMatchIn(line) else line.contains(rawQuery, ignoreCase = true)
+                    if (hit) {
+                        logMatches.add(".acs/logs/${lf.name}:${idx + 1}: ${line.take(240)}")
+                        if (logMatches.size >= 25) break
+                    }
+                }
+            }
+        }
+        if (normSub == ".acs" || normSub == ".acs/logs" || normSub.startsWith(".acs/logs/")) {
+            val out = if (logMatches.isEmpty()) {
+                "No matches for '$rawQuery' in .acs/logs/"
+            } else {
+                "Found ${logMatches.size} match(es) in .acs/logs/:\n" + logMatches.joinToString("\n")
+            }
+            return ToolResultMessage(
+                toolCallId = toolCall.id,
+                toolName = toolCall.name,
+                content = out,
+                isError = false,
+                status = ToolExecutionStatus.SUCCESS,
+                executionStarted = true,
+                mutationOccurred = false,
+            )
+        }
+        val base = ProjectSearchAndRepoMapTools.executeSearchProject(toolCall, args, root, onEvent)
+        if (logMatches.isNotEmpty() && !base.content.contains(".acs/logs/")) {
+            val merged = buildString {
+                if (base.content.startsWith("No matches", ignoreCase = true)) {
+                    appendLine("Found ${logMatches.size} match(es) in .acs/logs/:")
+                } else {
+                    appendLine(base.content.trimEnd())
+                    appendLine()
+                    appendLine("[Additional .acs/logs/ matches]:")
+                }
+                logMatches.forEach { appendLine(it) }
+            }.trimEnd()
+            return base.copy(content = merged, isError = false, status = ToolExecutionStatus.SUCCESS)
+        }
+        return base
+    }
 
     private fun computeProseOverlap(a: String, b: String): Double =
         ToolHistoryCompactor.computeProseOverlap(a, b)
@@ -5688,6 +6053,8 @@ class ToolOrchestrator(
             AgentToolRegistry.TOOL_READ_BUILD_LOG,
             AgentToolRegistry.TOOL_GET_HISTORICAL_TOOL_OUTPUT,
             AgentToolRegistry.TOOL_READ_DEVICE_LOGCAT,
+            AgentToolRegistry.TOOL_ANALYZE_PROJECT_TOOLCHAIN,
+            AgentToolRegistry.TOOL_LIST_IDE_PACKAGES,
             AgentToolRegistry.TOOL_LOAD_SKILL,
             AgentToolRegistry.TOOL_UPDATE_PLAN -> true
             AgentToolRegistry.TOOL_RESOLVE_IMPORT -> !args.optBoolean("insert", true)
@@ -5701,7 +6068,7 @@ class ToolOrchestrator(
         const val MAX_PLAN_STEPS = 15
         const val MAX_TURBO_BUILD_REPAIR_CYCLES = 0
         const val MAX_APPROVE_BUILD_REPAIR_CYCLES = 6
-        const val STALL_REPEAT_THRESHOLD = 3
+        const val STALL_REPEAT_THRESHOLD = 4
 
         fun isExternalBlockerException(throwable: Throwable?): Boolean {
             var cur: Throwable? = throwable

@@ -103,30 +103,41 @@ class NdkNativeBuilder {
     // When project paths contain spaces, parentheses, '@', brackets, or shell metacharacters,
     // GNU Make and /system/bin/sh can fail with syntax errors (e.g. unexpected '(').
     // We establish a clean bridge inside the isolated workspace to insulate ndk-build and clang.
-    val needsPathSanitization = hasSpecialPathCharacters(ndkProjectDir.absolutePath) ||
-        hasSpecialPathCharacters(contract.androidMkFile.absolutePath) ||
-        (appMkFile != null && hasSpecialPathCharacters(appMkFile.absolutePath))
+    val needsPathSanitization =
+        com.tom.rv2ide.utils.ProjectPathSanitizer.needsNativeSafeSymlink(ndkProjectDir) ||
+            com.tom.rv2ide.utils.ProjectPathSanitizer.needsNativeSafeSymlink(contract.androidMkFile) ||
+            (appMkFile != null && com.tom.rv2ide.utils.ProjectPathSanitizer.needsNativeSafeSymlink(appMkFile))
 
     var bridgeCreated = false
     val (effectiveProjectDir, effectiveAndroidMk, effectiveAppMk) = if (needsPathSanitization) {
-      val bridgeDir = workspace.projectBridgeDir
-      val bridged = createSafePathBridge(ndkProjectDir, bridgeDir, listener)
-      if (bridged) {
-        bridgeCreated = true
+      val internalSymlink = com.tom.rv2ide.utils.ProjectPathSanitizer.getOrCreateSafeSymlink(ndkProjectDir)
+      val safeBaseDir =
+          if (internalSymlink != null) {
+            listener?.onStageLog(
+                OfflineBuildStage.NATIVE,
+                "Using internal safe ASCII symlink: ${internalSymlink.absolutePath} -> ${ndkProjectDir.name}"
+            )
+            internalSymlink
+          } else {
+            val bridgeDir = workspace.projectBridgeDir
+            bridgeCreated = createSafePathBridge(ndkProjectDir, bridgeDir, listener)
+            if (bridgeCreated) bridgeDir else null
+          }
+      if (safeBaseDir != null) {
         val relAndroidMk = try {
           contract.androidMkFile.relativeTo(ndkProjectDir).path
         } catch (_: Exception) {
           contract.androidMkFile.name
         }
-        val safeAndroidMk = File(bridgeDir, relAndroidMk)
+        val safeAndroidMk = File(safeBaseDir, relAndroidMk)
         val safeAppMk = appMkFile?.let {
           try {
-            File(bridgeDir, it.relativeTo(ndkProjectDir).path)
+            File(safeBaseDir, it.relativeTo(ndkProjectDir).path)
           } catch (_: Exception) {
-            File(bridgeDir, it.name)
+            File(safeBaseDir, it.name)
           }
         }
-        Triple(bridgeDir, safeAndroidMk, safeAppMk)
+        Triple(safeBaseDir, safeAndroidMk, safeAppMk)
       } else {
         Triple(ndkProjectDir, contract.androidMkFile, appMkFile)
       }
@@ -405,7 +416,7 @@ class NdkNativeBuilder {
   }
 
   private fun hasSpecialPathCharacters(path: String): Boolean {
-    return path.any { ch -> ch.isWhitespace() || ch in "()@[]{}'\"$;*?&|<>`!\\" }
+    return com.tom.rv2ide.utils.ProjectPathSanitizer.needsNativeSafeSymlink(File(path))
   }
 
   internal fun createSafePathBridge(

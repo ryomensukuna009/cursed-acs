@@ -93,6 +93,7 @@ public final class Environment {
 
         ANDROID_HOME = new File(HOME, "android-sdk");
 
+        File java11Home = new File(PREFIX, "lib/jvm/java-11-openjdk");
         File java17Home = new File(PREFIX, "lib/jvm/java-17-openjdk");
         File java21Home = new File(PREFIX, "lib/jvm/java-21-openjdk");
 
@@ -109,7 +110,13 @@ public final class Environment {
         } catch (Throwable ignored) {}
 
         if (chosenJavaHome == null) {
-            chosenJavaHome = java17Home.exists() ? java17Home : java21Home;
+            if (java17Home.exists()) {
+                chosenJavaHome = java17Home;
+            } else if (java21Home.exists()) {
+                chosenJavaHome = java21Home;
+            } else {
+                chosenJavaHome = java11Home.exists() ? java11Home : java17Home;
+            }
         }
         JAVA_HOME = chosenJavaHome;
 
@@ -128,6 +135,9 @@ public final class Environment {
 
         setExecutable(JAVA);
         setExecutable(BASH_SHELL);
+        if (AAPT2 != null && AAPT2.exists()) {
+            setExecutable(AAPT2);
+        }
 
         System.setProperty("user.home", HOME.getAbsolutePath());
     }
@@ -159,6 +169,20 @@ public final class Environment {
             JAVA = new File(newJavaHome, "bin/java");
             setExecutable(JAVA);
         }
+    }
+
+    public static void ensureAapt2Executable() {
+        if (AAPT2 != null && AAPT2.exists()) {
+            setExecutable(AAPT2);
+        }
+    }
+
+    public static File getOfflineNdkBaseDir() {
+        return new File(HOME, "offline-ndk");
+    }
+
+    public static File getSdkPlatformsDir() {
+        return new File(ANDROID_HOME, "platforms");
     }
 
     public static void setProjectDir(@NonNull File file) {

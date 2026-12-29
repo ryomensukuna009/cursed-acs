@@ -59,4 +59,9 @@
     <item name="cornerFamily">rounded</item>
     <item name="cornerSize">8dp</item>
   </style>
+
+  <style name="ShapeAppearance.Cursed.Squircle22" parent="">
+    <item name="cornerFamily">rounded</item>
+    <item name="cornerSize">22%</item>
+  </style>
 </resources>

@@ -22,7 +22,7 @@
   android:layout_width="match_parent"
   android:layout_height="wrap_content"
   android:gravity="center_vertical"
-  android:minHeight="40dp"
+  android:minHeight="46dp"
   tools:ignore="SmallSp">
 
   <View
@@ -38,13 +38,13 @@
   <com.google.android.material.card.MaterialCardView
     android:id="@+id/completion_icon_card"
     android:layout_width="wrap_content"
-    android:layout_height="22dp"
-    android:minWidth="24dp"
-    android:layout_marginStart="6dp"
+    android:layout_height="20dp"
+    android:minWidth="28dp"
+    android:layout_marginStart="8dp"
     app:cardBackgroundColor="?attr/dsAccentTint"
-    app:cardCornerRadius="8dp"
+    app:cardCornerRadius="6dp"
     app:cardElevation="0dp"
-    app:strokeWidth="0dp"
+    app:strokeWidth="1dp"
     app:layout_constraintBottom_toBottomOf="parent"
     app:layout_constraintStart_toEndOf="@id/completion_active_accent"
     app:layout_constraintTop_toTopOf="parent">
@@ -53,14 +53,14 @@
       android:id="@+id/completion_iconText"
       android:layout_width="wrap_content"
       android:layout_height="match_parent"
-      android:minWidth="24dp"
-      android:paddingStart="5dp"
-      android:paddingEnd="5dp"
+      android:minWidth="28dp"
+      android:paddingStart="6dp"
+      android:paddingEnd="6dp"
       android:gravity="center"
       android:maxLines="1"
       android:fontFamily="@font/jetbrains_mono_medium"
       android:textColor="?attr/dsAccent"
-      android:textSize="9.5sp"
+      android:textSize="9sp"
       tools:text="FN" />
 
   </com.google.android.material.card.MaterialCardView>
@@ -79,44 +79,56 @@
     android:textSize="10.5sp"
     app:layout_constrainedWidth="true"
     app:layout_constraintEnd_toEndOf="parent"
-    app:layout_constraintTop_toTopOf="@id/completion_label"
-    app:layout_constraintBottom_toBottomOf="@id/completion_label"
+    app:layout_constraintTop_toTopOf="@id/completion_label_scroll"
+    app:layout_constraintBottom_toBottomOf="@id/completion_label_scroll"
     tools:text="Unit" />
 
-  <TextView
-    android:id="@+id/completion_label"
+  <HorizontalScrollView
+    android:id="@+id/completion_label_scroll"
     android:layout_width="0dp"
     android:layout_height="wrap_content"
     android:layout_marginStart="8dp"
     android:layout_marginEnd="6dp"
-    android:ellipsize="end"
-    android:fontFamily="@font/jetbrains_mono_medium"
-    android:gravity="center_vertical"
-    android:singleLine="true"
-    android:textColor="?attr/dsTextPrimary"
-    android:textSize="13sp"
+    android:fillViewport="true"
+    android:scrollbars="none"
+    android:overScrollMode="never"
+    android:requiresFadingEdge="horizontal"
+    android:fadingEdgeLength="18dp"
     app:layout_constraintEnd_toStartOf="@id/completion_type"
     app:layout_constraintStart_toEndOf="@id/completion_icon_card"
     app:layout_constraintTop_toTopOf="parent"
     app:layout_constraintBottom_toTopOf="@id/completion_detail"
-    app:layout_constraintVertical_chainStyle="packed"
-    tools:text="MainActivity" />
+    app:layout_constraintVertical_chainStyle="packed">
+
+    <TextView
+      android:id="@+id/completion_label"
+      android:layout_width="wrap_content"
+      android:layout_height="wrap_content"
+      android:fontFamily="@font/jetbrains_mono_medium"
+      android:gravity="center_vertical"
+      android:singleLine="true"
+      android:textColor="?attr/dsTextPrimary"
+      android:textSize="13sp"
+      tools:text="MainActivity" />
+
+  </HorizontalScrollView>
 
   <TextView
     android:id="@+id/completion_detail"
     android:layout_width="0dp"
     android:layout_height="wrap_content"
     android:layout_marginStart="8dp"
+    android:layout_marginTop="1dp"
     android:layout_marginEnd="8dp"
     android:ellipsize="end"
     android:fontFamily="@font/figtree_regular"
     android:gravity="center_vertical"
     android:singleLine="true"
     android:textColor="?attr/dsTextSecondary"
-    android:textSize="11sp"
+    android:textSize="10.5sp"
     app:layout_constraintEnd_toEndOf="parent"
     app:layout_constraintStart_toEndOf="@+id/completion_icon_card"
-    app:layout_constraintTop_toBottomOf="@id/completion_label"
+    app:layout_constraintTop_toBottomOf="@id/completion_label_scroll"
     app:layout_constraintBottom_toTopOf="@id/completion_api_info"
     tools:text="com.tom.rv2ide.activities.MainActivity" />
 

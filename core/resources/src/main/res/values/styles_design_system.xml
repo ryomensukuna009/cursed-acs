@@ -292,13 +292,13 @@
 
   <!-- Dialog & Bottom Sheet Theme Overlays -->
   <style name="ThemeOverlay.Cursed.MaterialAlertDialog" parent="ThemeOverlay.Material3.MaterialAlertDialog">
-    <item name="colorSurface">@color/ds_surface_raised</item>
-    <item name="colorSurfaceContainerHigh">@color/ds_surface_raised</item>
-    <item name="colorOnSurface">@color/ds_text_primary</item>
-    <item name="colorOnSurfaceVariant">@color/ds_text_secondary</item>
-    <item name="colorPrimary">@color/ds_accent</item>
-    <item name="colorOnPrimary">@color/ds_on_accent</item>
-    <item name="colorOutlineVariant">@color/ds_border</item>
+    <item name="colorSurface">?attr/dsSurfaceRaised</item>
+    <item name="colorSurfaceContainerHigh">?attr/dsSurfaceRaised</item>
+    <item name="colorOnSurface">?attr/dsTextPrimary</item>
+    <item name="colorOnSurfaceVariant">?attr/dsTextSecondary</item>
+    <item name="colorPrimary">?attr/dsAccent</item>
+    <item name="colorOnPrimary">?attr/dsOnAccent</item>
+    <item name="colorOutlineVariant">?attr/dsBorder</item>
     <item name="shapeAppearanceOverlay">@style/ShapeAppearance.Cursed.Dialog</item>
     <item name="android:windowEnterAnimation">@animator/dialog_in</item>
     <item name="android:windowExitAnimation">@animator/dialog_out</item>
@@ -310,6 +310,6 @@
 
   <style name="Widget.Cursed.BottomSheet.Modal" parent="Widget.Material3.BottomSheet.Modal">
     <item name="shapeAppearanceOverlay">@style/ShapeAppearance.Cursed.BottomSheet</item>
-    <item name="backgroundTint">@color/ds_surface</item>
+    <item name="backgroundTint">?attr/dsSurface</item>
   </style>
 </resources>

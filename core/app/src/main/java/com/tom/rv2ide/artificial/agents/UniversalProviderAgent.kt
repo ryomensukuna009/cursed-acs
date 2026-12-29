@@ -379,7 +379,29 @@ class UniversalProviderAgent(
                     if (!m.imageBase64.isNullOrBlank()) m.copy(imageBase64 = null, imageMimeType = null) else m
                 }
             } else {
-                rawRequestMessages
+                rawRequestMessages.flatMap { m ->
+                    val b64 = m.imageBase64
+                    if (b64.isNullOrBlank()) {
+                        listOf(m)
+                    } else {
+                        val parts = com.tom.rv2ide.artificial.vision.VisionBridgeManager
+                            .decodeMultiImagePayload(b64, m.imageMimeType)
+                        if (parts.size <= 1) {
+                            val single = parts.firstOrNull()
+                            listOf(
+                                if (single != null) m.copy(imageBase64 = single.base64, imageMimeType = single.mimeType) else m
+                            )
+                        } else {
+                            parts.mapIndexed { idx, part ->
+                                m.copy(
+                                    content = if (idx == parts.lastIndex) m.content else "[Attached Image ${idx + 1}/${parts.size}]",
+                                    imageBase64 = part.base64,
+                                    imageMimeType = part.mimeType
+                                )
+                            }
+                        }
+                    }
+                }
             }
 
             val shouldUseWebSearch = explicitWebSearch
@@ -438,14 +460,17 @@ class UniversalProviderAgent(
                     "world_book"
                 )
                 val activeSkillDirective = slashSkillResolution?.systemDirective.orEmpty()
-                val skillsBlock = if (activeSkillDirective.isNotBlank()) {
-                    ""
-                } else {
-                    capPromptText(
+                val explicitSkillAsk =
+                    Regex("""\b(skill|skills|skill_view|skills_list|load_skill|SKILL\.md)\b""", RegexOption.IGNORE_CASE)
+                        .containsMatchIn(prompt)
+                val skillsBlock = when {
+                    activeSkillDirective.isNotBlank() -> ""
+                    explicitSkillAsk -> capPromptText(
                         skillManager.buildAvailableSkillsPromptBlock(currentProjectDir),
                         600,
                         "skills"
                     )
+                    else -> "[EXPLICIT-ONLY SKILLS RULE]: NEVER call `load_skill`, `skill_view`, `skills_list`, or read any skill / SKILL.md file unless the user explicitly types `/<skill>` or asks about skills."
                 }
                 val modeInstructionPrompt = when (currentMode) {
                     com.tom.rv2ide.artificial.policy.AgentExecutionMode.PLAN_MODE ->

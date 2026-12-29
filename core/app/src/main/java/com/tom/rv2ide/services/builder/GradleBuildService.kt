@@ -83,8 +83,63 @@ class GradleBuildService :
 
   private var mBinder: GradleServiceBinder? = null
   private var isToolingServerStarted = false
-  override var isBuildInProgress = false
-    private set
+  @Volatile
+  private var isBuildInProgressFlag = false
+  override var isBuildInProgress: Boolean
+    get() = isBuildInProgressFlag
+    set(value) {
+      val prev = isBuildInProgressFlag
+      isBuildInProgressFlag = value
+      if (prev != value) {
+        buildStateListeners.forEach { listener -> runCatching { listener(value) } }
+      }
+    }
+
+  private val buildLifecycleLock = Any()
+  private val buildRunSeq = java.util.concurrent.atomic.AtomicLong(0L)
+  @Volatile private var activeBuildRunToken: Long = 0L
+  @Volatile private var activeBuildFuture: CompletableFuture<*>? = null
+  private val buildStateListeners = java.util.concurrent.CopyOnWriteArrayList<(Boolean) -> Unit>()
+
+  fun addBuildStateListener(listener: (Boolean) -> Unit) {
+    if (!buildStateListeners.contains(listener)) {
+      buildStateListeners.add(listener)
+    }
+  }
+
+  fun removeBuildStateListener(listener: (Boolean) -> Unit) {
+    buildStateListeners.remove(listener)
+  }
+
+  fun hasUiEventListener(): Boolean = eventListener != null
+
+  fun cancelAndWaitForIdle(timeoutMs: Long = 5_000L): Boolean {
+    if (!isBuildInProgress && activeBuildFuture == null) return true
+    try {
+      activeBuildFuture?.cancel(true)
+    } catch (_: Throwable) {}
+    try {
+      cancelCurrentBuild()
+    } catch (_: Throwable) {}
+    val deadline = System.currentTimeMillis() + timeoutMs.coerceAtLeast(500L)
+    while (isBuildInProgress && System.currentTimeMillis() < deadline) {
+      try {
+        Thread.sleep(50L)
+      } catch (_: InterruptedException) {
+        break
+      }
+    }
+    if (isBuildInProgress) {
+      synchronized(buildLifecycleLock) {
+        log.warn("Force-clearing stale isBuildInProgress lock after {}ms cancel wait", timeoutMs)
+        activeBuildRunToken = 0L
+        activeBuildFuture = null
+        isBuildInProgress = false
+      }
+      return false
+    }
+    return true
+  }
 
   /**
    * We do not provide direct access to GradleBuildService instance to the Tooling API launcher as
@@ -100,6 +155,58 @@ class GradleBuildService :
   private var server: IToolingApiServer? = null
   private var eventListener: EventListener? = null
   private var isReleaseVariant = false
+  private val supplementalLogListeners = java.util.concurrent.CopyOnWriteArrayList<(String) -> Unit>()
+  private val recentBuildLogLines = ArrayDeque<String>(240)
+  private val recentServerErrLines = ArrayDeque<String>(120)
+  private val fullOperationLog = StringBuilder()
+  private val MAX_FULL_LOG_CHARS = 512_000
+  @Volatile private var activeOpProjectDir: File? = null
+  @Volatile private var activeOpIsInit: Boolean = false
+  @Volatile private var activeOpTasks: List<String> = emptyList()
+
+  fun addSupplementalLogListener(listener: (String) -> Unit) {
+    supplementalLogListeners.add(listener)
+  }
+
+  fun removeSupplementalLogListener(listener: (String) -> Unit) {
+    supplementalLogListeners.remove(listener)
+  }
+
+  fun clearRecentLogBuffers() {
+    synchronized(recentBuildLogLines) { recentBuildLogLines.clear() }
+    synchronized(recentServerErrLines) { recentServerErrLines.clear() }
+    synchronized(fullOperationLog) { fullOperationLog.setLength(0) }
+  }
+
+  private fun appendToFullOperationLog(line: String) {
+    synchronized(fullOperationLog) {
+      if (fullOperationLog.length > MAX_FULL_LOG_CHARS) {
+        val drop = fullOperationLog.length - (MAX_FULL_LOG_CHARS * 3 / 4)
+        if (drop > 0) fullOperationLog.delete(0, drop)
+      }
+      fullOperationLog.append(line).append('\n')
+    }
+  }
+
+  fun getRecentFullOutputAndStderr(): String {
+    val full = synchronized(fullOperationLog) { fullOperationLog.toString() }
+    val err = synchronized(recentServerErrLines) { recentServerErrLines.toList() }
+    return buildString {
+      if (full.isNotBlank()) append(full.trimEnd())
+      val missingErr = err.filter { it.isNotBlank() && !full.contains(it) }
+      if (missingErr.isNotEmpty()) {
+        if (isNotEmpty()) appendLine().appendLine()
+        appendLine("=== Tooling Server stderr ===")
+        missingErr.forEach { appendLine(it) }
+      }
+    }.trim()
+  }
+
+  fun getRecentCombinedErrorTail(maxLines: Int = 120): String {
+    val out = synchronized(recentBuildLogLines) { recentBuildLogLines.toList() }
+    val err = synchronized(recentServerErrLines) { recentServerErrLines.toList() }
+    return (out + err).takeLast(maxLines).joinToString("\n")
+  }
 
   private val buildServiceScope =
       CoroutineScope(Dispatchers.Default + CoroutineName("GradleBuildService"))
@@ -245,7 +352,7 @@ class GradleBuildService :
   /** Creates a Gradle init script that injects the logger plugin into user projects. */
   private fun createLoggerInitScript(): File {
     val repoDir = ensureLoggerMavenRepo()
-    val repoPath = repoDir.absolutePath.replace("\\", "/")
+    val repoPath = repoDir.absolutePath.replace("\\", "/").replace("'", "\\'")
     val initScript = File(Environment.TMP_DIR, "ide-logger-init.gradle")
     initScript.writeText(
         """
@@ -469,9 +576,26 @@ class GradleBuildService :
 
       else -> logger.trace(params.message)
     }
+    if (params.level == 'E' || params.level == 'W' || params.level == 'I') {
+      val line = "[${params.tag}] ${params.message}"
+      appendToFullOperationLog(line)
+      if (params.level == 'E' || params.level == 'W') {
+        synchronized(recentBuildLogLines) {
+          if (recentBuildLogLines.size >= 240) recentBuildLogLines.removeFirst()
+          recentBuildLogLines.addLast(line)
+        }
+        supplementalLogListeners.forEach { runCatching { it(line) } }
+      }
+    }
   }
 
   override fun logOutput(line: String) {
+    appendToFullOperationLog(line)
+    synchronized(recentBuildLogLines) {
+      if (recentBuildLogLines.size >= 240) recentBuildLogLines.removeFirst()
+      recentBuildLogLines.addLast(line)
+    }
+    supplementalLogListeners.forEach { runCatching { it(line) } }
     eventListener?.onOutput(line)
   }
 
@@ -482,11 +606,13 @@ class GradleBuildService :
 
   override fun onBuildSuccessful(result: BuildResult) {
     updateNotification(getString(R.string.build_status_sucess), false)
+    persistActiveOperationLogAsync(isInit = activeOpIsInit, success = true, failureInfo = null)
     eventListener?.onBuildSuccessful(result.tasks)
   }
 
   override fun onBuildFailed(result: BuildResult) {
     updateNotification(getString(R.string.build_status_failed), false)
+    persistActiveOperationLogAsync(isInit = activeOpIsInit, success = false, failureInfo = "Failed tasks: ${result.tasks}")
     eventListener?.onBuildFailed(result.tasks)
   }
 
@@ -510,7 +636,15 @@ class GradleBuildService :
     }
 
     // Override AAPT2 binary
-    extraArgs.add("-Pandroid.aapt2FromMavenOverride=" + Environment.AAPT2.absolutePath)
+    runCatching {
+      Environment.ensureAapt2Executable()
+      if (Environment.AAPT2 == null || !Environment.AAPT2.exists() || Environment.AAPT2.length() == 0L) {
+        com.tom.rv2ide.managers.ToolsManager.extractAapt2()
+      }
+    }
+    Environment.AAPT2?.let { aapt2 ->
+      extraArgs.add("-Pandroid.aapt2FromMavenOverride=" + aapt2.absolutePath)
+    }
     extraArgs.add("-Pandroid.sync.suppressAgpWarnings=UNSUPPORTED_PROJECT_OPTION_USE,EXTERNAL_NATIVE_BUILD_CONFIGURATION")
     extraArgs.add("-P${PROPERTY_LOGSENDER_ENABLED}=${DevOpsPreferences.logsenderEnabled}")
 
@@ -610,32 +744,103 @@ class GradleBuildService :
     return server!!.metadata()
   }
 
+  private fun persistActiveOperationLogAsync(
+      isInit: Boolean,
+      success: Boolean,
+      failureInfo: String?,
+      explicitProjectDir: File? = activeOpProjectDir,
+  ) {
+    val projDir =
+        explicitProjectDir
+            ?: runCatching { ProjectManagerImpl.getInstance().projectDir }.getOrNull()
+            ?: return
+    val raw = buildString {
+      val captured = getRecentFullOutputAndStderr()
+      if (captured.isNotBlank()) appendLine(captured)
+      if (!failureInfo.isNullOrBlank()) {
+        appendLine()
+        appendLine(failureInfo)
+      }
+    }.trim()
+    val meta =
+        if (isInit) {
+          "Operation: GRADLE_PROJECT_INIT | Status: ${if (success) "SUCCESS" else "FAILED"} | Project: ${projDir.name}"
+        } else {
+          "Mode: GRADLE | Tasks: ${activeOpTasks.joinToString(" ").ifBlank { "(none)" }} | Status: ${if (success) "SUCCESS" else "FAILED"}"
+        }
+    buildServiceScope.launch(Dispatchers.IO) {
+      if (isInit) {
+        com.tom.rv2ide.utils.BuildLogErrorExtractor.writeInitLogAtomically(projDir, raw, meta)
+      } else {
+        com.tom.rv2ide.utils.BuildLogErrorExtractor.writeBuildLogAtomically(projDir, raw, meta)
+      }
+    }
+  }
+
   override fun initializeProject(
       params: InitializeProjectParams
   ): CompletableFuture<InitializeResult> {
     checkServerStarted()
     Objects.requireNonNull(params)
+    val projDir = File(params.directory)
+    activeOpProjectDir = projDir
+    activeOpIsInit = true
+    activeOpTasks = emptyList()
+    clearRecentLogBuffers()
     runCatching {
-      com.tom.rv2ide.builder.gradle.GradleBuildCoordinator.runPreFlightHousekeeping(
-          File(params.directory)
-      )
+      com.tom.rv2ide.builder.gradle.GradleBuildCoordinator.runPreFlightHousekeeping(projDir)
     }
-    return performBuildTasks(server!!.initialize(params)).thenApply { result ->
-      result
+    return performBuildTasksLocked { server!!.initialize(params) }.whenComplete { result, err ->
+      val isOk = err == null && result?.isSuccessful == true
+      val failureDetail = buildString {
+        if (result?.failure != null) appendLine("Failure enum: ${result.failure}")
+        if (err != null) {
+          appendLine("Exception: ${err.javaClass.name}: ${err.message}")
+          appendLine(err.stackTraceToString())
+        }
+      }.trim().takeIf { it.isNotBlank() }
+      persistActiveOperationLogAsync(
+          isInit = true,
+          success = isOk,
+          failureInfo = failureDetail,
+          explicitProjectDir = projDir,
+      )
     }
   }
 
   override fun executeTasks(vararg tasks: String): CompletableFuture<TaskExecutionResult> {
     checkServerStarted()
+    val projDir = runCatching { ProjectManagerImpl.getInstance().projectDir }.getOrNull()
+    activeOpProjectDir = projDir
+    activeOpIsInit = false
+    activeOpTasks = tasks.toList()
+    clearRecentLogBuffers()
     runCatching {
-      val projDir = runCatching { ProjectManagerImpl.getInstance().projectDir }.getOrNull()
       com.tom.rv2ide.builder.gradle.GradleBuildCoordinator.runPreFlightHousekeeping(projDir)
     }
     val message = TaskExecutionMessage(listOf(*tasks))
-    return performBuildTasks(server!!.executeTasks(message))
+    return performBuildTasksLocked { server!!.executeTasks(message) }.whenComplete { result, err ->
+      val isOk = err == null && result?.isSuccessful == true
+      val failureDetail = buildString {
+        if (result?.failure != null) appendLine("Failure enum: ${result.failure}")
+        if (err != null) {
+          appendLine("Exception: ${err.javaClass.name}: ${err.message}")
+          appendLine(err.stackTraceToString())
+        }
+      }.trim().takeIf { it.isNotBlank() }
+      persistActiveOperationLogAsync(
+          isInit = false,
+          success = isOk,
+          failureInfo = failureDetail,
+          explicitProjectDir = projDir,
+      )
+    }
   }
 
   override fun cancelCurrentBuild(): CompletableFuture<BuildCancellationRequestResult> {
+    try {
+      activeBuildFuture?.cancel(true)
+    } catch (_: Throwable) {}
     if (!isToolingServerStarted()) {
       return CompletableFuture.completedFuture(
           BuildCancellationRequestResult(
@@ -657,26 +862,67 @@ class GradleBuildService :
     }
   }
 
-  private fun <T> performBuildTasks(future: CompletableFuture<T>): CompletableFuture<T> {
-    return CompletableFuture.runAsync(this::onPrepareBuildRequest)
-        .handleAsync { _, _ ->
-          try {
-            return@handleAsync future.get()
-          } catch (e: Throwable) {
-            throw CompletionException(e)
-          }
+  private fun <T> performBuildTasksLocked(futureSupplier: () -> CompletableFuture<T>): CompletableFuture<T> {
+    val acquiredToken: Long = try {
+      onPrepareBuildRequest()
+    } catch (e: Throwable) {
+      return CompletableFuture<T>().apply { completeExceptionally(e) }
+    }
+    val innerFuture = try {
+      futureSupplier()
+    } catch (e: Throwable) {
+      synchronized(buildLifecycleLock) {
+        if (activeBuildRunToken == acquiredToken) {
+          activeBuildRunToken = 0L
+          activeBuildFuture = null
+          isBuildInProgress = false
         }
-        .handle(this::markBuildAsFinished)
+      }
+      return CompletableFuture<T>().apply { completeExceptionally(e) }
+    }
+    activeBuildFuture = innerFuture
+    return innerFuture.whenComplete { _, _ ->
+      synchronized(buildLifecycleLock) {
+        if (activeBuildRunToken == acquiredToken) {
+          activeBuildRunToken = 0L
+          activeBuildFuture = null
+          isBuildInProgress = false
+        }
+      }
+    }
   }
 
-  private fun onPrepareBuildRequest() {
+  private fun <T> performBuildTasks(future: CompletableFuture<T>): CompletableFuture<T> {
+    val acquiredToken = try {
+      onPrepareBuildRequest()
+    } catch (e: Throwable) {
+      return CompletableFuture<T>().apply { completeExceptionally(e) }
+    }
+    activeBuildFuture = future
+    return future.whenComplete { _, _ ->
+      synchronized(buildLifecycleLock) {
+        if (activeBuildRunToken == acquiredToken) {
+          activeBuildRunToken = 0L
+          activeBuildFuture = null
+          isBuildInProgress = false
+        }
+      }
+    }
+  }
+
+  private fun onPrepareBuildRequest(): Long {
     checkServerStarted()
     ensureTmpdir()
-    if (isBuildInProgress) {
-      logBuildInProgress()
-      throw BuildInProgressException()
+    synchronized(buildLifecycleLock) {
+      if (isBuildInProgress) {
+        logBuildInProgress()
+        throw BuildInProgressException()
+      }
+      val token = buildRunSeq.incrementAndGet()
+      activeBuildRunToken = token
+      isBuildInProgress = true
+      return token
     }
-    isBuildInProgress = true
   }
 
   @Throws(ToolingServerNotStartedException::class)
@@ -717,6 +963,16 @@ class GradleBuildService :
     toolingServerRunner = null
     runningToolingJavaHome = null
     startToolingServer(listener)
+  }
+
+  fun stopToolingServerForIdle() {
+    try {
+      server?.shutdown()?.get(1, TimeUnit.SECONDS)
+    } catch (_: Throwable) {}
+    server = null
+    isToolingServerStarted = false
+    toolingServerRunner?.release()
+    toolingServerRunner = null
   }
 
   internal fun startToolingServer(listener: OnServerStartListener?) {
@@ -779,7 +1035,15 @@ class GradleBuildService :
         buildServiceScope.launch(Dispatchers.IO + CoroutineName("ToolingServerErrorReader")) {
           val reader = input.bufferedReader()
           try {
-            reader.forEachLine { line -> SERVER_System_err.error(line) }
+            reader.forEachLine { line ->
+              appendToFullOperationLog(line)
+              SERVER_System_err.error(line)
+              synchronized(recentServerErrLines) {
+                if (recentServerErrLines.size >= 120) recentServerErrLines.removeFirst()
+                recentServerErrLines.addLast(line)
+              }
+              supplementalLogListeners.forEach { runCatching { it(line) } }
+            }
           } catch (e: Throwable) {
             e.ifCancelledOrInterrupted(suppress = true) {
               // will be suppressed

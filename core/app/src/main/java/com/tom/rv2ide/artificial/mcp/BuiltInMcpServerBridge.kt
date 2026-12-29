@@ -15,6 +15,7 @@ import com.tom.rv2ide.builder.SharedBuildOrchestrator
 import com.tom.rv2ide.ndk.NdkResolver
 import com.tom.rv2ide.ndk.NdkSmokeTester
 import com.tom.rv2ide.utils.Environment
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -139,6 +140,11 @@ object BuiltInMcpServerBridge {
                 ideBuildApkToolDef(server),
                 androidHostBuildToolDef(server),
                 getIdeDiagnosticsToolDef(server),
+                analyzeProjectToolchainToolDef(server),
+                listIdePackagesToolDef(server),
+                installIdePackageToolDef(server),
+                configureProjectToolchainToolDef(server),
+                autoFixAndInitProjectToolDef(server),
                 tool(
                     server = server,
                     name = "android_project_summary",
@@ -406,6 +412,10 @@ object BuiltInMcpServerBridge {
                 val target = resolveSafeChild(rootDir, rel, "Read File")
                     ?: return "[MCP Tool Error] Access denied or invalid path outside workspace: $rel"
                 if (!target.exists() || !target.isFile) return "[MCP Tool Error] File not found: $rel"
+                val relForIgnore = runCatching { target.relativeTo(rootDir).path.replace('\\', '/') }.getOrDefault(rel)
+                if (com.tom.rv2ide.artificial.secrets.AcsIgnoreManager.isIgnored(rootDir, target)) {
+                    return com.tom.rv2ide.artificial.secrets.AcsIgnoreManager.blockedMessage(relForIgnore)
+                }
                 val lines = target.readLines(Charsets.UTF_8)
                 val start = args.optInt("start_line", 1).coerceAtLeast(1)
                 val end = args.optInt("end_line", minOf(lines.size, start + 199)).coerceIn(start, lines.size.coerceAtLeast(1))
@@ -489,6 +499,38 @@ object BuiltInMcpServerBridge {
                 context = appCtx,
                 arguments = args,
                 projectRoot = rootDir
+            )
+
+            TOOL_ANALYZE_PROJECT_TOOLCHAIN -> executeAnalyzeProjectToolchain(
+                context = appCtx,
+                arguments = args,
+                projectRoot = rootDir
+            )
+
+            TOOL_LIST_IDE_PACKAGES -> executeListIdePackages(
+                context = appCtx,
+                arguments = args
+            )
+
+            TOOL_INSTALL_IDE_PACKAGE -> executeInstallIdePackage(
+                context = appCtx,
+                arguments = args,
+                projectRoot = rootDir,
+                skipApprovalPrompt = false
+            )
+
+            TOOL_CONFIGURE_PROJECT_TOOLCHAIN -> executeConfigureProjectToolchain(
+                context = appCtx,
+                arguments = args,
+                projectRoot = rootDir,
+                skipApprovalPrompt = false
+            )
+
+            TOOL_AUTO_FIX_AND_INIT_PROJECT -> executeAutoFixAndInitProject(
+                context = appCtx,
+                arguments = args,
+                projectRoot = rootDir,
+                skipApprovalPrompt = false
             )
 
             "android_project_summary" -> {
@@ -774,7 +816,7 @@ object BuiltInMcpServerBridge {
         if (!allowedRoots.any { base -> canon.path == base || canon.path.startsWith("$base${File.separator}") }) {
             return null
         }
-        if (ActionPolicyGate.isPathOutsideProject(canon, rootDir)) {
+        if (!ActionPolicyGate.isTurboModeActive() && ActionPolicyGate.isPathOutsideProject(canon, rootDir)) {
             val approved = runBlocking {
                 ActionPolicyGate.requestOutOfWorkspaceAccess(
                     actionLabel = actionLabel,
@@ -1451,7 +1493,7 @@ object BuiltInMcpServerBridge {
         return try {
             val rootCanon = rootDir.canonicalPath
             val targetCanon = resolved.canonicalPath
-            if (targetCanon == rootCanon || targetCanon.startsWith(rootCanon + File.separator)) {
+            if (targetCanon == rootCanon || targetCanon.startsWith(rootCanon + File.separator) || ActionPolicyGate.isTurboModeActive()) {
                 File(targetCanon)
             } else {
                 val approved = runBlocking {
@@ -1503,9 +1545,29 @@ object BuiltInMcpServerBridge {
     const val TOOL_LAUNCH_ANDROID_APP = "launch_android_app"
     const val TOOL_READ_DEVICE_LOGCAT = "read_device_logcat"
     const val TOOL_RUN_HOST_SHELL = "run_host_shell"
+    const val TOOL_ANALYZE_PROJECT_TOOLCHAIN = "analyze_project_toolchain"
+    const val TOOL_LIST_IDE_PACKAGES = "list_ide_packages"
+    const val TOOL_INSTALL_IDE_PACKAGE = "install_ide_package"
+    const val TOOL_CONFIGURE_PROJECT_TOOLCHAIN = "configure_project_toolchain"
+    const val TOOL_AUTO_FIX_AND_INIT_PROJECT = "auto_fix_and_init_project"
 
     const val ANDROID_EXECUTION_PERSISTENCE_POLICY =
-        "You are running on-device inside CURSED ANDROID CODE STUDIO (com.tom.rv2ide). Never stop after a single shell or `adb` port 5037 error. To launch an installed app, call `launch_android_app` directly. To read logs, call `read_device_logcat` or inspect local project log files. To run Android commands, use `run_host_shell` or `/data/user/0/com.tom.rv2ide/files/usr/bin/{am,pm,logcat,rish}`. Exhaust all local tools and fallbacks before asking the user."
+        "You are running on-device inside CURSED ANDROID CODE STUDIO (com.tom.rv2ide). Never stop after a single shell or `adb` port 5037 error. Do NOT stop, summarize partial failures, or hand back with excuses while build errors remain or the requested goal is unverified. Fix duplicate resources, missing configs, and compiler errors step-by-step and re-run the build until `success: true` (`BUILD SUCCESSFUL`) is verified. To launch an installed app, call `launch_android_app` directly. To read logs, call `read_device_logcat` or inspect local project log files. On ANY build or project initialization failure, ALWAYS read `<project_root>/.acs/logs/last_build_output.txt` and `<project_root>/.acs/logs/last_init_output.txt` first so you see the exact `ERROR:`, `What went wrong:`, and `Caused by:` root causes instead of generic task summaries. Never claim a build succeeded unless the build tool explicitly returns `success: true` (`BUILD SUCCESSFUL`). If `success: false`, read `extractedErrors` and `.acs/logs/last_build_output.txt` and keep fixing until a fresh build returns `success: true`. To run Android commands, use `run_host_shell` or `/data/user/0/com.tom.rv2ide/files/usr/bin/{am,pm,logcat,rish}`. When a project fails to initialize or has Gradle/JDK/NDK/SDK/AAPT2/Offline-NDK configuration errors, always use `analyze_project_toolchain`, `install_ide_package`, `configure_project_toolchain`, and `auto_fix_and_init_project` directly whenever a toolchain or config change is needed instead of guessing paths or asking the user to configure settings manually. Exhaust all local tools and fallbacks before asking the user."
+
+    private const val ANALYZE_PROJECT_TOOLCHAIN_SCHEMA =
+        """{"type":"object","properties":{"project_path":{"type":"string","description":"Optional project root directory path (defaults to active workspace)."}},"required":[]}"""
+
+    private const val LIST_IDE_PACKAGES_SCHEMA =
+        """{"type":"object","properties":{"category":{"type":"string","enum":["all","jdk","gradle","online_ndk","offline_ndk","ndk","sdk","sdk_platform","build_tools","cmake","aapt2"],"description":"Package category to inspect (default all)."},"fetch_remote_catalog":{"type":"boolean","description":"Query downloadable catalog in addition to local installed packages (default true)."}},"required":[]}"""
+
+    private const val INSTALL_IDE_PACKAGE_SCHEMA =
+        """{"type":"object","properties":{"category":{"type":"string","enum":["jdk","gradle","online_ndk","offline_ndk","ndk","sdk","sdk_platform","build_tools","cmake","aapt2"],"description":"Package category to download and install."},"version":{"type":"string","description":"Target version (e.g. '17', '8.11.1', '27.2.12479018', '35', '35.0.0', '3.22.1', 'aide_ndk_arm64', or 'latest')."}},"required":["category","version"]}"""
+
+    private const val CONFIGURE_PROJECT_TOOLCHAIN_SCHEMA =
+        """{"type":"object","properties":{"build_mode":{"type":"string","enum":["OFFLINE_NDK","GRADLE"],"description":"Switch active IDE build mode (OFFLINE_NDK or GRADLE)."},"jdk_version":{"type":"string","description":"JDK version to activate (e.g. '11', '17', '21')."},"gradle_version":{"type":"string","description":"Installed Gradle distribution version to select."},"ndk_version":{"type":"string","description":"Installed Online NDK version (or Offline NDK version in OFFLINE_NDK mode)."},"apply_arm64_aapt2":{"type":"boolean","description":"Bind on-device ARM64 aapt2 in gradle.properties (android.aapt2FromMavenOverride)."},"update_local_properties":{"type":"boolean","description":"Write clean local.properties (sdk.dir) in the project root after creating an .acs/autoconfig_backup/ snapshot."},"project_path":{"type":"string","description":"Optional project root directory path."}},"required":[]}"""
+
+    private const val AUTO_FIX_AND_INIT_PROJECT_SCHEMA =
+        """{"type":"object","properties":{"allow_downloads":{"type":"boolean","description":"Allow automatic package downloads for missing JDK/Gradle/NDK/SDK/AAPT2 (default true)."},"max_attempts":{"type":"integer","description":"Maximum auto-fix initialization retry attempts (1..5, default 5)."},"allow_folder_rename":{"type":"boolean","description":"Optional opt-in (default false). If true and external tooling still rejects the physical folder name after rootProject.name/symlink recovery, safely sanitize & rename the folder to ASCII."},"project_path":{"type":"string","description":"Optional project root directory path."}},"required":[]}"""
 
     private const val IDE_BUILD_APK_SCHEMA =
         """{"type":"object","properties":{"mode":{"type":"string","enum":["auto","current","debug","offline_ndk","gradle"],"description":"Build mode: auto/current/debug (uses the active IDE Build button mode), offline_ndk (Offline NDK .so + APK), or gradle (Gradle assembleDebug)."},"clean":{"type":"boolean","description":"Clean build outputs before compiling."},"project_path":{"type":"string","description":"Optional project root directory path."}},"required":[]}"""
@@ -1575,7 +1637,12 @@ object BuiltInMcpServerBridge {
             runHostShellToolDef(),
             ideBuildApkToolDef(),
             androidHostBuildToolDef(),
-            getIdeDiagnosticsToolDef()
+            getIdeDiagnosticsToolDef(),
+            analyzeProjectToolchainToolDef(),
+            listIdePackagesToolDef(),
+            installIdePackageToolDef(),
+            configureProjectToolchainToolDef(),
+            autoFixAndInitProjectToolDef()
         )
         for (core in coreHostTools) {
             if (seenNames.add(core.name)) {
@@ -1620,7 +1687,8 @@ object BuiltInMcpServerBridge {
         toolName: String,
         arguments: JSONObject,
         projectRoot: File?,
-        cancellationToken: TransportCancellationToken? = null
+        cancellationToken: TransportCancellationToken? = null,
+        skipApprovalPrompt: Boolean = false
     ): String? {
         val appCtx = context.applicationContext ?: context
         val cleanName = toolName.trim()
@@ -1631,6 +1699,11 @@ object BuiltInMcpServerBridge {
             TOOL_IDE_BUILD_APK -> executeIdeBuildApk(appCtx, arguments, projectRoot)
             TOOL_ANDROID_HOST_BUILD -> executeAndroidHostBuild(appCtx, arguments, projectRoot)
             TOOL_GET_IDE_DIAGNOSTICS -> executeGetIdeDiagnostics(appCtx, arguments, projectRoot)
+            TOOL_ANALYZE_PROJECT_TOOLCHAIN -> executeAnalyzeProjectToolchain(appCtx, arguments, projectRoot)
+            TOOL_LIST_IDE_PACKAGES -> executeListIdePackages(appCtx, arguments)
+            TOOL_INSTALL_IDE_PACKAGE -> executeInstallIdePackage(appCtx, arguments, projectRoot, skipApprovalPrompt)
+            TOOL_CONFIGURE_PROJECT_TOOLCHAIN -> executeConfigureProjectToolchain(appCtx, arguments, projectRoot, skipApprovalPrompt)
+            TOOL_AUTO_FIX_AND_INIT_PROJECT -> executeAutoFixAndInitProject(appCtx, arguments, projectRoot, skipApprovalPrompt)
             else -> {
                 val matchingKind = BuiltInKind.entries.firstOrNull { kind ->
                     val probeCfg = McpServerConfig(
@@ -2337,7 +2410,7 @@ object BuiltInMcpServerBridge {
             return "[MCP Tool Error] Missing required 'command' parameter."
         }
         val baseRoot = resolveRootDir(context, projectRoot)
-        if (ActionPolicyGate.isCatastrophicShellCommand(cmd, baseRoot)) {
+        if (!ActionPolicyGate.isTurboModeActive(context) && ActionPolicyGate.isCatastrophicShellCommand(cmd, baseRoot)) {
             return "[MCP Tool Error] Blocked catastrophic host shell command: '$cmd'"
         }
 
@@ -2477,6 +2550,278 @@ object BuiltInMcpServerBridge {
         )
     }
 
+    fun analyzeProjectToolchainToolDef(server: McpServerConfig? = null): McpDiscoveredTool {
+        return McpDiscoveredTool(
+            name = TOOL_ANALYZE_PROJECT_TOOLCHAIN,
+            description = "Inspect opened Android project (Gradle, AGP, KGP, JDK, compileSdk, NDK, CMake, Android.mk/Application.mk), compare with installed IDE packages, and return missing packages & toolchain mismatches.",
+            inputSchemaJson = ANALYZE_PROJECT_TOOLCHAIN_SCHEMA,
+            serverId = server?.id ?: "cursed-acs-toolchain",
+            serverName = server?.name ?: "CURSED ACS Toolchain",
+            readOnlyHint = true
+        )
+    }
+
+    fun listIdePackagesToolDef(server: McpServerConfig? = null): McpDiscoveredTool {
+        return McpDiscoveredTool(
+            name = TOOL_LIST_IDE_PACKAGES,
+            description = "List all installed and downloadable JDK, Gradle, Online NDK, Offline NDK, SDK Platform, Build-Tools, CMake, and ARM64 aapt2 packages in CURSED ACS.",
+            inputSchemaJson = LIST_IDE_PACKAGES_SCHEMA,
+            serverId = server?.id ?: "cursed-acs-toolchain",
+            serverName = server?.name ?: "CURSED ACS Toolchain",
+            readOnlyHint = true
+        )
+    }
+
+    fun installIdePackageToolDef(server: McpServerConfig? = null): McpDiscoveredTool {
+        return McpDiscoveredTool(
+            name = TOOL_INSTALL_IDE_PACKAGE,
+            description = "Download and install a JDK, Gradle, Online NDK, Offline NDK, SDK Platform, Build-Tools, CMake, or ARM64 aapt2 package via ToolchainPackageManager.",
+            inputSchemaJson = INSTALL_IDE_PACKAGE_SCHEMA,
+            serverId = server?.id ?: "cursed-acs-toolchain",
+            serverName = server?.name ?: "CURSED ACS Toolchain",
+            readOnlyHint = false
+        )
+    }
+
+    fun configureProjectToolchainToolDef(server: McpServerConfig? = null): McpDiscoveredTool {
+        return McpDiscoveredTool(
+            name = TOOL_CONFIGURE_PROJECT_TOOLCHAIN,
+            description = "Switch Offline NDK vs Gradle mode, activate JDK/Gradle/NDK versions in IDE settings, and safely patch local.properties/gradle.properties (with automatic .acs/autoconfig_backup snapshot).",
+            inputSchemaJson = CONFIGURE_PROJECT_TOOLCHAIN_SCHEMA,
+            serverId = server?.id ?: "cursed-acs-toolchain",
+            serverName = server?.name ?: "CURSED ACS Toolchain",
+            readOnlyHint = false
+        )
+    }
+
+    fun autoFixAndInitProjectToolDef(server: McpServerConfig? = null): McpDiscoveredTool {
+        return McpDiscoveredTool(
+            name = TOOL_AUTO_FIX_AND_INIT_PROJECT,
+            description = "Run ProjectAutoFixOrchestrator end-to-end: analyze project, download missing JDK/Gradle/NDK/SDK/AAPT2, switch build mode, configure properties, initialize project, and self-heal init errors (up to 5 attempts).",
+            inputSchemaJson = AUTO_FIX_AND_INIT_PROJECT_SCHEMA,
+            serverId = server?.id ?: "cursed-acs-toolchain",
+            serverName = server?.name ?: "CURSED ACS Toolchain",
+            readOnlyHint = false
+        )
+    }
+
+    private fun resolveToolchainProjectRoot(
+        context: Context,
+        arguments: JSONObject,
+        projectRoot: File?
+    ): File? {
+        val baseRoot = resolveRootDir(context, projectRoot)
+        val rawProjPath = arguments.optString("project_path", "").trim()
+        if (rawProjPath.isNotBlank()) {
+            val f = resolveInspectableFile(baseRoot, rawProjPath)
+            if (f != null && f.isDirectory) return f
+        }
+        return projectRoot?.takeIf { it.isDirectory }
+            ?: SharedBuildOrchestrator.getActiveProjectDir()?.takeIf { it.isDirectory }
+            ?: baseRoot.takeIf { it.isDirectory }
+    }
+
+    fun executeAnalyzeProjectToolchain(
+        context: Context,
+        arguments: JSONObject,
+        projectRoot: File?
+    ): String {
+        if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
+            return "[MCP Tool Error] analyze_project_toolchain cannot run on the Main thread."
+        }
+        val appCtx = context.applicationContext ?: context
+        val dir = resolveToolchainProjectRoot(appCtx, arguments, projectRoot)
+            ?: return "[MCP Tool Error] No active project directory found."
+        return runCatching {
+            runBlocking(kotlinx.coroutines.Dispatchers.IO) {
+                com.tom.rv2ide.toolchain.ProjectAutoConfigAnalyzer.analyze(appCtx, dir)
+                    .toJson()
+                    .toString(2)
+            }
+        }.getOrElse { err ->
+            "[MCP Tool Error] Failed to analyze project toolchain: ${err.message}"
+        }
+    }
+
+    fun executeListIdePackages(
+        context: Context,
+        arguments: JSONObject
+    ): String {
+        if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
+            return "[MCP Tool Error] list_ide_packages cannot run on the Main thread."
+        }
+        val appCtx = context.applicationContext ?: context
+        val category = arguments.optString("category", "all").trim().ifBlank { "all" }
+        val fetchRemote = arguments.optBoolean("fetch_remote_catalog", true)
+        return runCatching {
+            runBlocking(kotlinx.coroutines.Dispatchers.IO) {
+                val entries = com.tom.rv2ide.toolchain.ToolchainPackageManager.listPackages(
+                    context = appCtx,
+                    categoryFilter = category,
+                    fetchRemoteCatalog = fetchRemote
+                )
+                val inventory = com.tom.rv2ide.toolchain.ToolchainPackageManager.inspectInstalledInventory(appCtx)
+                JSONObject().apply {
+                    put("categoryFilter", category)
+                    put("count", entries.size)
+                    put("inventory", inventory.toJson())
+                    put("packages", JSONArray().apply { entries.forEach { put(it.toJson()) } })
+                }.toString(2)
+            }
+        }.getOrElse { err ->
+            "[MCP Tool Error] Failed to list IDE packages: ${err.message}"
+        }
+    }
+
+    fun executeInstallIdePackage(
+        context: Context,
+        arguments: JSONObject,
+        projectRoot: File?,
+        skipApprovalPrompt: Boolean = false
+    ): String {
+        if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
+            return "[MCP Tool Error] install_ide_package cannot run on the Main thread."
+        }
+        val appCtx = context.applicationContext ?: context
+        val category = arguments.optString("category", "").trim()
+        val version = arguments.optString("version", "").trim()
+        if (category.isBlank() || version.isBlank()) {
+            return "[MCP Tool Error] 'category' and 'version' are required for install_ide_package."
+        }
+        if (!skipApprovalPrompt && !ActionPolicyGate.isTurboModeActive(appCtx)) {
+            val approval = runBlocking {
+                ActionPolicyGate.checkAndRequestApproval(
+                    actionType = com.tom.rv2ide.artificial.policy.ActionType.MCP_TOOL_CALL,
+                    targetDetail = "Download & install IDE package: $category ($version)",
+                    projectRoot = projectRoot,
+                    proposedDiff = arguments.toString(2),
+                    isExplicitlyDestructive = false
+                )
+            }
+            if (approval == com.tom.rv2ide.artificial.policy.UserApprovalResult.REFUSE ||
+                approval == com.tom.rv2ide.artificial.policy.UserApprovalResult.DENIED_BY_POLICY
+            ) {
+                return "[MCP Tool Error] User refused package installation '$category ($version)'."
+            }
+        }
+        return runCatching {
+            runBlocking(kotlinx.coroutines.Dispatchers.IO) {
+                com.tom.rv2ide.toolchain.ToolchainPackageManager.installPackage(
+                    context = appCtx,
+                    categoryRaw = category,
+                    versionRaw = version
+                ).toJson().toString(2)
+            }
+        }.getOrElse { err ->
+            "[MCP Tool Error] Failed to install package '$category ($version)': ${err.message}"
+        }
+    }
+
+    fun executeConfigureProjectToolchain(
+        context: Context,
+        arguments: JSONObject,
+        projectRoot: File?,
+        skipApprovalPrompt: Boolean = false
+    ): String {
+        if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
+            return "[MCP Tool Error] configure_project_toolchain cannot run on the Main thread."
+        }
+        val appCtx = context.applicationContext ?: context
+        val dir = resolveToolchainProjectRoot(appCtx, arguments, projectRoot)
+        val buildMode = arguments.optString("build_mode", "").trim().takeIf { it.isNotBlank() }
+        val jdkVersion = arguments.optString("jdk_version", "").trim().takeIf { it.isNotBlank() }
+        val gradleVersion = arguments.optString("gradle_version", "").trim().takeIf { it.isNotBlank() }
+        val ndkVersion = arguments.optString("ndk_version", "").trim().takeIf { it.isNotBlank() }
+        val applyArm64Aapt2 = arguments.optBoolean("apply_arm64_aapt2", false)
+        val updateLocalProps = arguments.optBoolean("update_local_properties", false)
+
+        if (!skipApprovalPrompt && !ActionPolicyGate.isTurboModeActive(appCtx)) {
+            val approval = runBlocking {
+                ActionPolicyGate.checkAndRequestApproval(
+                    actionType = com.tom.rv2ide.artificial.policy.ActionType.MCP_TOOL_CALL,
+                    targetDetail = "Configure IDE toolchain${buildMode?.let { " ($it)" }.orEmpty()}",
+                    projectRoot = dir,
+                    proposedDiff = arguments.toString(2),
+                    isExplicitlyDestructive = false
+                )
+            }
+            if (approval == com.tom.rv2ide.artificial.policy.UserApprovalResult.REFUSE ||
+                approval == com.tom.rv2ide.artificial.policy.UserApprovalResult.DENIED_BY_POLICY
+            ) {
+                return "[MCP Tool Error] User refused toolchain configuration."
+            }
+        }
+        return runCatching {
+            runBlocking(kotlinx.coroutines.Dispatchers.IO) {
+                val backupDir = if (dir != null && (applyArm64Aapt2 || updateLocalProps)) {
+                    com.tom.rv2ide.toolchain.ProjectAutoFixOrchestrator.backupProjectConfigFiles(dir)
+                } else null
+                val res = com.tom.rv2ide.toolchain.ToolchainPackageManager.applyToolchainSettings(
+                    context = appCtx,
+                    buildMode = buildMode,
+                    jdkVersion = jdkVersion,
+                    gradleVersion = gradleVersion,
+                    ndkVersion = ndkVersion,
+                    applyArm64Aapt2 = applyArm64Aapt2,
+                    updateLocalProperties = updateLocalProps,
+                    projectRoot = dir
+                )
+                res.toJson().apply {
+                    if (!backupDir.isNullOrBlank()) put("backupDir", backupDir)
+                }.toString(2)
+            }
+        }.getOrElse { err ->
+            "[MCP Tool Error] Failed to configure toolchain: ${err.message}"
+        }
+    }
+
+    fun executeAutoFixAndInitProject(
+        context: Context,
+        arguments: JSONObject,
+        projectRoot: File?,
+        skipApprovalPrompt: Boolean = false
+    ): String {
+        if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
+            return "[MCP Tool Error] auto_fix_and_init_project cannot run on the Main thread."
+        }
+        val appCtx = context.applicationContext ?: context
+        val dir = resolveToolchainProjectRoot(appCtx, arguments, projectRoot)
+            ?: return "[MCP Tool Error] No active project directory found."
+        val allowDownloads = arguments.optBoolean("allow_downloads", true)
+        val maxAttempts = arguments.optInt("max_attempts", 5).coerceIn(1, 5)
+        val allowFolderRename = arguments.optBoolean("allow_folder_rename", false)
+
+        if (!skipApprovalPrompt && !ActionPolicyGate.isTurboModeActive(appCtx)) {
+            val approval = runBlocking {
+                ActionPolicyGate.checkAndRequestApproval(
+                    actionType = com.tom.rv2ide.artificial.policy.ActionType.MCP_TOOL_CALL,
+                    targetDetail = "Auto-configure, download missing toolchains, and initialize ${dir.name}",
+                    projectRoot = dir,
+                    proposedDiff = arguments.toString(2),
+                    isExplicitlyDestructive = false
+                )
+            }
+            if (approval == com.tom.rv2ide.artificial.policy.UserApprovalResult.REFUSE ||
+                approval == com.tom.rv2ide.artificial.policy.UserApprovalResult.DENIED_BY_POLICY
+            ) {
+                return "[MCP Tool Error] User refused auto_fix_and_init_project."
+            }
+        }
+        return runCatching {
+            runBlocking(kotlinx.coroutines.Dispatchers.IO) {
+                com.tom.rv2ide.toolchain.ProjectAutoFixOrchestrator.runAutoConfigureAndInit(
+                    context = appCtx,
+                    projectRoot = dir,
+                    allowDownloads = allowDownloads,
+                    maxAttempts = maxAttempts,
+                    allowFolderRename = allowFolderRename
+                ).toJson().toString(2)
+            }
+        }.getOrElse { err ->
+            "[MCP Tool Error] auto_fix_and_init_project failed: ${err.message}"
+        }
+    }
+
     /**
      * Reads CURSED ACS's live Error Tab / Diagnostics / Build Output registry
      * (Clangd/LSP diagnostics + latest Gradle/NDK build errors with file path, line, severity, and message).
@@ -2500,16 +2845,37 @@ object BuiltInMcpServerBridge {
             val groups = registry.getAllProblemFileGroups()
             val lastSummary = registry.getLastBuildSummary().orEmpty()
             val buildState = registry.getBuildState().name
+            val lastBuildFile = effectiveRoot?.let { com.tom.rv2ide.utils.BuildLogErrorExtractor.buildLogFile(it) }
+            val lastInitFile = effectiveRoot?.let { com.tom.rv2ide.utils.BuildLogErrorExtractor.initLogFile(it) }
+            val lastBuildErrorSummary = com.tom.rv2ide.utils.BuildLogErrorExtractor.readLastBuildErrorSummary(effectiveRoot)
+            val lastInitErrorSummary = com.tom.rv2ide.utils.BuildLogErrorExtractor.readLastInitErrorSummary(effectiveRoot)
 
             if (groups.isEmpty()) {
                 return buildString {
                     appendLine("IDE Diagnostics Status: $buildState")
                     if (lastSummary.isNotBlank()) appendLine("Last Build: $lastSummary")
+                    if (lastBuildFile != null) {
+                        appendLine("buildOutputFile: ${lastBuildFile.absolutePath} (exists=${lastBuildFile.isFile})")
+                    }
+                    if (lastInitFile != null) {
+                        appendLine("initOutputFile: ${lastInitFile.absolutePath} (exists=${lastInitFile.isFile})")
+                    }
+                    if (!lastBuildErrorSummary.isNullOrBlank()) {
+                        appendLine()
+                        appendLine("lastBuildErrorSummary:")
+                        appendLine(lastBuildErrorSummary)
+                    }
+                    if (!lastInitErrorSummary.isNullOrBlank()) {
+                        appendLine()
+                        appendLine("lastInitErrorSummary:")
+                        appendLine(lastInitErrorSummary)
+                    }
+                    appendLine()
                     append(
                         if (registry.hasProjectBeenBuilt()) {
                             "No errors or warnings currently reported in the Error Tab."
                         } else {
-                            "No active LSP diagnostics or build errors yet. Run android_host_build to compile and collect errors."
+                            "No active LSP diagnostics or build errors yet. Run android_host_build or read .acs/logs/last_build_output.txt / .acs/logs/last_init_output.txt."
                         }
                     )
                 }.trim()
@@ -2553,6 +2919,22 @@ object BuiltInMcpServerBridge {
             buildString {
                 appendLine("IDE Diagnostics (buildState=$buildState): $totalErrors error(s), $totalWarnings warning(s), $totalInfos info")
                 if (lastSummary.isNotBlank()) appendLine("Last Build: $lastSummary")
+                if (lastBuildFile != null) {
+                    appendLine("buildOutputFile: ${lastBuildFile.absolutePath} (exists=${lastBuildFile.isFile})")
+                }
+                if (lastInitFile != null) {
+                    appendLine("initOutputFile: ${lastInitFile.absolutePath} (exists=${lastInitFile.isFile})")
+                }
+                if (!lastBuildErrorSummary.isNullOrBlank()) {
+                    appendLine()
+                    appendLine("lastBuildErrorSummary:")
+                    appendLine(lastBuildErrorSummary)
+                }
+                if (!lastInitErrorSummary.isNullOrBlank()) {
+                    appendLine()
+                    appendLine("lastInitErrorSummary:")
+                    appendLine(lastInitErrorSummary)
+                }
                 if (items.isEmpty()) {
                     appendLine("No diagnostics matched filter (severity=$sevFilter, file='${fileFilter.ifBlank { "*" }}').")
                 } else {
@@ -2611,9 +2993,7 @@ object BuiltInMcpServerBridge {
         }
         val clean = arguments.optBoolean("clean", false)
 
-        val isTurbo = com.tom.rv2ide.artificial.policy.AgentExecutionMode.getSavedMode(context) ==
-            com.tom.rv2ide.artificial.policy.AgentExecutionMode.AUTONOMOUS ||
-            com.tom.rv2ide.artificial.policy.ApprovalManager.isTurbo(context)
+        val isTurbo = ActionPolicyGate.isTurboModeActive(context)
         val buildPermAlways = ActionPolicyGate.getBuildPermission(context) == ActionPolicyGate.PERM_ALWAYS_APPROVE
         if (!isTurbo && !buildPermAlways) {
             val modeLabel = if (effectiveMode == BuildMode.OFFLINE_NDK) {
@@ -2649,14 +3029,12 @@ object BuiltInMcpServerBridge {
             listOf("assembleDebug")
         }
         val customTmp = runCatching { File(context.cacheDir, "offline_build_tmp") }.getOrNull()
-        val res = runBlocking {
-            SharedBuildOrchestrator.executeBuild(
-                projectDir = resolvedProjectDir,
-                customTmpDir = customTmp,
-                requestedMode = effectiveMode,
-                gradleTasks = tasks
-            )
-        }
+        val res = runBlockingSharedBuildWithCancelGuard(
+            projectDir = resolvedProjectDir,
+            customTmpDir = customTmp,
+            requestedMode = effectiveMode,
+            gradleTasks = tasks,
+        )
 
         val apkPath = res.apkFile?.absolutePath
         val relApk = res.apkFile?.let { apk ->
@@ -2679,19 +3057,51 @@ object BuiltInMcpServerBridge {
             }
         }
 
+        val buildLogFile = com.tom.rv2ide.utils.BuildLogErrorExtractor.buildLogFile(resolvedProjectDir)
+        val honestSuccess = com.tom.rv2ide.utils.BuildLogErrorExtractor.isHonestBuildSuccess(res.isSuccess, res.rawLog)
+        val extractedErrorLines = if (!honestSuccess) {
+            com.tom.rv2ide.utils.BuildLogErrorExtractor.extractStructuredBuildErrors(
+                rawOutput = res.rawLog,
+                diagnosticErrors = topErrors,
+                fallbackError = res.errorMessage,
+                maxErrors = 55
+            )
+        } else {
+            emptyList()
+        }
+        val errorDiagCount = res.diagnostics.count { it.severity == com.tom.rv2ide.artificial.coding.BuildDiagnostic.Severity.ERROR }
+        val errorCount = if (honestSuccess) 0 else maxOf(errorDiagCount, extractedErrorLines.size, 1)
+        val tailText = if (!honestSuccess) {
+            com.tom.rv2ide.utils.BuildLogErrorExtractor.extractErrors(
+                rawOutput = res.rawLog,
+                maxErrorLines = 55,
+                maxTailLines = 50
+            ).tailLines.joinToString("\n")
+                .takeIf { it.isNotBlank() }
+                ?: com.tom.rv2ide.utils.BuildLogErrorExtractor.readTailFromFile(buildLogFile, 50)
+        } else {
+            ""
+        }
+
         return JSONObject().apply {
-            put("status", if (res.isSuccess) "success" else "failed")
+            put("success", honestSuccess)
+            put("status", if (honestSuccess) "BUILD_SUCCESSFUL" else "BUILD_FAILED")
+            put("errorCount", errorCount)
+            put("logFile", com.tom.rv2ide.utils.BuildLogErrorExtractor.BUILD_LOG_REL_PATH)
+            put("buildOutputFile", buildLogFile.absolutePath)
             put("build_mode", res.buildMode.name)
             put("duration_ms", res.durationMs)
-            if (!apkPath.isNullOrBlank()) put("apk_path", apkPath)
-            if (!relApk.isNullOrBlank()) put("apk_relative_path", relApk)
-            if (res.apkSizeBytes > 0L) put("apk_size_bytes", res.apkSizeBytes)
-            if (!res.failedStage.isNullOrBlank()) put("failed_stage", res.failedStage)
-            if (!res.errorMessage.isNullOrBlank() && !res.isSuccess) {
-                put("error_summary", res.errorMessage.lines().firstOrNull()?.take(300).orEmpty())
-            }
-            if (topErrors.isNotEmpty()) {
-                put("top_errors", JSONArray(topErrors))
+            if (honestSuccess && !apkPath.isNullOrBlank()) put("apk_path", apkPath)
+            if (honestSuccess && !relApk.isNullOrBlank()) put("apk_relative_path", relApk)
+            if (honestSuccess && res.apkSizeBytes > 0L) put("apk_size_bytes", res.apkSizeBytes)
+            if (!res.failedStage.isNullOrBlank() && !honestSuccess) put("failed_stage", res.failedStage)
+            if (!honestSuccess) {
+                put("error_summary", (extractedErrorLines.firstOrNull() ?: res.errorMessage?.lines()?.firstOrNull() ?: "Gradle build failed").take(300))
+                if (topErrors.isNotEmpty()) {
+                    put("top_errors", JSONArray(topErrors))
+                }
+                put("extractedErrors", JSONArray(extractedErrorLines))
+                put("tail", tailText)
             }
         }.toString(2)
     }
@@ -2771,15 +3181,17 @@ object BuiltInMcpServerBridge {
             }
         }
 
-        val decision = runBlocking {
-            ActionPolicyGate.requestPreBuildConfirmation(
-                projectName = resolvedProjectDir.name,
-                buildModeLabel = modeLabel,
-                modifiedFilesCount = 0
-            )
-        }
-        if (decision != BuildApprovalDecision.BUILD_AND_FIX_ERRORS) {
-            return "Build cancelled by user."
+        if (!ActionPolicyGate.isTurboModeActive(context)) {
+            val decision = runBlocking {
+                ActionPolicyGate.requestPreBuildConfirmation(
+                    projectName = resolvedProjectDir.name,
+                    buildModeLabel = modeLabel,
+                    modifiedFilesCount = 0
+                )
+            }
+            if (decision != BuildApprovalDecision.BUILD_AND_FIX_ERRORS) {
+                return "Build cancelled by user."
+            }
         }
 
         return when {
@@ -2806,6 +3218,59 @@ object BuiltInMcpServerBridge {
                 dryRun = dryRun
             )
         }
+    }
+
+    private fun formatStructuredHostBuildResult(
+        res: com.tom.rv2ide.builder.BuildExecutionResult,
+        projectDir: File,
+    ): String {
+        val buildLogFile = com.tom.rv2ide.utils.BuildLogErrorExtractor.buildLogFile(projectDir)
+        val honestSuccess = com.tom.rv2ide.utils.BuildLogErrorExtractor.isHonestBuildSuccess(res.isSuccess, res.rawLog)
+        val relApk = res.apkFile?.let { apk ->
+            runCatching { apk.relativeTo(projectDir).path.replace('\\', '/') }.getOrDefault(apk.absolutePath)
+        }
+        val diagErrors = res.diagnostics
+            .filter { it.severity == com.tom.rv2ide.artificial.coding.BuildDiagnostic.Severity.ERROR }
+            .map { d ->
+                val loc = d.filePath?.let { p ->
+                    val shortP = runCatching { File(p).relativeTo(projectDir).path.replace('\\', '/') }.getOrDefault(p)
+                    if (d.line != null && d.line > 0) "$shortP:${d.line}" else shortP
+                } ?: "[Project Build]"
+                "[${d.stage}] $loc: ${d.message.trim().take(240)}"
+            }
+        val extractedErrors = if (!honestSuccess) {
+            com.tom.rv2ide.utils.BuildLogErrorExtractor.extractStructuredBuildErrors(
+                rawOutput = res.rawLog,
+                diagnosticErrors = diagErrors,
+                fallbackError = res.errorMessage,
+                maxErrors = 55
+            )
+        } else {
+            emptyList()
+        }
+        val errorCount = if (honestSuccess) 0 else maxOf(diagErrors.size, extractedErrors.size, 1)
+        val tailText = if (!honestSuccess) {
+            com.tom.rv2ide.utils.BuildLogErrorExtractor.extractErrors(res.rawLog, maxErrorLines = 55, maxTailLines = 50)
+                .tailLines.joinToString("\n")
+                .ifBlank { com.tom.rv2ide.utils.BuildLogErrorExtractor.readTailFromFile(buildLogFile, 50) }
+        } else {
+            ""
+        }
+        return JSONObject().apply {
+            put("success", honestSuccess)
+            put("status", if (honestSuccess) "BUILD_SUCCESSFUL" else "BUILD_FAILED")
+            put("errorCount", errorCount)
+            put("logFile", com.tom.rv2ide.utils.BuildLogErrorExtractor.BUILD_LOG_REL_PATH)
+            put("buildOutputFile", buildLogFile.absolutePath)
+            put("build_mode", res.buildMode.name)
+            put("duration_ms", res.durationMs)
+            if (honestSuccess && res.apkFile != null) put("apk_path", res.apkFile.absolutePath)
+            if (honestSuccess && relApk != null) put("apk_relative_path", relApk)
+            if (!honestSuccess) {
+                put("extractedErrors", JSONArray(extractedErrors))
+                if (tailText.isNotBlank()) put("tail", tailText)
+            }
+        }.toString(2)
     }
 
     private fun runHostUnifiedIdeBuild(
@@ -2835,29 +3300,13 @@ object BuiltInMcpServerBridge {
             }
         }
         val customTmp = runCatching { File(context.cacheDir, "offline_build_tmp") }.getOrNull()
-        val res = runBlocking {
-            SharedBuildOrchestrator.executeBuild(
-                projectDir = projectDir,
-                customTmpDir = customTmp,
-                requestedMode = requestedMode,
-                gradleTasks = gradleTasks
-            )
-        }
-        val tail = res.rawLog.takeLast(4500).trim()
-        val relApk = res.apkFile?.let { apk ->
-            runCatching { apk.relativeTo(projectDir).path.replace('\\', '/') }.getOrDefault(apk.absolutePath)
-        }
-        return buildString {
-            appendLine(res.formatSummary())
-            if (relApk != null && res.apkFile != null) {
-                appendLine("APK Relative Path: $relApk")
-            }
-            if (!res.isSuccess && tail.isNotBlank()) {
-                appendLine()
-                appendLine("=== Build Output Tail ===")
-                append(tail)
-            }
-        }.trim()
+        val res = runBlockingSharedBuildWithCancelGuard(
+            projectDir = projectDir,
+            customTmpDir = customTmp,
+            requestedMode = requestedMode,
+            gradleTasks = gradleTasks,
+        )
+        return formatStructuredHostBuildResult(res, projectDir)
     }
 
     private fun runHostOfflineNdkOnlyBuild(
@@ -2893,13 +3342,16 @@ object BuiltInMcpServerBridge {
         val androidMk = androidMkCandidates.firstOrNull { it.exists() && it.isFile }
 
         if (androidMk == null && explicitNdkProjDir == null) {
-            val res = runBlocking {
-                SharedBuildOrchestrator.executeBuild(
-                    projectDir = projectDir,
-                    requestedMode = BuildMode.OFFLINE_NDK
-                )
-            }
-            return res.formatSummary()
+            val customTmp = runCatching {
+                File(com.tom.rv2ide.app.BaseApplication.getBaseInstance().cacheDir, "offline_build_tmp")
+            }.getOrNull()
+            val res = runBlockingSharedBuildWithCancelGuard(
+                projectDir = projectDir,
+                customTmpDir = customTmp,
+                requestedMode = BuildMode.OFFLINE_NDK,
+                gradleTasks = null,
+            )
+            return formatStructuredHostBuildResult(res, projectDir)
         }
 
         val jniParent = if (androidMk != null && androidMk.parentFile?.name == "jni") {
@@ -2909,6 +3361,26 @@ object BuiltInMcpServerBridge {
         }
         val ndkProjectDir = explicitNdkProjDir ?: jniParent ?: projectDir
         val appMk = androidMk?.parentFile?.let { File(it, "Application.mk") }?.takeIf { it.exists() && it.isFile }
+        val needsSafeLink = com.tom.rv2ide.utils.ProjectPathSanitizer.needsNativeSafeSymlink(ndkProjectDir) ||
+            (androidMk != null && com.tom.rv2ide.utils.ProjectPathSanitizer.needsNativeSafeSymlink(androidMk)) ||
+            (appMk != null && com.tom.rv2ide.utils.ProjectPathSanitizer.needsNativeSafeSymlink(appMk))
+        val safeProjDir = if (needsSafeLink) {
+            com.tom.rv2ide.utils.ProjectPathSanitizer.getOrCreateSafeSymlink(ndkProjectDir) ?: ndkProjectDir
+        } else {
+            ndkProjectDir
+        }
+        val effectiveAndroidMk = androidMk?.let { mk ->
+            runCatching {
+                val rel = mk.relativeTo(ndkProjectDir).path
+                if (!rel.startsWith("..")) File(safeProjDir, rel) else mk
+            }.getOrDefault(mk)
+        }
+        val effectiveAppMk = appMk?.let { mk ->
+            runCatching {
+                val rel = mk.relativeTo(ndkProjectDir).path
+                if (!rel.startsWith("..")) File(safeProjDir, rel) else mk
+            }.getOrDefault(mk)
+        }
         val shBinary = NdkSmokeTester().resolveShellBinary(activeNdk)
         val jobCount = Runtime.getRuntime().availableProcessors().coerceIn(1, 4)
 
@@ -2916,13 +3388,13 @@ object BuiltInMcpServerBridge {
             shBinary,
             ndkBuildScript.absolutePath,
             "-j$jobCount",
-            "NDK_PROJECT_PATH=${ndkProjectDir.absolutePath}"
+            "NDK_PROJECT_PATH=${safeProjDir.absolutePath}"
         )
-        if (androidMk != null) {
-            baseArgs.add("APP_BUILD_SCRIPT=${androidMk.absolutePath}")
+        if (effectiveAndroidMk != null) {
+            baseArgs.add("APP_BUILD_SCRIPT=${effectiveAndroidMk.absolutePath}")
         }
-        if (appMk != null) {
-            baseArgs.add("NDK_APPLICATION_MK=${appMk.absolutePath}")
+        if (effectiveAppMk != null) {
+            baseArgs.add("NDK_APPLICATION_MK=${effectiveAppMk.absolutePath}")
         }
         if (requestedAbi.isNotBlank()) {
             baseArgs.add("APP_ABI=$requestedAbi")
@@ -2933,36 +3405,82 @@ object BuiltInMcpServerBridge {
 
         if (clean && !dryRun) {
             val cleanCmd = baseArgs + "clean"
-            val (cleanExit, cleanOut) = executeHostProcess(cleanCmd, ndkProjectDir, activeNdk, shBinary, 60L)
+            val (cleanExit, cleanOut) = executeHostProcess(cleanCmd, safeProjDir, activeNdk, shBinary, 60L)
             combinedLog.appendLine("=== ndk-build clean (exit=$cleanExit) ===")
             combinedLog.appendLine(cleanOut)
             if (cleanExit != 0) {
+                val raw = combinedLog.toString()
+                val logFile = runBlocking(kotlinx.coroutines.Dispatchers.IO) {
+                    com.tom.rv2ide.utils.BuildLogErrorExtractor.writeBuildLogAtomically(
+                        projectDir,
+                        raw,
+                        "Mode: OFFLINE_NDK (NDK_ONLY clean) | Exit: $cleanExit"
+                    )
+                } ?: com.tom.rv2ide.utils.BuildLogErrorExtractor.buildLogFile(projectDir)
+                val extracted = com.tom.rv2ide.utils.BuildLogErrorExtractor.extractErrors(raw, maxErrorLines = 40, maxTailLines = 50)
                 return buildString {
                     appendLine("Status: FAILED (clean exit=$cleanExit, mode=OFFLINE_NDK)")
                     appendLine("NDK: ${activeNdk.absolutePath}")
-                    appendLine("NDK_PROJECT_PATH: ${ndkProjectDir.absolutePath}")
-                    appendLine()
-                    append(combinedLog.toString().takeLast(6000).trim())
+                    appendLine("NDK_PROJECT_PATH: ${safeProjDir.absolutePath}")
+                    appendLine("buildOutputFile: ${logFile.absolutePath}")
+                    if (extracted.extractedErrors.isNotEmpty()) {
+                        appendLine()
+                        appendLine("=== extractedErrors ===")
+                        extracted.extractedErrors.forEach { appendLine(it) }
+                    }
+                    val tailText = extracted.tailLines.joinToString("\n").ifBlank { raw.takeLast(4500).trim() }
+                    if (tailText.isNotBlank()) {
+                        appendLine()
+                        appendLine("=== tail (last 50 lines) ===")
+                        append(tailText)
+                    }
                 }.trim()
             }
         }
 
         val buildCmd = baseArgs.toMutableList()
         if (dryRun) buildCmd.add("-n")
-        val (exitCode, buildOut) = executeHostProcess(buildCmd, ndkProjectDir, activeNdk, shBinary, 180L)
+        val (exitCode, buildOut) = executeHostProcess(buildCmd, safeProjDir, activeNdk, shBinary, 180L)
         val durationMs = System.currentTimeMillis() - startMs
         combinedLog.appendLine("=== ndk-build${if (dryRun) " -n" else ""} (exit=$exitCode, ${durationMs}ms) ===")
         combinedLog.appendLine(buildOut)
+        val raw = combinedLog.toString()
+        val logFile = if (!dryRun) {
+            runBlocking(kotlinx.coroutines.Dispatchers.IO) {
+                com.tom.rv2ide.utils.BuildLogErrorExtractor.writeBuildLogAtomically(
+                    projectDir,
+                    raw,
+                    "Mode: OFFLINE_NDK (NDK_ONLY) | Status: ${if (exitCode == 0) "SUCCESS" else "FAILED"} | Exit: $exitCode | Duration: ${durationMs}ms"
+                )
+            } ?: com.tom.rv2ide.utils.BuildLogErrorExtractor.buildLogFile(projectDir)
+        } else {
+            com.tom.rv2ide.utils.BuildLogErrorExtractor.buildLogFile(projectDir)
+        }
+        val honestSuccess = com.tom.rv2ide.utils.BuildLogErrorExtractor.isHonestBuildSuccess(exitCode == 0, raw)
+        val extractedList = if (!honestSuccess) {
+            com.tom.rv2ide.utils.BuildLogErrorExtractor.extractStructuredBuildErrors(raw, maxErrors = 55)
+        } else {
+            emptyList()
+        }
+        val tailText = com.tom.rv2ide.utils.BuildLogErrorExtractor.extractErrors(raw, maxErrorLines = 55, maxTailLines = 50)
+            .tailLines.joinToString("\n").ifBlank { raw.takeLast(6500).trim() }
 
-        return buildString {
-            appendLine("Status: ${if (exitCode == 0) "SUCCESS" else "FAILED"} (exit=$exitCode, mode=NDK_ONLY (.so only, no APK packaged), duration=${durationMs}ms)")
-            appendLine("Note: Use android_host_build with mode=\"auto\" (default) to build & package the full APK.")
-            appendLine("NDK: ${activeNdk.absolutePath}")
-            appendLine("NDK_PROJECT_PATH: ${ndkProjectDir.absolutePath}")
-            if (requestedAbi.isNotBlank()) appendLine("APP_ABI: $requestedAbi")
-            appendLine()
-            append(combinedLog.toString().takeLast(6500).trim())
-        }.trim()
+        return JSONObject().apply {
+            put("success", honestSuccess)
+            put("status", if (honestSuccess) "BUILD_SUCCESSFUL" else "BUILD_FAILED")
+            put("errorCount", if (honestSuccess) 0 else maxOf(extractedList.size, 1))
+            put("logFile", com.tom.rv2ide.utils.BuildLogErrorExtractor.BUILD_LOG_REL_PATH)
+            put("buildOutputFile", logFile.absolutePath)
+            put("build_mode", "NDK_ONLY")
+            put("exit_code", exitCode)
+            put("duration_ms", durationMs)
+            put("ndk_project_path", safeProjDir.absolutePath)
+            if (requestedAbi.isNotBlank()) put("app_abi", requestedAbi)
+            if (!honestSuccess) {
+                put("extractedErrors", JSONArray(extractedList))
+            }
+            if (tailText.isNotBlank()) put("tail", tailText)
+        }.toString(2)
     }
 
     private fun runHostGradleBuild(
@@ -2978,36 +3496,83 @@ object BuiltInMcpServerBridge {
                 NdkResolver.ensureLocalProperties(projectDir, gradleNdk)
                 val cmd = listOf("/system/bin/sh", gradlew.absolutePath) + tasks + "--dry-run" + "--console=plain"
                 val (exitCode, out) = executeHostProcess(cmd, projectDir, gradleNdk, "/system/bin/sh", 120L)
-                return buildString {
-                    appendLine("Status: ${if (exitCode == 0) "SUCCESS" else "FAILED"} (exit=$exitCode, mode=GRADLE --dry-run)")
-                    appendLine("Project: ${projectDir.absolutePath}")
-                    appendLine()
-                    append(out.takeLast(6000).trim())
-                }.trim()
+                val logFile = com.tom.rv2ide.utils.BuildLogErrorExtractor.buildLogFile(projectDir)
+                val honestSuccess = com.tom.rv2ide.utils.BuildLogErrorExtractor.isHonestBuildSuccess(exitCode == 0, out)
+                val extractedErrors = if (!honestSuccess) {
+                    com.tom.rv2ide.utils.BuildLogErrorExtractor.extractStructuredBuildErrors(out, maxErrors = 55)
+                } else {
+                    emptyList()
+                }
+                val tailText = com.tom.rv2ide.utils.BuildLogErrorExtractor.extractErrors(out, maxErrorLines = 55, maxTailLines = 50)
+                    .tailLines.joinToString("\n").ifBlank { out.takeLast(6000).trim() }
+                return JSONObject().apply {
+                    put("success", honestSuccess)
+                    put("status", if (honestSuccess) "BUILD_SUCCESSFUL" else "BUILD_FAILED")
+                    put("errorCount", if (honestSuccess) 0 else maxOf(extractedErrors.size, 1))
+                    put("logFile", com.tom.rv2ide.utils.BuildLogErrorExtractor.BUILD_LOG_REL_PATH)
+                    put("buildOutputFile", logFile.absolutePath)
+                    put("build_mode", "GRADLE --dry-run")
+                    if (!honestSuccess) put("extractedErrors", JSONArray(extractedErrors))
+                    if (tailText.isNotBlank()) put("tail", tailText)
+                }.toString(2)
             }
         }
-        val res = runBlocking {
-            SharedBuildOrchestrator.executeBuild(
-                projectDir = projectDir,
-                requestedMode = BuildMode.GRADLE,
-                gradleTasks = tasks
-            )
-        }
-        val tail = res.rawLog.takeLast(4500).trim()
-        val relApk = res.apkFile?.let { apk ->
-            runCatching { apk.relativeTo(projectDir).path.replace('\\', '/') }.getOrDefault(apk.absolutePath)
-        }
-        return buildString {
-            appendLine(res.formatSummary())
-            if (relApk != null && res.apkFile != null) {
-                appendLine("APK Relative Path: $relApk")
+        val res = runBlockingSharedBuildWithCancelGuard(
+            projectDir = projectDir,
+            customTmpDir = null,
+            requestedMode = BuildMode.GRADLE,
+            gradleTasks = tasks,
+        )
+        return formatStructuredHostBuildResult(res, projectDir)
+    }
+
+    private fun runBlockingSharedBuildWithCancelGuard(
+        projectDir: File,
+        customTmpDir: File?,
+        requestedMode: BuildMode?,
+        gradleTasks: List<String>?,
+        cancellationToken: TransportCancellationToken? = null,
+    ): com.tom.rv2ide.builder.BuildExecutionResult {
+        return try {
+            runBlocking {
+                val watcher = launch(kotlinx.coroutines.Dispatchers.IO) {
+                    while (true) {
+                        if (cancellationToken?.isCancelled() == true || Thread.currentThread().isInterrupted) {
+                            runCatching { SharedBuildOrchestrator.cancelCurrentBuild() }
+                            break
+                        }
+                        try {
+                            kotlinx.coroutines.delay(250L)
+                        } catch (_: kotlinx.coroutines.CancellationException) {
+                            break
+                        }
+                    }
+                }
+                try {
+                    SharedBuildOrchestrator.executeBuild(
+                        projectDir = projectDir,
+                        customTmpDir = customTmpDir,
+                        requestedMode = requestedMode,
+                        gradleTasks = gradleTasks ?: listOf("assembleDebug")
+                    )
+                } finally {
+                    watcher.cancel()
+                }
             }
-            if (!res.isSuccess && tail.isNotBlank()) {
-                appendLine()
-                appendLine("=== Build Output Tail ===")
-                append(tail)
+        } catch (t: Throwable) {
+            runCatching { SharedBuildOrchestrator.cancelCurrentBuild() }
+            runCatching {
+                val svc = com.tom.rv2ide.lookup.Lookup.getDefault()
+                    .lookup(com.tom.rv2ide.projects.builder.BuildService.KEY_BUILD_SERVICE)
+                    as? com.tom.rv2ide.services.builder.GradleBuildService
+                svc?.cancelAndWaitForIdle(5_000L)
             }
-        }.trim()
+            throw t
+        } finally {
+            if (Thread.currentThread().isInterrupted || cancellationToken?.isCancelled() == true) {
+                runCatching { SharedBuildOrchestrator.cancelCurrentBuild() }
+            }
+        }
     }
 
     private fun executeHostProcess(

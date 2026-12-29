@@ -191,6 +191,10 @@ class FileTreeFragment :
           return canonicalOrAbs(file) == activePath
         }
 
+        override fun isOpenTabFile(file: File): Boolean {
+          return openTabPaths.contains(canonicalOrAbs(file))
+        }
+
         override fun isSelected(file: File): Boolean {
           val sel = selectedFile ?: return false
           return canonicalOrAbs(file) == canonicalOrAbs(sel)
@@ -262,11 +266,16 @@ class FileTreeFragment :
     editorViewModel._displayedFile.observe(viewLifecycleOwner) { _ ->
       syncActiveOpenFile()
     }
+    editorViewModel.observeFiles(viewLifecycleOwner) { _ ->
+      syncActiveOpenFile()
+    }
     syncActiveOpenFile()
 
     setupToolbarAndFilter()
     listProjectFiles()
   }
+
+  @Volatile private var openTabPaths: Set<String> = emptySet()
 
   private fun syncActiveOpenFile() {
     val active =
@@ -276,6 +285,12 @@ class FileTreeFragment :
           null
         }
     activeOpenFilePath = active?.let { canonicalOrAbs(it) }
+    openTabPaths =
+        try {
+          editorViewModel.getOpenedFiles().mapTo(HashSet()) { canonicalOrAbs(it) }
+        } catch (_: Throwable) {
+          emptySet()
+        }
     if (selectedFile == null && active != null) {
       updateSubtitlePath(active)
     }
@@ -1055,7 +1070,9 @@ class FileTreeFragment :
         }
       }
       collect(root)
-      FolderExpansionStateManager.saveExpandedPaths(ctx, projectDirPath, set)
+      val treeScroll = binding?.horizontalCroll?.getChildAt(0) as? ScrollView
+      val scrollY = treeScroll?.scrollY ?: FolderExpansionStateManager.getScrollY(ctx, projectDirPath)
+      FolderExpansionStateManager.saveTreeState(ctx, projectDirPath, set, scrollY)
     } catch (_: Throwable) {}
   }
 
@@ -2184,6 +2201,18 @@ class FileTreeFragment :
         if (persistentPaths.isNotEmpty()) {
           restoreNodeStateByPath(projectRoot, persistentPaths)
         }
+      }
+    }
+
+    if (ctx != null && !projectDirPath.isNullOrBlank()) {
+      val savedScrollY = FolderExpansionStateManager.getScrollY(ctx, projectDirPath)
+      if (savedScrollY > 0) {
+        val treeScroll = binding?.horizontalCroll?.getChildAt(0) as? ScrollView
+        treeScroll?.postDelayed({
+          if (binding != null) {
+            treeScroll.scrollTo(0, savedScrollY)
+          }
+        }, 120L)
       }
     }
   }

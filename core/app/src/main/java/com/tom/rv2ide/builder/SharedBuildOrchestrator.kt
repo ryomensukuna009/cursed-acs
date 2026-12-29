@@ -443,10 +443,18 @@ object SharedBuildOrchestrator {
                 rawLogBuilder.appendLine(formatted)
             }
             listener?.onStageLog(stage, formattedLine)
-            outputBridges.forEach {
-                try {
-                    it.onBuildOutput(formatted)
-                } catch (_: Throwable) {}
+            val suppressDuplicateUiBridge =
+                stage == "GRADLE" &&
+                    (runCatching {
+                        Lookup.getDefault().lookup(BuildService.KEY_BUILD_SERVICE)
+                            as? com.tom.rv2ide.services.builder.GradleBuildService
+                    }.getOrNull()?.hasUiEventListener() == true)
+            if (!suppressDuplicateUiBridge) {
+                outputBridges.forEach {
+                    try {
+                        it.onBuildOutput(formatted)
+                    } catch (_: Throwable) {}
+                }
             }
         }
 
@@ -548,26 +556,29 @@ object SharedBuildOrchestrator {
 
                     val wasCancelled = isCancellationRequested.get() ||
                         (!offlineResult.success && offlineResult.errorMessage?.contains("cancelled", ignoreCase = true) == true)
+                    val hasFailureMarker = com.tom.rv2ide.utils.BuildLogErrorExtractor.containsBuildFailureMarker(logToParse)
+                    val offlineSucceeded = !wasCancelled && offlineResult.success && !hasFailureMarker &&
+                        offlineResult.finalApk != null && offlineResult.finalApk.exists()
                     val executionResult = BuildExecutionResult(
                         runId = runId,
                         projectDir = resolvedProjectDir,
                         buildMode = BuildMode.OFFLINE_NDK,
-                        isSuccess = !wasCancelled && offlineResult.success && offlineResult.finalApk != null && offlineResult.finalApk.exists(),
+                        isSuccess = offlineSucceeded,
                         exitCode = when {
                             wasCancelled -> 130
-                            offlineResult.success -> 0
+                            offlineSucceeded -> 0
                             else -> 1
                         },
                         durationMs = totalDuration,
                         rawLog = finalRawLog,
-                        failedStage = if (wasCancelled) "CANCELLED" else offlineResult.failedStage?.name,
+                        failedStage = if (wasCancelled) "CANCELLED" else (offlineResult.failedStage?.name ?: if (!offlineSucceeded) "BUILD" else null),
                         errorMessage = if (wasCancelled) "Build cancelled by user." else offlineResult.errorMessage,
-                        apkFile = if (wasCancelled) null else offlineResult.finalApk,
-                        apkSizeBytes = if (wasCancelled) 0L else offlineResult.apkSizeBytes,
+                        apkFile = if (offlineSucceeded) offlineResult.finalApk else null,
+                        apkSizeBytes = if (offlineSucceeded) offlineResult.apkSizeBytes else 0L,
                         diagnostics = if (wasCancelled) emptyList() else parsedDiagnostics,
                         state = when {
                             wasCancelled -> BuildState.CANCELLED
-                            offlineResult.success && offlineResult.finalApk != null && offlineResult.finalApk.exists() -> BuildState.SUCCESS
+                            offlineSucceeded -> BuildState.SUCCESS
                             else -> BuildState.FAILED
                         }
                     )
@@ -700,24 +711,118 @@ object SharedBuildOrchestrator {
                     }
 
                     listener?.onStageStarted("GRADLE_EXECUTION", "Executing Gradle tasks: ${gradleTasks.joinToString(" ")}")
+                    val gradleSvc = buildService as? com.tom.rv2ide.services.builder.GradleBuildService
+                    if (gradleSvc != null && gradleSvc.isBuildInProgress) {
+                        logLine("GRADLE", "Previous Gradle build lock detected; cancelling and clearing before start...")
+                        gradleSvc.cancelAndWaitForIdle(3_500L)
+                    }
+                    val gradleLogListener: ((String) -> Unit)? = if (gradleSvc != null) {
+                        val listenerFn: (String) -> Unit = { ln -> logLine("GRADLE", ln) }
+                        gradleSvc.clearRecentLogBuffers()
+                        gradleSvc.addSupplementalLogListener(listenerFn)
+                        listenerFn
+                    } else null
+                    var taskFailureStack: String? = null
                     val taskResult = try {
-                        buildService.executeTasks(*gradleTasks.toTypedArray()).get()
+                        suspend fun awaitTaskFuture(future: java.util.concurrent.CompletableFuture<com.tom.rv2ide.tooling.api.messages.result.TaskExecutionResult>): com.tom.rv2ide.tooling.api.messages.result.TaskExecutionResult? {
+                            val deadlineMs = System.currentTimeMillis() + 600_000L
+                            while (true) {
+                                if (isCancellationRequested.get()) {
+                                    throw CancellationException("Build cancelled by user.")
+                                }
+                                coroutineContext.ensureActive()
+                                val rem = deadlineMs - System.currentTimeMillis()
+                                if (rem <= 0L) {
+                                    gradleSvc?.cancelAndWaitForIdle(5_000L) ?: buildService.cancelCurrentBuild()
+                                    throw java.util.concurrent.TimeoutException("Gradle build timed out after 600s")
+                                }
+                                try {
+                                    return future.get(minOf(250L, rem), java.util.concurrent.TimeUnit.MILLISECONDS)
+                                } catch (_: java.util.concurrent.TimeoutException) {
+                                    // Continue polling until cancellation or deadline
+                                }
+                            }
+                        }
+
+                        var attemptRes = awaitTaskFuture(buildService.executeTasks(*gradleTasks.toTypedArray()))
+                        val isNotInit =
+                            attemptRes?.failure == com.tom.rv2ide.tooling.api.messages.result.TaskExecutionResult.Failure.PROJECT_NOT_INITIALIZED ||
+                                (attemptRes?.isSuccessful == false &&
+                                    gradleSvc?.getRecentFullOutputAndStderr()?.contains("PROJECT_NOT_INITIALIZED") == true)
+                        if (isNotInit && !isCancellationRequested.get()) {
+                            logLine("GRADLE", "Tooling server reported PROJECT_NOT_INITIALIZED; initializing project automatically once before retry...")
+                            listener?.onStageStarted("GRADLE_INIT", "Initializing project before build...")
+                            val initOk = try {
+                                val initParams = com.tom.rv2ide.tooling.api.messages.InitializeProjectParams(resolvedProjectDir.absolutePath)
+                                val initRes = buildService.initializeProject(initParams).get(180L, java.util.concurrent.TimeUnit.SECONDS)
+                                initRes?.isSuccessful == true
+                            } catch (initErr: Throwable) {
+                                logLine("GRADLE", "Automatic initialize failed (${initErr.message}); retrying auto-init cancelled check.")
+                                false
+                            }
+                            if (initOk && !isCancellationRequested.get()) {
+                                if (gradleSvc != null && gradleSvc.isBuildInProgress) {
+                                    gradleSvc.cancelAndWaitForIdle(3_500L)
+                                }
+                                attemptRes = awaitTaskFuture(buildService.executeTasks(*gradleTasks.toTypedArray()))
+                            }
+                        }
+                        attemptRes
                     } catch (e: Exception) {
+                        taskFailureStack = e.stackTraceToString()
                         logLine("GRADLE_EXCEPTION", "Exception during Gradle task execution: ${e.message}")
+                        runCatching {
+                            gradleSvc?.cancelAndWaitForIdle(5_000L) ?: buildService.cancelCurrentBuild()
+                        }
+                        if (e is CancellationException) throw e
                         null
+                    } finally {
+                        if (gradleSvc != null && gradleLogListener != null) {
+                            gradleSvc.removeSupplementalLogListener(gradleLogListener)
+                        }
+                        if (gradleSvc?.isBuildInProgress == true) {
+                            runCatching { gradleSvc.cancelAndWaitForIdle(5_000L) }
+                        }
+                    }
+
+                    val serviceFullTail = gradleSvc?.getRecentFullOutputAndStderr().orEmpty()
+                    if (serviceFullTail.isNotBlank()) {
+                        synchronized(rawLogBuilder) {
+                            val current = rawLogBuilder.toString()
+                            serviceFullTail.lineSequence().forEach { ln ->
+                                if (ln.isNotBlank() && !current.contains(ln)) {
+                                    rawLogBuilder.appendLine(ln)
+                                }
+                            }
+                        }
+                    }
+                    if (!taskFailureStack.isNullOrBlank()) {
+                        synchronized(rawLogBuilder) {
+                            rawLogBuilder.appendLine()
+                            rawLogBuilder.appendLine(taskFailureStack)
+                        }
                     }
 
                     val totalDuration = System.currentTimeMillis() - startTime
-                    val isSuccess = taskResult?.isSuccessful == true
                     val finalRawLog = rawLogBuilder.toString()
+                    val hasFailureMarker = com.tom.rv2ide.utils.BuildLogErrorExtractor.containsBuildFailureMarker(finalRawLog)
+                    val isSuccess = (taskResult?.isSuccessful == true) && !hasFailureMarker
                     val parsedDiagnostics = StructuredDiagnosticCollector.parseBuildOutput(
                         rawOutput = finalRawLog,
                         projectRoot = resolvedProjectDir
                     )
+                    val extractedErrors = com.tom.rv2ide.utils.BuildLogErrorExtractor.extractErrors(finalRawLog)
 
                     listener?.onStageCompleted("GRADLE_EXECUTION", isSuccess, totalDuration, if (isSuccess) "Build completed" else "Build failed")
 
                     val discoveredApk = if (isSuccess) findGeneratedGradleApk(resolvedProjectDir) else null
+                    val realErrorMsg = if (isSuccess) {
+                        null
+                    } else {
+                        extractedErrors.summary.takeIf { it.isNotBlank() }
+                            ?: taskResult?.failure?.name?.let { "Gradle task failed ($it)" }
+                            ?: "Gradle tasks execution failed."
+                    }
                     val executionResult = BuildExecutionResult(
                         runId = runId,
                         projectDir = resolvedProjectDir,
@@ -727,7 +832,7 @@ object SharedBuildOrchestrator {
                         durationMs = totalDuration,
                         rawLog = finalRawLog,
                         failedStage = if (isSuccess) null else "GRADLE_TASKS",
-                        errorMessage = if (isSuccess) null else "Gradle tasks execution failed.",
+                        errorMessage = realErrorMsg,
                         apkFile = discoveredApk,
                         apkSizeBytes = discoveredApk?.length() ?: 0L,
                         diagnostics = parsedDiagnostics
@@ -775,6 +880,13 @@ object SharedBuildOrchestrator {
             recordExecutionResult(executionResult)
             return@withContext executionResult
         } finally {
+            runCatching {
+                val activeSvc = Lookup.getDefault().lookup(BuildService.KEY_BUILD_SERVICE)
+                if (activeSvc?.isBuildInProgress == true) {
+                    (activeSvc as? com.tom.rv2ide.services.builder.GradleBuildService)?.cancelAndWaitForIdle(5_000L)
+                        ?: activeSvc.cancelCurrentBuild()
+                }
+            }
             isBuilding.set(false)
             isCancellationRequested.set(false)
             activeJobRef.set(null)
@@ -808,6 +920,24 @@ object SharedBuildOrchestrator {
         notifyStateChanged(result.runId, result.state, result)
         historyMap[result.runId] = result
         rawLogsMap[result.runId] = result.rawLog
+        val persistedLogBody = buildString {
+            if (result.rawLog.isNotBlank()) appendLine(result.rawLog.trimEnd())
+            if (!result.isSuccess && !result.errorMessage.isNullOrBlank()) {
+                val err = result.errorMessage
+                if (!result.rawLog.contains(err.take(80))) {
+                    appendLine()
+                    appendLine("ERROR: $err")
+                }
+            }
+        }
+        val persistedMeta =
+            "RunId: ${result.runId} | Mode: ${result.buildMode} | Status: ${if (result.isSuccess) "SUCCESS" else "FAILED"} | Exit: ${result.exitCode} | Duration: ${result.durationMs}ms" +
+                (result.failedStage?.let { " | FailedStage: $it" } ?: "")
+        if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
+            com.tom.rv2ide.utils.BuildLogErrorExtractor.writeBuildLogAsync(result.projectDir, persistedLogBody, persistedMeta)
+        } else {
+            com.tom.rv2ide.utils.BuildLogErrorExtractor.writeBuildLogAtomically(result.projectDir, persistedLogBody, persistedMeta)
+        }
         try {
             com.tom.rv2ide.problems.ProjectProblemRegistry.getInstance().recordBuildDiagnostics(
                 result.diagnostics,

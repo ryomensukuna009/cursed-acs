@@ -1,0 +1,3 @@
+-keep class com.tom.rv2ide.lsp.xml.** { *; }
+-keep class org.eclipse.lsp4j.** { *; }
+-keep interface org.eclipse.lsp4j.** { *; }

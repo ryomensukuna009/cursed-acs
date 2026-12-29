@@ -121,6 +121,52 @@ class AIRequestHandler(
     var onMessageQueueChanged: ((sessionId: String, items: List<String>) -> Unit)? = null
     var onContextCompacted: ((beforePct: Int, afterPct: Int, beforeTokens: Int, afterTokens: Int, notice: String) -> Unit)? = null
     var onBackupFailoverAvailable: ((primaryLabel: String, backupProviderId: String, backupModelId: String, errorSummary: String, continuationPrompt: String) -> Unit)? = null
+    var onMessageDiffCardUpdated: ((sessionId: String, messageId: String) -> Unit)? = null
+
+    private val resumeWatchdogJobs = ConcurrentHashMap<Long, Job>()
+
+    fun repaintActiveRunToUi() {
+        val sid = currentDisplayedSessionId ?: return
+        val run = activeRunsBySession[sid] ?: return
+        runOnMain {
+            if (isDisplayed(run.sessionId)) {
+                flushRunBuffersSync(run)
+                onGenerationStateChanged?.invoke(true)
+            }
+        }
+    }
+
+    fun notifyAppResumedWatchdog() {
+        if (activeRunsBySession.isEmpty()) return
+        val resumeTs = System.currentTimeMillis()
+        for (run in activeRunsBySession.values) {
+            if (!isRunStillActive(run)) continue
+            resumeWatchdogJobs.remove(run.reqId)?.cancel()
+            resumeWatchdogJobs[run.reqId] = lifecycleScope.launch(Dispatchers.IO) {
+                kotlinx.coroutines.delay(35_000L)
+                if (!isRunStillActive(run)) return@launch
+                val lastTick = maxOf(
+                    run.activeStreamLastTokenMs,
+                    run.acpClient?.getLastStreamActivityMs() ?: 0L,
+                    run.openCodeClient?.getLastStreamActivityMs() ?: 0L,
+                )
+                if (lastTick > resumeTs) return@launch
+                if (run.retrySleepStartedMs > resumeTs) return@launch
+                val healthy = when {
+                    run.isHermes -> run.acpClient?.probeOrRecoverAfterResume() ?: true
+                    run.openCodeClient != null -> run.openCodeClient?.probeOrRecoverAfterResume() ?: true
+                    else -> true
+                }
+                if (!healthy && isRunStillActive(run)) {
+                    withContext(Dispatchers.Main) {
+                        if (isRunStillActive(run)) {
+                            handleError(run, "Agent stream stalled while switching apps. Tap Retry to continue.")
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     private val messageQueueManager by lazy { MessageQueueManager.getInstance(appContext) }
 
@@ -365,7 +411,8 @@ class AIRequestHandler(
 
         synchronized(run.streamCoalesceLock) {
             if (run.pendingStreamText != null) {
-                textToDisplay = run.pendingStreamText
+                textToDisplay = com.tom.rv2ide.artificial.tools.RawToolCallFallbackParser
+                    .stripRawToolMarkupForDisplay(run.pendingStreamText!!)
                 run.pendingStreamText = null
             }
             if (run.pendingToolStatus != null) {
@@ -558,7 +605,8 @@ class AIRequestHandler(
 
         synchronized(run.streamCoalesceLock) {
             if (run.pendingStreamText != null) {
-                textToFlush = run.pendingStreamText
+                textToFlush = com.tom.rv2ide.artificial.tools.RawToolCallFallbackParser
+                    .stripRawToolMarkupForDisplay(run.pendingStreamText!!)
                 run.pendingStreamText = null
             }
             if (run.pendingToolStatus != null) {
@@ -604,10 +652,15 @@ class AIRequestHandler(
         for (run in activeRunsBySession.values) {
             flushRunBuffersSync(run)
         }
-        sessionManager?.persistAndFlushSync()
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            sessionManager?.flushNow()
+        } else {
+            sessionManager?.persistAndFlushSync()
+        }
     }
 
     fun interruptAllActiveRunsAndFlushSync() {
+        val isMain = Looper.myLooper() == Looper.getMainLooper()
         val runs = activeRunsBySession.values.toList()
         activeRunsBySession.clear()
         ActionPolicyGate.cancelHold()
@@ -621,7 +674,11 @@ class AIRequestHandler(
             }
             val ocToCancel = run.openCodeClient
             if (ocToCancel != null) {
-                ocToCancel.cancelAndAbortSync(timeoutMs = 700L)
+                if (isMain) {
+                    runCatching { ocToCancel.cancel() }
+                } else {
+                    ocToCancel.cancelAndAbortSync(timeoutMs = 700L)
+                }
             }
             (run.isolatedAgent as? StreamingToolCapableAgent)?.clearSteeringQueue()
             (run.isolatedAgent as? StreamingToolCapableAgent)?.cancelActiveRequest()
@@ -648,7 +705,11 @@ class AIRequestHandler(
         if (runs.isEmpty()) {
             aiAgent.cancelActiveRequest()
         }
-        sessionManager?.persistAndFlushSync()
+        if (isMain) {
+            sessionManager?.flushNow()
+        } else {
+            sessionManager?.persistAndFlushSync()
+        }
         stopForegroundServiceIfIdle()
     }
 
@@ -874,7 +935,8 @@ class AIRequestHandler(
         val providerId = aiAgent.getCurrentProviderId()
         val providerName = aiAgent.getCurrentProviderName()
         val modelId = overrideModelId?.takeIf { it.isNotBlank() } ?: (getActiveModelId?.invoke() ?: "")
-        val isolated = aiAgent.createIsolatedAgent(providerId)
+        val isOpenCodeLocked = com.tom.rv2ide.artificial.opencode.OpenCodeAuthClient.isOpenCodeProviderOrModel(providerId, modelId)
+        val isolated = if (isOpenCodeLocked) null else aiAgent.createIsolatedAgent(providerId)
 
         val userCreatedAtMs = System.currentTimeMillis()
         val userMsg = if (appendUserTurn) {
@@ -931,7 +993,15 @@ class AIRequestHandler(
         val terminalCallbackDispatched = AtomicBoolean(false)
         ActionPolicyGate.initForegroundTracking(appContext)
         AgentExecutionService.onStopRequestedListener = { cancel() }
-        val engineTag = when (sessionManager?.getConversationEngine(resolvedSessionId)) {
+        val convEngineType = if (isOpenCodeLocked) {
+            sessionManager?.setConversationEngine(resolvedSessionId, com.tom.rv2ide.artificial.chat.AgentEngineType.OPENCODE)
+            com.tom.rv2ide.artificial.chat.AgentEngineType.OPENCODE
+        } else {
+            sessionManager?.getConversationEngine(resolvedSessionId)
+                ?: com.tom.rv2ide.artificial.chat.AgentEngineType.CURSED
+        }
+        com.tom.rv2ide.lifecycle.ToolchainLifecycleManager.onAgentTurnStarted(convEngineType)
+        val engineTag = when (convEngineType) {
             com.tom.rv2ide.artificial.chat.AgentEngineType.HERMES -> "CURSED ACS · Hermes working..."
             com.tom.rv2ide.artificial.chat.AgentEngineType.OPENCODE -> "CURSED ACS · OpenCode working..."
             else -> "CURSED ACS · Agent working..."
@@ -985,29 +1055,73 @@ class AIRequestHandler(
                 }
             } catch (e: Exception) {
                 val err = e.message.orEmpty().lowercase()
+                val isOpenCodeProv = com.tom.rv2ide.artificial.opencode.OpenCodeAuthClient.isOpenCodeProviderOrModel(run.providerId, run.modelId)
                 val isQuotaError = err.contains("quota") || err.contains("rate limit") || err.contains("429") ||
                     err.contains("402") || err.contains("credit") || err.contains("balance") ||
-                    err.contains("free-models-per-day") || err.contains("resource_exhausted")
+                    err.contains("free-models-per-day") || err.contains("resource_exhausted") ||
+                    (isOpenCodeProv && com.tom.rv2ide.artificial.opencode.OpenCodeAuthClient.isFreeTierOrQuotaLimitError(e.message, isOpenCodeContext = true))
                 if (isQuotaError && isRunStillActive(run)) {
                     val ctx = appContext
                     val registry = com.tom.rv2ide.artificial.auth.OAuthAccountRegistry.getInstance(ctx)
                     val currentAcc = registry.getActiveAccount(run.providerId)
                     if (currentAcc != null) {
-                        val (_, nextAcc) = registry.rotateToNextHealthyAccount(
-                            provider = run.providerId,
-                            failingAccountId = currentAcc.id,
-                            isExhausted = err.contains("quota") || err.contains("402") || err.contains("credit"),
-                            cooldownSeconds = 120L
-                        )
+                        val nextAcc = if (isOpenCodeProv) {
+                            // Never stamp cooldown/exhaustion lockouts on OpenCode accounts.
+                            registry.getAccounts(run.providerId).firstOrNull {
+                                it.id != currentAcc.id && it.status != com.tom.rv2ide.artificial.auth.OAuthAccountStatus.EXPIRED
+                            }
+                        } else {
+                            registry.rotateToNextHealthyAccount(
+                                provider = run.providerId,
+                                failingAccountId = currentAcc.id,
+                                isExhausted = err.contains("quota") || err.contains("402") || err.contains("credit"),
+                                cooldownSeconds = 120L,
+                                confirmedExhaustion = false
+                            ).second
+                        }
                         if (nextAcc != null && nextAcc.accessToken.isNotBlank() && nextAcc.id != currentAcc.id) {
-                            withContext(Dispatchers.Main) {
-                                if (isRunStillActive(run) && isDisplayed(run.sessionId)) {
-                                    toolStatusBanner?.text = "Quota reached. Auto-switching to ${nextAcc.email.ifBlank { "Fallback Account" }}..."
-                                    statusText?.text = "Switching to fallback account ${nextAcc.email}..."
+                            val rawNext = nextAcc.email.ifBlank { "Fallback Account" }
+                            val masked = if (rawNext.contains("@")) com.tom.rv2ide.artificial.auth.EmailMasker.maskEmail(rawNext, hidden = true) else rawNext
+                            if (isOpenCodeProv) {
+                                android.os.Handler(android.os.Looper.getMainLooper()).post {
+                                    runCatching {
+                                        android.widget.Toast.makeText(ctx, "Switched OpenCode account to $masked", android.widget.Toast.LENGTH_SHORT).show()
+                                    }
                                 }
                             }
-                            com.tom.rv2ide.artificial.secrets.SecureKeyStore.putProviderApiKey(ctx, run.providerId, nextAcc.accessToken)
-                            run.isolatedAgent?.reinitializeWithNewModel(nextAcc.accessToken, ctx)
+                            withContext(Dispatchers.Main) {
+                                if (isRunStillActive(run) && isDisplayed(run.sessionId)) {
+                                    toolStatusBanner?.text = "Switching to $masked..."
+                                    statusText?.text = "Switching to fallback account $masked..."
+                                }
+                            }
+                            if (!isOpenCodeProv) {
+                                com.tom.rv2ide.artificial.secrets.SecureKeyStore.putProviderApiKey(ctx, run.providerId, nextAcc.accessToken)
+                                run.isolatedAgent?.reinitializeWithNewModel(nextAcc.accessToken, ctx)
+                            }
+                            try {
+                                terminalCallbackDispatched.set(false)
+                                executeAIRequest(run, terminalCallbackDispatched)
+                                return@launch
+                            } catch (retryEx: Exception) {
+                                if (retryEx is CancellationException) throw retryEx
+                            }
+                        }
+                    } else if (isOpenCodeProv) {
+                        val ocAuth = com.tom.rv2ide.artificial.opencode.OpenCodeAuthClient.getInstance(ctx)
+                        val (_, nextCred) = ocAuth.rotateToNextHealthyCredential(
+                            isExhausted = false,
+                            modelId = run.modelId,
+                            workspaceDir = resolveLiveProjectRoot()
+                        )
+                        if (nextCred != null) {
+                            val rawNext = nextCred.email.ifBlank { nextCred.label }
+                            val masked = if (rawNext.contains("@")) com.tom.rv2ide.artificial.auth.EmailMasker.maskEmail(rawNext, hidden = true) else rawNext
+                            android.os.Handler(android.os.Looper.getMainLooper()).post {
+                                runCatching {
+                                    android.widget.Toast.makeText(ctx, "Switched OpenCode account to $masked", android.widget.Toast.LENGTH_SHORT).show()
+                                }
+                            }
                             try {
                                 terminalCallbackDispatched.set(false)
                                 executeAIRequest(run, terminalCallbackDispatched)
@@ -1115,8 +1229,14 @@ class AIRequestHandler(
         if (problemRegistry.getActiveEditorFile()?.absolutePath != activeEditorFile?.absolutePath) {
             problemRegistry.setActiveEditorFile(activeEditorFile)
         }
-        val engine = sessionManager?.getConversationEngine(run.sessionId)
-            ?: com.tom.rv2ide.artificial.chat.AgentEngineType.CURSED
+        val isOpenCodeForced = com.tom.rv2ide.artificial.opencode.OpenCodeAuthClient.isOpenCodeProviderOrModel(run.providerId, run.modelId)
+        val engine = if (isOpenCodeForced) {
+            sessionManager?.setConversationEngine(run.sessionId, com.tom.rv2ide.artificial.chat.AgentEngineType.OPENCODE)
+            com.tom.rv2ide.artificial.chat.AgentEngineType.OPENCODE
+        } else {
+            sessionManager?.getConversationEngine(run.sessionId)
+                ?: com.tom.rv2ide.artificial.chat.AgentEngineType.CURSED
+        }
 
         val projectRoot = resolveLiveProjectRoot()
         if (projectRoot != null && projectRoot.exists() && projectRoot.isDirectory) {
@@ -1135,12 +1255,13 @@ class AIRequestHandler(
             }
         }
 
-        if (engine == com.tom.rv2ide.artificial.chat.AgentEngineType.HERMES) {
-            executeHermesRequest(run, terminalCallbackDispatched)
+        // Hard runtime guard: OpenCode / Zen models ALWAYS dispatch to native OpenCodeClient, never CURSED (46 tools) or Hermes.
+        if (isOpenCodeForced || engine == com.tom.rv2ide.artificial.chat.AgentEngineType.OPENCODE) {
+            executeOpenCodeRequest(run, terminalCallbackDispatched)
             return
         }
-        if (engine == com.tom.rv2ide.artificial.chat.AgentEngineType.OPENCODE) {
-            executeOpenCodeRequest(run, terminalCallbackDispatched)
+        if (engine == com.tom.rv2ide.artificial.chat.AgentEngineType.HERMES) {
+            executeHermesRequest(run, terminalCallbackDispatched)
             return
         }
         val cursedCallback = object : AIAgentManager.AIAgentCallback {
@@ -1201,10 +1322,9 @@ class AIRequestHandler(
                         recordStreamTokenTick(run)
                     }
                     run.streamedOutputChars = maxOf(run.streamedOutputChars + delta.length, fullTextSoFar.length)
-                    val safeText = com.tom.rv2ide.artificial.tools.RawToolCallFallbackParser.stripRawToolMarkupForDisplay(fullTextSoFar)
                     synchronized(run.streamCoalesceLock) {
                         if (!isRunStillActive(run)) return
-                        run.pendingStreamText = safeText
+                        run.pendingStreamText = fullTextSoFar
                     }
                     ensureCoalesceTicker(run)
                 }
@@ -1463,13 +1583,24 @@ class AIRequestHandler(
                 rollbackSessionId = if (filteredFiles.isNotEmpty()) r.rollbackSessionId else null
             )
         }
-        val chatMods = enrichFileModificationsWithDiffs(
-            modifications = visibleModifications,
-            rollbackSessionId = report?.rollbackSessionId
-        )
+        val quickMods = visibleModifications.map { mod ->
+            val fileObj = File(mod.filePath)
+            val cached = run.inFlightFileMods[mod.filePath]
+            ChatFileModification(
+                filePath = mod.filePath,
+                fileName = fileObj.name,
+                isNewFile = mod.isNewFile || cached?.isNewFile == true,
+                success = mod.success,
+                statusMessage = if (mod.success) (if (mod.isNewFile) "Created" else "Modified") else "Failed",
+                linesAdded = cached?.linesAdded ?: 0,
+                linesRemoved = cached?.linesRemoved ?: 0,
+                unifiedDiff = cached?.unifiedDiff
+            )
+        }
 
         flushPendingActivityEventsOnTerminal(run)
         resetStreamBuffers(run)
+        resumeWatchdogJobs.remove(run.reqId)?.cancel()
         val (compMs, finalOut, tokPerSec) = computeFinalTurnMetrics(run)
         restorePrimaryModelIfBackupOverride(run)
 
@@ -1486,7 +1617,7 @@ class AIRequestHandler(
                 messageId = msgId,
                 finalModelText = safeResponse,
                 citations = getRunCitations(run),
-                fileModifications = chatMods,
+                fileModifications = quickMods,
                 completionReport = report,
                 requestStartMs = run.turnRequestStartMs,
                 firstTokenMs = run.turnFirstTokenMs,
@@ -1494,8 +1625,39 @@ class AIRequestHandler(
                 outputTokens = finalOut,
                 tokensPerSecond = tokPerSec
             )
-            bindTurnCheckpointIfAny(run, report, chatMods)
+            bindTurnCheckpointIfAny(run, report, quickMods)
             triggerAiAutoRenamingIfEligible(run)
+
+            if (visibleModifications.isNotEmpty()) {
+                val rollbackId = report?.rollbackSessionId
+                val sid = run.sessionId
+                lifecycleScope.launch(Dispatchers.IO) {
+                    val computedMods = kotlinx.coroutines.withTimeoutOrNull(4_000L) {
+                        enrichFileModificationsWithDiffs(visibleModifications, rollbackId)
+                    } ?: return@launch
+                    val hasRichDiffs = computedMods.any {
+                        it.linesAdded > 0 || it.linesRemoved > 0 || !it.unifiedDiff.isNullOrBlank()
+                    }
+                    if (!hasRichDiffs && computedMods == quickMods) return@launch
+                    withContext(Dispatchers.Main) {
+                        val sm = sessionManager ?: return@withContext
+                        val conv = sm.getConversation(sid) ?: return@withContext
+                        var updated = false
+                        val newMsgs = conv.messages.map { m ->
+                            if (m.id == msgId) {
+                                updated = true
+                                m.copy(fileModifications = computedMods)
+                            } else {
+                                m
+                            }
+                        }
+                        if (updated) {
+                            sm.updateConversationMessages(sid, newMsgs)
+                            onMessageDiffCardUpdated?.invoke(sid, msgId)
+                        }
+                    }
+                }
+            }
         }
 
         if (showOnScreen && visibleModifications.isNotEmpty()) {
@@ -1535,7 +1697,9 @@ class AIRequestHandler(
             null
         }
         val entries = journal?.entries?.values?.toList().orEmpty()
-        return modifications.map { mod ->
+        return modifications.filterNot { mod ->
+            com.tom.rv2ide.artificial.rollback.ShadowGitCheckpointManager.isIgnoredBuildArtifact(mod.filePath)
+        }.map { mod ->
             val fileObj = File(mod.filePath)
             val normPath = mod.filePath.replace('\\', '/')
             val canonicalMod = runCatching { fileObj.canonicalPath.replace('\\', '/') }.getOrDefault(normPath)
@@ -1544,7 +1708,10 @@ class AIRequestHandler(
                 val canon = entry.canonicalPath.replace('\\', '/')
                 rel == normPath || canon == normPath || canon == canonicalMod || normPath.endsWith("/$rel")
             } ?: entries.filter { File(it.relativePath).name == fileObj.name }.singleOrNull()
-            if (journalEntry != null) {
+            if (journalEntry != null &&
+                (journalEntry.originalContent?.length ?: 0) <= 262_144 &&
+                (journalEntry.latestWrittenContent?.length ?: 0) <= 262_144
+            ) {
                 val diff = com.tom.rv2ide.artificial.diff.DiffEngine.computeDiff(
                     relativePath = journalEntry.relativePath,
                     originalContent = journalEntry.originalContent,
@@ -1835,10 +2002,9 @@ class AIRequestHandler(
                     recordStreamTokenTick(run)
                 }
                 run.streamedOutputChars = maxOf(run.streamedOutputChars + delta.length, fullTextSoFar.length)
-                val safeText = com.tom.rv2ide.artificial.tools.RawToolCallFallbackParser.stripRawToolMarkupForDisplay(fullTextSoFar)
                 synchronized(run.streamCoalesceLock) {
                     if (!isRunStillActive(run)) return
-                    run.pendingStreamText = safeText
+                    run.pendingStreamText = fullTextSoFar
                 }
                 ensureCoalesceTicker(run)
             }
@@ -2064,10 +2230,10 @@ class AIRequestHandler(
         }
 
         val statusBanner = when {
-            forceVisionBridge -> "👁 Native vision failed — analyzing image via Vision Bridge..."
-            modelVisionCapable && forceBridgeOnVision -> "👁 Force Vision Bridge enabled — analyzing image..."
+            forceVisionBridge -> "👁 Native vision failed — analyzing image(s) via Vision Bridge..."
+            modelVisionCapable && forceBridgeOnVision -> "👁 Force Vision Bridge enabled — analyzing image(s)..."
             autoDetectedLocalImage != null -> "👁 Detected local image (${autoDetectedLocalImage.first.name}) — analyzing via Vision Bridge..."
-            else -> "👁 Analyzing image via Vision Bridge..."
+            else -> "👁 Analyzing image(s) via Vision Bridge..."
         }
         callback.onProcessing(statusBanner)
         callback.onToolStatus(statusBanner)
@@ -2075,9 +2241,9 @@ class AIRequestHandler(
 
         val bridgeStartMs = System.currentTimeMillis()
         val bridgeMgr = com.tom.rv2ide.artificial.vision.VisionBridgeManager.getInstance(appContext)
-        val bridgeRes = bridgeMgr.analyzeImage(
-            imageBase64 = imgB64,
-            imageMimeType = imgMime,
+        val decodedImages = com.tom.rv2ide.artificial.vision.VisionBridgeManager.decodeMultiImagePayload(imgB64, imgMime)
+        val bridgeRes = bridgeMgr.analyzeImages(
+            images = decodedImages,
             userQuestion = run.submittedUserRequest
         )
         if (!bridgeRes.success || bridgeRes.analysisText.isBlank()) {
@@ -2087,7 +2253,8 @@ class AIRequestHandler(
         }
 
         val bridgeDurationMs = (System.currentTimeMillis() - bridgeStartMs).coerceAtLeast(0L)
-        val badgeTitle = "👁 Vision Bridge: ${bridgeRes.modelId}"
+        val countTag = if (decodedImages.size > 1) " · ${decodedImages.size} imgs" else ""
+        val badgeTitle = "👁 Vision Bridge: ${bridgeRes.modelId}$countTag"
         callback.onToolStatus(badgeTitle)
         callback.onActivityEvent(
             AgentActivityEvent(
@@ -2166,10 +2333,9 @@ class AIRequestHandler(
                     recordStreamTokenTick(run)
                 }
                 run.streamedOutputChars = maxOf(run.streamedOutputChars + delta.length, fullTextSoFar.length)
-                val safeText = com.tom.rv2ide.artificial.tools.RawToolCallFallbackParser.stripRawToolMarkupForDisplay(fullTextSoFar)
                 synchronized(run.streamCoalesceLock) {
                     if (!isRunStillActive(run)) return
-                    run.pendingStreamText = safeText
+                    run.pendingStreamText = fullTextSoFar
                 }
                 ensureCoalesceTicker(run)
             }

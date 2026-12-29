@@ -132,7 +132,7 @@ internal class AndroidProjectImpl(
     val library = copy(lib)
 
     for (dependency in item.dependencies) {
-      val dep = fillLibrary(dependency, libraries, seen)!!
+      val dep = fillLibrary(dependency, libraries, seen) ?: continue
       library.dependencies.add(dep.key)
     }
 

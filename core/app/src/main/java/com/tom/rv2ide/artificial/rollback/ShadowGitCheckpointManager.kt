@@ -60,7 +60,7 @@ object ShadowGitCheckpointManager {
 
     private val log = LoggerFactory.getLogger(ShadowGitCheckpointManager::class.java)
     private const val MAX_CHECKPOINTS_PER_WORKSPACE = 30
-    private const val GIT_TIMEOUT_SEC = 10L
+    private const val GIT_TIMEOUT_SEC = 4L
     private val workspaceLocks = ConcurrentHashMap<String, ReentrantLock>()
 
     private val SHADOW_EXCLUDES = listOf(
@@ -144,7 +144,11 @@ object ShadowGitCheckpointManager {
         val low = dirName.trim().lowercase(java.util.Locale.ROOT)
         return low in IGNORED_ARTIFACT_DIRS ||
             low.startsWith("offline_build_") ||
+            low.startsWith("dump") ||
             low == ".git" ||
+            low == ".work" ||
+            low == ".tmp" ||
+            low == ".cache" ||
             low == "node_modules" ||
             low == ".acs" ||
             low == ".idea" ||

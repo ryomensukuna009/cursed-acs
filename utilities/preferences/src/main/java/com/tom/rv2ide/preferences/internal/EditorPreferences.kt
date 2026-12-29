@@ -38,6 +38,7 @@ object EditorPreferences {
   const val AUTO_SAVE = "idepref_editor_autoSave"
   const val KEYBOARD_SUGGESTIONS = "idepref_editor_show_keyboard_suggestions"
   const val AUTO_SAVE_TWO = "auto_save_enabled"
+  const val AUTO_BUILD_ON_SAVE = "idepref_editor_autoBuildOnSave"
   private const val AUTO_SAVE_DEFAULT_MIGRATED = "auto_save_default_off_v47b_migrated"
   const val KEY_STRING_EXT_HELPER = "editor_stringExtHelper"
   const val FONT_LIGATURES = "idepref_editor_fontLigatures"
@@ -54,6 +55,7 @@ object EditorPreferences {
   const val STICKY_SCROLL_ENABLED = "idepref_editor_stickyScrollEnabled"
   const val PIN_LINE_NUMBERS = "idepref_editor_pinLineNumbers"
   const val SHOW_LINE_NUMBERS = "idepref_editor_showLineNumbers"
+  const val ENABLE_INTELLISENSE = "idepref_editor_enableIntelliSense"
 
   const val COLOR_SCHEME = "idepref_editor_colorScheme"
   const val SYNTAX_ENGINE = "idepref_editor_syntaxEngine"
@@ -155,6 +157,10 @@ object EditorPreferences {
       prefManager.putBoolean(AUTO_SAVE_TWO, value)
     }
 
+  /** Saving a file must never launch an automatic project build. */
+  val autoBuildOnSave: Boolean
+    get() = false
+
   var keyboardSuggestions: Boolean
     get() = prefManager.getBoolean(KEYBOARD_SUGGESTIONS, true)
     set(value) {
@@ -240,4 +246,19 @@ object EditorPreferences {
   var showLineNumbers: Boolean
     get() = prefManager.getBoolean(SHOW_LINE_NUMBERS, true)
     set(value) = prefManager.putBoolean(SHOW_LINE_NUMBERS, value)
+
+  @Volatile private var cachedEnableIntelliSense: Boolean? = null
+
+  var enableIntelliSense: Boolean
+    get() =
+        cachedEnableIntelliSense
+            ?: prefManager.getBoolean(ENABLE_INTELLISENSE, true).also {
+              cachedEnableIntelliSense = it
+            }
+    set(value) {
+      cachedEnableIntelliSense = value
+      prefManager.putBoolean(ENABLE_INTELLISENSE, value)
+    }
+
+  fun isCompletionEnabledFast(): Boolean = enableIntelliSense
 }

@@ -5,7 +5,7 @@
     android:id="@+id/chatRootLayout"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
-    android:background="@color/ai_canvas_bg"
+    android:background="?attr/dsBg"
     android:orientation="vertical">
 
     <!-- 1. Clean Dual-Theme Top Bar -->
@@ -370,7 +370,7 @@
                 android:gravity="center"
                 android:paddingHorizontal="10dp"
                 android:text="Continue"
-                android:textColor="@color/ai_accent_indigo"
+                android:textColor="?attr/dsAccent"
                 android:textSize="11.5sp"
                 android:textStyle="bold" />
 
@@ -503,7 +503,7 @@
                 android:focusable="true"
                 android:gravity="center"
                 android:text="Browse All Project Files…"
-                android:textColor="@color/ai_accent_indigo"
+                android:textColor="?attr/dsAccent"
                 android:textSize="12sp"
                 android:textStyle="bold"
                 android:visibility="gone" />
@@ -597,7 +597,7 @@
                         android:layout_height="wrap_content"
                         android:layout_marginEnd="6dp"
                         android:text="Queued (0)"
-                        android:textColor="@color/ai_accent_indigo"
+                        android:textColor="?attr/dsAccent"
                         android:textSize="11sp"
                         android:textStyle="bold" />
 
@@ -778,7 +778,7 @@
                     android:paddingHorizontal="8dp"
                     android:paddingVertical="3dp"
                     android:text="Switch"
-                    android:textColor="@color/ai_accent_indigo"
+                    android:textColor="?attr/dsAccent"
                     android:textSize="11sp"
                     android:textStyle="bold" />
             </LinearLayout>
@@ -789,43 +789,42 @@
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:gravity="center_vertical"
-                android:orientation="horizontal"
+                android:orientation="vertical"
                 android:paddingHorizontal="10dp"
                 android:paddingTop="10dp"
                 android:visibility="gone">
 
-                <FrameLayout
-                    android:id="@+id/attachedImageContainer"
-                    android:layout_width="wrap_content"
+                <LinearLayout
+                    android:id="@+id/attachedImagesSection"
+                    android:layout_width="match_parent"
                     android:layout_height="wrap_content"
-                    android:layout_marginEnd="8dp"
+                    android:layout_marginBottom="4dp"
+                    android:orientation="vertical"
                     android:visibility="gone">
 
-                    <com.google.android.material.imageview.ShapeableImageView
-                        android:id="@+id/attachedImagePreview"
-                        android:layout_width="52dp"
-                        android:layout_height="52dp"
-                        android:scaleType="centerCrop"
-                        app:shapeAppearanceOverlay="@style/ShapeAppearance.Obsidian.Corner6" />
+                    <TextView
+                        android:id="@+id/tvAttachedImagesCount"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_marginBottom="4dp"
+                        android:textColor="?attr/dsTextSecondary"
+                        android:textSize="11sp"
+                        android:textStyle="bold" />
 
-                    <FrameLayout
-                        android:id="@+id/btnRemoveAttachedImage"
-                        android:layout_width="18dp"
-                        android:layout_height="18dp"
-                        android:layout_gravity="top|end"
-                        android:background="@drawable/bg_ai_chip_6dp"
-                        android:clickable="true"
-                        android:contentDescription="Remove image"
-                        android:focusable="true">
+                    <HorizontalScrollView
+                        android:id="@+id/attachedImagesScroll"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:scrollbars="none">
 
-                        <ImageView
-                            android:layout_width="11dp"
-                            android:layout_height="11dp"
-                            android:layout_gravity="center"
-                            android:src="@drawable/ic_lucide_x"
-                            app:tint="?attr/dsTextPrimary" />
-                    </FrameLayout>
-                </FrameLayout>
+                        <LinearLayout
+                            android:id="@+id/attachedImagesContainer"
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:gravity="center_vertical"
+                            android:orientation="horizontal" />
+                    </HorizontalScrollView>
+                </LinearLayout>
 
                 <LinearLayout
                     android:id="@+id/attachedFileContainer"

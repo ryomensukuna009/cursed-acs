@@ -190,11 +190,36 @@ open class EditorActionsMenu(val editor: IDEEditor) :
     }
   }
 
+  private val insertHandleCheckRunnable =
+      object : Runnable {
+        override fun run() {
+          if (!isShowing || editor.cursor.isSelected) {
+            return
+          }
+          if (!touchHandler.shouldDrawInsertHandle()) {
+            dismiss()
+          } else {
+            editor.postDelayedInLifecycle(this, 100L)
+          }
+        }
+      }
+
   protected open fun onHandleStateChanged(
       event: HandleStateChangeEvent,
   ) {
     if (event.isHeld) {
       postDisplay()
+    } else if (
+        !event.editor.cursor.isSelected &&
+            event.handleType == HandleStateChangeEvent.HANDLE_TYPE_INSERT
+    ) {
+      editor.postInLifecycle {
+        if (!editor.cursor.isSelected && !touchHandler.hasAnyHeldHandle()) {
+          displayWindow()
+          editor.removeCallbacks(insertHandleCheckRunnable)
+          editor.postDelayedInLifecycle(insertHandleCheckRunnable, 100L)
+        }
+      }
     }
   }
 
@@ -212,7 +237,7 @@ open class EditorActionsMenu(val editor: IDEEditor) :
       return
     }
     dismiss()
-    if (!editor.cursor.isSelected) {
+    if (!editor.cursor.isSelected && !touchHandler.shouldDrawInsertHandle()) {
       return
     }
     editor.postDelayed(
@@ -245,6 +270,9 @@ open class EditorActionsMenu(val editor: IDEEditor) :
 
   @JvmOverloads
   open fun displayWindow(update: Boolean = false) {
+    if (!update) {
+      prepareWindowContents()
+    }
     var top: Int
     val cursor = editor.cursor
     top =
@@ -257,27 +285,27 @@ open class EditorActionsMenu(val editor: IDEEditor) :
         } else {
           selectTop(editor.insertHandleDescriptor.position)
         }
-    top = max(0, min(top, editor.height - height - 5))
+    val effectiveHeight = if (this.height == 0) contentHeight else this.height
+    top = max(0, min(top, editor.height - effectiveHeight - 5))
     val handleLeftX = editor.getOffset(editor.cursor.leftLine, editor.cursor.leftColumn)
     val handleRightX = editor.getOffset(editor.cursor.rightLine, editor.cursor.rightColumn)
     val panelX = computePanelX(cursor, handleLeftX, handleRightX)
     setLocationAbsolutely(panelX, top)
     if (!update) {
-      show()
+      super.show()
     }
   }
 
   private fun computePanelX(cursor: Cursor, handleLeftX: Float, handleRightX: Float): Int {
+    val margin = SizeUtils.dp2px(8f)
+    val effectiveWidth = if (width > 0) width else min(editor.width - SizeUtils.dp2px(45f), list.measuredWidth).coerceAtLeast(0)
     return if (cursor.isSelected) {
-      ((handleLeftX + handleRightX) / 2f).toInt()
+      val center = ((handleLeftX + handleRightX) / 2f).toInt()
+      val halfW = effectiveWidth / 2
+      (center - halfW).coerceIn(margin, max(margin, editor.width - effectiveWidth - margin))
     } else {
-      var x = (handleLeftX - (width / 2f)).toInt()
-      if (x <= 0) {
-        x = (handleRightX + SizeUtils.dp2px(10f)).toInt()
-      } else if (x >= editor.width) {
-        x = editor.width - SizeUtils.dp2px(10f)
-      }
-      x
+      val x = (handleLeftX - (effectiveWidth / 2f)).toInt()
+      x.coerceIn(margin, max(margin, editor.width - effectiveWidth - margin))
     }
   }
 
@@ -336,24 +364,27 @@ open class EditorActionsMenu(val editor: IDEEditor) :
     }
   }
 
-  override fun show() {
+  private fun prepareWindowContents() {
     if (list.parent != null) {
       (list.parent as ViewGroup).removeView(list)
     }
-  
+
     this.list.layoutManager = LinearLayoutManager(editor.context, RecyclerView.HORIZONTAL, false)
-    
+
     if (this.list.itemDecorationCount == 0) {
       this.list.addItemDecoration(DividerItemDecoration(editor.context))
     }
-  
+
     fillMenu()
-  
     measureActionsList()
-  
-    val height = list.measuredHeight
-    val width = min(editor.width - SizeUtils.dp2px(45f), list.measuredWidth)
-    setSize(width, height)
+
+    val measuredH = list.measuredHeight
+    val measuredW = min(editor.width - SizeUtils.dp2px(45f), list.measuredWidth)
+    setSize(measuredW, measuredH)
+  }
+
+  override fun show() {
+    prepareWindowContents()
     super.show()
   }
 

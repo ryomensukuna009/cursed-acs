@@ -1,6 +1,3 @@
--ignorewarnings
-
--dontwarn **
 -dontnote **
 
 # Standard R8 Release Obfuscation & Hardening
@@ -74,8 +71,41 @@
 -keep class com.tom.rv2ide.artificial.** { *; }
 -keep interface com.tom.rv2ide.artificial.** { *; }
 -keep enum com.tom.rv2ide.artificial.** { *; }
+-keepclassmembers class com.tom.rv2ide.artificial.** {
+    *** Companion;
+}
+
+# Preserve Toolchain analyzer, compatibility matrix, package manager, auto-fix & lifecycle orchestration
+-keep class com.tom.rv2ide.toolchain.** { *; }
+-keep interface com.tom.rv2ide.toolchain.** { *; }
+-keep enum com.tom.rv2ide.toolchain.** { *; }
+-keepclassmembers class com.tom.rv2ide.toolchain.** {
+    *** Companion;
+}
+-keep class com.tom.rv2ide.lifecycle.** { *; }
+
+# Preserve v4.2.0-v5.0.0 build log, path sanitizer, palette & official build info utilities
+-keep class com.tom.rv2ide.utils.BuildLogErrorExtractor { *; }
+-keep class com.tom.rv2ide.utils.BuildLogErrorExtractor$** { *; }
+-keep class com.tom.rv2ide.utils.ProjectPathSanitizer { *; }
+-keep class com.tom.rv2ide.utils.ProjectPathSanitizer$** { *; }
+-keep class com.tom.rv2ide.utils.FileTypeColorPalette { *; }
+-keep class com.tom.rv2ide.utils.FileTypeColorPalette$** { *; }
+-keep class com.tom.rv2ide.utils.BuildInfoUtils { *; }
+-keep class com.tom.rv2ide.utils.BuildInfoUtils$** { *; }
+
+# Preserve fast regex syntax language, completion window, and virtualized large-file viewer
+-keep class com.tom.rv2ide.editor.language.FastRegexSyntaxLanguage { *; }
+-keep class com.tom.rv2ide.editor.language.FastRegexSyntaxLanguage$** { *; }
+-keep class com.tom.rv2ide.editor.ui.EditorCompletionWindow { *; }
+-keep class com.tom.rv2ide.editor.ui.EditorCompletionWindow$** { *; }
+-keep class com.tom.rv2ide.ui.VirtualizedLargeFileView { *; }
+-keep class com.tom.rv2ide.ui.VirtualizedLargeFileView$** { *; }
 
 # Preserve LSP completion, signature, edit, and snippet models
+-keep class com.tom.rv2ide.lsp.** { *; }
+-keep interface com.tom.rv2ide.lsp.** { *; }
+-keep enum com.tom.rv2ide.lsp.** { *; }
 -keep class com.tom.rv2ide.lsp.models.** { *; }
 -keep class com.tom.rv2ide.lsp.edits.** { *; }
 -keep class com.tom.rv2ide.lsp.api.** { *; }
@@ -103,26 +133,65 @@
 # Android builder model interfaces
 -keep class com.android.** { *; }
 
-# Tooling API classes
+# Tooling API & Project manager interfaces / model proxies
 -keep class com.tom.rv2ide.tooling.** { *; }
+-keep interface com.tom.rv2ide.tooling.** { *; }
+-keep enum com.tom.rv2ide.tooling.** { *; }
+-keep class com.tom.rv2ide.projects.** { *; }
+-keep interface com.tom.rv2ide.projects.** { *; }
+-keep enum com.tom.rv2ide.projects.** { *; }
 
 # Builder model implementations
 -keep class com.tom.rv2ide.builder.model.** { *; }
 
-# Eclipse
+# Eclipse & LSP4J / JSON-RPC interfaces & models
 -keep class org.eclipse.** { *; }
+-keep class org.eclipse.lsp4j.** { *; }
+-keep interface org.eclipse.lsp4j.** { *; }
+-keep enum org.eclipse.lsp4j.** { *; }
 
 # JAXP
 -keep class jaxp.** { *; }
 -keep class org.w3c.** { *; }
 -keep class org.xml.** { *; }
 
-# Services
+# Services & ServiceLoader SPI types (prevent R8 from repackaging SPI names into com.tom.rv2ide.obf.* e.g. *.bc)
 -keep @com.google.auto.service.AutoService class ** {
+    <init>(...);
 }
 -keepclassmembers class ** {
     @com.google.auto.service.AutoService <methods>;
 }
+-keep class com.tom.rv2ide.actions.ActionsRegistry { *; }
+-keep class com.tom.rv2ide.actions.internal.DefaultActionsRegistry { *; }
+-keep class com.tom.rv2ide.app.configuration.** { *; }
+-keep class com.tom.rv2ide.indexing.IIndexService { *; }
+-keep class com.tom.rv2ide.lookup.Lookup { *; }
+-keep class com.tom.rv2ide.lookup.internal.DefaultLookup { *; }
+-keep class com.tom.rv2ide.templates.ITemplateProvider { *; }
+-keep class com.tom.rv2ide.templates.ITemplateWidgetViewProvider { *; }
+-keep class com.tom.rv2ide.templates.impl.** { *; }
+-keep class com.tom.rv2ide.ui.themes.IThemeManager { *; }
+-keep class com.tom.rv2ide.ui.themes.ThemeManager { *; }
+-keep class com.tom.rv2ide.xml.resources.ResourceTableRegistry { *; }
+-keep class com.tom.rv2ide.xml.versions.ApiVersionsRegistry { *; }
+-keep class com.tom.rv2ide.xml.widgets.WidgetTableRegistry { *; }
+-keep class ch.qos.logback.classic.spi.Configurator { *; }
+-keep class com.tom.rv2ide.logging.IDELoggingConfigurator { *; }
+-keep class io.ktor.client.HttpClientEngineContainer { *; }
+-keep class io.ktor.serialization.kotlinx.KotlinxSerializationExtensionProvider { *; }
+-keep class kotlin.reflect.jvm.internal.impl.builtins.BuiltInsLoader { *; }
+-keep class kotlin.reflect.jvm.internal.impl.resolve.ExternalOverridabilityCondition { *; }
+-keep class kotlinx.coroutines.CoroutineExceptionHandler { *; }
+-keep class kotlinx.coroutines.internal.MainDispatcherFactory { *; }
+-keep class org.jetbrains.kotlin.builtins.BuiltInsLoader { *; }
+-keep class org.jetbrains.kotlin.compiler.plugin.CommandLineProcessor { *; }
+-keep class org.jetbrains.kotlin.compiler.plugin.CompilerPluginRegistrar { *; }
+-keep class org.jetbrains.kotlin.compiler.plugin.ComponentRegistrar { *; }
+-keep class org.jetbrains.kotlin.resolve.ExternalOverridabilityCondition { *; }
+-keep class org.jetbrains.kotlin.resolve.jvm.jvmSignature.KotlinToJvmSignatureMapper { *; }
+-keep class org.jetbrains.kotlin.util.ModuleVisibilityHelper { *; }
+-keep class org.slf4j.spi.SLF4JServiceProvider { *; }
 
 # EventBus
 -keepclassmembers class ** {
@@ -210,13 +279,18 @@
 -keep,allowobfuscation,allowshrinking class com.google.gson.reflect.TypeToken
 -keep,allowobfuscation,allowshrinking class * extends com.google.gson.reflect.TypeToken
 
-# Kotlinx Serialization
+# Kotlinx Serialization & Kotlin Metadata
+-keep class kotlin.Metadata { *; }
 -keep class kotlinx.serialization.** { *; }
+-keep,includedescriptorclasses class **$$serializer { *; }
 -keep,includedescriptorclasses class com.tom.rv2ide.**$$serializer { *; }
 -keep @kotlinx.serialization.Serializable class * { *; }
 -keepclassmembers class * {
     @kotlinx.serialization.Serializable <fields>;
     *** Companion;
+}
+-keepclasseswithmembers class * {
+    kotlinx.serialization.KSerializer serializer(...);
 }
 
 # CrashBuddy & runtime Class.forName targets
@@ -239,8 +313,44 @@
   *;
 }
 
-# Suppress wissing class warnings
-## These are used in annotation processing process in the Java Compiler
+# Suppress verified optional desktop / JDK / JPMS / JMX / Android-hidden-API transitive warnings
+## Hidden Android framework Binder AIDL interfaces used by SilentInstaller
+-dontwarn android.content.IIntentSender
+-dontwarn android.content.IIntentSender$Stub
+-dontwarn android.content.pm.IPackageInstaller
+-dontwarn android.content.pm.IPackageInstaller$Stub
+-dontwarn android.content.pm.IPackageInstallerSession
+-dontwarn android.content.pm.IPackageInstallerSession$Stub
+-dontwarn android.content.pm.IPackageManager
+-dontwarn android.content.pm.IPackageManager$Stub
+-dontwarn android.os.IUserManager
+-dontwarn android.os.IUserManager$Stub
+
+## Desktop JDK / AWT / ImageIO / JMX / StAX / JPMS / annotation-processing classes in R8, Android tools, JNA, JGit & OpenJDK javac/jdeps
+-dontwarn com.sun.management.HotSpotDiagnosticMXBean
+-dontwarn java.awt.**
+-dontwarn javax.imageio.**
+-dontwarn java.lang.Runtime$Version
+-dontwarn java.lang.module.**
+-dontwarn java.util.spi.ToolProvider
+-dontwarn javax.lang.model.**
+-dontwarn javax.management.**
+-dontwarn javax.tools.**
+-dontwarn javax.xml.stream.**
+-dontwarn jdk.internal.misc.VM
+
+## Older Kotlin stdlib Cloneable default impl referenced by sora-editor
+-dontwarn kotlin.Cloneable$DefaultImpls
+
+## Compile-time annotation & desktop Swing classes referenced by embedded Kotlin compiler / IntelliJ AST classes
+-dontwarn javax.swing.Icon
+-dontwarn kotlin.annotations.jvm.Mutable
+-dontwarn kotlin.annotations.jvm.ReadOnly
+-dontwarn org.jetbrains.annotations.ApiStatus$Obsolete
+-dontwarn org.jetbrains.kotlin.com.google.errorprone.annotations.**
+-dontwarn org.jetbrains.kotlin.com.google.j2objc.annotations.**
+
+## Used in annotation processing process in the Java Compiler
 -dontwarn sun.reflect.annotation.AnnotationParser
 -dontwarn sun.reflect.annotation.AnnotationType
 -dontwarn sun.reflect.annotation.EnumConstantNotPresentExceptionProxy

@@ -307,6 +307,10 @@ constructor(
     if (isReleased) {
       return
     }
+    if (Looper.myLooper() != Looper.getMainLooper()) {
+      post { setLanguageServer(server) }
+      return
+    }
     this.languageServer = server
     server?.also {
       this.languageClient = it.client
@@ -336,8 +340,10 @@ constructor(
     log.info(String.format("Executing command '%s' for completion item.", command.title))
     when (command.command) {
       Command.TRIGGER_COMPLETION -> {
-        val completion = getComponent(EditorAutoCompletion::class.java)
-        completion.requireCompletion()
+        if (EditorPreferences.enableIntelliSense) {
+          val completion = getComponent(EditorAutoCompletion::class.java)
+          completion.requireCompletion()
+        }
       }
 
       Command.TRIGGER_PARAMETER_HINTS -> signatureHelp()
@@ -682,14 +688,44 @@ constructor(
     setupTsLanguageJob = null
     isWordwrap = false
     props.stickyScroll = false
+    props.autoCompletionOnComposing = false
     isHighlightCurrentBlock = false
     isBlockLineEnabled = false
     isHighlightBracketPair = false
     foldedStartLines.clear()
     clearGhostText()
-    setEditorLanguage(EmptyLanguage())
+    setIntelliSenseEnabled(false)
+    val fallbackLang = file?.let {
+      com.tom.rv2ide.editor.language.FastRegexSyntaxLanguage.forFileIfSupported(it)
+    } ?: EmptyLanguage()
+    if (colorScheme == null) {
+      colorScheme = SchemeAndroidIDE.newInstance(context)
+    }
+    setEditorLanguage(fallbackLang)
     setLanguageServer(null)
+    runCatching { editorLanguage?.analyzeManager?.rerun() }
     invalidate()
+  }
+
+  open fun ensureSyntaxHighlightingAndTheme(targetFile: File? = file) {
+    if (isReleased) return
+    if (colorScheme == null) {
+      colorScheme = SchemeAndroidIDE.newInstance(context)
+    }
+    val f = targetFile ?: file
+    if (f != null) {
+      val cur = editorLanguage
+      val needsAttach =
+          cur == null ||
+              (cur is EmptyLanguage &&
+                  com.tom.rv2ide.editor.language.FastRegexSyntaxLanguage.isSupportedCodeFile(f))
+      if (needsAttach) {
+        setupLanguage(f)
+      }
+    }
+    runCatching { editorLanguage?.analyzeManager?.rerun() }
+    invalidate()
+    postInvalidate()
   }
 
   open fun setupLanguage(file: File?) {
@@ -704,7 +740,15 @@ constructor(
       setupTsLanguageJob = null
       editorScope.launch(Dispatchers.Main.immediate) {
         if (!isReleased) {
-          setEditorLanguage(EmptyLanguage())
+          if (colorScheme == null) {
+            colorScheme = SchemeAndroidIDE.newInstance(context)
+          }
+          val fallbackLang =
+              com.tom.rv2ide.editor.language.FastRegexSyntaxLanguage.forFileIfSupported(file)
+                  ?: EmptyLanguage()
+          setEditorLanguage(fallbackLang)
+          runCatching { editorLanguage?.analyzeManager?.rerun() }
+          invalidate()
         }
       }
       return
@@ -714,8 +758,12 @@ constructor(
       if (isReleased) {
         return@createLanguage
       }
+      val resolved =
+          language
+              ?: com.tom.rv2ide.editor.language.FastRegexSyntaxLanguage.forFileIfSupported(file)
+              ?: EmptyLanguage()
       val extension = file.extension
-      if (language is TreeSitterLanguage) {
+      if (resolved is TreeSitterLanguage) {
         IDEColorSchemeProvider.readSchemeAsync(
             context = context,
             coroutineScope = editorScope,
@@ -723,13 +771,25 @@ constructor(
             callbackContext = Dispatchers.Main.immediate,
         ) { scheme ->
           if (!isReleased) {
-            applyTreeSitterLang(language, extension, scheme)
+            applyTreeSitterLang(resolved, extension, scheme)
           }
         }
       } else {
         editorScope.launch(Dispatchers.Main.immediate) {
           if (!isReleased) {
-            setEditorLanguage(language)
+            val activeScheme =
+                try {
+                  colorScheme as? SchemeAndroidIDE ?: SchemeAndroidIDE.newInstance(context)
+                } catch (_: Throwable) {
+                  SchemeAndroidIDE.newInstance(context)
+                }
+            if (activeScheme is DynamicColorScheme) {
+              activeScheme.apply(context)
+            }
+            colorScheme = activeScheme
+            setEditorLanguage(resolved)
+            runCatching { editorLanguage?.analyzeManager?.rerun() }
+            invalidate()
           }
         }
       }
@@ -782,6 +842,8 @@ constructor(
 
     colorScheme = finalScheme!!
     setEditorLanguage(language)
+    runCatching { editorLanguage?.analyzeManager?.rerun() }
+    invalidate()
   }
 
   private inline fun createLanguage(file: File, crossinline callback: (Language?) -> Unit) {
@@ -801,7 +863,14 @@ constructor(
       setupTsLanguageJob =
           editorScope
               .launch {
-                val lang = TreeSitterLanguageProvider.forFile(file, context)
+                val lang =
+                    try {
+                      TreeSitterLanguageProvider.forFile(file, context)
+                    } catch (e: Throwable) {
+                      log.warn("TreeSitter init failed for {}, using FastRegex fallback", file.name, e)
+                      null
+                    }
+                        ?: com.tom.rv2ide.editor.language.FastRegexSyntaxLanguage.forFileIfSupported(file)
                 withContext(Dispatchers.Main.immediate) {
                   if (!isReleased) {
                     callback(lang)
@@ -841,7 +910,9 @@ constructor(
               ext == "ts" ||
               ext == "tsx" ->
               com.tom.rv2ide.editor.language.treesitter.JsTsLanguage()
-          else -> EmptyLanguage()
+          else ->
+              com.tom.rv2ide.editor.language.FastRegexSyntaxLanguage.forFileIfSupported(file)
+                  ?: EmptyLanguage()
         }
 
     callback(lang)
@@ -887,9 +958,37 @@ constructor(
     
     val window = EditorCompletionWindow(this)
     window.setAdapter(CompletionListAdapter())
+    window.isEnabled = EditorPreferences.enableIntelliSense
     replaceComponent(EditorAutoCompletion::class.java, window)
 
     getComponent(EditorTextActionWindow::class.java).isEnabled = false
+
+    val backspaceCompletionRunnable = Runnable {
+      if (isReleased ||
+          !isEditable ||
+          isLargeFileFastMode ||
+          !EditorPreferences.enableIntelliSense ||
+          cursor.isSelected) {
+        return@Runnable
+      }
+      val curLine = cursor.leftLine
+      val curCol = cursor.leftColumn
+      if (curLine < 0 || curLine >= text.lineCount) return@Runnable
+      val lineText = text.getLine(curLine)
+      val safeCol = curCol.coerceIn(0, lineText.length)
+      val charBefore = if (safeCol > 0) lineText[safeCol - 1] else '\u0000'
+      val charAfter = if (safeCol < lineText.length) lineText[safeCol] else '\u0000'
+      val prefix = lineText.subSequence(0, safeCol).toString()
+      val touchesIdentifierOrMember =
+          Character.isJavaIdentifierPart(charBefore) ||
+              Character.isJavaIdentifierPart(charAfter) ||
+              prefix.endsWith(".") ||
+              prefix.endsWith("::") ||
+              prefix.endsWith("->")
+      if (touchesIdentifierOrMember) {
+        getComponent(EditorAutoCompletion::class.java).requireCompletion()
+      }
+    }
 
     subscribeEvent(ContentChangeEvent::class.java) { event, _ ->
       if (isReleased || isSuppressingContentEvents) {
@@ -906,7 +1005,35 @@ constructor(
         foldedStartLines.clear()
       }
 
-      if (!isLargeFileFastMode && event.action == ContentChangeEvent.ACTION_INSERT) {
+      removeCallbacks(backspaceCompletionRunnable)
+
+      if (!isLargeFileFastMode &&
+          EditorPreferences.enableIntelliSense &&
+          event.action == ContentChangeEvent.ACTION_DELETE) {
+        val deletedLen = event.changedText?.length ?: 0
+        if (deletedLen in 1..12 && isEditable && !cursor.isSelected) {
+          val lineNum = event.changeStart.line
+          val col = event.changeStart.column
+          if (lineNum in 0 until text.lineCount) {
+            val lineText = text.getLine(lineNum)
+            val safeCol = col.coerceIn(0, lineText.length)
+            val charBefore = if (safeCol > 0) lineText[safeCol - 1] else '\u0000'
+            val charAfter = if (safeCol < lineText.length) lineText[safeCol] else '\u0000'
+            val linePrefix = lineText.subSequence(0, safeCol).toString()
+            if (Character.isJavaIdentifierPart(charBefore) ||
+                Character.isJavaIdentifierPart(charAfter) ||
+                linePrefix.endsWith(".") ||
+                linePrefix.endsWith("::") ||
+                linePrefix.endsWith("->")) {
+              postDelayed(backspaceCompletionRunnable, 120L)
+            }
+          }
+        }
+      }
+
+      if (!isLargeFileFastMode &&
+          EditorPreferences.enableIntelliSense &&
+          event.action == ContentChangeEvent.ACTION_INSERT) {
         val inserted = event.changedText?.toString().orEmpty()
         if (inserted.length in 1..2 &&
             (inserted == "." || inserted == ">" || inserted == ":" || inserted == "#" ||
@@ -1332,9 +1459,47 @@ constructor(
 
   fun getAiSuggestions(): List<String> = _aiSuggestions
 
+  var isCompletionEnabled: Boolean
+    get() =
+        if (isReleased) false
+        else getComponent(EditorAutoCompletion::class.java).isEnabled
+    set(value) {
+      if (isReleased) return
+      getComponent(EditorAutoCompletion::class.java).isEnabled = value && !isLargeFileFastMode
+    }
+
+  fun dismissCompletion() {
+    if (isReleased) return
+    if (Looper.myLooper() != Looper.getMainLooper()) {
+      post { dismissCompletion() }
+      return
+    }
+    runCatching { getComponent(EditorAutoCompletion::class.java).hide() }
+  }
+
+  fun setIntelliSenseEnabled(enabled: Boolean) {
+    if (isReleased) return
+    if (Looper.myLooper() != Looper.getMainLooper()) {
+      post { setIntelliSenseEnabled(enabled) }
+      return
+    }
+    val allowCompletion = enabled && !isLargeFileFastMode
+    isCompletionEnabled = allowCompletion
+    if (!allowCompletion) {
+      dismissCompletion()
+      _aiSuggestions = emptyList()
+      clearGhostText()
+      setAiPredictionInFlight(false)
+    }
+  }
+
   fun setAiSuggestions(suggestions: List<String>) {
     if (Looper.myLooper() != Looper.getMainLooper()) {
       post { setAiSuggestions(suggestions) }
+      return
+    }
+    if (!EditorPreferences.enableIntelliSense) {
+      _aiSuggestions = emptyList()
       return
     }
     _aiSuggestions = suggestions.filter { it.isNotBlank() }.distinct().take(10)
@@ -1346,6 +1511,7 @@ constructor(
   }
 
   fun requestRefreshAiPredictions() {
+    if (!EditorPreferences.enableIntelliSense) return
     onRefreshAiPredictionsRequested?.invoke()
   }
 
@@ -1363,6 +1529,10 @@ constructor(
     if (isReleased) return
     if (Looper.myLooper() != Looper.getMainLooper()) {
       post { showGhostText(suggestion) }
+      return
+    }
+    if (!EditorPreferences.enableIntelliSense) {
+      clearGhostText()
       return
     }
     val cleaned = suggestion?.trimEnd('\r')

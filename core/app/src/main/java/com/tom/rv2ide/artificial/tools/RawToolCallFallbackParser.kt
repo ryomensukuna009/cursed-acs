@@ -268,7 +268,18 @@ object RawToolCallFallbackParser {
         } else {
             text
         }
-        if (!workingText.contains('<')) return workingText.trim()
+        val hasCandidateMarkup = workingText.contains('<') && (
+            workingText.contains("DSML", ignoreCase = true) ||
+                workingText.contains("tool_call", ignoreCase = true) ||
+                workingText.contains("function_calls", ignoreCase = true) ||
+                workingText.contains("<invoke", ignoreCase = true)
+            )
+        val hasEscapedMarkup = workingText.contains("&lt;", ignoreCase = true) && (
+            workingText.contains("DSML", ignoreCase = true) ||
+                workingText.contains("tool_call", ignoreCase = true) ||
+                workingText.contains("invoke", ignoreCase = true)
+            )
+        if (!hasCandidateMarkup && !hasEscapedMarkup) return workingText.trim()
         if (!hasPotentialMarkup(workingText)) return workingText.trim()
         val parsed = parse(workingText)
         var cleaned = parsed.cleanedText

@@ -487,12 +487,301 @@ object AntigravityManager {
     )
 
     private val lastQuotaProbes = ConcurrentHashMap<String, AntigravityQuotaProbeDiagnostic>()
+    private val cachedDualQuotaResults = ConcurrentHashMap<String, AntigravityAccountQuotaResult>()
+    private const val PREFS_DUAL_QUOTA_CACHE = "antigravity_dual_quota_cache_v1"
 
     fun getProbeDiagnostic(accountKey: String): AntigravityQuotaProbeDiagnostic? =
         lastQuotaProbes[accountKey]
 
     fun getRecentQuotaProbes(): List<AntigravityQuotaProbeDiagnostic> =
         lastQuotaProbes.values.sortedByDescending { it.timestampMs }
+
+    private fun isThirdPartyAntigravityModel(modelId: String?): Boolean {
+        val m = modelId?.trim()?.lowercase(Locale.ROOT).orEmpty()
+        if (m.isEmpty()) return false
+        return m.contains("claude") ||
+            m.contains("gpt") ||
+            m.contains("anthropic") ||
+            m.contains("openai") ||
+            m.contains("oss")
+    }
+
+    private fun bucketPriorityJson(b: AntigravityQuotaBucket?): JSONObject? {
+        if (b == null) return null
+        return JSONObject().apply {
+            put("window", b.window)
+            put("displayName", b.displayName)
+            put("remainingFraction", b.remainingFraction)
+            b.resetTime?.let { put("resetTime", it) }
+            put("countdown", b.countdown)
+            put("group", b.group)
+        }
+    }
+
+    private fun bucketFromJson(o: JSONObject?): AntigravityQuotaBucket? {
+        if (o == null) return null
+        val frac = o.optDouble("remainingFraction", Double.NaN)
+        if (frac.isNaN()) return null
+        val reset = o.optString("resetTime", "").takeIf { it.isNotBlank() }
+        val cd = reset?.let { formatQuotaResetCountdown(it) }?.takeIf { it.isNotBlank() }
+            ?: o.optString("countdown", "")
+        return AntigravityQuotaBucket(
+            window = o.optString("window", "5h"),
+            displayName = o.optString("displayName", "Quota"),
+            remainingFraction = frac.coerceIn(0.0, 1.0),
+            resetTime = reset,
+            countdown = cd,
+            group = o.optString("group", "gemini")
+        )
+    }
+
+    private fun formatCooldownSecondsShort(totalSec: Long): String {
+        val s = totalSec.coerceAtLeast(1L)
+        val hours = s / 3600L
+        val mins = (s % 3600L) / 60L
+        return when {
+            hours > 0 && mins > 0 -> "${hours}h ${mins}m"
+            hours > 0 -> "${hours}h"
+            mins > 0 -> "${mins}m"
+            else -> "${s}s"
+        }
+    }
+
+    private fun buildDualBucketHeadline(
+        fiveHour: AntigravityQuotaBucket?,
+        weekly: AntigravityQuotaBucket?
+    ): Pair<String, String> {
+        val h5Pct = fiveHour?.let { (it.remainingFraction * 100.0).toInt().coerceIn(0, 100) }
+        val wkPct = weekly?.let { (it.remainingFraction * 100.0).toInt().coerceIn(0, 100) }
+        val countdown = when {
+            weekly != null && weekly.remainingFraction <= 0.0 && weekly.countdown.isNotBlank() -> weekly.countdown
+            fiveHour != null && fiveHour.countdown.isNotBlank() -> fiveHour.countdown
+            weekly != null && weekly.countdown.isNotBlank() -> weekly.countdown
+            else -> ""
+        }
+        val summary = buildString {
+            when {
+                h5Pct != null && wkPct != null -> append("5h: $h5Pct% · Weekly: $wkPct%")
+                h5Pct != null -> append("5h: $h5Pct%")
+                wkPct != null -> append("Weekly: $wkPct%")
+                else -> append("Quota Ready")
+            }
+            if (countdown.isNotBlank() && countdown != "Ready") {
+                append(" · $countdown")
+            }
+        }
+        return summary to countdown
+    }
+
+    private fun persistQuotaSnapshot(
+        keys: List<String>,
+        fullQuota: AntigravityFullQuota,
+        endpointUsed: String,
+        httpStatus: Int?,
+        bucketsParsed: Int,
+        context: Context?
+    ) {
+        val appCtx = context?.applicationContext
+            ?: runCatching { com.tom.rv2ide.app.IDEApplication.instance.applicationContext }.getOrNull()
+        val payload = JSONObject().apply {
+            bucketPriorityJson(fullQuota.gemini5h)?.let { put("gemini5h", it) }
+            bucketPriorityJson(fullQuota.geminiWeekly)?.let { put("geminiWeekly", it) }
+            bucketPriorityJson(fullQuota.claude5h)?.let { put("claude5h", it) }
+            bucketPriorityJson(fullQuota.claudeWeekly)?.let { put("claudeWeekly", it) }
+            put("endpoint", endpointUsed)
+            httpStatus?.let { put("httpStatus", it) }
+            put("bucketsParsed", bucketsParsed)
+            put("fetchedAtMs", System.currentTimeMillis())
+        }.toString()
+        if (appCtx != null) {
+            val sp = appCtx.getSharedPreferences(PREFS_DUAL_QUOTA_CACHE, Context.MODE_PRIVATE)
+            val ed = sp.edit()
+            keys.filter { it.isNotBlank() }.distinct().forEach { k -> ed.putString("q_$k", payload) }
+            ed.apply()
+        }
+    }
+
+    private fun loadPersistedFullQuota(keys: List<String>, context: Context?): Triple<AntigravityFullQuota, String, Long>? {
+        val appCtx = context?.applicationContext
+            ?: runCatching { com.tom.rv2ide.app.IDEApplication.instance.applicationContext }.getOrNull()
+            ?: return null
+        val sp = appCtx.getSharedPreferences(PREFS_DUAL_QUOTA_CACHE, Context.MODE_PRIVATE)
+        for (k in keys) {
+            if (k.isBlank()) continue
+            val raw = sp.getString("q_$k", null) ?: continue
+            val obj = runCatching { JSONObject(raw) }.getOrNull() ?: continue
+            val g5 = bucketFromJson(obj.optJSONObject("gemini5h"))
+            val gWk = bucketFromJson(obj.optJSONObject("geminiWeekly"))
+            val c5 = bucketFromJson(obj.optJSONObject("claude5h"))
+            val cWk = bucketFromJson(obj.optJSONObject("claudeWeekly"))
+            if (g5 != null || gWk != null || c5 != null || cWk != null) {
+                val gMin = listOfNotNull(g5?.remainingFraction, gWk?.remainingFraction).minOrNull()
+                val full = AntigravityFullQuota(
+                    gemini5h = g5,
+                    geminiWeekly = gWk,
+                    claude5h = c5,
+                    claudeWeekly = cWk,
+                    modelQuotas = emptyMap(),
+                    activeModelSessionFraction = g5?.remainingFraction ?: c5?.remainingFraction,
+                    activeModelWeeklyFraction = gWk?.remainingFraction ?: cWk?.remainingFraction,
+                    rawLoaded = true
+                )
+                return Triple(full, obj.optString("endpoint", "cache"), obj.optLong("fetchedAtMs", 0L))
+            }
+        }
+        return null
+    }
+
+    private fun applyLiveOverlay(
+        fullQuota: AntigravityFullQuota,
+        accountKey: String,
+        token: String,
+        targetModelId: String?,
+        endpoint: String,
+        httpStatus: Int?,
+        bucketsParsed: Int,
+        context: Context?,
+        errorMessage: String? = null
+    ): AntigravityAccountQuotaResult {
+        val registry = context?.let { OAuthAccountRegistry.getInstance(it) } ?: OAuthAccountRegistry.getInstance()
+        val acc = registry?.getAccounts("antigravity")?.let { list ->
+            list.firstOrNull { accountKey.isNotBlank() && (it.id == accountKey || it.email.equals(accountKey, ignoreCase = true)) }
+                ?: list.firstOrNull { token.isNotBlank() && it.accessToken == token }
+                ?: list.firstOrNull { it.isActive }
+        }
+        val nowMs = System.currentTimeMillis()
+        val isRateLimited = acc != null && acc.status == OAuthAccountStatus.RATE_LIMITED && acc.cooldownUntilMs > nowMs
+        val isExpired = acc != null && acc.status == OAuthAccountStatus.EXPIRED
+
+        val useThirdParty = isThirdPartyAntigravityModel(targetModelId)
+        val active5h = if (useThirdParty) (fullQuota.claude5h ?: fullQuota.gemini5h) else (fullQuota.gemini5h ?: fullQuota.claude5h)
+        val activeWeekly = if (useThirdParty) (fullQuota.claudeWeekly ?: fullQuota.geminiWeekly) else (fullQuota.geminiWeekly ?: fullQuota.claudeWeekly)
+
+        val minFrac = listOfNotNull(active5h?.remainingFraction, activeWeekly?.remainingFraction).minOrNull()
+        val (bucketHeadline, countdown) = buildDualBucketHeadline(active5h, activeWeekly)
+
+        val cooldownStr = if (isRateLimited) formatCooldownSecondsShort((acc!!.cooldownUntilMs - nowMs) / 1000L) else ""
+        val effectiveRemaining = when {
+            isExpired -> 0.0
+            isRateLimited -> 0.0
+            else -> minFrac
+        }
+        val isQuotaZero = minFrac != null && minFrac <= 0.0
+        val resetIso = when {
+            activeWeekly != null && activeWeekly.remainingFraction <= 0.0 -> activeWeekly.resetTime
+            active5h != null && active5h.resetTime != null -> active5h.resetTime
+            else -> activeWeekly?.resetTime
+        }
+        val resetMs = when {
+            isRateLimited -> acc?.cooldownUntilMs
+            else -> parseIsoUtcMs(resetIso)
+        }
+        val summaryText = when {
+            isExpired -> "Session Expired"
+            isRateLimited -> {
+                val base = "Rate Limited · Cooldown $cooldownStr"
+                if (minFrac != null) "$base ($bucketHeadline)" else base
+            }
+            fullQuota.rawLoaded -> bucketHeadline
+            else -> errorMessage?.takeIf { it.isNotBlank() } ?: "Not able to fetch quota"
+        }
+        val usedFrac = effectiveRemaining?.let { (1.0 - it).toFloat().coerceIn(0f, 1f) }
+        val updatedFull = fullQuota.copy(
+            activeModelSessionFraction = active5h?.remainingFraction,
+            activeModelWeeklyFraction = activeWeekly?.remainingFraction
+        )
+        val geminiMin = listOfNotNull(fullQuota.gemini5h?.remainingFraction, fullQuota.geminiWeekly?.remainingFraction).minOrNull()
+        val tpMin = listOfNotNull(fullQuota.claude5h?.remainingFraction, fullQuota.claudeWeekly?.remainingFraction).minOrNull()
+        val probe = AntigravityQuotaProbeDiagnostic(
+            accountKey = accountKey.ifBlank { "active" },
+            endpoint = endpoint,
+            httpStatus = if (isRateLimited) 429 else httpStatus,
+            bucketsParsed = bucketsParsed,
+            geminiFraction = geminiMin,
+            thirdPartyFraction = tpMin,
+            headlineFraction = effectiveRemaining,
+            resetCountdown = if (isRateLimited) "Cooldown $cooldownStr" else countdown,
+            summaryText = summaryText,
+            errorMessage = errorMessage
+        )
+        if (accountKey.isNotBlank()) {
+            lastQuotaProbes[accountKey] = probe
+        }
+        val res = AntigravityAccountQuotaResult(
+            isAvailable = !isExpired && !isRateLimited && !isQuotaZero,
+            remainingFraction = effectiveRemaining,
+            usedFraction = usedFrac,
+            isExhausted = isExpired || isQuotaZero,
+            resetAtMs = resetMs,
+            summaryText = summaryText,
+            fullQuota = updatedFull,
+            probe = probe
+        )
+        if (accountKey.isNotBlank()) {
+            cachedDualQuotaResults[accountKey] = res
+        }
+        return res
+    }
+
+    fun getCachedAccountQuota(
+        accountKey: String,
+        token: String = "",
+        targetModelId: String? = null,
+        context: Context? = null
+    ): AntigravityAccountQuotaResult? {
+        val loaded = loadPersistedFullQuota(listOf(accountKey, token.takeLast(12)), context)
+        if (loaded != null) {
+            return applyLiveOverlay(
+                fullQuota = loaded.first,
+                accountKey = accountKey,
+                token = token,
+                targetModelId = targetModelId,
+                endpoint = loaded.second,
+                httpStatus = 200,
+                bucketsParsed = listOfNotNull(loaded.first.gemini5h, loaded.first.geminiWeekly, loaded.first.claude5h, loaded.first.claudeWeekly).size,
+                context = context
+            )
+        }
+        val existing = cachedDualQuotaResults[accountKey]
+        if (existing != null) {
+            return applyLiveOverlay(
+                fullQuota = existing.fullQuota,
+                accountKey = accountKey,
+                token = token,
+                targetModelId = targetModelId,
+                endpoint = existing.probe.endpoint,
+                httpStatus = existing.probe.httpStatus,
+                bucketsParsed = existing.probe.bucketsParsed,
+                context = context
+            )
+        }
+        return null
+    }
+
+    fun isAccountRateLimitedOverlay(account: OAuthAccount): Boolean {
+        val now = System.currentTimeMillis()
+        return account.status == OAuthAccountStatus.EXPIRED ||
+            (account.status == OAuthAccountStatus.RATE_LIMITED && account.cooldownUntilMs > now)
+    }
+
+    /**
+     * Returns the minimum of active 5h and weekly remaining fractions (0.0..1.0) for rotation sorting.
+     * Returns 0.0 when live HTTP 429 cooldown or 0% quota is active (unless the cached reset time has passed).
+     */
+    fun getEffectiveFractionForRotation(
+        account: OAuthAccount,
+        targetModelId: String? = null,
+        context: Context? = null
+    ): Double {
+        if (isAccountRateLimitedOverlay(account)) return 0.0
+        val cached = getCachedAccountQuota(account.id, account.accessToken, targetModelId, context) ?: return 1.0
+        val rem = cached.remainingFraction ?: return 1.0
+        val now = System.currentTimeMillis()
+        if (rem <= 0.0 && cached.resetAtMs != null && cached.resetAtMs > 0L && now >= cached.resetAtMs) {
+            return 1.0
+        }
+        return rem.coerceIn(0.0, 1.0)
+    }
 
     private fun parseIsoUtcMs(isoString: String?): Long? {
         if (isoString.isNullOrBlank()) return null
@@ -575,6 +864,146 @@ object AntigravityManager {
         ))
     }
 
+    private fun parseSummaryBucketObject(
+        b: JSONObject,
+        defaultGroup: String,
+        index: Int,
+        totalBuckets: Int
+    ): AntigravityQuotaBucket? {
+        if (b.optBoolean("disabled", false)) return null
+        val bId = b.optString("bucketId", b.optString("bucket_id", b.optString("id", ""))).lowercase(Locale.ROOT)
+        val bName = b.optString("displayName", b.optString("display_name", "")).lowercase(Locale.ROOT)
+        val w = b.optString("window", b.optString("windowDuration", b.optString("window_duration", ""))).lowercase(Locale.ROOT)
+        val desc = b.optString("description", "").lowercase(Locale.ROOT)
+        val durSec = b.optLong("durationSeconds", b.optLong("duration_seconds", b.optLong("windowSeconds", 0L)))
+
+        val group = when {
+            bId.startsWith("3p") || bId.contains("claude") || bId.contains("gpt") || bId.contains("third") ||
+                defaultGroup.contains("3p") || defaultGroup.contains("claude") || defaultGroup.contains("gpt") || defaultGroup.contains("third") -> "claude"
+            else -> "gemini"
+        }
+        val isWeekly = bId == "gemini-weekly" || bId == "3p-weekly" ||
+            bId.contains("weekly") || bId.contains("7d") ||
+            w.contains("week") || w.contains("7d") || w.contains("168h") ||
+            bName.contains("weekly") || bName.contains("7-day") || bName.contains("7 day") ||
+            desc.contains("weekly") || durSec >= 500_000L || (totalBuckets == 2 && index == 1)
+        val is5h = !isWeekly && (
+            bId == "gemini-5h" || bId == "3p-5h" ||
+                bId.contains("5h") || bId.contains("five") ||
+                w.contains("5h") || w.contains("five") || w.contains("18000") ||
+                bName.contains("5h") || bName.contains("5-hour") || bName.contains("5 hour") ||
+                desc.contains("5 hour") || (durSec in 1L..28_800L) || (totalBuckets == 2 && index == 0) || totalBuckets == 1
+            )
+        if (!isWeekly && !is5h) return null
+
+        val frac = com.tom.rv2ide.artificial.quota.AntigravityQuotaParserUtils.extractRemainingFraction(b)
+            ?: return null
+        val rIso = parseResetTime(b)
+            ?: b.optJSONObject("remaining")?.let { parseResetTime(it) }
+            ?: if (isWeekly) parseWeeklyResetTime(b) else null
+        val cd = formatQuotaResetCountdown(rIso)
+        return AntigravityQuotaBucket(
+            window = if (isWeekly) "weekly" else "5h",
+            displayName = if (group == "claude") {
+                if (isWeekly) "3P Weekly (7-Day)" else "3P 5-Hour Limit"
+            } else {
+                if (isWeekly) "Gemini Weekly (7-Day)" else "Gemini 5-Hour Limit"
+            },
+            remainingFraction = frac.coerceIn(0.0, 1.0),
+            resetTime = rIso,
+            countdown = cd,
+            group = group
+        )
+    }
+
+    private fun parseSummaryPayloadToFullQuota(root: JSONObject, targetModelId: String?): Pair<AntigravityFullQuota, Int> {
+        val syncNow = System.currentTimeMillis()
+        val respObj = root.optJSONObject("response")
+            ?: root.optJSONObject("userQuota")
+            ?: root.optJSONObject("quotaSummary")
+            ?: root
+
+        var g5: AntigravityQuotaBucket? = null
+        var gWk: AntigravityQuotaBucket? = null
+        var c5: AntigravityQuotaBucket? = null
+        var cWk: AntigravityQuotaBucket? = null
+        var parsedBucketsCount = 0
+
+        fun ingestBucket(b: JSONObject, groupTag: String, idx: Int, total: Int) {
+            val parsed = parseSummaryBucketObject(b, groupTag, idx, total) ?: return
+            parsedBucketsCount++
+            when {
+                parsed.group == "gemini" && parsed.window == "5h" ->
+                    g5 = g5?.let { if (parsed.remainingFraction < it.remainingFraction) parsed else it } ?: parsed
+                parsed.group == "gemini" && parsed.window == "weekly" ->
+                    gWk = gWk?.let { if (parsed.remainingFraction < it.remainingFraction) parsed else it } ?: parsed
+                parsed.group == "claude" && parsed.window == "5h" ->
+                    c5 = c5?.let { if (parsed.remainingFraction < it.remainingFraction) parsed else it } ?: parsed
+                parsed.group == "claude" && parsed.window == "weekly" ->
+                    cWk = cWk?.let { if (parsed.remainingFraction < it.remainingFraction) parsed else it } ?: parsed
+            }
+        }
+
+        val groupsArr = respObj.optJSONArray("groups")
+        if (groupsArr != null) {
+            for (i in 0 until groupsArr.length()) {
+                val grp = groupsArr.optJSONObject(i) ?: continue
+                val gTag = (
+                    grp.optString("groupId", grp.optString("group_id", grp.optString("id", ""))) + " " +
+                        grp.optString("displayName", grp.optString("display_name", grp.optString("groupName", "")))
+                    ).lowercase(Locale.ROOT)
+                val buckets = grp.optJSONArray("buckets") ?: continue
+                for (j in 0 until buckets.length()) {
+                    val b = buckets.optJSONObject(j) ?: continue
+                    ingestBucket(b, gTag, j, buckets.length())
+                }
+            }
+        }
+
+        val rootBuckets = respObj.optJSONArray("buckets")
+        if (rootBuckets != null) {
+            for (j in 0 until rootBuckets.length()) {
+                val b = rootBuckets.optJSONObject(j) ?: continue
+                ingestBucket(b, "", j, rootBuckets.length())
+            }
+        }
+
+        // Supplement with dedicated parsers if any bucket still missing
+        fun fromQuotaState(st: com.tom.rv2ide.artificial.quota.AntigravityQuotaState, window: String, title: String, grp: String): AntigravityQuotaBucket? {
+            return (st as? com.tom.rv2ide.artificial.quota.AntigravityQuotaState.Fresh)?.let {
+                parsedBucketsCount++
+                AntigravityQuotaBucket(
+                    window = window,
+                    displayName = title,
+                    remainingFraction = it.fraction.coerceIn(0.0, 1.0),
+                    resetTime = it.resetTimeIso,
+                    countdown = it.countdown,
+                    group = grp
+                )
+            }
+        }
+        val gwParsed = com.tom.rv2ide.artificial.quota.GeminiWeeklyQuotaParser().parse(root, syncNow, targetModelId)
+        val g5Parsed = com.tom.rv2ide.artificial.quota.GeminiFiveHourQuotaParser().parse(root, syncNow, false, targetModelId)
+        val tpWkParsed = com.tom.rv2ide.artificial.quota.ThirdPartyWeeklyQuotaParser().parse(root, syncNow, targetModelId)
+        val tp5Parsed = com.tom.rv2ide.artificial.quota.ThirdPartyFiveHourQuotaParser().parse(root, syncNow, false, targetModelId)
+
+        if (gWk == null) gWk = fromQuotaState(gwParsed, "weekly", "Gemini Weekly (7-Day)", "gemini")
+        if (g5 == null) g5 = fromQuotaState(g5Parsed, "5h", "Gemini 5-Hour Limit", "gemini")
+        if (cWk == null) cWk = fromQuotaState(tpWkParsed, "weekly", "3P Weekly (7-Day)", "claude")
+        if (c5 == null) c5 = fromQuotaState(tp5Parsed, "5h", "3P 5-Hour Limit", "claude")
+
+        return AntigravityFullQuota(
+            gemini5h = g5,
+            geminiWeekly = gWk,
+            claude5h = c5,
+            claudeWeekly = cWk,
+            modelQuotas = emptyMap(),
+            activeModelSessionFraction = g5?.remainingFraction ?: c5?.remainingFraction,
+            activeModelWeeklyFraction = gWk?.remainingFraction ?: cWk?.remainingFraction,
+            rawLoaded = (g5 != null || gWk != null || c5 != null || cWk != null)
+        ) to parsedBucketsCount
+    }
+
     suspend fun fetchAntigravityAccountQuota(
         token: String,
         projectIdHint: String? = null,
@@ -588,7 +1017,7 @@ object AntigravityManager {
             val emptyFull = AntigravityFullQuota(null, null, null, null, emptyMap(), null, null, false)
             val probe = AntigravityQuotaProbeDiagnostic(
                 accountKey = probeKey,
-                endpoint = "request-driven",
+                endpoint = "$ENDPOINT_DAILY/v1internal:retrieveUserQuotaSummary",
                 httpStatus = 401,
                 bucketsParsed = 0,
                 geminiFraction = null,
@@ -611,68 +1040,212 @@ object AntigravityManager {
             )
         }
 
-        // Request-driven status only: zero remote retrieveUserQuotaSummary / fetchAvailableModels quota polling.
-        val registry = context?.let { OAuthAccountRegistry.getInstance(it) } ?: OAuthAccountRegistry.getInstance()
-        val acc = registry?.getAccounts("antigravity")?.let { list ->
-            list.firstOrNull { !accountKey.isNullOrBlank() && it.id == accountKey }
-                ?: list.firstOrNull { it.accessToken == effectiveToken }
-                ?: list.firstOrNull { it.isActive }
-        }
-        val nowMs = System.currentTimeMillis()
-        val isRateLimited = acc != null && acc.status == OAuthAccountStatus.RATE_LIMITED && acc.cooldownUntilMs > nowMs
-        val remainingSec = if (isRateLimited) ((acc!!.cooldownUntilMs - nowMs) / 1000L).coerceAtLeast(1L) else 0L
-        val cooldownLabel = when {
-            remainingSec >= 3600L -> "${remainingSec / 3600L}h ${(remainingSec % 3600L) / 60L}m"
-            remainingSec >= 60L -> "${remainingSec / 60L}m"
-            else -> "${remainingSec}s"
-        }
-        val summaryText = if (isRateLimited) {
-            "Rate limited · Cooldown $cooldownLabel"
+        var resolvedToken = resolveValidTokenSync(effectiveToken, context).ifBlank { effectiveToken }
+        var discoveredProj = projectIdHint?.trim()?.takeIf { it.isNotBlank() && it != FALLBACK_PROJECT }
+            ?: runCatching {
+                loadCodeAssist(resolvedToken, context).first.takeIf { it.isNotBlank() && it != FALLBACK_PROJECT }
+            }.getOrNull()
+            ?: runCatching { getOrResolveProjectIdSync(resolvedToken) }.getOrNull()
+                ?.takeIf { it.isNotBlank() && it != FALLBACK_PROJECT }
+
+        var parsedFull: AntigravityFullQuota? = null
+        var endpointUsed = "$ENDPOINT_DAILY/v1internal:retrieveUserQuotaSummary"
+        var lastHttpStatus: Int? = null
+        var lastErrMsg: String? = null
+        var parsedBucketsCount = 0
+
+        // 1. Primary: POST https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary
+        if (!discoveredProj.isNullOrBlank()) {
+            val summaryUrls = listOf(
+                "$ENDPOINT_DAILY/v1internal:retrieveUserQuotaSummary",
+                "$ENDPOINT_PROD/v1internal:retrieveUserQuotaSummary"
+            )
+            var refreshedOnce = false
+            loop@ for (url in summaryUrls) {
+                var attempts = 0
+                while (attempts < 2) {
+                    attempts++
+                    var shouldRetryAuth = false
+                    var parsedReady = false
+                    try {
+                        val bodyJson = JSONObject().put("project", discoveredProj).toString()
+                        val reqBuilder = Request.Builder()
+                            .url(url)
+                            .post(bodyJson.toRequestBody("application/json".toMediaType()))
+                        getBaseHeaders(resolvedToken, targetModelId.orEmpty()).forEach { (k, v) -> reqBuilder.header(k, v) }
+                        httpClient.newCall(reqBuilder.build()).execute().use { resp ->
+                            lastHttpStatus = resp.code
+                            val bodyStr = resp.body?.string().orEmpty()
+                            if ((resp.code == 401 || resp.code == 403) && !refreshedOnce) {
+                                refreshedOnce = true
+                                val refreshed = forceRefreshTokenSync(resolvedToken, context)
+                                if (!refreshed.isNullOrBlank()) {
+                                    resolvedToken = refreshed
+                                    shouldRetryAuth = true
+                                }
+                            }
+                            if (!shouldRetryAuth) {
+                                if (resp.isSuccessful && bodyStr.isNotBlank()) {
+                                    val json = runCatching { JSONObject(bodyStr) }.getOrNull()
+                                    if (json != null) {
+                                        val (full, count) = parseSummaryPayloadToFullQuota(json, targetModelId)
+                                        if (full.rawLoaded) {
+                                            parsedFull = full
+                                            parsedBucketsCount = count
+                                            endpointUsed = url
+                                            parsedReady = true
+                                        } else {
+                                            lastErrMsg = "Empty buckets in retrieveUserQuotaSummary response"
+                                        }
+                                    }
+                                } else {
+                                    lastErrMsg = "HTTP ${resp.code}"
+                                }
+                            }
+                        }
+                    } catch (t: Throwable) {
+                        lastErrMsg = t.message ?: "Network error"
+                    }
+                    if (shouldRetryAuth) continue
+                    if (parsedReady) break@loop
+                    break
+                }
+                if (parsedFull?.rawLoaded == true) break
+            }
         } else {
-            "Ready · Switches only on HTTP 429"
+            lastErrMsg = "Project ID unavailable"
         }
-        val frac = if (isRateLimited) 0.0 else 1.0
-        val cdText = if (isRateLimited) "Cooldown $cooldownLabel" else "Ready"
 
-        val finalG5h = AntigravityQuotaBucket("5h", "Gemini 5-Hour Limit", frac, null, cdText, "gemini")
-        val finalGWeekly = AntigravityQuotaBucket("weekly", "Gemini Weekly (7-Day)", frac, null, cdText, "gemini")
-        val finalC5h = AntigravityQuotaBucket("5h", "Claude 5-Hour Limit", frac, null, cdText, "claude")
-        val finalCWeekly = AntigravityQuotaBucket("weekly", "Claude Weekly (7-Day)", frac, null, cdText, "claude")
+        // 2. Fallback: fetchAvailableModels whenever project_id is missing or retrieveUserQuotaSummary fails / returns non-200
+        if (parsedFull == null || !parsedFull!!.rawLoaded) {
+            endpointUsed = "$ENDPOINT_DAILY/v1internal:fetchAvailableModels"
+            val modelUrls = listOf(
+                "$ENDPOINT_DAILY/v1internal:fetchAvailableModels",
+                "$ENDPOINT_PROD/v1internal:fetchAvailableModels"
+            )
+            val fallbackPayloads = if (!discoveredProj.isNullOrBlank()) {
+                listOf(JSONObject().put("project", discoveredProj).toString(), "{}")
+            } else {
+                listOf("{}")
+            }
+            for (url in modelUrls) {
+                for (payload in fallbackPayloads) {
+                    val ok = runCatching {
+                        val reqBuilder = Request.Builder()
+                            .url(url)
+                            .post(payload.toRequestBody("application/json".toMediaType()))
+                        getBaseHeaders(resolvedToken, targetModelId.orEmpty()).forEach { (k, v) -> reqBuilder.header(k, v) }
+                        httpClient.newCall(reqBuilder.build()).execute().use { resp ->
+                            lastHttpStatus = resp.code
+                            val bodyStr = resp.body?.string().orEmpty()
+                            if (!resp.isSuccessful || bodyStr.isBlank()) {
+                                lastErrMsg = "HTTP ${resp.code}"
+                                return@use false
+                            }
+                            val root = JSONObject(bodyStr)
+                            val inner = root.optJSONObject("response") ?: root
+                            val modelQuotas = LinkedHashMap<String, Double>()
+                            var gMinFrac: Double? = null
+                            var gResetIso: String? = null
+                            var cMinFrac: Double? = null
+                            var cResetIso: String? = null
 
-        val fullQuota = AntigravityFullQuota(
-            gemini5h = finalG5h,
-            geminiWeekly = finalGWeekly,
-            claude5h = finalC5h,
-            claudeWeekly = finalCWeekly,
-            modelQuotas = emptyMap(),
-            activeModelSessionFraction = frac,
-            activeModelWeeklyFraction = frac,
-            rawLoaded = true
-        )
+                            fun ingestModelQuota(mId: String, mObj: JSONObject?) {
+                                if (mObj == null || mId.isBlank()) return
+                                val qInfo = mObj.optJSONObject("quotaInfo") ?: mObj
+                                val frac = com.tom.rv2ide.artificial.quota.AntigravityQuotaParserUtils.extractRemainingFraction(qInfo)
+                                    ?: return
+                                val cleanId = mId.removePrefix("models/").trim()
+                                modelQuotas[cleanId] = frac
+                                val rIso = parseResetTime(qInfo)
+                                val isTp = isThirdPartyAntigravityModel(cleanId)
+                                if (isTp) {
+                                    if (cMinFrac == null || frac < cMinFrac!!) {
+                                        cMinFrac = frac
+                                        cResetIso = rIso ?: cResetIso
+                                    }
+                                } else {
+                                    if (gMinFrac == null || frac < gMinFrac!!) {
+                                        gMinFrac = frac
+                                        gResetIso = rIso ?: gResetIso
+                                    }
+                                }
+                            }
 
-        val probe = AntigravityQuotaProbeDiagnostic(
+                            val modelsObj = inner.optJSONObject("models") ?: root.optJSONObject("models")
+                            if (modelsObj != null) {
+                                val keys = modelsObj.keys()
+                                while (keys.hasNext()) {
+                                    val k = keys.next()
+                                    ingestModelQuota(k, modelsObj.optJSONObject(k))
+                                }
+                            }
+                            val modelsArr = inner.optJSONArray("models") ?: root.optJSONArray("models")
+                            if (modelsArr != null) {
+                                for (i in 0 until modelsArr.length()) {
+                                    val mo = modelsArr.optJSONObject(i) ?: continue
+                                    val id = mo.optString("name", mo.optString("id", ""))
+                                    ingestModelQuota(id, mo)
+                                }
+                            }
+
+                            if (gMinFrac != null || cMinFrac != null) {
+                                val gB = gMinFrac?.let { f ->
+                                    AntigravityQuotaBucket("5h", "Gemini Quota", f, gResetIso, formatQuotaResetCountdown(gResetIso), "gemini")
+                                }
+                                val cB = cMinFrac?.let { f ->
+                                    AntigravityQuotaBucket("5h", "3P Quota", f, cResetIso, formatQuotaResetCountdown(cResetIso), "claude")
+                                }
+                                parsedFull = AntigravityFullQuota(
+                                    gemini5h = gB,
+                                    geminiWeekly = null,
+                                    claude5h = cB,
+                                    claudeWeekly = null,
+                                    modelQuotas = modelQuotas,
+                                    activeModelSessionFraction = gMinFrac ?: cMinFrac,
+                                    activeModelWeeklyFraction = null,
+                                    rawLoaded = true
+                                )
+                                parsedBucketsCount = modelQuotas.size
+                                endpointUsed = url
+                                lastErrMsg = null
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                    }.getOrDefault(false)
+                    if (ok) break
+                }
+                if (parsedFull?.rawLoaded == true) break
+            }
+        }
+
+        val finalFull = parsedFull
+            ?: getCachedAccountQuota(probeKey, resolvedToken, targetModelId, context)?.fullQuota
+            ?: AntigravityFullQuota(null, null, null, null, emptyMap(), null, null, false)
+
+        if (parsedFull?.rawLoaded == true) {
+            persistQuotaSnapshot(
+                keys = listOf(probeKey, resolvedToken.takeLast(12)),
+                fullQuota = finalFull,
+                endpointUsed = endpointUsed,
+                httpStatus = lastHttpStatus,
+                bucketsParsed = parsedBucketsCount,
+                context = context
+            )
+        }
+
+        applyLiveOverlay(
+            fullQuota = finalFull,
             accountKey = probeKey,
-            endpoint = "request-driven",
-            httpStatus = if (isRateLimited) 429 else 200,
-            bucketsParsed = 0,
-            geminiFraction = frac,
-            thirdPartyFraction = frac,
-            headlineFraction = frac,
-            resetCountdown = cdText,
-            summaryText = summaryText,
-            errorMessage = null
-        )
-        lastQuotaProbes[probeKey] = probe
-
-        AntigravityAccountQuotaResult(
-            isAvailable = !isRateLimited,
-            remainingFraction = frac,
-            usedFraction = if (isRateLimited) 1f else 0f,
-            isExhausted = false,
-            resetAtMs = if (isRateLimited) acc?.cooldownUntilMs else null,
-            summaryText = summaryText,
-            fullQuota = fullQuota,
-            probe = probe
+            token = resolvedToken,
+            targetModelId = targetModelId,
+            endpoint = endpointUsed,
+            httpStatus = lastHttpStatus,
+            bucketsParsed = parsedBucketsCount,
+            context = context,
+            errorMessage = if (parsedFull?.rawLoaded == true) null else lastErrMsg
         )
     }
 

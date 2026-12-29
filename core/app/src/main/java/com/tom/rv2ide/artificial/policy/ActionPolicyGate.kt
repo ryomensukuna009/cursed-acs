@@ -556,6 +556,20 @@ object ActionPolicyGate {
         return false
     }
 
+    /**
+     * Authoritative #1 check for Turbo Mode:
+     * True iff Plan Mode / Approve Mode is NOT selected and Turbo/Autonomous mode is active.
+     * In Turbo Mode ZERO confirmation/permission prompts may ever trigger anywhere in the app.
+     */
+    fun isTurboModeActive(context: Context? = null): Boolean {
+        val ctx = context ?: BaseApplication.getCurrentActivity() ?: BaseApplication.getBaseInstance() ?: return false
+        val mode = AgentExecutionMode.getSavedMode(ctx)
+        if (mode == AgentExecutionMode.PLAN_MODE || mode == AgentExecutionMode.SIDE_AGENT) {
+            return false
+        }
+        return mode == AgentExecutionMode.AUTONOMOUS || ApprovalManager.isTurbo(ctx)
+    }
+
     suspend fun requestOutOfWorkspaceAccess(
         actionLabel: String,
         targetPath: String,
@@ -564,6 +578,10 @@ object ActionPolicyGate {
     ): Boolean {
         val currentActivity = BaseApplication.getCurrentActivity()
         val context = currentActivity ?: BaseApplication.getBaseInstance() ?: return false
+        // #1 short-circuit: Turbo mode allows all workspace and out-of-workspace access without prompting
+        if (isTurboModeActive(context)) {
+            return true
+        }
         val targetCanon = resolveCanonicalTarget(targetPath, projectRoot)
         if (projectRoot != null && !isPathOutsideProject(targetCanon, projectRoot)) {
             return true
@@ -743,11 +761,11 @@ object ActionPolicyGate {
         targetDetail: String,
         projectRoot: File? = null
     ): Boolean {
-        if (isActionExplicitlyAuthorized(actionType, targetDetail, projectRoot)) {
+        // #1 short-circuit: Turbo mode permits all actions synchronously without prompts
+        if (isTurboModeActive(context)) {
             return true
         }
-        val executionMode = AgentExecutionMode.getSavedMode(context)
-        if (executionMode == AgentExecutionMode.AUTONOMOUS || ApprovalManager.isTurbo(context)) {
+        if (isActionExplicitlyAuthorized(actionType, targetDetail, projectRoot)) {
             return true
         }
         val evaluation = evaluatePolicy(
@@ -774,14 +792,19 @@ object ActionPolicyGate {
 
 
     /**
-     * Mandatory opaque 8dp Obsidian pre-build confirmation gate across ALL execution modes
-     * (Plan, Approve, AND Turbo). Never auto-bypasses when buildApprovedForCurrentTurn is false.
+     * Pre-build confirmation gate for Plan/Approve modes.
+     * In Turbo Mode, builds execute immediately without showing any confirmation popup.
      */
     suspend fun requestPreBuildConfirmation(
         projectName: String,
         buildModeLabel: String,
         modifiedFilesCount: Int = 0
-    ): BuildApprovalDecision = approvalDialogMutex.withLock {
+    ): BuildApprovalDecision {
+        val turboCtx = BaseApplication.getCurrentActivity() ?: BaseApplication.getBaseInstance()
+        if (isTurboModeActive(turboCtx)) {
+            return BuildApprovalDecision.BUILD_AND_FIX_ERRORS
+        }
+        return approvalDialogMutex.withLock {
         val appCtx = BaseApplication.getBaseInstance()
         if (appCtx != null && !isAppInForeground(appCtx)) {
             val notifResult = requestApprovalViaNotification(
@@ -897,6 +920,7 @@ object ActionPolicyGate {
         }
     }
     }
+    }
 
     fun evaluatePolicy(
 
@@ -918,8 +942,7 @@ object ActionPolicyGate {
 
 
 
-        // 1. Check Agent Execution Mode (Plan / Side Agent vs Autonomous)
-
+        // 1. Check Agent Execution Mode (Plan Mode vs Turbo short-circuit vs Approve Mode)
         val executionMode = AgentExecutionMode.getSavedMode(context)
 
         if (executionMode == AgentExecutionMode.PLAN_MODE) {
@@ -956,6 +979,16 @@ object ActionPolicyGate {
                     reason = "Read-only MCP tool allowed in Plan Mode."
                 )
             }
+        }
+
+        // #1 short-circuit: Turbo Mode executes all actions autonomously with zero confirmation prompts
+        if (isTurboModeActive(context)) {
+            return PolicyEvaluation(
+                allowed = true,
+                requiresPrompt = false,
+                riskLevel = riskLevel,
+                reason = "Turbo mode active: auto-approved with zero confirmation prompts."
+            )
         }
 
         // 1.1 Check Session & Scoped Approvals Early
@@ -1268,6 +1301,11 @@ object ActionPolicyGate {
 
         }
 
+        // #1 short-circuit: Turbo mode never triggers confirmation dialogs
+        if (isTurboModeActive(context)) {
+            return UserApprovalResult.ALLOW_ONCE
+        }
+
 
 
         // 1. Check plan mode
@@ -1278,32 +1316,9 @@ object ActionPolicyGate {
 
 
 
-        // 2. Check Auto / Turbo mode bypass for safe operations
-
-        val isAutonomousOrTurbo = ApprovalManager.isTurbo(context) || executionMode == AgentExecutionMode.AUTONOMOUS
-
-        if (isAutonomousOrTurbo) {
-
-            val hasSensitive = edits.any { edit ->
-
-                val actionType = if (edit.isNewFile) ActionType.CREATE_FILE else ActionType.MODIFY_FILE
-
-                val risk = determineRiskLevel(actionType, edit.targetFile.absolutePath, projectRoot, false)
-
-                risk == ActionRiskLevel.COMMAND_DESTRUCTIVE ||
-
-                    risk == ActionRiskLevel.SENSITIVE_OR_OUT_OF_WORKSPACE
-
-            }
-
-            if (!hasSensitive) {
-
-                return UserApprovalResult.ALLOW_ONCE
-
-            }
-
-            return UserApprovalResult.DENIED_BY_POLICY
-
+        // 2. Check Turbo mode short-circuit — never prompt or block in Turbo mode
+        if (isTurboModeActive(context)) {
+            return UserApprovalResult.ALLOW_ONCE
         }
 
 
@@ -1598,6 +1613,11 @@ object ActionPolicyGate {
 
             return UserApprovalResult.REFUSE
 
+        }
+
+        // #1 short-circuit: Turbo mode never triggers confirmation dialogs
+        if (isTurboModeActive(context)) {
+            return UserApprovalResult.ALLOW_ONCE
         }
 
 

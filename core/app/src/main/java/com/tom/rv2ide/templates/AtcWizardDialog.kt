@@ -345,16 +345,19 @@ class AtcWizardDialog : BottomSheetDialogFragment() {
       return
     }
 
+    val invalidFolderChars = projectName == "." ||
+        projectName == ".." ||
+        projectName.any { it == '/' || it == '\\' || it == '\u0000' }
     val projectDir = File(saveLocation, projectName)
 
     when {
-      projectDir.exists() -> {
-        binding.projectNameLayout.error = "A project with this name already exists at this location"
+      invalidFolderChars -> {
+        binding.projectNameLayout.error =
+            "Project folder name cannot be '.' or '..' or contain '/' or '\\'"
         binding.createButton.isEnabled = false
       }
-      !projectName.matches(Regex("^[a-zA-Z][a-zA-Z0-9_]*$")) -> {
-        binding.projectNameLayout.error =
-            "Project name must start with a letter and contain only letters, numbers, and underscores"
+      projectDir.exists() -> {
+        binding.projectNameLayout.error = "A project with this name already exists at this location"
         binding.createButton.isEnabled = false
       }
       else -> {

@@ -944,12 +944,22 @@ class ProviderRegistryManager(
 
     fun selectModelForProvider(providerId: String, modelId: String) {
         val p = getProfile(providerId) ?: return
-        saveProfile(p.copy(selectedModelId = modelId.trim()))
+        val trimmed = modelId.trim()
+        saveProfile(p.copy(selectedModelId = trimmed))
+        if (getActiveProviderId().equals(providerId, ignoreCase = true) && trimmed.isNotEmpty()) {
+            store.putString(LEGACY_MODEL_KEY, trimmed)
+            notifyProviderOrModelChanged()
+        }
     }
 
     fun setManualModelOverride(providerId: String, manualModelId: String) {
         val p = getProfile(providerId) ?: return
-        saveProfile(p.copy(manualModelIdOverride = manualModelId.trim()))
+        val trimmed = manualModelId.trim()
+        saveProfile(p.copy(manualModelIdOverride = trimmed))
+        if (getActiveProviderId().equals(providerId, ignoreCase = true) && trimmed.isNotEmpty()) {
+            store.putString(LEGACY_MODEL_KEY, trimmed)
+            notifyProviderOrModelChanged()
+        }
     }
 
     fun setActiveProviderId(providerId: String) = setActiveProvider(providerId)

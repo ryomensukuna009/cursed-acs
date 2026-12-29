@@ -309,8 +309,7 @@ class VisionBridgeManager private constructor(context: Context) {
         accessToken: String,
         systemPrompt: String,
         promptText: String,
-        imageBase64: String,
-        imageMimeType: String,
+        images: List<EncodedImagePart>,
         activeCallRef: java.util.concurrent.atomic.AtomicReference<okhttp3.Call?>
     ): String {
         val cleanKey = accessToken.trim()
@@ -320,10 +319,12 @@ class VisionBridgeManager private constructor(context: Context) {
                 put("type", "input_text")
                 put("text", promptText)
             })
-            put(JSONObject().apply {
-                put("type", "input_image")
-                put("image_url", "data:$imageMimeType;base64,$imageBase64")
-            })
+            for (img in images) {
+                put(JSONObject().apply {
+                    put("type", "input_image")
+                    put("image_url", "data:${img.mimeType};base64,${img.base64}")
+                })
+            }
         }
         val inputArr = JSONArray().put(
             JSONObject().apply {
@@ -455,11 +456,128 @@ class VisionBridgeManager private constructor(context: Context) {
         imageBase64: String,
         imageMimeType: String?,
         userQuestion: String? = null
+    ): VisionBridgeResult = analyzeImages(
+        images = listOf(EncodedImagePart(imageBase64, imageMimeType?.takeIf { it.isNotBlank() } ?: "image/jpeg")),
+        userQuestion = userQuestion
+    )
+
+    private suspend fun analyzeWithCandidate(
+        candidate: VisionBridgeCandidate,
+        images: List<EncodedImagePart>,
+        systemPrompt: String,
+        promptText: String,
+        timeoutMs: Long
+    ): Result<String> {
+        val freshKey = resolveFreshCredentialForExecution(candidate)
+        val isChatGptOAuth = isChatGptOAuthCandidate(candidate.profile, freshKey)
+
+        return if (isChatGptOAuth && !freshKey.isNullOrBlank()) {
+            val activeCallRef = java.util.concurrent.atomic.AtomicReference<okhttp3.Call?>(null)
+            try {
+                val out = withTimeoutOrNull(timeoutMs.coerceAtMost(28_000L)) {
+                    executeChatGptOAuthVision(
+                        profile = candidate.profile,
+                        modelId = candidate.modelId,
+                        accessToken = freshKey,
+                        systemPrompt = systemPrompt,
+                        promptText = promptText,
+                        images = images,
+                        activeCallRef = activeCallRef
+                    )
+                }
+                if (out == null) {
+                    runCatching { activeCallRef.getAndSet(null)?.cancel() }
+                    Result.failure(IllegalStateException("Timed out after 28s"))
+                } else if (out.isBlank()) {
+                    Result.failure(IllegalStateException("Returned empty analysis"))
+                } else {
+                    Result.success(out)
+                }
+            } catch (t: Throwable) {
+                runCatching { activeCallRef.getAndSet(null)?.cancel() }
+                Result.failure(t)
+            }
+        } else {
+            val unpackedMessages = if (images.size == 1) {
+                listOf(
+                    UnifiedChatMessage(
+                        role = ChatRole.USER,
+                        content = promptText,
+                        imageBase64 = images[0].base64,
+                        imageMimeType = images[0].mimeType
+                    )
+                )
+            } else {
+                images.mapIndexed { idx, img ->
+                    UnifiedChatMessage(
+                        role = ChatRole.USER,
+                        content = if (idx == images.lastIndex) promptText else "[Image ${idx + 1}/${images.size}]",
+                        imageBase64 = img.base64,
+                        imageMimeType = img.mimeType
+                    )
+                }
+            }
+            val baseReq = UnifiedChatRequest(
+                profile = candidate.profile,
+                modelId = candidate.modelId,
+                messages = unpackedMessages,
+                systemPrompt = systemPrompt,
+                tools = emptyList(),
+                enableGeminiNativeGrounding = false,
+                stream = false,
+                temperature = 0.1,
+                maxTokens = if (images.size > 1) 1400 else 800
+            )
+            val isAgy = candidate.profile.id.equals("antigravity", ignoreCase = true) ||
+                candidate.profile.id.equals("agy", ignoreCase = true) ||
+                candidate.profile.baseUrl.contains("cloudcode-pa", ignoreCase = true)
+            val effectiveReq = if (isAgy) {
+                AntigravityManager.normalizeAntigravityChatRequest(baseReq, appContext)
+            } else {
+                baseReq
+            }
+            val cancelTok = TransportCancellationToken()
+            try {
+                UnifiedTransportClient.attachAppContext(appContext)
+                val transport = UnifiedTransportClient(callerTag = "VISION_BRIDGE")
+                val resp = withTimeoutOrNull(timeoutMs.coerceAtMost(28_000L)) {
+                    transport.executeChat(
+                        request = effectiveReq,
+                        apiKey = freshKey,
+                        cancellationToken = cancelTok,
+                        maxRetries = 0
+                    )
+                }
+                if (resp == null) {
+                    cancelTok.cancel()
+                    Result.failure(IllegalStateException("Timed out after 28s"))
+                } else {
+                    val text = resp.text.trim()
+                    if (text.isBlank()) Result.failure(IllegalStateException("Returned empty analysis"))
+                    else Result.success(text)
+                }
+            } catch (t: Throwable) {
+                cancelTok.cancel()
+                Result.failure(t)
+            }
+        }
+    }
+
+    suspend fun analyzeImages(
+        images: List<EncodedImagePart>,
+        userQuestion: String? = null
     ): VisionBridgeResult = withContext(Dispatchers.IO) {
         if (!isMasterEnabled()) {
             return@withContext VisionBridgeResult(
                 success = false,
                 errorMessage = "Vision Bridge is disabled in AI Settings."
+            )
+        }
+        val cleanImages = images.filter { it.base64.isNotBlank() }.take(MAX_MULTI_IMAGES)
+        if (cleanImages.isEmpty()) {
+            return@withContext VisionBridgeResult(
+                success = false,
+                errorMessage = "No image provided to Vision Bridge."
             )
         }
         val candidates = findAllCandidates()
@@ -470,25 +588,44 @@ class VisionBridgeManager private constructor(context: Context) {
             )
         }
 
-        val (optB64, optMime) = ImageShrinker.optimizeForVision(
-            base64 = imageBase64,
-            mimeType = imageMimeType,
-            maxDimensionPx = 1024,
-            initialQuality = 78,
-            targetMaxBytes = 175 * 1024
-        )
+        val perImgMaxBytes = if (cleanImages.size > 3) 120 * 1024 else 175 * 1024
+        val optimizedImages = cleanImages.map { part ->
+            val (optB64, optMime) = ImageShrinker.optimizeForVision(
+                base64 = part.base64,
+                mimeType = part.mimeType,
+                maxDimensionPx = 1024,
+                initialQuality = 78,
+                targetMaxBytes = perImgMaxBytes
+            )
+            EncodedImagePart(optB64, optMime)
+        }
 
-        val systemPrompt = """
+        val systemPrompt = if (optimizedImages.size > 1) {
+            """
+            You are a fast, high-precision Vision Bridge for an Android coding IDE.
+            Inspect ALL ${optimizedImages.size} attached images and produce a concise, structured report labeled [Image 1], [Image 2], ...:
+            1. Extract exact visible text, error messages, stack traces, log lines, file paths, and line numbers verbatim per image.
+            2. Describe visible UI layout, widgets, visual bugs, or state accurately per image.
+            3. Include any visible code, commands, or configuration values.
+            Keep the report factual and concise. Never invent unseen details.
+            """.trimIndent()
+        } else {
+            """
             You are a fast, high-precision Vision Bridge for an Android coding IDE.
             Inspect the attached image and produce a concise, structured report:
             1. Extract exact visible text, error messages, stack traces, log lines, file paths, and line numbers verbatim.
             2. Describe visible UI layout, widgets, visual bugs, or state accurately.
             3. Include any visible code, commands, or configuration values.
             Keep the report concise and factual (under 350 words). Never invent unseen details.
-        """.trimIndent()
+            """.trimIndent()
+        }
 
         val promptText = buildString {
-            append("Analyze the attached image for the coding assistant.")
+            if (optimizedImages.size > 1) {
+                append("Analyze all ${optimizedImages.size} attached images ([Image 1] through [Image ${optimizedImages.size}]) for the coding assistant.")
+            } else {
+                append("Analyze the attached image for the coding assistant.")
+            }
             val q = userQuestion?.trim().orEmpty()
             if (q.isNotBlank()) {
                 append("\nUser's request context: ")
@@ -496,95 +633,19 @@ class VisionBridgeManager private constructor(context: Context) {
             }
         }
 
-        val deadlineMs = System.currentTimeMillis() + 28_000L
+        val deadlineMs = System.currentTimeMillis() + if (optimizedImages.size > 1) 45_000L else 28_000L
         val errors = mutableListOf<String>()
+
         for (candidate in candidates.take(3)) {
             val remainingMs = (deadlineMs - System.currentTimeMillis())
             if (remainingMs <= 1_000L) break
-            val freshKey = resolveFreshCredentialForExecution(candidate)
-            val isChatGptOAuth = isChatGptOAuthCandidate(candidate.profile, freshKey)
-
-            val attemptRes: Result<String> = if (isChatGptOAuth && !freshKey.isNullOrBlank()) {
-                val activeCallRef = java.util.concurrent.atomic.AtomicReference<okhttp3.Call?>(null)
-                try {
-                    val out = withTimeoutOrNull(remainingMs.coerceAtMost(28_000L)) {
-                        executeChatGptOAuthVision(
-                            profile = candidate.profile,
-                            modelId = candidate.modelId,
-                            accessToken = freshKey,
-                            systemPrompt = systemPrompt,
-                            promptText = promptText,
-                            imageBase64 = optB64,
-                            imageMimeType = optMime,
-                            activeCallRef = activeCallRef
-                        )
-                    }
-                    if (out == null) {
-                        runCatching { activeCallRef.getAndSet(null)?.cancel() }
-                        Result.failure(IllegalStateException("Timed out after 28s"))
-                    } else if (out.isBlank()) {
-                        Result.failure(IllegalStateException("Returned empty analysis"))
-                    } else {
-                        Result.success(out)
-                    }
-                } catch (t: Throwable) {
-                    runCatching { activeCallRef.getAndSet(null)?.cancel() }
-                    Result.failure(t)
-                }
-            } else {
-                val baseReq = UnifiedChatRequest(
-                    profile = candidate.profile,
-                    modelId = candidate.modelId,
-                    messages = listOf(
-                        UnifiedChatMessage(
-                            role = ChatRole.USER,
-                            content = promptText,
-                            imageBase64 = optB64,
-                            imageMimeType = optMime
-                        )
-                    ),
-                    systemPrompt = systemPrompt,
-                    tools = emptyList(),
-                    enableGeminiNativeGrounding = false,
-                    stream = false,
-                    temperature = 0.1,
-                    maxTokens = 800
-                )
-
-                val isAgy = candidate.profile.id.equals("antigravity", ignoreCase = true) ||
-                    candidate.profile.id.equals("agy", ignoreCase = true) ||
-                    candidate.profile.baseUrl.contains("cloudcode-pa", ignoreCase = true)
-                val effectiveReq = if (isAgy) {
-                    AntigravityManager.normalizeAntigravityChatRequest(baseReq, appContext)
-                } else {
-                    baseReq
-                }
-                val cancelTok = TransportCancellationToken()
-                try {
-                    UnifiedTransportClient.attachAppContext(appContext)
-                    val transport = UnifiedTransportClient(callerTag = "VISION_BRIDGE")
-                    val resp = withTimeoutOrNull(remainingMs.coerceAtMost(28_000L)) {
-                        transport.executeChat(
-                            request = effectiveReq,
-                            apiKey = freshKey,
-                            cancellationToken = cancelTok,
-                            maxRetries = 0
-                        )
-                    }
-                    if (resp == null) {
-                        cancelTok.cancel()
-                        Result.failure(IllegalStateException("Timed out after 28s"))
-                    } else {
-                        val text = resp.text.trim()
-                        if (text.isBlank()) Result.failure(IllegalStateException("Returned empty analysis"))
-                        else Result.success(text)
-                    }
-                } catch (t: Throwable) {
-                    cancelTok.cancel()
-                    Result.failure(t)
-                }
-            }
-
+            val attemptRes = analyzeWithCandidate(
+                candidate = candidate,
+                images = optimizedImages,
+                systemPrompt = systemPrompt,
+                promptText = promptText,
+                timeoutMs = remainingMs
+            )
             val text = attemptRes.getOrNull()
             if (!text.isNullOrBlank()) {
                 return@withContext VisionBridgeResult(
@@ -598,6 +659,36 @@ class VisionBridgeManager private constructor(context: Context) {
             errors.add("${candidate.profile.displayName} (${candidate.modelId}): $errMsg")
         }
 
+        if (optimizedImages.size > 1) {
+            val bestCandidate = candidates.first()
+            val merged = StringBuilder()
+            var anyOk = false
+            for ((idx, imgPart) in optimizedImages.withIndex()) {
+                val singlePrompt = buildString {
+                    append("Analyze [Image ${idx + 1} of ${optimizedImages.size}] for the coding assistant.")
+                    userQuestion?.trim()?.takeIf { it.isNotBlank() }?.let {
+                        append("\nUser context: ").append(it.take(240))
+                    }
+                }
+                val singleRes = analyzeWithCandidate(bestCandidate, listOf(imgPart), systemPrompt, singlePrompt, 20_000L)
+                val singleTxt = singleRes.getOrNull()
+                if (!singleTxt.isNullOrBlank()) {
+                    anyOk = true
+                    if (merged.isNotEmpty()) merged.append("\n\n")
+                    merged.appendLine("[Image ${idx + 1}]:")
+                    merged.append(singleTxt.trim())
+                }
+            }
+            if (anyOk && merged.isNotBlank()) {
+                return@withContext VisionBridgeResult(
+                    success = true,
+                    analysisText = merged.toString().trim(),
+                    providerName = bestCandidate.profile.displayName,
+                    modelId = bestCandidate.modelId
+                )
+            }
+        }
+
         return@withContext VisionBridgeResult(
             success = false,
             providerName = candidates.first().profile.displayName,
@@ -606,7 +697,50 @@ class VisionBridgeManager private constructor(context: Context) {
         )
     }
 
+    data class EncodedImagePart(
+        val base64: String,
+        val mimeType: String
+    )
+
     companion object {
+        const val MULTI_IMAGE_PREFIX = "__ACS_MULTI_IMG_V1__:"
+        const val MAX_MULTI_IMAGES = 6
+
+        fun encodeMultiImagePayload(images: List<EncodedImagePart>): Pair<String?, String?> {
+            val clean = images.filter { it.base64.isNotBlank() }.take(MAX_MULTI_IMAGES)
+            if (clean.isEmpty()) return null to null
+            if (clean.size == 1) return clean[0].base64 to clean[0].mimeType.ifBlank { "image/jpeg" }
+            val arr = JSONArray()
+            for (img in clean) {
+                arr.put(
+                    JSONObject()
+                        .put("b64", img.base64)
+                        .put("mime", img.mimeType.ifBlank { "image/jpeg" })
+                )
+            }
+            return (MULTI_IMAGE_PREFIX + arr.toString()) to (clean[0].mimeType.ifBlank { "image/jpeg" })
+        }
+
+        fun decodeMultiImagePayload(rawBase64: String?, defaultMime: String? = null): List<EncodedImagePart> {
+            val trimmed = rawBase64?.trim().orEmpty()
+            if (trimmed.isEmpty()) return emptyList()
+            if (trimmed.startsWith(MULTI_IMAGE_PREFIX)) {
+                val jsonStr = trimmed.removePrefix(MULTI_IMAGE_PREFIX)
+                return runCatching {
+                    val arr = JSONArray(jsonStr)
+                    buildList {
+                        for (i in 0 until arr.length()) {
+                            val obj = arr.optJSONObject(i) ?: continue
+                            val b64 = obj.optString("b64", "").trim()
+                            val mime = obj.optString("mime", "").trim().ifBlank { defaultMime ?: "image/jpeg" }
+                            if (b64.isNotBlank()) add(EncodedImagePart(b64, mime))
+                        }
+                    }
+                }.getOrDefault(emptyList())
+            }
+            return listOf(EncodedImagePart(trimmed, defaultMime?.takeIf { it.isNotBlank() } ?: "image/jpeg"))
+        }
+
         @Volatile
         private var instance: VisionBridgeManager? = null
 

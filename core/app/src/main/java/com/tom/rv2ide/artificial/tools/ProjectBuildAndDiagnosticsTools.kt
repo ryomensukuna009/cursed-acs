@@ -229,6 +229,10 @@ internal object ProjectBuildAndDiagnosticsTools {
         }
 
         val content = buildString {
+            val buildLogFile = projectRoot?.let { com.tom.rv2ide.utils.BuildLogErrorExtractor.buildLogFile(it) }
+            val initLogFile = projectRoot?.let { com.tom.rv2ide.utils.BuildLogErrorExtractor.initLogFile(it) }
+            val lastBuildErrorSummary = com.tom.rv2ide.utils.BuildLogErrorExtractor.readLastBuildErrorSummary(projectRoot)
+            val lastInitErrorSummary = com.tom.rv2ide.utils.BuildLogErrorExtractor.readLastInitErrorSummary(projectRoot)
             if (isRunning) appendLine("Note: A build is currently running; showing latest recorded diagnostics.")
             if (sharedDiags.isNotEmpty()) {
                 appendLine(formatBuildDiagnosticsConcise(sharedDiags))
@@ -239,6 +243,23 @@ internal object ProjectBuildAndDiagnosticsTools {
             } else {
                 appendLine("0 errors detected (Build status: ${lastResult?.state?.displayName ?: "Idle"}).")
                 if (problemRegistryReport.isNotBlank()) append(problemRegistryReport)
+            }
+            if (buildLogFile != null) {
+                appendLine()
+                appendLine("buildOutputFile: ${buildLogFile.absolutePath} (exists=${buildLogFile.isFile})")
+            }
+            if (initLogFile != null) {
+                appendLine("initOutputFile: ${initLogFile.absolutePath} (exists=${initLogFile.isFile})")
+            }
+            if (!lastBuildErrorSummary.isNullOrBlank()) {
+                appendLine()
+                appendLine("lastBuildErrorSummary:")
+                appendLine(lastBuildErrorSummary)
+            }
+            if (!lastInitErrorSummary.isNullOrBlank()) {
+                appendLine()
+                appendLine("lastInitErrorSummary:")
+                appendLine(lastInitErrorSummary)
             }
             if (jniAbiHints.isNotEmpty()) {
                 appendLine()
@@ -265,12 +286,37 @@ internal object ProjectBuildAndDiagnosticsTools {
     ): ToolResultMessage {
         val runId = args.optString("runId", "").takeIf { it.isNotBlank() }
         val boundedLines = (if (args.has("maxLines")) args.optInt("maxLines", 60) else 60).coerceIn(10, 100)
-        val rawLog = SharedBuildOrchestrator.getRawLog(runId, boundedLines)
-        val content = if (rawLog.isBlank()) {
-            "No build log available."
+        val inMemoryLog = SharedBuildOrchestrator.getRawLog(runId, boundedLines)
+        val diskBuildFile = projectRoot?.let { com.tom.rv2ide.utils.BuildLogErrorExtractor.buildLogFile(it) }
+        val diskInitFile = projectRoot?.let { com.tom.rv2ide.utils.BuildLogErrorExtractor.initLogFile(it) }
+        val diskFallback = if (inMemoryLog.isBlank() && runId == null) {
+            com.tom.rv2ide.utils.BuildLogErrorExtractor.readTailFromFile(diskBuildFile, boundedLines)
+                .ifBlank { com.tom.rv2ide.utils.BuildLogErrorExtractor.readTailFromFile(diskInitFile, boundedLines) }
         } else {
+            ""
+        }
+        val rawLog = inMemoryLog.ifBlank { diskFallback }
+        val content = if (rawLog.isBlank()) {
+            buildString {
+                append("No build log available.")
+                if (diskBuildFile != null) append(" Expected path: ${diskBuildFile.absolutePath}")
+            }
+        } else {
+            val extracted = com.tom.rv2ide.utils.BuildLogErrorExtractor.extractErrors(rawLog, maxErrorLines = 30, maxTailLines = boundedLines)
             val parsed = StructuredDiagnosticCollector.parseBuildOutput(rawLog, projectRoot)
-            if (parsed.isNotEmpty()) "${formatBuildDiagnosticsConcise(parsed)}\n\n[Log Tail]:\n$rawLog" else rawLog
+            buildString {
+                if (diskBuildFile != null) appendLine("buildOutputFile: ${diskBuildFile.absolutePath}")
+                if (parsed.isNotEmpty()) {
+                    appendLine(formatBuildDiagnosticsConcise(parsed))
+                    appendLine()
+                } else if (extracted.extractedErrors.isNotEmpty()) {
+                    appendLine("Extracted Errors:")
+                    extracted.extractedErrors.forEach { appendLine("  - $it") }
+                    appendLine()
+                }
+                appendLine("[Log Tail]:")
+                append(rawLog)
+            }.trim()
         }
         return ToolResultMessage(
             toolCallId = toolCall.id,
@@ -316,7 +362,7 @@ internal object ProjectBuildAndDiagnosticsTools {
             )
         }
 
-        if (!isBuildApproved()) {
+        if (!isBuildApproved() && !ActionPolicyGate.isTurboModeActive()) {
             onEvent(StreamEvent.StatusUpdate("Waiting for build confirmation..."))
             val decision = ActionPolicyGate.requestPreBuildConfirmation(
                 projectName = root.name,
@@ -345,32 +391,83 @@ internal object ProjectBuildAndDiagnosticsTools {
 
         onEvent(StreamEvent.StatusUpdate("Building project ($modeDisplay)..."))
         val res = SharedBuildOrchestrator.executeBuild(projectDir = root, requestedMode = modeOverride)
-        if (res.isSuccess) {
+        val buildLogFile = com.tom.rv2ide.utils.BuildLogErrorExtractor.buildLogFile(root)
+        val honestSuccess = com.tom.rv2ide.utils.BuildLogErrorExtractor.isHonestBuildSuccess(res.isSuccess, res.rawLog)
+        val diagErrors = res.diagnostics
+            .filter { it.severity == BuildDiagnostic.Severity.ERROR }
+            .map { d ->
+                val loc = d.filePath?.let { File(it).name } ?: (res.failedStage ?: "BUILD")
+                "[$loc${d.line?.let { ":$it" } ?: ""}] ${d.message.trim().take(260)}"
+            }
+        val extractedLines = if (!honestSuccess) {
+            com.tom.rv2ide.utils.BuildLogErrorExtractor.extractStructuredBuildErrors(
+                rawOutput = res.rawLog,
+                diagnosticErrors = diagErrors,
+                fallbackError = res.errorMessage,
+                maxErrors = 50
+            )
+        } else {
+            emptyList()
+        }
+        val errorCount = if (honestSuccess) 0 else maxOf(diagErrors.size, extractedLines.size, 1)
+
+        if (honestSuccess) {
             onEvent(StreamEvent.StatusUpdate("Build succeeded · $modeDisplay"))
         } else {
-            val firstErr = res.diagnostics.firstOrNull { it.severity == BuildDiagnostic.Severity.ERROR }?.let { d ->
-                val f = d.filePath?.let { File(it).name } ?: (res.failedStage ?: "build")
-                "$f: ${d.message.lines().firstOrNull()?.take(70).orEmpty()}"
-            } ?: res.errorMessage?.lines()?.firstOrNull()?.take(70) ?: "See diagnostics"
-            onEvent(StreamEvent.StatusUpdate("Build failed: $firstErr"))
+            val firstErr = diagErrors.firstOrNull()?.take(80)
+                ?: extractedLines.firstOrNull()?.take(80)
+                ?: res.errorMessage?.lines()?.firstOrNull()?.take(70)
+                ?: "See diagnostics"
+            onEvent(StreamEvent.StatusUpdate("Build failed ($errorCount error(s)): $firstErr"))
         }
-        val summary = if (!res.isSuccess && res.diagnostics.isNotEmpty()) {
+        val summary = if (!honestSuccess) {
+            val tailText = com.tom.rv2ide.utils.BuildLogErrorExtractor.extractErrors(res.rawLog, maxErrorLines = 50, maxTailLines = 50)
+                .tailLines.joinToString("\n")
+                .ifBlank { com.tom.rv2ide.utils.BuildLogErrorExtractor.readTailFromFile(buildLogFile, 50) }
+            val jsonHead = org.json.JSONObject().apply {
+                put("success", false)
+                put("status", "BUILD_FAILED")
+                put("errorCount", errorCount)
+                put("build_mode", modeDisplay)
+                put("exit_code", res.exitCode)
+                put("logFile", com.tom.rv2ide.utils.BuildLogErrorExtractor.BUILD_LOG_REL_PATH)
+                put("buildOutputFile", buildLogFile.absolutePath)
+                put("extractedErrors", org.json.JSONArray(extractedLines))
+            }.toString(2)
             buildString {
-                appendLine("Status: FAILED (exit=${res.exitCode}, mode=$modeDisplay, stage=${res.failedStage ?: "Unknown"})")
-                appendLine(formatBuildDiagnosticsConcise(res.diagnostics))
+                appendLine(jsonHead)
+                if (res.diagnostics.isNotEmpty()) {
+                    appendLine()
+                    appendLine(formatBuildDiagnosticsConcise(res.diagnostics))
+                }
+                if (tailText.isNotBlank()) {
+                    appendLine()
+                    appendLine("=== tail (last 50 lines) ===")
+                    append(tailText)
+                }
             }.trim()
         } else {
-            res.formatSummary()
+            org.json.JSONObject().apply {
+                put("success", true)
+                put("status", "BUILD_SUCCESSFUL")
+                put("errorCount", 0)
+                put("build_mode", modeDisplay)
+                put("duration_ms", res.durationMs)
+                put("logFile", com.tom.rv2ide.utils.BuildLogErrorExtractor.BUILD_LOG_REL_PATH)
+                put("buildOutputFile", buildLogFile.absolutePath)
+                res.apkFile?.let { put("apk_path", it.absolutePath) }
+                if (res.apkSizeBytes > 0L) put("apk_size_bytes", res.apkSizeBytes)
+            }.toString(2)
         }
         return ToolResultMessage(
             toolCallId = toolCall.id,
             toolName = toolCall.name,
             content = summary,
-            isError = !res.isSuccess,
-            status = if (res.isSuccess) ToolExecutionStatus.SUCCESS else ToolExecutionStatus.EXECUTION_FAILURE,
+            isError = !honestSuccess,
+            status = if (honestSuccess) ToolExecutionStatus.SUCCESS else ToolExecutionStatus.EXECUTION_FAILURE,
             executionStarted = true,
             mutationOccurred = false,
-            exitCode = res.exitCode
+            exitCode = if (honestSuccess) 0 else res.exitCode.takeIf { it != 0 } ?: 1
         )
     }
 }

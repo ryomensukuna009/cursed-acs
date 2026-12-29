@@ -242,7 +242,9 @@ class EditorViewModel : ViewModel() {
                     try {
                       val cacheFile = getOpenedFilesCache(false)
                       if (cacheFile.exists() && cacheFile.length() > 0L) {
-                        cacheFile.bufferedReader().use(OpenedFilesCache::parse)
+                        cacheFile.bufferedReader().use { r ->
+                          runCatching { OpenedFilesCache.parse(r) }.getOrNull()
+                        }
                       } else null
                     } catch (err: IOException) {
                       // ignore exception
@@ -321,8 +323,30 @@ class EditorViewModel : ViewModel() {
 
   @PublishedApi
   internal fun getOpenedFilesCache(forWrite: Boolean = false): File {
-    var file = Environment.getProjectCacheDir(IProjectManager.getInstance().projectDir)
-    file = File(file, "editor/openedFiles.json")
+    val projectDir = IProjectManager.getInstance().projectDir
+    val appFilesDir =
+        runCatching { com.tom.rv2ide.app.BaseApplication.getBaseInstance().filesDir }.getOrNull()
+    var file =
+        if (appFilesDir != null && projectDir != null) {
+          val hash =
+              runCatching {
+                    val md = java.security.MessageDigest.getInstance("SHA-256")
+                    val bytes = md.digest(projectDir.absolutePath.toByteArray(Charsets.UTF_8))
+                    bytes.take(12).joinToString("") { "%02x".format(it) }
+                  }
+                  .getOrElse { projectDir.absolutePath.hashCode().toString() }
+          File(appFilesDir, "project_state/tabs_$hash/openedFiles.json")
+        } else {
+          File(Environment.getProjectCacheDir(projectDir), "editor/openedFiles.json")
+        }
+
+    // Seamless migration read from legacy cacheDir when persistent filesDir copy doesn't exist yet
+    if (!forWrite && !file.exists() && projectDir != null) {
+      val legacyFile = File(Environment.getProjectCacheDir(projectDir), "editor/openedFiles.json")
+      if (legacyFile.exists() && legacyFile.length() > 0L) {
+        return legacyFile
+      }
+    }
 
     if (file.exists() && forWrite) {
       try {

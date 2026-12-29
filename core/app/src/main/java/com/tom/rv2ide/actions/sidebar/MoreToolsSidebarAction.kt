@@ -80,6 +80,7 @@ class MoreToolsSidebarAction(context: Context, override val order: Int) : Abstra
                 com.tom.rv2ide.preferences.internal.BuildPreferences.BUILD_MODE_GRADLE
             }
             com.tom.rv2ide.preferences.internal.BuildPreferences.buildMode = targetMode
+            com.tom.rv2ide.lifecycle.ToolchainLifecycleManager.onBuildModeChanged(context)
             updateBuildModeUI(isChecked)
 
             (context as? BaseEditorActivity)?.let { activity ->

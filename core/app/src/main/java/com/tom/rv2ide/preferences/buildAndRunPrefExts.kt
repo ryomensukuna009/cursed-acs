@@ -193,6 +193,7 @@ class BuildModePreference(
     } else {
       buildMode = BUILD_MODE_GRADLE
     }
+    com.tom.rv2ide.lifecycle.ToolchainLifecycleManager.onBuildModeChanged(preference.context)
     updatePreference(preference)
   }
 

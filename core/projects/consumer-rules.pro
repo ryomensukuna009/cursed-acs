@@ -1,0 +1,3 @@
+-keep class com.tom.rv2ide.projects.** { *; }
+-keep interface com.tom.rv2ide.projects.** { *; }
+-keep enum com.tom.rv2ide.projects.** { *; }
